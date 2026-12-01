@@ -307,7 +307,7 @@ fn create_open_resize() {
         0u64.to_le_bytes()
     );
     let t: UTime = d(&ok(&mut st, HDR, "rbd", "get_create_timestamp", &[]));
-    assert_eq!(t, st.env.now);
+    assert_eq!(t, st.env.now.to_wire());
     assert_eq!(
         ok(&mut st, "rbd_info", "rbd", "get_all_features", &[]),
         0xfffu64.to_le_bytes()
@@ -389,8 +389,8 @@ fn rename_remove_and_trash() {
     let spec = TrashImageSpec {
         source: 0,
         name: "img2".into(),
-        deletion_time: st.env.now,
-        deferment_end_time: st.env.now,
+        deletion_time: st.env.now.to_wire(),
+        deferment_end_time: st.env.now.to_wire(),
         state: 0,
     };
     ok(

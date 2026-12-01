@@ -8,7 +8,7 @@
 use crate::ctx::ClsCtx;
 use crate::env_struct;
 use crate::errno::*;
-use denc::types::{Timespan, UTime};
+use denc::types::{Time, Timespan, UTime};
 use denc::{BufMut, Decode, Decoder, Encode, Encoder};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,19 +93,21 @@ pub fn decrement<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
     let op: Decrement = dec_op(input)?;
     check_count(op.keys.len())?;
     let now = c.now();
-    let now_ns = now.as_nanos();
-    // chrono: seconds + nanoseconds computed signed, stored into an unsigned span (wraps)
-    let grace = (op.grace.sec as i64 * 1_000_000_000 + op.grace.nsec as i64) as u64;
+    let now_ns = crate::ctx::nanos(now);
+    // chrono: seconds + nanoseconds computed signed; a negative span is never elapsed (classic stores it as a huge
+    // unsigned grace, so the decrement is skipped)
+    let grace = u64::try_from(i64::from(op.grace.sec) * 1_000_000_000 + i64::from(op.grace.nsec))
+        .unwrap_or(u64::MAX);
     for k in &op.keys {
         let key = full_key(k);
         let mut v = read_val(c, &key)?;
-        let last = v.last_decrement.as_nanos();
+        let last = crate::ctx::nanos(Time::from_wire(v.last_decrement));
         if now_ns < last || now_ns - last < grace {
             continue;
         }
         if v.value > 1 {
             v.value -= 1;
-            v.last_decrement = now;
+            v.last_decrement = now.to_wire();
             write_val(c, &key, &v)?;
         } else {
             c.omap_remove_key(&key)?;

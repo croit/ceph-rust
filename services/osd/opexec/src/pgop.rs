@@ -98,6 +98,14 @@ fn pg_op<V: crate::engine::Env>(
     if snapid != opwire::NOSNAP {
         return Ok(-errno::EINVAL);
     }
+    if matches!(op.op, code::LINK_RECORD | code::LINK_FIND) {
+        let r = crate::link::pg_op(v, spg, op);
+        return if v.ov_take_blocked() {
+            Err(Refused)
+        } else {
+            Ok(r)
+        };
+    }
     if op.op == code::SCRUBLS {
         let r = scrub_ls(v, op);
         return if v.ov_take_blocked() {
@@ -354,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "targeted recovery listing microbenchmark"]
+    #[ignore = "T4: targeted recovery listing microbenchmark"]
     fn missing_merge_benchmark() {
         let n = 65536;
         let store: Vec<_> = (n..n + LIST_BATCH).map(obj).collect();

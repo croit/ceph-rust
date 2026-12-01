@@ -11,7 +11,7 @@
 
 use crate::pg::{ASt, PSt, Pg, St};
 use crate::types::Action;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 use pgwire::state as pgs;
 use pgwire::{PgHistory, PgStat};
 
@@ -103,44 +103,46 @@ impl RbPhase {
     }
 }
 
-fn ns_between(from: UTime, to: UTime) -> u64 {
-    to.as_nanos().saturating_sub(from.as_nanos())
-}
-
-fn utime_of(ns: u64) -> UTime {
-    UTime::new((ns / 1_000_000_000) as u32, (ns % 1_000_000_000) as u32)
+fn ns_between(from: Time, to: Time) -> u64 {
+    let ns = |t: Time| {
+        (t.sec.max(0) as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::from(t.nsec))
+    };
+    ns(to).saturating_sub(ns(from))
 }
 
 /// Close the open vulnerability window at `now`: returns the sample (None below 1 ms).
-pub(crate) fn vuln_close(h: &mut PgHistory, now: UTime) -> Option<u64> {
-    let ns = ns_between(h.last_degraded, now);
-    h.vuln_window_reported = now;
-    h.last_clean = now;
+pub(crate) fn vuln_close(h: &mut PgHistory, now: Time) -> Option<u64> {
+    let ns = ns_between(Time::from_wire(h.last_degraded), now);
+    h.vuln_window_reported = now.to_wire();
+    h.last_clean = now.to_wire();
     (ns >= MIN_SAMPLE_NS).then_some(ns)
 }
 
 /// Entering Recovering / Backfilling: start a span unless one is open. Returns whether the history changed.
-pub(crate) fn rebuild_arm(h: &mut PgHistory, now: UTime) -> bool {
+pub(crate) fn rebuild_arm(h: &mut PgHistory, now: Time) -> bool {
     if h.rebuild_open() {
         return false;
     }
-    h.last_rebuild_active_start = now;
+    h.last_rebuild_active_start = now.to_wire();
     true
 }
 
 /// Entering NotRecovering / NotBackfilling: bank the open span. Returns whether the history changed.
-pub(crate) fn rebuild_pause(h: &mut PgHistory, now: UTime) -> bool {
+pub(crate) fn rebuild_pause(h: &mut PgHistory, now: Time) -> bool {
     if !h.rebuild_open() {
         return false;
     }
-    let acc = h.rebuild_active_accum.as_nanos() + ns_between(h.last_rebuild_active_start, now);
-    h.rebuild_active_accum = utime_of(acc);
-    h.rebuild_span_reported = now;
+    let acc = h.rebuild_active_accum.as_nanos()
+        + ns_between(Time::from_wire(h.last_rebuild_active_start), now);
+    h.rebuild_active_accum = crate::primary::wall_time(acc).to_wire();
+    h.rebuild_span_reported = now.to_wire();
     true
 }
 
 /// Entering Recovered: pause, then end the episode. Returns (history changed, episode ended, sample >= 1 ms).
-pub(crate) fn rebuild_close(h: &mut PgHistory, now: UTime) -> (bool, bool, Option<u64>) {
+pub(crate) fn rebuild_close(h: &mut PgHistory, now: Time) -> (bool, bool, Option<u64>) {
     let paused = rebuild_pause(h, now);
     let acc = h.rebuild_active_accum.as_nanos();
     if acc == 0 {
@@ -170,7 +172,7 @@ impl Pg {
 
     /// Vulnerability window step of one stats publish (`s` = the stats being published, timestamps refreshed). Mirrors
     /// the window onset into `s.last_degraded`. A publish that opens or closes nothing leaves the history untouched.
-    pub(crate) fn latch_publish(&mut self, s: &mut PgStat, now: UTime) {
+    pub(crate) fn latch_publish(&mut self, s: &mut PgStat, now: Time) {
         if self.refuse.is_none() {
             let vulnerable = self.state & (pgs::DEGRADED | pgs::UNDERSIZED) != 0
                 || s.stats.sum.num_objects_degraded > 0
@@ -180,13 +182,13 @@ impl Pg {
                 h.last_degraded = if s.last_change > s.last_clean {
                     s.last_change
                 } else {
-                    now
+                    now.to_wire()
                 };
                 self.info_dirty = true;
             } else if !vulnerable
                 && h.vuln_open()
                 && self.state & pgs::CLEAN != 0
-                && now > h.last_degraded
+                && now > Time::from_wire(h.last_degraded)
             {
                 let ns = vuln_close(h, now);
                 self.info_dirty = true;
@@ -232,8 +234,8 @@ impl Pg {
 mod tests {
     use super::*;
 
-    fn t(sec: u32) -> UTime {
-        UTime::new(sec, 0)
+    fn t(sec: i64) -> Time {
+        Time::new(sec, 0)
     }
 
     #[test]
@@ -244,7 +246,7 @@ mod tests {
         assert!(rebuild_pause(&mut h, t(15)));
         assert_eq!(
             (h.rebuild_active_accum, h.rebuild_span_reported),
-            (t(5), t(15))
+            (t(5).to_wire(), t(15).to_wire())
         );
         assert!(!rebuild_pause(&mut h, t(16)), "paused twice: nothing");
         assert!(rebuild_arm(&mut h, t(20)));
@@ -252,7 +254,7 @@ mod tests {
         assert!(ch && ended);
         assert_eq!(ns, Some(8_000_000_000));
         assert_eq!(h.rebuild_active_accum, UTime::default());
-        assert_eq!(h.rebuild_span_reported, t(23));
+        assert_eq!(h.rebuild_span_reported, t(23).to_wire());
         assert!(!h.rebuild_open());
         // nothing to record (Activating -> Recovered): no-op
         assert_eq!(rebuild_close(&mut h, t(30)), (false, false, None));
@@ -261,9 +263,9 @@ mod tests {
     #[test]
     fn rebuild_close_drops_sub_ms() {
         let mut h = PgHistory::default();
-        rebuild_arm(&mut h, UTime::new(10, 0));
+        rebuild_arm(&mut h, Time::new(10, 0));
         assert_eq!(
-            rebuild_close(&mut h, UTime::new(10, 500_000)),
+            rebuild_close(&mut h, Time::new(10, 500_000)),
             (true, true, None)
         );
         assert_eq!(h.rebuild_active_accum, UTime::default());
@@ -272,12 +274,15 @@ mod tests {
     #[test]
     fn vulnerability_close() {
         let mut h = PgHistory {
-            last_degraded: t(10),
+            last_degraded: t(10).to_wire(),
             ..Default::default()
         };
         assert!(h.vuln_open());
         assert_eq!(vuln_close(&mut h, t(12)), Some(2_000_000_000));
-        assert_eq!((h.vuln_window_reported, h.last_clean), (t(12), t(12)));
+        assert_eq!(
+            (h.vuln_window_reported, h.last_clean),
+            (t(12).to_wire(), t(12).to_wire())
+        );
         assert!(!h.vuln_open());
     }
 
@@ -314,8 +319,9 @@ mod tests {
         pg.prim.peer_info.insert(sh(1), pgwire::PgInfo::new(spg));
         // own history: a closed window and a finished rebuild episode, les/lis of this interval
         let h = &mut pg.info.history;
-        (h.last_degraded, h.vuln_window_reported, h.last_clean) = (t(10), t(20), t(20));
-        (h.last_rebuild_active_start, h.rebuild_span_reported) = (t(12), t(19));
+        (h.last_degraded, h.vuln_window_reported, h.last_clean) =
+            (t(10).to_wire(), t(20).to_wire(), t(20).to_wire());
+        (h.last_rebuild_active_start, h.rebuild_span_reported) = (t(12).to_wire(), t(19).to_wire());
         pg.info.last_epoch_started = 7;
         pg.info.last_interval_started = 6;
         (pg, sh(1), sh(2))
@@ -344,9 +350,9 @@ mod tests {
         // the peer reported a later deep-scrub and an open window of its own: merge keeps both
         {
             let pi = pg.prim.peer_info.get_mut(&p1).unwrap();
-            pi.history.last_deep_scrub_stamp = t(30);
-            pi.history.last_degraded = t(25);
-            pi.history.vuln_window_reported = t(5);
+            pi.history.last_deep_scrub_stamp = t(30).to_wire();
+            pi.history.last_degraded = t(25).to_wire();
+            pi.history.vuln_window_reported = t(5).to_wire();
         }
         pg.prim.latch_unshared = true;
         pg.share_pg_info();
@@ -355,17 +361,21 @@ mod tests {
         let pi = &pg.prim.peer_info[&p1];
         assert_eq!((pi.last_epoch_started, pi.last_interval_started), (7, 6));
         let h = &pi.history;
-        assert_eq!(h.last_deep_scrub_stamp, t(30), "merge, not assign");
-        assert_eq!(h.vuln_window_reported, t(20));
-        assert_eq!(h.last_clean, t(20));
+        assert_eq!(
+            h.last_deep_scrub_stamp,
+            t(30).to_wire(),
+            "merge, not assign"
+        );
+        assert_eq!(h.vuln_window_reported, t(20).to_wire());
+        assert_eq!(h.last_clean, t(20).to_wire());
         assert_eq!(
             h.last_degraded,
-            t(25),
+            t(25).to_wire(),
             "peer's window still open after max(reported): its onset stays"
         );
         assert_eq!(
             (h.last_rebuild_active_start, h.rebuild_span_reported),
-            (t(12), t(19)),
+            (t(12).to_wire(), t(19).to_wire()),
             "newer rebuild_span_reported wins with its onset"
         );
         assert!(
@@ -377,11 +387,11 @@ mod tests {
     #[test]
     fn closed_unshared_window_is_shared_on_a_new_map() {
         let (mut pg, p1, _) = primary_pg();
-        pg.info.history.last_degraded = t(40);
-        pg.info.history.vuln_window_reported = t(20);
+        pg.info.history.last_degraded = t(40).to_wire();
+        pg.info.history.vuln_window_reported = t(20).to_wire();
         let mut s = PgStat {
-            last_change: t(40),
-            last_clean: t(20),
+            last_change: t(40).to_wire(),
+            last_clean: t(20).to_wire(),
             ..Default::default()
         };
         // clean publish closes the window: not shared by the publish itself
@@ -396,8 +406,14 @@ mod tests {
         pg.on_active_advmap();
         assert_eq!(info2_sent_to(&pg), vec![1, 2]);
         assert!(!pg.prim.latch_unshared);
-        assert_eq!(pg.prim.peer_info[&p1].history.vuln_window_reported, t(45));
-        assert_eq!(pg.prim.peer_info[&p1].history.last_degraded, t(40));
+        assert_eq!(
+            pg.prim.peer_info[&p1].history.vuln_window_reported,
+            t(45).to_wire()
+        );
+        assert_eq!(
+            pg.prim.peer_info[&p1].history.last_degraded,
+            t(40).to_wire()
+        );
         // nothing unshared: a further map sends nothing
         pg.out.clear();
         pg.on_active_advmap();

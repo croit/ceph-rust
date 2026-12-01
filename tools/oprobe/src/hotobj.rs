@@ -9,6 +9,7 @@
 //! Phases: populate (hot object + scan objects, 1024-key batches) -> `solo` (hot clients only) -> `scan` (hot clients +
 //! scanners) -> `solo2` (hot clients only again: drift check). Workers own one `Probe` each and return per-phase histograms.
 
+use crate::Failure;
 use crate::client::{Done, Opts, Probe};
 use crate::omapbench::{
     Hist, MAX_CLIENTS, MAX_QD, Rng, flag, key, num, num_max, secs, take, target,
@@ -96,8 +97,7 @@ fn val(rng: &mut Rng) -> Vec<u8> {
 }
 
 fn connect(o: &Opts, pool: &str) -> Result<(Probe, i64), String> {
-    let mut p = Probe::connect(o.clone())?;
-    p.idle_sleep = Duration::from_micros(100);
+    let p = Probe::connect(o.clone())?;
     let id = p
         .osdmap()
         .pool_id_by_name(pool)
@@ -317,7 +317,7 @@ fn remove(o: &Opts, pool: &str, names: &[String]) {
 }
 
 /// Entry point of `oprobe hotobj ...` (`a` = remaining args, `pool` = the global -p).
-pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, false)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -344,7 +344,11 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
         pgls: match take(&mut a, "--scan-op")?.as_deref() {
             None | Some("omap") => false,
             Some("pgls") => true,
-            Some(x) => return Err(format!("hotobj: --scan-op omap|pgls, got {x}")),
+            Some(x) => {
+                return Err(Failure::Usage(format!(
+                    "hotobj: --scan-op omap|pgls, got {x}"
+                )));
+            }
         },
         pgls_objs: Vec::new(),
         pg_seed: 0,
@@ -353,7 +357,7 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     let keep = flag(&mut a, "--keep");
     let reuse = flag(&mut a, "--reuse");
     if let Some(x) = a.first() {
-        return Err(format!("hotobj: unknown argument '{x}'"));
+        return Err(Failure::Usage(format!("hotobj: unknown argument '{x}'")));
     }
     if c.keys == 0
         || c.scan_keys == 0
@@ -362,32 +366,34 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
         || c.qd == 0
         || c.write_pct > 100
     {
-        return Err(
+        return Err(Failure::Usage(
             "hotobj: --keys, --scan-keys, --scan-objs, --clients + --scan-clients, --qd must be > 0, --write-pct <= 100"
                 .into(),
-        );
+        ));
     }
     // scan objects: names that map to the hot object's PG (same primary core)
     {
-        let (p, pid) = connect(&o, &c.pool)?;
-        let pg = p.locate(&target(pid, &c.hot))?.pg;
+        let (p, pid) = connect(&o, &c.pool).map_err(Failure::Runtime)?;
+        let pg = p.locate(&target(pid, &c.hot)).map_err(Failure::Runtime)?.pg;
         c.pg_seed = pg.seed;
         let mut i = 0u64;
         while c.scan_objs.len() < n_scan {
             let n = format!("{prefix}-scan-{i}");
-            if p.locate(&target(pid, &n))?.pg == pg {
+            if p.locate(&target(pid, &n)).map_err(Failure::Runtime)?.pg == pg {
                 c.scan_objs.push(n);
             }
             i += 1;
             if i > 1_000_000 {
-                return Err("hotobj: no names map to the hot object's PG".into());
+                return Err(Failure::Runtime(
+                    "hotobj: no names map to the hot object's PG".into(),
+                ));
             }
         }
         // pgls scanners: the PG gets `--pgls-objs` more objects to list
         let mut i = 0u64;
         while c.pgls && c.pgls_objs.len() < n_pgls {
             let n = format!("{prefix}-o-{i}");
-            if p.locate(&target(pid, &n))?.pg == pg {
+            if p.locate(&target(pid, &n)).map_err(Failure::Runtime)?.pg == pg {
                 c.pgls_objs.push(n);
             }
             i += 1;
@@ -425,7 +431,9 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
         })
         .collect();
     for h in hs.into_iter().chain(hs2) {
-        h.join().map_err(|_| "populate thread panicked")??;
+        h.join()
+            .map_err(|_| Failure::Runtime("populate thread panicked".into()))?
+            .map_err(Failure::Runtime)?;
     }
     let pop_s = t0.elapsed().as_secs_f64();
     eprintln!("hotobj: populate {pop_s:.1} s");
@@ -619,7 +627,10 @@ mod tests {
 
     fn cli_err(args: &[&str]) -> String {
         let a = args.iter().map(|x| x.to_string()).collect();
-        cli(a, Opts::default(), Some("p".into())).unwrap_err()
+        cli(a, Opts::default(), Some("p".into()))
+            .unwrap_err()
+            .message()
+            .to_owned()
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -15,6 +15,7 @@ mod addresses;
 pub use addresses::LocalAddresses;
 pub mod auth;
 mod banner;
+pub mod compress;
 mod conn;
 mod decode;
 mod dispatch;
@@ -40,7 +41,7 @@ pub use conn::{
 };
 pub use crc::{BlockCrcs, CrcHint};
 pub use decode::{
-    BLOCKS_MIN, Decoder, Frame, LentMessage, OwnedFrame, RxEarly, RxFeed, RxFeedState,
+    BLOCKS_MIN, Decoder, Frame, FrameSegs, LentMessage, OwnedFrame, RxEarly, RxFeed, RxFeedState,
     SecureRxBuffer,
 };
 pub use dispatch::{DispatchBudget, DispatchError, DispatchGuard};

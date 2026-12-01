@@ -11,7 +11,7 @@ use cls::queue::{self, Entry, ListOp, ListRet};
 use cls::rgw::types::ObjKey;
 use cls::rgw_gc as gc;
 use common::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 
 const Q: &str = "q";
 const G: &str = "gc.0";
@@ -470,7 +470,10 @@ fn gc_enqueue_sets_time_and_lists_expired_only() {
     let now = s.env.now;
     let all = glist(&mut s, b"", 0, false);
     assert_eq!(tags(&all), ["t1", "t2", "t3"]);
-    assert_eq!(all.entries[0].time, UTime::new(now.sec + 3600, now.nsec));
+    assert_eq!(
+        all.entries[0].time,
+        Time::new(now.sec + 3600, now.nsec).to_wire()
+    );
     assert_eq!(
         all.entries[0].chain.objs.len(),
         2,
@@ -578,7 +581,10 @@ fn gc_update_entry_without_deferral_slots_is_enospc() {
     ok(&mut s, G, "rgw_gc", "rgw_gc_queue_update_entry", &e(&op));
     let x = &s.obj(G).unwrap().xattrs["cls_queue_urgent_data".as_bytes()];
     let m: std::collections::BTreeMap<String, UTime> = d(x);
-    assert_eq!(m["t"].sec, s.env.now.sec + 100);
+    assert_eq!(
+        m["t"].sec,
+        Time::new(s.env.now.sec + 100, s.env.now.nsec).to_wire().sec
+    );
     // the old queue entry is now superseded: list hides it
     s.advance(1);
     assert!(glist(&mut s, b"", 0, false).entries.is_empty());

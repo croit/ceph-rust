@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Signalled host RDMA WRITE on the existing RC SQ. The remote grant is supplied by the caller.
@@ -16,13 +16,7 @@ use std::sync::{
 };
 use std::{cell::Cell, fmt, io};
 
-mod buffer;
-pub use buffer::{
-    AdvertisedWriteBuffer, LocalWriteBuffer, PreparedWriteBuffer, SharedWriteBuffer,
-    WriteBufferBindError,
-};
-
-/// WRITE sources retained permanently after a fault or uncertain completion.
+/// WRITE sources kept for the rest of the process by an uncertain teardown of their QP.
 pub fn quarantined_write_sources() -> u64 {
     completion::QUARANTINED_WRITE_SOURCES.load(Ordering::Relaxed)
 }
@@ -73,9 +67,30 @@ pub struct WriteSourcesRegistrationError {
     pub parts: Vec<Bytes>,
 }
 
+/// The registration that holds `data` exactly, or `None` when the piece must be staged through the send
+/// arena (no payload heap in this process, or the bytes lie outside the registration).
+fn piece_registration(registration: &Option<Arc<ZcMem>>, data: &Bytes) -> Option<Arc<ZcMem>> {
+    let registration = registration.as_ref()?;
+    registration
+        .lkey(data.as_ptr() as u64, data.len())
+        .map(|_| Arc::clone(registration))
+}
+
+/// Whether both owners name the same registration (`None` = both are staged).
+fn same_registration(a: &Option<Arc<ZcMem>>, b: &Option<Arc<ZcMem>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Immutable owned host bytes and their local-only MR. Construction is a control-thread operation.
 pub struct WriteSource {
-    registration: Arc<ZcMem>,
+    /// Registration the bytes lie in; `None` = they are staged in a send-arena slot when posted.
+    registration: Option<Arc<ZcMem>>,
+    /// Staging slot owned by this source until the WRITE is recorded on the SQ.
+    slot: Option<u32>,
     data: Bytes,
     range: MemoryRange,
     completion: Arc<AtomicU8>,
@@ -106,7 +121,8 @@ impl WriteSource {
             Err(error) => return Err(WriteSourceRegistrationError { error, data }),
         };
         Ok(Self {
-            registration,
+            registration: Some(registration),
+            slot: None,
             data,
             range,
             completion: Arc::new(AtomicU8::new(completion::IDLE)),
@@ -119,6 +135,13 @@ impl WriteSource {
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    fn take_stage(&mut self) -> Option<u32> {
+        let slot = self.slot.take()?;
+        self.range = MemoryRange::new(self.data.as_ptr() as u64, self.data.len() as u64)
+            .expect("staged source has a valid payload range");
+        Some(slot)
     }
 }
 
@@ -137,6 +160,9 @@ pub enum WriteState {
 }
 
 /// One posted WRITE. Completion proves local provider retirement, not remote application acceptance or integrity.
+/// Dropping the handle frees nothing: the CQ marker owns the exact payload block and the registration
+/// ([`crate::completion::Marker`]) and releases them with the successful completion, or keeps them in the QP's retained
+/// set until its destroy is proven.
 #[derive(Debug)]
 pub struct WriteHandle {
     source: Option<WriteSource>,
@@ -153,7 +179,6 @@ impl WriteHandle {
             .expect("write owns source")
             .completion
             .load(Ordering::Acquire)
-            & completion::WRITE_STATE_MASK
         {
             completion::WRITE_PENDING => WriteState::Pending,
             completion::WRITE_DONE => WriteState::Complete,
@@ -161,7 +186,8 @@ impl WriteHandle {
         }
     }
 
-    /// Return the registered source only after a successful CQ retirement. All other states retain ownership.
+    /// Return the source after successful CQ retirement. A recovered staged source refers to its original payload
+    /// and must be staged again before posting.
     pub fn into_source(mut self) -> Result<WriteSource, Self> {
         if self.state() == WriteState::Complete {
             Ok(self.source.take().expect("completed write owns source"))
@@ -271,9 +297,12 @@ impl PlacedReadWrite {
         Ok(())
     }
 
-    /// Prepare all registered source pieces before posting any WRITE. Reusing a
-    /// terminal owner retains its metadata capacity and per-piece markers. The
-    /// method touches descriptors only; it neither reads nor copies payloads.
+    /// Prepare all source pieces before posting any WRITE. Reusing a terminal
+    /// owner retains its metadata capacity and per-piece markers. The method
+    /// touches descriptors only; it neither reads nor copies payloads. A piece
+    /// outside the zero-copy registration (or any piece on a core without a
+    /// registered payload heap) becomes slot-sized entries that [`Self::post_next`]
+    /// stages, its original bytes staying the receipt's source.
     /// Rejection returns the original pieces before any RMA can begin.
     pub fn prepare(
         &mut self,
@@ -294,39 +323,45 @@ impl PlacedReadWrite {
                 Ok(registration) => registration,
                 Err(error) => return Err(WriteSourcesRegistrationError { error, parts }),
             };
+        let chunk = core.stage_chunk();
+        let entries: usize = parts
+            .iter()
+            .map(|data| match piece_registration(&registration, data) {
+                Some(_) => 1,
+                None => data.len().div_ceil(chunk),
+            })
+            .sum();
         if let Err(error) = self
             .writes
-            .try_reserve(parts.len().saturating_sub(self.writes.len()))
+            .try_reserve(entries.saturating_sub(self.writes.len()))
         {
             return Err(WriteSourcesRegistrationError {
                 error: io::Error::other(error),
                 parts,
             });
         }
-        let pieces = parts.len();
-        for (i, data) in parts.into_iter().enumerate() {
-            // Preflight checked the address, length and registered arena.
-            let range =
-                MemoryRange::new(data.as_ptr() as u64, data.len() as u64).expect("preflight range");
-            let registration = registration
-                .as_ref()
-                .expect("nonempty pieces have a registration");
-            if let Some(slot) = self.writes.get_mut(i) {
-                let source = slot.source.as_mut().expect("reusable source slot");
-                source.data = data;
-                source.range = range;
-                if !Arc::ptr_eq(&source.registration, registration) {
-                    source.registration = registration.clone();
+        let mut pieces = 0;
+        for data in parts {
+            match piece_registration(&registration, &data) {
+                Some(registered) => {
+                    // Preflight checked the address and length.
+                    let range = MemoryRange::new(data.as_ptr() as u64, data.len() as u64)
+                        .expect("preflight range");
+                    self.set_source(pieces, data, range, Some(registered));
+                    pieces += 1;
                 }
-            } else {
-                self.writes.push(WriteHandle {
-                    source: Some(WriteSource {
-                        registration: registration.clone(),
-                        data,
-                        range,
-                        completion: Arc::new(AtomicU8::new(completion::IDLE)),
-                    }),
-                });
+                None => {
+                    let mut off = 0;
+                    while off < data.len() {
+                        let end = (off + chunk).min(data.len());
+                        let piece = data.slice(off..end);
+                        let range = MemoryRange::new(piece.as_ptr() as u64, piece.len() as u64)
+                            .expect("preflight range");
+                        self.set_source(pieces, piece, range, None);
+                        pieces += 1;
+                        off = end;
+                    }
+                }
             }
         }
         self.descriptor = descriptor;
@@ -339,13 +374,42 @@ impl PlacedReadWrite {
         Ok(())
     }
 
+    /// Fill entry `i` (reusing a recycled source slot) with one WRITE's immutable source.
+    fn set_source(
+        &mut self,
+        i: usize,
+        data: Bytes,
+        range: MemoryRange,
+        registration: Option<Arc<ZcMem>>,
+    ) {
+        if let Some(handle) = self.writes.get_mut(i) {
+            let source = handle.source.as_mut().expect("reusable source slot");
+            source.data = data;
+            source.range = range;
+            source.slot = None;
+            if !same_registration(&source.registration, &registration) {
+                source.registration = registration;
+            }
+        } else {
+            self.writes.push(WriteHandle {
+                source: Some(WriteSource {
+                    registration,
+                    slot: None,
+                    data,
+                    range,
+                    completion: Arc::new(AtomicU8::new(completion::IDLE)),
+                }),
+            });
+        }
+    }
+
     /// Whether this owner still has unposted pieces. A completed prefix alone
     /// never qualifies as success while this returns true.
     pub fn has_pending(&self) -> bool {
         self.accepted < self.pieces
     }
 
-    /// Post one prepared source, keeping its slot intact on SQ refusal.
+    /// Post one prepared source. An SQ-full refusal leaves the piece ready to retry.
     ///
     /// # Safety
     /// The descriptor passed to `prepare` must be an authenticated grant for
@@ -355,8 +419,30 @@ impl PlacedReadWrite {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let i = self.accepted;
-        let source = self.writes[i].source.take().expect("unposted source");
-        let range = source.range();
+        let mut source = self.writes[i].source.take().expect("unposted source");
+        let range = if source.registration.is_some() {
+            source.range()
+        } else {
+            // No registration covers these bytes (a core without a payload heap, or a piece outside it):
+            // copy them into a free send-arena slot and post the WRITE from there. The slot returns with
+            // the WRITE's completion (or the QP's drain), through the send-queue slot accounting.
+            match core.stage(&source.data) {
+                Ok(Some((slot, range))) => {
+                    source.slot = Some(slot);
+                    source.range = range;
+                    range
+                }
+                // No free slot now: stay pending, the next pass retries after a WRITE retires.
+                Ok(None) => {
+                    self.writes[i].source = Some(source);
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(error) => {
+                    self.writes[i].source = Some(source);
+                    return Err(error);
+                }
+            }
+        };
         let target_range = self
             .descriptor
             .range
@@ -373,7 +459,11 @@ impl PlacedReadWrite {
                 self.written_len += range.length();
                 Ok(())
             }
-            Err(error) => {
+            Err(mut error) => {
+                // Only a refusal before SQ recording returns a source that still owns a slot.
+                if let Some(slot) = error.source.take_stage() {
+                    core.release_stage(slot);
+                }
                 self.writes[i].source = Some(error.source);
                 self.faulted = error.error.kind() != io::ErrorKind::WouldBlock;
                 Err(error.error)
@@ -501,26 +591,11 @@ impl PlacedReadWrite {
     }
 }
 
-impl Drop for WriteHandle {
-    fn drop(&mut self) {
-        if let Some(source) = self.source.as_ref()
-            && matches!(
-                source.completion.load(Ordering::Acquire) & completion::WRITE_STATE_MASK,
-                completion::WRITE_PENDING | completion::FAILED
-            )
-        {
-            // A failed observer can precede QP quiescence. A permanent arena MR
-            // retains mappings, not the allocator's individual payload lease.
-            // Keep the exact Bytes owner as well as its registration. On success
-            // the CQ marker must not become the registration's final owner: that
-            // would run provider teardown and Bytes destruction inside Core::poll.
-            completion::quarantine_write_source(&source.completion);
-            std::mem::forget(self.source.take().expect("pending write owns source"));
-        }
-    }
-}
-
 impl Core {
+    /// Check the numeric shape of every piece and the exact reply length against the destination window,
+    /// before the first WRITE. Returns the zero-copy registration the pieces may lie in (also the one
+    /// [`Self::stage`] falls back from); pieces outside it are staged when they are posted, so this never
+    /// rejects a piece for its address. No provider call, registration or WRITE occurs.
     fn preflight_write_parts(
         &self,
         parts: &[Bytes],
@@ -538,7 +613,10 @@ impl Core {
         if parts.is_empty() && expected_len == 0 {
             return Ok(None);
         }
-        let (registration, _) = self.zc.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+        let registration = self
+            .zc
+            .as_ref()
+            .map(|(registration, _)| Arc::clone(registration));
         let mut total = 0u64;
         for (i, data) in parts.iter().enumerate() {
             let range = MemoryRange::new(data.as_ptr() as u64, data.len() as u64)?;
@@ -557,20 +635,55 @@ impl Core {
                     u32::MAX
                 )));
             }
-            if registration.lkey(range.address(), data.len()).is_none() {
-                return Err(invalid(format_args!(
-                    "piece {i} at {:#x}+{} is outside this core's registered payload arena",
-                    range.address(),
-                    range.length()
-                )));
-            }
         }
         if total != expected_len {
             return Err(invalid(format_args!(
                 "source pieces total {total} bytes, reply length {expected_len}"
             )));
         }
-        Ok(Some(registration.clone()))
+        Ok(registration)
+    }
+
+    /// Bytes one send-arena slot holds: the largest piece [`Self::stage`] copies whole.
+    fn stage_chunk(&self) -> usize {
+        self.cfg.tx_slot as usize
+    }
+
+    /// True when `[addr, addr + len)` lies inside one slot of this core's registered send arena.
+    fn send_arena_holds(&self, addr: u64, len: u64) -> bool {
+        let slot = u64::from(self.cfg.tx_slot);
+        let base = self.tx.addr(0);
+        addr >= base
+            && addr - base < slot * u64::from(self.cfg.tx_slots)
+            && (addr - base) % slot + len <= slot
+    }
+
+    /// Copy `data` (at most [`Self::stage_chunk`] bytes) into a free send-arena slot and return the slot
+    /// with its exact range. The source registration does not cover the piece (no payload heap in this
+    /// process, or the bytes are not in it), and the HCA can only RMA from registered memory. `Ok(None)` =
+    /// no free slot now: the caller stays pending and retries when a WRITE retires. Pieces are prepared
+    /// slot-sized, so a larger one is a programming error, never a refusal.
+    fn stage(&mut self, data: &[u8]) -> io::Result<Option<(u32, MemoryRange)>> {
+        if data.is_empty() || data.len() > self.stage_chunk() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let Some(slot) = self.txq.claim() else {
+            return Ok(None);
+        };
+        // SAFETY: a slot claimed from the pool is neither posted nor owned by the HCA.
+        unsafe { self.tx.slice_mut(slot, data.len()) }.copy_from_slice(data);
+        match MemoryRange::new(self.tx.addr(slot), data.len() as u64) {
+            Ok(range) => Ok(Some((slot, range))),
+            Err(_) => {
+                self.txq.reclaim(&[slot]);
+                Ok(None)
+            }
+        }
+    }
+
+    /// A staging slot whose WRITE was refused before any post goes back unused.
+    fn release_stage(&mut self, slot: u32) {
+        self.txq.reclaim(&[slot]);
     }
 
     /// Check every source piece against this core's registered payload arena, the exact
@@ -621,7 +734,8 @@ impl Core {
                 return reject(io::ErrorKind::InvalidInput.into(), parts, sources);
             }
             sources.push(WriteSource {
-                registration: registration.clone(),
+                registration: Some(registration.clone()),
+                slot: None,
                 data: std::mem::take(&mut parts[i]),
                 range,
                 completion: Arc::new(AtomicU8::new(completion::IDLE)),
@@ -634,12 +748,12 @@ impl Core {
     }
 
     /// Post one signalled WRITE on the same RC SQ as SEND and local window operations. Takes no SEND credit.
-    /// Admission refusal returns the unchanged source. The caller supplies an authenticated remote grant;
+    /// Local admission refusal returns the unchanged source. The caller supplies an authenticated remote grant;
     /// this primitive does not send, parse or retire descriptors.
     pub fn write(
         &mut self,
         qpn: u32,
-        source: WriteSource,
+        mut source: WriteSource,
         source_range: MemoryRange,
         target: RemoteWriteTarget,
     ) -> Result<WriteHandle, WritePostError> {
@@ -655,10 +769,19 @@ impl Core {
         if self.broken.is_some() {
             return reject(io::ErrorKind::ConnectionAborted.into(), source);
         }
+        // Read the arena identity before the connection borrow: a staged piece posts from this core's send arena.
+        let arena = (
+            self.tx.local_key(),
+            self.send_arena_holds(source_range.address(), source_range.length()),
+        );
         let Some(c) = self.conns.get_mut(&qpn) else {
             return reject(io::ErrorKind::NotConnected.into(), source);
         };
-        if !Arc::ptr_eq(&c.qp.dev, &source.registration._dev) {
+        // A registered source must belong to this QP's protection domain; a staged one already lies in this
+        // core's send arena, which is registered on the same device.
+        if let Some(registration) = &source.registration
+            && !Arc::ptr_eq(&c.qp.dev, &registration._dev)
+        {
             return reject(io::ErrorKind::InvalidInput.into(), source);
         }
         if c.faulted || !c.qp.connected.get() {
@@ -668,13 +791,19 @@ impl Core {
             self.stats.tx_write_sq_stalls += 1;
             return reject(io::ErrorKind::WouldBlock.into(), source);
         }
-        let Some(lkey) = source
-            .registration
-            .lkey(source_range.address(), source_range.length() as usize)
-        else {
+        let lkey = match &source.registration {
+            Some(registration) => {
+                registration.lkey(source_range.address(), source_range.length() as usize)
+            }
+            // The staged piece lies in this core's send arena; its slot leaves the pool with this WRITE.
+            None => (source.slot.is_some() && arena.1).then_some(arena.0),
+        };
+        let Some(lkey) = lkey else {
             return reject(io::ErrorKind::InvalidInput.into(), source);
         };
-        let seq = c.tx.sq.push_signaled(NO_SLOT);
+        // Transfer the slot to the SQ and restore the source's original payload range.
+        let slot = source.take_stage().unwrap_or(NO_SLOT);
+        let seq = c.tx.sq.push_signaled(slot);
         // SAFETY: exact owned immutable source range and same PD; caller obtained the live remote grant.
         let post = || unsafe {
             ffi::rv_post_write(
@@ -697,8 +826,7 @@ impl Core {
             c.fail();
             self.stats.faults += 1;
             self.post_failed.push(qpn);
-            // The QP is already failed. A provider EAGAIN must not be
-            // confused with the retryable SQ-full refusal above.
+            // A provider error is fatal, including EAGAIN.
             return reject(post_failure(rc), source);
         }
         self.stats.tx_write_wrs += 1;
@@ -706,12 +834,23 @@ impl Core {
         source
             .completion
             .store(completion::WRITE_PENDING, Ordering::Release);
-        let hold: Arc<dyn Send + Sync> = source.registration.clone();
+        // The CQ marker owns what the HCA may still read: the exact payload block (the arena registration pins memory,
+        // not the owner's lease) and the registration. A failed completion moves both into the QP's retained set, so a
+        // dropped handle cannot free DMA backing; the success path releases them with the CQE. A staged WRITE's slot
+        // goes back to the pool through the send-queue slot accounting of this WRITE.
+        let hold: Option<Arc<dyn Send + Sync>> = source
+            .registration
+            .clone()
+            .map(|registration| registration as Arc<dyn Send + Sync>);
+        let payload = source.data.clone();
+        let sink = Arc::downgrade(&c.qp.retained().writes);
         c.tx.sq.mark(Marker {
             state: source.completion.clone(),
             ready: completion::WRITE_DONE,
             retire_qp: None,
-            source: Some(hold),
+            source: hold,
+            data: Some(payload),
+            sink: Some(sink),
         });
         #[cfg(feature = "fault-inject")]
         if crate::fault::take_write_qp_err() {
@@ -735,6 +874,88 @@ mod tests {
     use super::*;
     use crate::verbs::WindowAttempt;
 
+    fn t3_device() -> Arc<Device> {
+        let ip = std::env::var("FLASHSTORE_TEST_RDMA_ADDR")
+            .expect("FLASHSTORE_TEST_RDMA_ADDR (local IP of a RoCEv2 device)")
+            .parse()
+            .expect("FLASHSTORE_TEST_RDMA_ADDR is an IP address");
+        Device::open(crate::gid_of(ip)).expect("device")
+    }
+
+    /// A soft-RoCE device this test process creates and removes again (`rdma link add … type rxe` on the IPv4 netdev
+    /// `FLASHSTORE_TEST_RXE_NETDEV`, default `eth0`). The placement path needs a verbs device, so the test brings its
+    /// own instead of waiting for an `#[ignore]`d hardware job, and it runs in every feature-enabled `cargo test`.
+    /// Root, the `rdma` tool and the `rdma_rxe` module are required (test VMs provide them); a host that cannot
+    /// create the device fails the test loudly here instead of passing it silently.
+    struct Rxe {
+        name: String,
+        gid: [u8; 16],
+    }
+
+    impl Rxe {
+        fn create() -> Rxe {
+            use std::process::Command;
+            let iface =
+                std::env::var("FLASHSTORE_TEST_RXE_NETDEV").unwrap_or_else(|_| "eth0".into());
+            let name = format!("rxe{}", std::process::id() % 100_000);
+            let add = Command::new("rdma")
+                .args(["link", "add", &name, "type", "rxe", "netdev", &iface])
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("rdma link add (root and the rdma tool are required): {error}")
+                });
+            assert!(
+                add.status.success(),
+                "rdma link add {name} on {iface} failed: {} (root, the rdma tool and rdma_rxe are required)",
+                String::from_utf8_lossy(&add.stderr).trim()
+            );
+            let addr = Command::new("ip")
+                .args(["-4", "-o", "addr", "show", "dev", &iface, "scope", "global"])
+                .output()
+                .expect("iproute2 `ip` for the rxe netdev address");
+            let ip = String::from_utf8_lossy(&addr.stdout)
+                .split_whitespace()
+                .find_map(|token| {
+                    let (address, _) = token.split_once('/')?;
+                    address.parse::<std::net::Ipv4Addr>().ok()
+                })
+                .unwrap_or_else(|| {
+                    panic!("{iface} has no IPv4 address (set FLASHSTORE_TEST_RXE_NETDEV)")
+                });
+            Rxe {
+                name,
+                gid: crate::gid_of(std::net::IpAddr::V4(ip)),
+            }
+        }
+
+        /// Open the device; its GID entry appears shortly after the link was added.
+        fn device(&self) -> Arc<Device> {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match Device::open(self.gid) {
+                    Ok(device) => return device,
+                    Err(error) => {
+                        assert!(
+                            std::time::Instant::now() < limit,
+                            "WARNING TIMEOUT rxe {} (gid {:02x?}) not openable in 10s: {error}",
+                            self.name,
+                            self.gid
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for Rxe {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("rdma")
+                .args(["link", "del", &self.name])
+                .output();
+        }
+    }
+
     #[test]
     fn provider_post_errors_are_fatal_and_keep_the_errno_cause() {
         for errno in [1, 5, 11, 12, 22] {
@@ -752,10 +973,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recording_staged_write_leaves_the_slot_with_the_sq() {
+        let mut tx = crate::tx::Tx::new(1, 1);
+        let mut sq = crate::ring::SendQueue::new(2);
+        let slot = tx.claim().unwrap();
+        let data = Bytes::from_static(b"payload");
+        let range = MemoryRange::new(data.as_ptr() as u64, data.len() as u64).unwrap();
+        let mut source = WriteSource {
+            registration: None,
+            slot: Some(slot),
+            range: MemoryRange::new(0x1000, data.len() as u64).unwrap(),
+            data,
+            completion: Arc::new(AtomicU8::new(completion::IDLE)),
+        };
+        sq.push_signaled(source.take_stage().unwrap());
+        assert_eq!(source.take_stage(), None);
+        assert_eq!(source.range(), range);
+        assert_eq!(tx.free(), 0);
+        sq.drain(|s| tx.reclaim(&[s]), drop);
+        assert_eq!(tx.free(), 1);
+        assert_eq!(tx.claim(), Some(slot));
+        assert_eq!(tx.claim(), None);
+    }
+
     /// A provider EAGAIN is fatal after an earlier accepted WRITE: it is
     /// not an SQ-room refusal and cannot leave the prepared owner retryable.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_prepared_write_post_failure_retains_earlier_source() {
         use crate::verbs::{HostDestination, UnboundWindow, WindowState};
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -773,11 +1018,7 @@ mod tests {
                 self.released.fetch_add(1, Relaxed);
             }
         }
-        let ip = std::env::var("FLASHSTORE_TEST_RDMA_ADDR")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let dev = Device::open(crate::gid_of(ip)).unwrap();
+        let dev = t3_device();
         let (mut sender, mut receiver, qs, qr) = super::super::rxe_tests::linked(&dev);
         let destination = HostDestination::register(&dev, vec![0; 4096]).unwrap();
         let range = destination.range();
@@ -819,8 +1060,7 @@ mod tests {
         let mut owner = PlacedReadWrite::new(descriptor, qs);
         owner.recycle().unwrap();
         owner.prepare(&sender, descriptor, qs, parts, 4096).unwrap();
-        // Keep the first accepted WRITE outstanding: no CQ is polled before
-        // the next provider call fails. Both endpoints retain the exact grant.
+        // Leave the first WRITE's CQE unconsumed when the next post fails.
         // SAFETY: the fixture owns this authenticated grant on the same live QP.
         unsafe { owner.post_next(&mut sender) }.unwrap();
         const EAGAIN: i32 = 11; // Linux provider errno ABI; no extra test dependency.
@@ -849,27 +1089,85 @@ mod tests {
             1,
             "rejected piece was never accepted"
         );
-        drop(sender.detach(qs));
-        drop(receiver.detach(qr));
-        drop(grant);
+        let detached = sender.detach(qs).expect("attached sender");
         assert_eq!(
             released[0].load(Relaxed),
             0,
-            "uncertain source cannot return on teardown"
+            "detach keeps the accepted source until destroy"
         );
+        detached.qp.destroy().expect("destroy sender QP");
+        assert_eq!(
+            released[0].load(Relaxed),
+            1,
+            "sender QP destroy releases the accepted source"
+        );
+        receiver.abandon_published_window(grant, None);
+        receiver
+            .detach(qr)
+            .expect("attached receiver")
+            .qp
+            .destroy()
+            .expect("destroy receiver QP after retiring its window");
+    }
+
+    /// A provider refusal leaves the recorded staging slot for QP teardown.
+    #[test]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    fn rxe_failed_write_post_returns_its_staging_slot_once() {
+        let dev = t3_device();
+        let (mut sender, mut receiver, qs, qr) = super::super::rxe_tests::linked(&dev);
+        // No zero-copy registration on the sender: the piece is staged into a send-arena slot when it is posted.
+        let descriptor = WindowDescriptor {
+            attempt: WindowAttempt {
+                connection: 1,
+                tid: 11,
+                retry: 0,
+            },
+            range: MemoryRange::new(0x1000, 1024).unwrap(),
+            rkey: 1,
+        };
+        let slots = sender.cfg.tx_slots as usize;
+        assert_eq!(sender.txq.free(), slots);
+        let mut owner = PlacedReadWrite::new(descriptor, qs);
+        owner.recycle().unwrap();
+        owner
+            .prepare(
+                &sender,
+                descriptor,
+                qs,
+                vec![Bytes::from(vec![0x5a; 1024])],
+                1024,
+            )
+            .unwrap();
+        const EAGAIN: i32 = 11; // Linux provider errno ABI; no extra test dependency.
+        sender.inject_write_post_error(-EAGAIN);
+        // SAFETY: the fixture's QP is live and the injected refusal posts no WRITE at all.
+        let error = unsafe { owner.post_next(&mut sender) }.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(sender.stats.tx_write_doorbells, 1);
+        let rejected_slot = owner.writes[0].source.as_ref().unwrap().slot;
+        let free_before_drain = sender.txq.free();
+        let detached = sender.detach(qs).expect("attached sender");
+        assert_eq!(detached.held.slots.len(), 1);
+        detached.qp.destroy().unwrap();
+        sender.reclaim(&detached.held);
+        assert_eq!(
+            sender.txq.free(),
+            slots,
+            "the drain returns the staged slot exactly once"
+        );
+        assert_eq!(free_before_drain, slots - 1);
+        assert_eq!(rejected_slot, None);
+        drop(receiver.detach(qr));
     }
 
     /// Warmed source slots retain the same markers across differing fragment
     /// counts. CPU payload access happens only after final window retirement.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_reusable_placed_read_keeps_markers_and_copies_no_payload() {
         use crate::verbs::{Event, HostDestination, UnboundWindow, WindowState};
-        let ip = std::env::var("FLASHSTORE_TEST_RDMA_ADDR")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let dev = Device::open(crate::gid_of(ip)).unwrap();
+        let dev = t3_device();
         let (mut sender, mut receiver, qs, qr) = super::super::rxe_tests::linked(&dev);
         let destination = HostDestination::register(&dev, vec![0; 4096]).unwrap();
         let range = destination.range();
@@ -974,12 +1272,8 @@ mod tests {
             recycled.unwrap();
             assert_eq!(allocations, 0);
         }
-        let outside = Bytes::from(vec![0x11; 4096]);
-        let outside_address = outside.as_ptr();
-        let rejected = owner
-            .prepare(&sender, descriptor, qs, vec![outside], 4096)
-            .unwrap_err();
-        assert_eq!(rejected.parts[0].as_ptr(), outside_address);
+        // The unregistered-piece case, which this test used to refuse before the staging rule, has its own test:
+        // `rxe_placed_read_stages_pieces_outside_the_registration`. Everything here stays the zero-copy path.
         assert!(!owner.has_pending());
         assert_eq!(owner.state(), None);
         // SAFETY: both endpoints are owned here, every posted WRITE completed,
@@ -1001,6 +1295,226 @@ mod tests {
         assert_eq!(&buffer, data.as_ref());
         drop(sender.detach(qs));
         drop(receiver.detach(qr));
+    }
+
+    /// The file tier: a core without a registered payload heap (`set_zero_copy` never called) still serves a placed
+    /// READ. A piece no registration covers is copied into a send-arena slot and its WRITE posts from there, one
+    /// slot-sized WRITE per chunk, so the destination receives the bytes and the receipt — built from the original
+    /// pieces — verifies. Before the staging rule the preflight refused such a piece (Unsupported) and the client got
+    /// no data.
+    ///
+    /// Runs wherever the host has userspace verbs; a runner without `/dev/infiniband` can create the rxe device over
+    /// netlink but never open it (`ibv_open_device`/`ibv_alloc_pd`), and says so instead of failing opaquely. The
+    /// slot lifecycle this staging relies on is gated hardware-free by
+    /// [`crate::tx`]'s `a_staging_slot_returns_with_the_write_that_holds_it`.
+    #[test]
+    fn rxe_placed_read_stages_pieces_outside_the_registration() {
+        use crate::verbs::{Event, HostDestination, UnboundWindow, WindowState};
+        if !std::path::Path::new("/dev/infiniband").exists() {
+            eprintln!(
+                "skipped rxe staging test: this host has no /dev/infiniband (userspace verbs), so an rxe device \
+                 cannot be opened"
+            );
+            return;
+        }
+
+        /// Store-sized pieces, the middle one longer than one send-arena slot: staging splits it.
+        const PIECE: usize = 3 * crate::DEFAULT_SLOT as usize / 2;
+        const PIECES: usize = 3;
+        const TOTAL: usize = PIECE * PIECES;
+
+        let rxe = Rxe::create();
+        let dev = rxe.device();
+        let (mut sender, mut receiver, qs, qr) = super::super::rxe_tests::linked(&dev);
+        let wait = |core: &mut Core, done: &mut dyn FnMut() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(10),
+                    "WARNING TIMEOUT staging completion exceeded 10s"
+                );
+                core.poll(|_, event| assert!(!matches!(event, Event::Fault(_)), "{event:?}"));
+            }
+        };
+        let destination = HostDestination::register(&dev, vec![0u8; TOTAL + 1024]).unwrap();
+        let range = destination.range().subrange(1024, TOTAL as u64).unwrap();
+        let local = receiver
+            .bind_window(qr, UnboundWindow::allocate(destination).unwrap(), range)
+            .unwrap();
+        wait(&mut receiver, &mut || local.state() == WindowState::Bound);
+        let attempt = WindowAttempt {
+            connection: 1,
+            tid: 3,
+            retry: 0,
+        };
+        let mut grant = local.advertise(&receiver, attempt).unwrap();
+        let descriptor = grant.descriptor();
+        let payload: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+        let parts: Vec<Bytes> = payload.chunks(PIECE).map(Bytes::copy_from_slice).collect();
+        let mut owner = PlacedReadWrite::new(descriptor, qs);
+        owner.recycle().unwrap();
+        // A reply length that does not match the pieces is still a preflight refusal, with the pieces returned.
+        let rejected = owner
+            .prepare(
+                &sender,
+                descriptor,
+                qs,
+                vec![Bytes::from(vec![0u8; 4096])],
+                4095,
+            )
+            .unwrap_err();
+        assert_eq!(rejected.parts[0].len(), 4096);
+        owner
+            .prepare(&sender, descriptor, qs, parts, TOTAL as u64)
+            .unwrap();
+        assert_eq!(
+            owner.pieces,
+            PIECES * PIECE.div_ceil(sender.stage_chunk()),
+            "one WRITE per send-arena slot, chunks in order"
+        );
+        while owner.has_pending() {
+            // SAFETY: the fixture holds this exact live peer grant on the same QP.
+            unsafe { owner.post_next(&mut sender) }.unwrap();
+        }
+        wait(&mut sender, &mut || {
+            owner.state() == Some(WriteState::Complete)
+        });
+        let (receipt, writes) = owner.finish_success().expect("staged WRITEs retired");
+        assert_eq!(writes.len(), PIECES * PIECE.div_ceil(sender.stage_chunk()));
+        // SAFETY: both endpoints are owned here and every posted WRITE completed.
+        assert!(unsafe { grant.confirm_peer_retired_unchecked(attempt, descriptor.rkey) });
+        grant.invalidate(&mut receiver).unwrap();
+        wait(&mut receiver, &mut || grant.state() == WindowState::Retired);
+        let buffer = grant
+            .into_unbound()
+            .unwrap()
+            .into_destination()
+            .unwrap()
+            .into_buffer()
+            .unwrap();
+        assert_eq!(
+            &buffer[1024..1024 + TOTAL],
+            &payload[..],
+            "the staged copies reached the destination"
+        );
+        ReadReceipt::decode(&receipt, descriptor)
+            .unwrap()
+            .verify(&buffer[1024..1024 + TOTAL])
+            .expect("receipt of the original pieces verifies the staged bytes");
+        drop(sender.detach(qs));
+        drop(receiver.detach(qr));
+    }
+
+    /// A completed staged WRITE releases its slot and returns the original payload range.
+    #[test]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    fn rxe_completed_staged_source_is_not_reposted_from_its_returned_slot() {
+        use crate::verbs::{Event, HostDestination, UnboundWindow, WindowState};
+        let dev = t3_device();
+        let (mut sender, mut receiver, qs, qr) = super::super::rxe_tests::linked(&dev);
+        let wait = |core: &mut Core, done: &mut dyn FnMut() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(10),
+                    "WARNING TIMEOUT staged WRITE completion exceeded 10s"
+                );
+                core.poll(|_, event| assert!(!matches!(event, Event::Fault(_)), "{event:?}"));
+            }
+        };
+        let destination = HostDestination::register(&dev, vec![0u8; 4096]).unwrap();
+        let range = destination.range();
+        let local = receiver
+            .bind_window(qr, UnboundWindow::allocate(destination).unwrap(), range)
+            .unwrap();
+        wait(&mut receiver, &mut || local.state() == WindowState::Bound);
+        let attempt = WindowAttempt {
+            connection: 1,
+            tid: 12,
+            retry: 0,
+        };
+        let mut grant = local.advertise(&receiver, attempt).unwrap();
+        let descriptor = grant.descriptor();
+        // No zero-copy registration on the sender: the piece is staged into a send-arena slot.
+        let mut owner = PlacedReadWrite::new(descriptor, qs);
+        owner.recycle().unwrap();
+        owner
+            .prepare(
+                &sender,
+                descriptor,
+                qs,
+                vec![Bytes::from(vec![0x3c; 1024])],
+                1024,
+            )
+            .unwrap();
+        // SAFETY: the fixture holds this exact live peer grant on the same QP.
+        unsafe { owner.post_next(&mut sender) }.unwrap();
+        wait(&mut sender, &mut || {
+            owner.state() == Some(WriteState::Complete)
+        });
+        let slots = sender.cfg.tx_slots as usize;
+        assert_eq!(
+            sender.txq.free(),
+            slots,
+            "the WRITE's completion returned the staged slot"
+        );
+        let (_, writes) = owner.finish_success().expect("staged WRITE retired");
+        let source = writes
+            .into_iter()
+            .next()
+            .expect("one staged WRITE")
+            .into_source()
+            .expect("completed WRITE returns its source");
+        // The next staging allocation reuses the returned slot.
+        let (reused_slot, _) = sender.stage(&[0xa5; 1024]).unwrap().unwrap();
+        let slot = source.slot;
+        let range = source.range();
+        let payload_range =
+            MemoryRange::new(source.data().as_ptr() as u64, source.data().len() as u64).unwrap();
+        let target_range = descriptor.range.subrange(0, range.length()).unwrap();
+        // SAFETY: the advertised window is still live on this same RC QP; the target is its first bytes.
+        let target = unsafe {
+            RemoteWriteTarget::from_raw_parts(
+                target_range.address(),
+                target_range.length(),
+                descriptor.rkey,
+            )
+            .unwrap()
+        };
+        let repost = sender.write(qs, source, range, target);
+        let rejected = match &repost {
+            Ok(_) => None,
+            Err(error) => Some(error.error.kind()),
+        };
+        wait(&mut sender, &mut || match &repost {
+            Ok(handle) => handle.state() == WriteState::Complete,
+            Err(_) => true,
+        });
+        let free_after = sender.txq.free();
+        drop(repost);
+        sender.release_stage(reused_slot);
+        // SAFETY: both endpoints are owned here and every accepted WRITE completed.
+        assert!(unsafe { grant.confirm_peer_retired_unchecked(attempt, descriptor.rkey) });
+        grant.invalidate(&mut receiver).unwrap();
+        wait(&mut receiver, &mut || grant.state() == WindowState::Retired);
+        let buffer = grant
+            .into_unbound()
+            .unwrap()
+            .into_destination()
+            .unwrap()
+            .into_buffer()
+            .unwrap();
+        drop(sender.detach(qs));
+        drop(receiver.detach(qr));
+        assert_eq!(
+            rejected,
+            Some(io::ErrorKind::InvalidInput),
+            "a completed staged source is not reposted from its returned slot"
+        );
+        assert_eq!(slot, None);
+        assert_eq!(range, payload_range);
+        assert_eq!(free_after, slots - 1, "the reused slot is still claimed");
+        assert!(buffer[..1024].iter().all(|b| *b == 0x3c));
     }
 
     #[test]

@@ -8,25 +8,30 @@
 //! request side) and the replica side of backfill messages (spec replication.md 6, 7; peering.md
 //! 4.4, 5.2). Primary-side backfill: `backfill.rs`.
 
+use crate::held::{Probe, WaitOn};
 use crate::pg::*;
 use crate::plog::recompute_last_complete;
 use crate::store::StoreReadError;
-use crate::store::{PgStoreOps, StoreOp};
+use crate::store::{PgStoreOps, StoreOp, run_reads};
 use crate::types::*;
-use denc::types::{CollT, Eversion, Ghobject, Hobject, PgShard, SpgT};
+use denc::types::{CollT, Eversion, Ghobject, Hobject, PgShard, ShardId, SpgT};
 use pgwire::state as pgs;
 use pgwire::{MOSDPGTrim, PeeringMsg};
 use replwire::interval::intersect_range;
 use replwire::{
     IntervalSet, MBackfillReserve, MOSDPGBackfill, MOSDPGBackfillRemove, MOSDPGPull, MOSDPGPush,
     MOSDPGPushReply, MOSDPGRecoveryDelete, MOSDPGRecoveryDeleteReply, MOSDPGScan, MRecoveryReserve,
-    ObjectRecoveryInfo, ObjectRecoveryProgress, PullOp, PushOp, PushReplyOp, Transaction, TxnOp,
+    ObjectRecoveryInfo, ObjectRecoveryProgress, PullOp, PushOp, PushReplyOp, ReplMsg, Transaction,
+    TxnOp,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 #[derive(Debug, Clone)]
 pub(crate) struct PullInfo {
     pub from: i32,
+    /// Map epoch the pull was sent at: a map that shows the source down or restarted since loses the pull
+    /// ([`Pg::recovery_sources_check`]).
+    pub epoch: u32,
     pub info: ObjectRecoveryInfo,
     pub progress: ObjectRecoveryProgress,
     /// What the pull moved so far.
@@ -68,10 +73,125 @@ pub(crate) struct PushVerify {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PushInfo {
+    /// Header tid of the outstanding chunk. Consumed once; each replacement and continuation gets a fresh tid.
+    pub tid: Option<u64>,
     pub info: ObjectRecoveryInfo,
     pub progress: ObjectRecoveryProgress,
     /// What the pushes to this target moved so far.
     pub stat: RecStat,
+}
+
+/// Sent chunks outlive cancellation of their recovery op. Classic peers return only the object in each reply
+/// op, so keep the older identities in wire order until their replies arrive.
+#[derive(Debug)]
+struct PushAcks {
+    latest: u64,
+    earlier: VecDeque<u64>,
+    prio: u16,
+    echoes_tid: bool,
+}
+
+/// Sent chunks keyed by object, target shard and push `min_epoch`. The epoch in the key lets a PG
+/// reload from an older map and replay forward without confusing or dropping the saved stream.
+#[derive(Debug, Default)]
+pub(crate) struct PushAckLedger(BTreeMap<(Hobject, PgShard, u32), PushAcks>);
+
+impl PushAckLedger {
+    pub(crate) fn keep_classic(&mut self) {
+        self.0.retain(|_, stream| !stream.echoes_tid);
+    }
+
+    pub(crate) fn retire_before(&mut self, min_epoch: u32) {
+        self.0.retain(|(_, _, epoch), _| *epoch >= min_epoch);
+    }
+
+    pub(crate) fn drain_inbound(&mut self, map: &dyn crate::map::PgMapView, m: &Inbound) {
+        if let Body::Repl(ReplMsg::PushReply(reply)) = &*m.body
+            && map.is_up(m.from)
+            && map.up_from(m.from) <= reply.map_epoch
+        {
+            self.drain_reply(m.from, m.tid, reply);
+        }
+    }
+
+    /// Consume a reply when it cannot drive an active push, including while the PG is unloaded.
+    fn drain_reply(&mut self, from: i32, tid: u64, reply: &MOSDPGPushReply) {
+        if reply.min_epoch > reply.map_epoch {
+            return;
+        }
+        let peer = PgShard {
+            osd: from,
+            shard: if reply.pgid.shard == ShardId::NO_SHARD {
+                ShardId::NO_SHARD
+            } else {
+                reply.from.shard
+            },
+        };
+        for op in &reply.replies {
+            self.take(peer, &op.soid, reply.min_epoch, tid, false);
+        }
+    }
+
+    fn take(
+        &mut self,
+        from: PgShard,
+        oid: &Hobject,
+        min_epoch: u32,
+        tid: u64,
+        echoes_tid: bool,
+    ) -> Option<u64> {
+        let Entry::Occupied(mut e) = self.0.entry((oid.clone(), from, min_epoch)) else {
+            return None;
+        };
+        let p = e.get_mut();
+        p.echoes_tid |= echoes_tid;
+        if p.echoes_tid {
+            if p.latest != tid {
+                return None;
+            }
+        } else if let Some(tid) = p.earlier.pop_front() {
+            return Some(tid);
+        }
+        Some(e.remove().latest)
+    }
+}
+
+/// The candidate for a deferred dedup record of a replicated object the primary pulled whole in one chunk (doc/spec/
+/// dedup-collection.md 13): the push carries every byte of `[0, size)` (no sparse range, nothing cloned from a local
+/// copy), the object is a head without clones, no link and no master, and its size passes the collection filters.
+/// Submit caches its device runs; the ticket retains no push buffer. The background job detects zeros.
+fn pulled_cand(
+    op: &PushOp,
+    complete: bool,
+    cfg: &crate::store::DedupWriteCfg,
+    store: &impl PgStoreOps,
+) -> Option<crate::store::DedupCand> {
+    let ri = &op.recovery_info;
+    let size = ri.size;
+    if !(complete && op.before_progress.first)
+        || op.soid.snap != denc::types::SnapId::NOSNAP
+        || size == 0
+        || size < cfg.min
+        || size > cfg.max
+        || op.data.len() as u64 != size
+        || op.data_included.len() != 1
+        || op.data_included.get(&0) != Some(&size)
+        || !ri.clone_subset.is_empty()
+        || !ri.ss.clones.is_empty()
+        || op.attrset.contains_key(denc::dedup::LINK_ATTR)
+        || denc::dedup::master_name_alg(&op.soid.oid).is_some()
+    {
+        return None;
+    }
+    let oi: replwire::ObjectInfo = denc::from_slice(op.attrset.get(b"_".as_slice())?).ok()?;
+    if oi.is_whiteout() || oi.size != size {
+        return None;
+    }
+    Some(crate::store::DedupCand {
+        soid: op.soid.clone(),
+        ev: oi.version,
+        data: store.dedup_admit(&op.data)?,
+    })
 }
 
 /// PushOps of one `MOSDPGPush` message: at most `osd_max_push_objects` objects and below `osd_max_push_cost`
@@ -109,8 +229,16 @@ pub(crate) struct RecoveryState {
     pub cur_cancelled: bool,
     pub reserved: BTreeSet<i32>,
     pub pulls: BTreeMap<Hobject, PullInfo>,
+    /// Client-started attempts share the ordinary pull/push/delete entries. Keep their ownership through read waits
+    /// and the local install commit, so background admission and cancellation cannot take over the attempt.
+    /// The response priority is retained for onward pushes. Cleared with the interval, on source failure, or when
+    /// an attempt becomes unfound with no transfer, local apply or resumable read left.
+    pub direct: BTreeMap<Hobject, u16>,
     /// By `(object, target OSD)`: "pushed to every target" is a range over the object.
     pub pushes: BTreeMap<(Hobject, i32), PushInfo>,
+    /// Pushes whose target acked a chunk: the next chunk is built by the event's recovery reads
+    /// ([`Pg::push_continue_due`]), with the reply's priority.
+    pub cont_due: BTreeMap<(Hobject, i32), u16>,
     /// By `(object, pg_shard)` (EC: one OSD may hold two positions, adr 0049 am. 3).
     pub deletes: BTreeSet<(Hobject, PgShard)>,
     pub failed_sources: BTreeSet<(i32, Hobject)>,
@@ -134,8 +262,11 @@ pub(crate) struct RecoveryState {
     /// OSD-wide recovery-op budget (`osd_recovery_max_active`, adr 0031 am. 10): the ops this PG may have in flight at
     /// once. Handed out by the core's [`crate::recops::OpsLease`] (the PG starts an op only below it); 0 = none yet.
     pub cap: usize,
-    /// The last recovery / backfill pass stopped at `cap` with work left: the PG waits for more.
+    /// The last recovery / backfill pass stopped at `cap` or at `burst` with work left: the PG waits for more.
     pub wants: bool,
+    /// Objects this PG may still start before its next QoS dispatch (`osd_recovery_max_single_start` per admitted
+    /// dispatch, `crate::qos`, adr 0752-op-qos-behaviour); 0 = it waits for one.
+    pub burst: usize,
     /// A slot was taken while the remote requests were pending (the local reserver preempted us, or a replica REVOKEd
     /// its recovery slot): go back to the queue as soon as they are answered (classic runs on without the slot; a stale
     /// GRANT would also reach a primary that moved on, which a classic primary there treats as an invalid event).
@@ -158,6 +289,34 @@ impl RecoveryState {
     }
 }
 
+/// A primary recovery pass or push continuation stopped at a store read that needs loads (adr 0756 form R): the PG is in
+/// the store-wait set ([`Pg::store_wait`]) and runs the pass again after a store wake (`PgSet::retry_repops`). No time or
+/// retry bound: the re-runs read under a residency lease, so each one gets further.
+#[derive(Debug, Default)]
+pub(crate) struct ReadWait {
+    /// Residency lease of the re-runs (0 = none: the first refusal opens it, [`Pg::lease_open`]).
+    lease: u64,
+    /// The object of the last refused read (the complaint names it).
+    obj: Option<Hobject>,
+    /// Since when the PG waits (None = it does not).
+    held: HeldComplaint,
+    /// This event: a read scope ran ([`Pg::rec_reads`]) / a read in it was refused ([`Pg::rd_later`]).
+    ran: bool,
+    refused: bool,
+}
+
+/// The local reads of one push chunk ([`Pg::push_reads`]), `None` = the chunk needs no such read.
+#[derive(Debug, Default)]
+struct PushReads {
+    /// The local head of a final clone chunk whose SnapSet has no entry for the clone (its snap mapper entry).
+    head: Option<Result<ObjectRecoveryInfo, StoreReadError>>,
+    /// Our copy, for a partial push of an existing object (the ranges it keeps).
+    local: Option<Result<ObjectRecoveryInfo, StoreReadError>>,
+    /// A punch-only backfill push (EC link): `Ok` = our copy matches it; `Err((why, exists))` = it does not (`exists`:
+    /// we hold an object of that name).
+    punch: Option<Result<(), (&'static str, bool)>>,
+}
+
 /// Resting recovery band and its maximum after the pool-option shift (spec replication.md 11.1).
 const RECOVERY_PRIO: u32 = 180;
 const RECOVERY_BAND_MAX: u32 = 219;
@@ -167,7 +326,7 @@ const INACTIVE_BAND_MAX: u32 = 253;
 /// Reservation priority of a forced PG (spec force-recovery.md 5): above every computed value (<= 253).
 const RECOVERY_PRIO_FORCED: u32 = 255;
 /// Per-object cost added to the messenger throttle cost of a recovery message (classic charges every object op).
-const REC_MSG_COST: u64 = 1000;
+pub(crate) const REC_MSG_COST: u64 = 1000;
 
 pub(crate) fn head_of(clone: &Hobject) -> Hobject {
     Hobject {
@@ -185,11 +344,15 @@ fn temp_of(h: &Hobject) -> Hobject {
 
 impl Pg {
     /// A clone travels with its head's SnapSet (every receiver derives the clone's snap mapper entry from it). While our
-    /// own head is missing, its SnapSet is stale or absent (it would map the wrong snaps or none: a clone that snap
-    /// trimming never finds), so the clone is recovered after the head. Classic skips it the same way ("still missing on
-    /// primary").
+    /// own head is missing, or recovered here but not durable yet (its apply is in flight: a store read may not see it),
+    /// its SnapSet is stale or absent (it would map the wrong snaps or none: a clone that snap trimming never finds), so
+    /// the clone is recovered after the head. Classic skips it the same way ("still missing on primary").
     pub(crate) fn clone_waits_for_head(&self, oid: &Hobject) -> bool {
-        crate::snaps::is_clone(oid) && self.missing.contains(&head_of(oid))
+        if !crate::snaps::is_clone(oid) {
+            return false;
+        }
+        let head = head_of(oid);
+        self.missing.contains(&head) || self.applying.contains_key(&head)
     }
 
     /// Header classes recognized by classic mclock; WPQ uses pool/OSD policy instead.
@@ -235,6 +398,20 @@ impl Pg {
                     .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Operator deferral of recovery and backfill starts (`set_recovery_delay`, `osd_recovery_delay_start`): no round
+    /// starts before this monotonic time (0 = none).
+    pub(crate) fn recovery_delay_deadline(&self) -> Mono {
+        self.cfg
+            .rec_delay
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A recovery or backfill round may not start yet: the operator deferral still runs. A deliberate pause, not a
+    /// timeout (no WARNING TIMEOUT line).
+    pub(crate) fn recovery_delayed(&self) -> bool {
+        self.now < self.recovery_delay_deadline()
+    }
+
     // ---- reservations: replica side -----------------------------------------------------------------
 
     pub(crate) fn on_recovery_reserve(&mut self, from: i32, m: MRecoveryReserve) {
@@ -275,8 +452,8 @@ impl Pg {
         }
     }
 
-    /// Replica above backfillfull while it holds a backfill slot (classic `BackfillTooFull` in RepRecovering): send
-    /// REVOKE_TOOFULL and give the slot back. `true` if it did.
+    /// Withdraw the backfill slot this replica holds because it is above backfillfull: send the primary a
+    /// `REVOKE_TOOFULL` and give the slot back. `true` if it held one (else nothing is sent).
     pub(crate) fn revoke_backfill_toofull(&mut self) -> bool {
         if self.rep_res != (RepRes::Recovering { backfill: true }) {
             return false;
@@ -310,6 +487,8 @@ impl Pg {
 
     /// Bytes the backfill reservation this replica holds (pending or granted) still expects: projected shard bytes
     /// minus what the shard holds now (it shrinks as pushes land and stale objects go). 0 without a reservation.
+    /// The store counter is the right number here: it is what the shard's device really holds, and a clone is a full
+    /// object there (only the PG's logical `num_bytes` counts it at its unique bytes, spec replication.md 5.4).
     pub fn backfill_held(&self, store: &impl PgStoreOps) -> u64 {
         if self.bf_space == 0
             || self.st != St::ReplicaActive
@@ -461,7 +640,7 @@ impl Pg {
     /// Ask the OSD-wide LOCAL reserver for a recovery slot (like classic's local reserver: bounds the PGs of this OSD
     /// that recover at once); the remote requests follow on the grant ([`Pg::local_reserved`]).
     pub(crate) fn start_recovery_reservation(&mut self) {
-        if self.recovery_blocked() {
+        if self.recovery_blocked() || self.recovery_delayed() {
             self.hold_recovery();
             return;
         }
@@ -831,7 +1010,10 @@ impl Pg {
         ));
     }
 
-    /// A replica preempted our backfill slot: stop, release, queue again.
+    /// A replica withdrew our backfill slot: its reserver preempted it for a higher priority request (or, toward
+    /// classic, a push it refused came back as the specified withdrawal). Classic `DeferBackfill` (peering.md 4.4,
+    /// 5.2): stop, release, queue the reservation again at once. Never a scan failure — a target whose scan listing
+    /// fails fail-stops (spec replication.md 7.2, adr 0595 am. 1), and an unanswered GET_DIGEST stalls at its deadline.
     pub(crate) fn backfill_revoked(&mut self, from: i32) {
         if !self.bf_reservation_live(from) {
             self.discard("backfill revoke outside a reservation");
@@ -908,13 +1090,67 @@ impl Pg {
         ) && self.prim.backfill_targets.iter().any(|p| p.osd == from)
     }
 
-    /// Forget in-flight pulls, pushes and deletes when recovery or backfill stops. Their replies are dropped while the
-    /// PG is not Recovering/Backfilling, so keeping the records would block the restarted work forever; the next
-    /// pass re-issues whatever is still missing.
+    /// Same-interval map change: a peer that went down or came back since we asked it answers nothing (its reply is
+    /// gone with the message). Forget the stray FULLLOG probes we wait for (`peer_missing_requested`) and the pulls in
+    /// flight to such a source, so `probe_strays` asks the new incarnation and the next recovery pass picks another
+    /// holder — or the object turns unfound. A PG that waits for an answer nobody will send stays Recovering with its
+    /// recovery reservations held forever (classic drops such peers' requested-missing on advmap,
+    /// `check_recovery_sources`; spec missing-loc.md 5). EC sub-reads use the same [`Pg::src_gone`] predicate in
+    /// `ec_tick`. `true` = something was dropped.
+    pub(crate) fn recovery_sources_check(&mut self) -> bool {
+        let probes: Vec<PgShard> = self
+            .prim
+            .peer_missing_requested
+            .iter()
+            .copied()
+            .filter(|p| self.src_gone(p.osd, self.prim.queries.get(p).map(|q| q.epoch_sent)))
+            .collect();
+        for p in &probes {
+            self.prim.peer_missing_requested.remove(p);
+        }
+        let pulls: Vec<Hobject> = self
+            .rec
+            .pulls
+            .iter()
+            .filter(|(_, i)| self.src_gone(i.from, Some(i.epoch)))
+            .map(|(o, _)| o.clone())
+            .collect();
+        for o in &pulls {
+            self.rec.pulls.remove(o);
+            self.rec.direct.remove(o);
+        }
+        !probes.is_empty() || !pulls.is_empty()
+    }
+
+    /// A refused chunk cannot use the target's advertised base. Forget only this stream and its base, retaining
+    /// direct ownership/priority so the next local recovery step builds a full push without background admission.
+    fn invalidate_push(&mut self, oid: &Hobject, from: i32) {
+        self.rec.pushes.remove(&(oid.clone(), from));
+        self.rec.cont_due.remove(&(oid.clone(), from));
+        let peer = self.pshard(from);
+        if let Some(pm) = self.prim.peer_missing.get_mut(&peer) {
+            pm.forget_have(oid);
+        }
+    }
+
+    /// Classic has no negative PushReply. Only a granted slot can be withdrawn (peering.md 5.2): a REVOKE
+    /// without one has unspecified effects at a classic primary, and releasing a queued slot loses its GRANT.
+    /// Reservation-free refusals to classic stay unacknowledged until a new interval; never invent success.
+    fn revoke_refused_push(&mut self) {
+        if let RepRes::Recovering { backfill } = self.rep_res {
+            self.remote_resv_reply(backfill, false);
+            self.rep_release();
+        }
+    }
+
+    /// Stop background work when its reservation or admission is lost. A direct attempt owns no reservation and
+    /// remains live. Keep the sent-chunk identities so replies can be matched after cancellation.
     fn cancel_inflight(&mut self) {
-        self.rec.pulls.clear();
-        self.rec.pushes.clear();
-        self.rec.deletes.clear();
+        let direct = &self.rec.direct;
+        self.rec.pulls.retain(|o, _| direct.contains_key(o));
+        self.rec.pushes.retain(|(o, _), _| direct.contains_key(o));
+        self.rec.cont_due.retain(|(o, _), _| direct.contains_key(o));
+        self.rec.deletes.retain(|(o, _)| direct.contains_key(o));
         self.ep.recov.cancel();
     }
 
@@ -922,6 +1158,7 @@ impl Pg {
         self.leave_backfilling();
         self.release_backfill_reservations();
         self.bf.targets.clear();
+        self.bf.punch.clear();
         self.cancel_inflight();
     }
 
@@ -994,20 +1231,64 @@ impl Pg {
 
     /// Recovery / backfill ops this PG has in flight (pull, push, delete: one per object), the units of the OSD-wide
     /// `osd_recovery_max_active` budget. Counted from the state, so an op cleared by an interval change or a cancel
-    /// frees its unit with no bookkeeping of its own.
+    /// frees its unit with no bookkeeping of its own. A client-blocked start outside the background round counts too
+    /// (spec replication.md 6.7 rule 6: it bypasses admission but not the accounting).
     pub(crate) fn rec_inflight(&self) -> usize {
+        let rec = || {
+            self.rec.pulls.len()
+                + self.rec.pushes.len()
+                + self.rec.deletes.len()
+                + self
+                    .rec
+                    .direct
+                    .keys()
+                    .filter(|o| {
+                        !self.rec.pulls.contains_key(*o)
+                            && !self.rec.pushes.keys().any(|(x, _)| x == *o)
+                            && !self.rec.deletes.iter().any(|(x, _)| x == *o)
+                    })
+                    .count()
+        };
         match self.st {
-            St::Primary(PSt::Active(ASt::Backfilling)) => {
+            // Replicated backfill pushes already live in rec.pushes; counting the frontier's pushing markers
+            // as well would charge each transfer twice. EC backfill retains its existing shard accounting.
+            St::Primary(PSt::Active(ASt::Backfilling)) if self.pool.is_erasure => {
                 self.bf.targets.values().map(|b| b.pushing.len()).sum()
             }
-            St::Primary(PSt::Active(ASt::Recovering)) if self.pool.is_erasure => {
+            St::Primary(PSt::Active(_)) if self.pool.is_erasure => {
                 self.ep.recov.ops.len() + self.rec.deletes.len()
             }
-            St::Primary(PSt::Active(ASt::Recovering)) => {
-                self.rec.pulls.len() + self.rec.pushes.len() + self.rec.deletes.len()
-            }
+            St::Primary(PSt::Active(_)) => rec(),
             _ => 0,
         }
+    }
+
+    /// Objects the next pass may start with `inflight` running: up to the lease and the dispatch burst.
+    pub(crate) fn rec_start_max(&self, inflight: usize) -> usize {
+        self.rec.cap.min(inflight + self.rec.burst)
+    }
+
+    /// `n` objects started: they use up the dispatch burst.
+    pub(crate) fn rec_started(&mut self, n: usize) {
+        self.rec.burst = self.rec.burst.saturating_sub(n);
+    }
+
+    /// QoS inputs of the next recovery / backfill dispatch: the PG's reservation priority (its class, spec op-qos.md
+    /// 2) and the average object size of its published stats (the mclock cost per object, at least 1).
+    pub(crate) fn rec_qos(&self) -> (u32, u64) {
+        let prio = if self.st == St::Primary(PSt::Active(ASt::Backfilling)) {
+            self.backfill_priority()
+        } else {
+            self.recovery_priority()
+        };
+        (prio, self.avg_object_size())
+    }
+
+    /// Average object size of the published PG stats, at least 1 (the mclock cost of one object, spec op-qos.md 2.1
+    /// note 3).
+    pub(crate) fn avg_object_size(&self) -> u64 {
+        let s = &self.info.stats.stats.sum;
+        ((s.num_bytes.max(0) as u64) / (s.num_objects.max(1) as u64)).max(1)
     }
 
     /// The budget changed (a lease was granted): run the recovery / backfill pass again.
@@ -1016,62 +1297,212 @@ impl Pg {
         self.after_event(store);
     }
 
-    /// Drive pulls and pushes while Recovering.
+    /// Drive pulls and pushes while Recovering. Replicated: the store reads do not wait for the device
+    /// ([`Pg::rec_reads`]); a read that needs loads ends the pass, the pass after the store wake goes on from there.
     pub(crate) fn recovery_step(&mut self, store: &impl PgStoreOps) {
         if self.pool.is_erasure {
             return self.ec_recovery_step(store);
         }
-        if self.st != St::Primary(PSt::Active(ASt::Recovering)) || self.recovery_blocked() {
+        self.rec_reads(store, |pg| pg.rep_recovery_pass(store, None));
+    }
+
+    /// Run the recovery store reads of `f` without waiting for the device (adr 0756 form R,
+    /// [`PgStoreOps::reads_later`]). A read answered [`StoreReadError::Later`] calls [`Pg::rd_later`] and its pass stops;
+    /// [`Pg::rd_settle`] at the end of the event starts, keeps or ends the wait.
+    pub(crate) fn rec_reads(&mut self, store: &impl PgStoreOps, f: impl FnOnce(&mut Self)) {
+        let before = std::mem::take(&mut self.rd_wait.refused);
+        self.rd_wait.ran = true;
+        store.reads_later(self.rd_wait.lease, || f(self));
+        self.rd_wait.refused |= before;
+    }
+
+    /// One store read of a [`Pg::rec_reads`] pass as one run of the read session of the wait's lease
+    /// ([`PgStoreOps::lease_session`], like [`Pg::bf_read`]; adr 0756 amendment 2): a re-run of a refused read waits
+    /// only for the writes queued before its first run under the lease, so a stream of the PG's writes (each parked
+    /// write refuses every object read of the PG outside a session) cannot starve it. A read may thus miss a write to
+    /// its object queued later. Never one that matters: the push group reads no object with a write in flight
+    /// (`write_in_flight` / `applying`, checked in the same step), a revert reads an object missing here (client writes
+    /// to it wait as degraded), a clone's head SnapSet keeps the clone's entry until a snap trim (only in a clean PG),
+    /// and a continuation chunk of the version before a write is never taken for the newer version (`MissingSet::got`
+    /// needs `need <= version`): the object is pushed again.
+    fn rec_read<R>(
+        &self,
+        store: &impl PgStoreOps,
+        f: impl FnOnce() -> Result<R, StoreReadError>,
+    ) -> Result<R, StoreReadError> {
+        store.lease_session(self.rd_lease(), f)
+    }
+
+    /// A recovery read of `oid` needs store loads (submitted by the store): the pass stops at it.
+    fn rd_later(&mut self, oid: &Hobject) {
+        self.rd_wait.refused = true;
+        self.rd_wait.obj = Some(oid.clone());
+    }
+
+    /// One store read of a primary pass in form R ([`Pg::rec_reads`] for a single read, so reads that are not converted
+    /// yet stay outside the non-blocking scope): [`StoreReadError::Later`] marks the wait on `oid` ([`Pg::rd_later`]); the
+    /// caller keeps its work item and stops, the pass after the store wake runs it again.
+    pub(crate) fn rd_read<R>(
+        &mut self,
+        store: &impl PgStoreOps,
+        oid: &Hobject,
+        f: impl FnOnce() -> Result<R, StoreReadError>,
+    ) -> Result<R, StoreReadError> {
+        self.rd_wait.ran = true;
+        let r = store.reads_later(self.rd_wait.lease, f);
+        if matches!(r, Err(StoreReadError::Later)) {
+            self.rd_later(oid);
+        }
+        r
+    }
+
+    /// [`Pg::rd_read`] of EC store reads, which answer errnos (adr 0756 step 8): `f` is one [`run_reads`] run in the read
+    /// session of the wait's lease (the [`Pg::rec_read`] rules: the reads are of objects missing on a peer or here, whose
+    /// client writes wait as degraded, and of a clone's head SnapSet), refused as a whole.
+    pub(crate) fn rd_run<R>(
+        &mut self,
+        store: &impl PgStoreOps,
+        oid: &Hobject,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreReadError> {
+        self.rd_wait.ran = true;
+        let lease = self.rd_wait.lease;
+        let r = run_reads(store, lease, true, || f(self));
+        if r.is_err() {
+            self.rd_later(oid);
+        }
+        r
+    }
+
+    /// The recovery and backfill passes of this event run (not held by the recovery sleep): a wait that none of them
+    /// renews ends ([`Pg::rd_settle`]), also when the pass that waited reads nothing any more (its backfill stopped, an
+    /// EC pass whose reads are not form R yet).
+    pub(crate) fn rd_passes_ran(&mut self) {
+        self.rd_wait.ran = true;
+    }
+
+    /// The lease of the recovery read wait (0 = none yet: the first refusal opens it, [`Pg::rd_settle`]).
+    pub(crate) fn rd_lease(&self) -> u64 {
+        self.rd_wait.lease
+    }
+
+    /// Does a recovery read wait for store loads?
+    pub(crate) fn rd_waiting(&self) -> bool {
+        self.rd_wait.held.since().is_some()
+    }
+
+    /// End of an event's recovery reads: a refusal starts or keeps the wait (the re-runs read under a residency lease; a
+    /// wait older than `REPOP_HELD_COMPLAINT_NS` is reported once per period, it goes on); a read scope that ran without
+    /// one ends it. No scope ran (the pass is paced by the recovery sleep): unchanged.
+    pub(crate) fn rd_settle(&mut self, store: &impl PgStoreOps) {
+        let ran = std::mem::take(&mut self.rd_wait.ran);
+        if std::mem::take(&mut self.rd_wait.refused) {
+            if self.rd_wait.lease == 0 {
+                self.rd_wait.lease = self.lease_open(store);
+            }
+            let (now, spg) = (self.now, self.spg);
+            let w = &mut self.rd_wait;
+            w.held.hold(now);
+            let obj = w
+                .obj
+                .as_ref()
+                .map(|o| String::from_utf8_lossy(&o.oid).into_owned());
+            w.held.warn(now, "recovery read", |secs| {
+                format!(
+                    "pg {spg}, object {}, waits {secs} s for store loads; still waiting",
+                    obj.unwrap_or_default()
+                )
+            });
+        } else if ran && (self.rd_wait.lease != 0 || self.rd_waiting()) {
+            self.rd_end(store);
+        }
+    }
+
+    /// The recovery read wait ends (its pass is done or no longer due): release its lease.
+    pub(crate) fn rd_end(&mut self, store: &impl PgStoreOps) {
+        let lease = std::mem::take(&mut self.rd_wait).lease;
+        self.lease_release(store, lease);
+    }
+
+    /// Replicated [`Pg::recovery_step`]; runs inside [`Pg::rec_reads`]. `only`: the one object a blocked client waits
+    /// for ([`Pg::start_object_recovery`]), started outside the PG's background round; `None`: the background round.
+    fn rep_recovery_pass(&mut self, store: &impl PgStoreOps, only: Option<&Hobject>) {
+        let bg = only.is_none();
+        if !matches!(self.st, St::Primary(PSt::Active(_))) {
             return;
         }
-        let peers: Vec<PgShard> = self
-            .prim
-            .acting_recovery_backfill
-            .iter()
-            .copied()
-            .filter(|p| *p != self.me && !self.prim.backfill_targets.contains(p))
-            .collect();
-        let peers_done = peers
-            .iter()
-            .all(|p| self.prim.peer_missing.get(p).is_none_or(|m| m.is_empty()));
-        if self.missing.is_empty()
-            && peers_done
-            && self.rec.pulls.is_empty()
-            && self.rec.pushes.is_empty()
-            && self.rec.deletes.is_empty()
-        {
-            self.all_recovered();
+        if bg && (self.st != St::Primary(PSt::Active(ASt::Recovering)) || self.recovery_blocked()) {
             return;
         }
-        let max = self.rec.cap;
-        let mut inflight = self.rec.pulls.len() + self.rec.pushes.len() + self.rec.deletes.len();
+        // A client-blocked start runs at the fixed messenger priority HIGH and pays no background gate: not
+        // `osd_recovery_sleep*`, not `osd_recovery_max_single_start`, not `osd_recovery_max_active`, not norecover /
+        // nobackfill / rebalance / the pause (spec replication.md 6.7 rules 4, 6, 7). It still arrives at a started
+        // PG as one more op of the same per-object bookkeeping (`rec.pulls` / `rec.pushes` / `rec.deletes`).
+        let prio = only
+            .and_then(|o| self.rec.direct.get(o).copied())
+            .unwrap_or_else(|| self.recovery_message_priority());
+        let peers = only.map_or_else(|| self.recovery_peers(), |o| self.direct_recovery_peers(o));
+        if bg {
+            let peers_done = peers
+                .iter()
+                .all(|p| self.prim.peer_missing.get(p).is_none_or(|m| m.is_empty()));
+            if self.missing.is_empty()
+                && peers_done
+                && self.rec.pulls.is_empty()
+                && self.rec.pushes.is_empty()
+                && self.rec.deletes.is_empty()
+            {
+                self.all_recovered();
+                return;
+            }
+        }
+        let mut inflight = self.rec_inflight();
+        let started_from = inflight;
+        let max = if bg {
+            self.rec_start_max(inflight)
+        } else {
+            usize::MAX
+        };
         // 1. our own missing objects: pull
         let mut dirty = false;
-        let mine: Vec<(Eversion, Hobject, bool)> = if inflight >= max {
-            // at the cap nothing starts: skip collecting and ordering the missing set
-            self.rec.wants |= !self.missing.is_empty();
-            Vec::new()
-        } else {
-            let mut mine: Vec<_> = self
+        let mine: Vec<(Eversion, Hobject, bool)> = match only {
+            // still missing here (`is_delete`: the needed version is a removal) and not already recovering
+            Some(o) => self
                 .missing
-                .iter()
-                .map(|(o, i)| (i.need, o.clone(), i.is_delete()))
-                .collect();
-            // stable sort of an oid-ordered list: ties stay in oid order
-            mine.sort_by_cached_key(|(need, oid, _)| self.rec.order(*need, oid));
-            mine
+                .get(o)
+                .map(|i| (i.need, o.clone(), i.is_delete()))
+                .into_iter()
+                .collect(),
+            None if inflight >= max => {
+                // at the cap nothing starts: skip collecting and ordering the missing set
+                self.rec.wants |= !self.missing.is_empty();
+                Vec::new()
+            }
+            None => {
+                let mut mine: Vec<_> = self
+                    .missing
+                    .iter()
+                    .map(|(o, i)| (i.need, o.clone(), i.is_delete()))
+                    .collect();
+                // stable sort of an oid-ordered list: ties stay in oid order
+                mine.sort_by_cached_key(|(need, oid, _)| self.rec.order(*need, oid));
+                mine
+            }
         };
         for (need, oid, is_delete) in mine {
             if inflight >= max {
                 self.rec.wants = true;
                 break;
             }
-            if self.rec.pulls.contains_key(&oid) {
+            if self.rd_wait.refused {
+                break;
+            }
+            if self.rec.pulls.contains_key(&oid) || (bg && self.rec.direct.contains_key(&oid)) {
                 continue;
             }
             if is_delete {
                 self.txn.push(StoreOp::RemoveObject(oid.clone()));
-                self.missing.got(&oid, need);
+                self.missing.got_delete(&oid, need);
                 dirty = true;
                 continue;
             }
@@ -1084,6 +1515,39 @@ impl Pg {
                 dirty = true;
                 continue;
             }
+            if self.rd_wait.refused {
+                break;
+            }
+            // A clone travels with its head's SnapSet: every receiver derives the clone's mapper entry from it.
+            // Classic `prepare_pull` requires the head to be recovered first and takes the SnapSet from it; a
+            // classic source only echoes the `ss` we send (`handle_pull` fills size, copy_subset and oi), so the
+            // clone waits for our head and carries the SnapSet of that head. A head whose SnapSet cannot be read
+            // (absent or damaged) is no source either: the clone waits, like for a missing head, and the next pass
+            // retries instead of sending an empty SnapSet that would leave the clone unmapped.
+            if self.clone_waits_for_head(&oid) {
+                continue;
+            }
+            let ss = if crate::snaps::is_clone(&oid) {
+                let head = head_of(&oid);
+                match self.rec_read(store, || store.recovery_info_checked(self.spg, &head)) {
+                    Ok(h) => h.ss,
+                    Err(StoreReadError::Later) => {
+                        self.rd_later(&head);
+                        break;
+                    }
+                    // Permanent (adr 0756 form R: only Later is not damage): our head is unusable here, so the clone
+                    // can never carry its SnapSet. Skipping it silently would stall recovery forever (the clone stays
+                    // in the missing set, reads of the object family stay blocked). Mark the head damaged instead: it is
+                    // pulled from a healthy peer, `clone_waits_for_head` holds the clone until then and the next pass
+                    // retries it with the repaired head.
+                    Err(_) => {
+                        self.local_damage(&head, None);
+                        continue;
+                    }
+                }
+            } else {
+                Default::default()
+            };
             let src = self.pull_source(&peers, &oid, need);
             let Some(src) = src else {
                 continue; // unfound (lost.rs): waits for a source or mark_unfound_lost
@@ -1107,6 +1571,7 @@ impl Pg {
                 size: u64::MAX,
                 copy_subset: BTreeMap::from([(0, u64::MAX)]),
                 object_exist: false,
+                ss,
                 ..Default::default()
             };
             let prog = ObjectRecoveryProgress::default();
@@ -1114,12 +1579,12 @@ impl Pg {
                 oid.clone(),
                 PullInfo {
                     from: src.osd,
+                    epoch: self.map.epoch(),
                     info: ri.clone(),
                     progress: prog.clone(),
                     stat: RecStat::default(),
                 },
             );
-            let prio = self.recovery_message_priority();
             self.send_pull(src, ri, prog, prio);
             inflight += 1;
         }
@@ -1129,9 +1594,18 @@ impl Pg {
         }
         // 2. pushes to peers
         for p in &peers {
+            if self.rd_wait.refused {
+                break;
+            }
             let Some(pm) = self.prim.peer_missing.get(p) else {
                 continue;
             };
+            // the client-blocked start takes only the object the op waits for, and only from the peers that miss it
+            if let Some(o) = only
+                && !pm.contains(o)
+            {
+                continue;
+            }
             if inflight >= max {
                 if !pm.is_empty() {
                     self.rec.wants = true;
@@ -1140,6 +1614,7 @@ impl Pg {
             }
             let mut items: Vec<(Eversion, Hobject, Eversion, bool)> = pm
                 .iter()
+                .filter(|(o, _)| only.is_none_or(|x| *o == x))
                 .map(|(o, i)| (i.need, o.clone(), i.have, i.is_delete()))
                 .collect();
             items.sort_by_cached_key(|(need, oid, ..)| self.rec.order(*need, oid));
@@ -1150,7 +1625,8 @@ impl Pg {
                     self.rec.wants = true;
                     break;
                 }
-                if self.rec.pushes.contains_key(&(oid.clone(), p.osd))
+                if (bg && self.rec.direct.contains_key(&oid))
+                    || self.rec.pushes.contains_key(&(oid.clone(), p.osd))
                     || self.rec.deletes.contains(&(oid.clone(), *p))
                 {
                     continue;
@@ -1160,7 +1636,7 @@ impl Pg {
                     deletes.push((oid, need));
                     inflight += 1;
                     if deletes.len() >= self.cfg.max_push_objects.max(1) {
-                        self.flush_recovery_deletes(*p, &mut deletes);
+                        self.flush_recovery_deletes_at(*p, &mut deletes, prio);
                     }
                     continue;
                 }
@@ -1170,54 +1646,78 @@ impl Pg {
                 if self.clone_waits_for_head(&oid) {
                     continue;
                 }
-                if self.write_in_flight(&oid) || self.applying.contains_key(&oid) {
+                let write_in_flight = self.write_in_flight(&oid);
+                if write_in_flight || self.applying.contains_key(&oid) {
                     // its commit runs recovery again, on the version it wrote / just recovered here (a store read before
                     // that commit may not see it yet: spec replication.md 6.6)
+                    if write_in_flight {
+                        self.counters.recovery_waiting_for_write += 1;
+                    }
                     continue;
                 }
                 // Never skip silently (recovery would never finish): a local copy that is absent, older than the
                 // version the peer needs, damaged or unreadable although our missing set says we have it is lost here
                 // (classic `primary_error`): it becomes missing and is pulled from a peer that has it. Count it.
-                let lost = match store.recovery_info_checked(self.spg, &oid) {
-                    // NEED_ANY: a replica's damaged copy older than its log (adr 0065), our current version is the one
-                    Ok(ri) if ri.version >= need || need == crate::damage::NEED_ANY => Ok(ri),
-                    Ok(_) | Err(StoreReadError::NoObject) => Err(
-                        "recovery: local copy absent or older than needed, re-pulling from a peer",
-                    ),
-                    Err(_) => Err("recovery: local copy unreadable, re-pulling from a peer"),
-                };
-                // newer than `need`: push the object as it is (classic pushes the current version); `got` accepts it
-                let mut ri = match lost {
-                    Ok(ri) => ri,
-                    Err(why) => {
+                // Both reads are one session run (`Pg::rec_read`): a refused push build re-reads the info under the
+                // same barrier. `Ok(Err(why))`: the copy is lost; `Ok(Ok((ri, built)))`: its push, or why it failed.
+                let (spg, object_exist) = (self.spg, have != Eversion::default());
+                let (max_chunk, max_omap) = (
+                    self.cfg.recovery_max_chunk,
+                    self.cfg.recovery_max_omap_entries,
+                );
+                let read = self.rec_read(store, || {
+                    let mut ri = match store.recovery_info_checked(spg, &oid) {
+                        Err(StoreReadError::Later) => return Err(StoreReadError::Later),
+                        // NEED_ANY: a replica's damaged copy older than its log (adr 0065), our current version is it
+                        Ok(ri) if ri.version >= need || need == crate::damage::NEED_ANY => ri,
+                        Ok(_) | Err(StoreReadError::NoObject) => {
+                            return Ok(Err(
+                                "recovery: local copy absent or older than needed, re-pulling from a peer",
+                            ));
+                        }
+                        Err(_) => {
+                            return Ok(Err(
+                                "recovery: local copy unreadable, re-pulling from a peer",
+                            ));
+                        }
+                    };
+                    // newer than `need`: push the object as it is (classic pushes the current version); `got` takes it
+                    ri.object_exist = object_exist;
+                    let prog = ObjectRecoveryProgress::default();
+                    match store.build_push(spg, &ri, &prog, max_chunk, max_omap) {
+                        Err(StoreReadError::Later) => Err(StoreReadError::Later),
+                        built => Ok(Ok((ri, built))),
+                    }
+                });
+                let (ri, built) = match read {
+                    Err(_) => {
+                        self.rd_later(&oid);
+                        break;
+                    }
+                    Ok(Err(why)) => {
                         self.error(why);
                         self.local_damage(&oid, Some(need));
                         continue;
                     }
+                    Ok(Ok(r)) => r,
                 };
-                ri.object_exist = have != Eversion::default();
-                let prog = ObjectRecoveryProgress::default();
-                match store.build_push(
-                    self.spg,
-                    &ri,
-                    &prog,
-                    self.cfg.recovery_max_chunk,
-                    self.cfg.recovery_max_omap_entries,
-                ) {
+                match built {
                     Ok(op) => {
                         let after = op.after_progress.clone();
                         self.rec.pushes.insert(
                             (oid.clone(), p.osd),
                             PushInfo {
+                                tid: None,
                                 info: ri,
                                 progress: after,
                                 stat: RecStat::of(&op),
                             },
                         );
                         pushes.add(op);
+                        self.counters.recovery_pushes += 1;
                         inflight += 1;
                         if pushes.at_limit(&self.cfg) {
-                            self.flush_push_batch(*p, &mut pushes);
+                            self.flush_push_batch_at(*p, &mut pushes, prio);
                         }
                     }
                     Err(e) => {
@@ -1230,10 +1730,159 @@ impl Pg {
                     }
                 }
             }
-            self.flush_push_batch(*p, &mut pushes);
-            self.flush_recovery_deletes(*p, &mut deletes);
+            self.flush_push_batch_at(*p, &mut pushes, prio);
+            self.flush_recovery_deletes_at(*p, &mut deletes, prio);
         }
-        self.maybe_unfound_recovery();
+        if bg {
+            self.rec_started(inflight - started_from);
+            self.maybe_unfound_recovery();
+        }
+    }
+
+    /// Client-blocked object recovery (spec replication.md 6.7): a client read or write waits for `head` (or for one of
+    /// its clones), start that object's recovery now instead of at the PG's next background round. A direct per-object
+    /// start on the ordinary recovery backend and missing bookkeeping: it enters none of the PG's recovery substates
+    /// (`WaitLocalRecoveryReserved` -> `WaitRemoteRecoveryReserved` -> `Recovering`), asks for no reservation and sends
+    /// at priority HIGH (`Pg::rep_recovery_pass`, `only`).
+    ///
+    /// Nothing happens when the object needs no recovery, is already recovering (one entry per object is shared with
+    /// the background round), is unfound (no speculative recovery) or lies beyond a backfill frontier (no such
+    /// item is in our missing sets). Immediate means an immediate attempt, not a guaranteed completion.
+    pub fn start_object_recovery(&mut self, store: &impl PgStoreOps, head: &Hobject) {
+        if self.pool.is_erasure
+            || self.refuse.is_some()
+            || !matches!(self.st, St::Primary(PSt::Active(_)))
+        {
+            return;
+        }
+        // The engine may report damage to a clone. Its dependency and the wait queues belong to the head family.
+        let head = head_of(head);
+        // A clone may depend on its head's SnapSet; start both through the same deduplicated backend.
+        self.start_direct_object(store, &head);
+        if let Some(oid) = self.missing_family(&head)
+            && oid != head
+        {
+            self.start_direct_object(store, &oid);
+        }
+        // A direct delete/revert (or damage found while building a push) can mutate missing state without a message.
+        // Persist it now; this hook need not be followed by a PG event before the client parks.
+        if !self.txn.is_empty() || self.missing.is_dirty() || self.info_dirty {
+            self.flush(Pending::Plain);
+        }
+        self.rd_settle(store);
+    }
+
+    /// Backfill targets are eligible only for an explicit missing item at or behind their known frontier. Merely
+    /// lying beyond that frontier does not qualify an object for the client shortcut.
+    fn direct_recovery_peers(&self, oid: &Hobject) -> Vec<PgShard> {
+        self.prim
+            .acting_recovery_backfill
+            .iter()
+            .copied()
+            .filter(|p| {
+                *p != self.me
+                    && (!self.prim.backfill_targets.contains(p)
+                        || (self
+                            .prim
+                            .peer_info
+                            .get(p)
+                            .is_some_and(|i| oid <= &i.last_backfill)
+                            && self
+                                .prim
+                                .peer_missing
+                                .get(p)
+                                .is_some_and(|m| m.contains(oid))))
+            })
+            .collect()
+    }
+
+    fn start_direct_object(&mut self, store: &impl PgStoreOps, oid: &Hobject) {
+        // Attaching a client never promotes or restarts an existing background attempt.
+        if self.rec.direct.contains_key(oid)
+            || self.rec.pulls.contains_key(oid)
+            || self.rec.pushes.keys().any(|(o, _)| o == oid)
+            || self.rec.deletes.iter().any(|(o, _)| o == oid)
+            || self.applying.contains_key(oid)
+        {
+            return;
+        }
+        let peers = self.direct_recovery_peers(oid);
+        if let Some(item) = self.missing.get(oid) {
+            if !item.is_delete() && self.pull_source(&peers, oid, item.need).is_none() {
+                return; // unfound: discovery and the client's existing wait/backoff policy remain in charge
+            }
+        } else if !peers.iter().any(|p| {
+            self.prim
+                .peer_missing
+                .get(p)
+                .is_some_and(|m| m.contains(oid))
+        }) {
+            return;
+        }
+        self.rec.direct.insert(oid.clone(), pgwire::msgs::PRIO_HIGH);
+        self.rec_reads(store, |pg| pg.rep_recovery_pass(store, Some(oid)));
+        self.release_unfound_direct(oid);
+        if crate::snaps::is_clone(oid) {
+            // Building the clone pull may discover a damaged head even when it was not missing at entry.
+            self.start_direct_object(store, &head_of(oid));
+        }
+    }
+
+    /// Resume a direct attempt after a store wake or its local install commit. This is ordinary local recovery work,
+    /// independent of the background start gates; each outgoing batch retains the attempt's response priority.
+    pub(crate) fn direct_recovery_step(&mut self, store: &impl PgStoreOps) {
+        if self.pool.is_erasure || !matches!(self.st, St::Primary(PSt::Active(_))) {
+            return;
+        }
+        let objects: Vec<_> = self.rec.direct.keys().cloned().collect();
+        for oid in objects {
+            if self.applying.contains_key(&oid) {
+                continue; // install the pull result durably before reading it for onward pushes
+            }
+            let needed = self.missing.contains(&oid)
+                || self.direct_recovery_peers(&oid).iter().any(|p| {
+                    self.prim
+                        .peer_missing
+                        .get(p)
+                        .is_some_and(|m| m.contains(&oid))
+                });
+            if !needed {
+                self.rec.direct.remove(&oid);
+                // Read waiters use the head family. Once this dependency is restored, advance to the next missing
+                // member even while the background round remains held.
+                if let Some(next) = self.missing_family(&head_of(&oid)) {
+                    self.start_direct_object(store, &next);
+                }
+                continue;
+            }
+            self.rec_reads(store, |pg| pg.rep_recovery_pass(store, Some(&oid)));
+            self.release_unfound_direct(&oid);
+            if crate::snaps::is_clone(&oid) {
+                // A resumed metadata read can discover head damage too, after the initial direct attempt waited.
+                self.start_direct_object(store, &head_of(&oid));
+            }
+            if self.rd_wait.refused {
+                break;
+            }
+        }
+    }
+
+    /// Missing state alone does not own recovery budget. Push preparation can discover local damage with no
+    /// remaining source. Release that idle attempt to ordinary unfound discovery, while preserving actual work.
+    fn release_unfound_direct(&mut self, oid: &Hobject) {
+        if self.missing.get(oid).is_some_and(|item| {
+            !item.is_delete()
+                && self
+                    .pull_source(&self.direct_recovery_peers(oid), oid, item.need)
+                    .is_none()
+        }) && !self.rec.pulls.contains_key(oid)
+            && !self.rec.pushes.keys().any(|(o, _)| o == oid)
+            && !self.rec.deletes.iter().any(|(o, _)| o == oid)
+            && !self.applying.contains_key(oid)
+            && !(self.rd_wait.refused && self.rd_wait.obj.as_ref() == Some(oid))
+        {
+            self.rec.direct.remove(oid);
+        }
     }
 
     /// Where can we get `oid` at `need` or newer: acting members that do not miss it first, then
@@ -1248,7 +1897,8 @@ impl Pg {
     }
 
     /// LOST_REVERT, the old version is on our own disk: stamp it with the revert entry's version (object_info only, the
-    /// data is already right). `false` = the local copy is not at that version (pull it from a peer).
+    /// data is already right). `false` = the local copy is not at that version (pull it from a peer), or its read waits for
+    /// store loads ([`Pg::rd_later`]).
     fn revert_in_place(
         &mut self,
         store: &impl PgStoreOps,
@@ -1256,13 +1906,18 @@ impl Pg {
         need: Eversion,
         old: Eversion,
     ) -> bool {
-        let Some(local) = store.recovery_info(self.spg, oid) else {
-            return false;
+        let local = match self.rec_read(store, || store.recovery_info_checked(self.spg, oid)) {
+            Ok(l) => l,
+            Err(StoreReadError::Later) => {
+                self.rd_later(oid);
+                return false;
+            }
+            Err(_) => return false,
         };
         if local.version != old {
             return false;
         }
-        self.txn.push(StoreOp::ApplyTxn {
+        self.txn.push(StoreOp::RecoveryTxn {
             middle: bytes::Bytes::new(),
             data: self.revert_stamp_txn(oid, local.oi, need),
         });
@@ -1324,10 +1979,16 @@ impl Pg {
 
     /// Send the pushes of `batch` to `to` as one `MOSDPGPush` (nothing when empty).
     pub(crate) fn flush_push_batch(&mut self, to: PgShard, batch: &mut PushBatch) {
+        let prio = self.recovery_message_priority();
+        self.flush_push_batch_at(to, batch, prio);
+    }
+
+    /// [`Pg::flush_push_batch`] at an explicit messenger priority: the PG's background recovery priority, or HIGH for
+    /// a client-blocked start (spec replication.md 6.7).
+    fn flush_push_batch_at(&mut self, to: PgShard, batch: &mut PushBatch, prio: u16) {
         let pushes = batch.take();
         if !pushes.is_empty() {
-            let m = self.push_msg(to, pushes);
-            self.send_repl(to.osd, m, 0);
+            self.send_pushes(to, pushes, prio);
         }
     }
 
@@ -1349,8 +2010,88 @@ impl Pg {
 
     /// The next chunk of a push, with the acknowledging reply's priority (classic echoes it, spec replication.md 6.1).
     fn send_push(&mut self, to: PgShard, op: PushOp, prio: u16) {
-        let m = self.push_msg(to, vec![op]);
-        self.send_prio(to.osd, Body::Repl(m.into()), 0, prio);
+        self.send_pushes(to, vec![op], prio);
+    }
+
+    fn send_pushes(&mut self, to: PgShard, mut pushes: Vec<PushOp>, prio: u16) {
+        // A replacement must not overtake an older send of the same object in the messenger priority queue.
+        // Keep the normal batch together and split off objects whose predecessor used a different priority.
+        let different_priority: Vec<_> = pushes
+            .extract_if(.., |op| {
+                self.push_stream_priority(to, &op.soid, prio) != prio
+            })
+            .collect();
+        for op in different_priority {
+            let prio = self.push_stream_priority(to, &op.soid, prio);
+            self.send_recovery_pushes(to, vec![op], prio);
+        }
+        if !pushes.is_empty() {
+            self.send_recovery_pushes(to, pushes, prio);
+        }
+    }
+
+    pub(crate) fn send_ec_push(&mut self, to: PgShard, op: PushOp) -> u64 {
+        let prio = self.push_stream_priority(to, &op.soid, self.recovery_message_priority());
+        self.send_recovery_pushes(to, vec![op], prio)
+    }
+
+    fn push_stream_priority(&self, to: PgShard, oid: &Hobject, prio: u16) -> u16 {
+        self.push_acks
+            .0
+            .get(&(oid.clone(), to, self.last_peering_reset))
+            .map_or(prio, |p| p.prio)
+    }
+
+    fn push_reply_echoes_tid(&self, osd: i32) -> bool {
+        // The link feature also identifies Flashstore peers before their OSD metadata has arrived.
+        let mask = messages::link_feature_mask(self.pool.is_erasure);
+        self.nv_peers.contains(&osd) || self.map.osd_features(osd) & mask == mask
+    }
+
+    fn send_recovery_pushes(&mut self, to: PgShard, pushes: Vec<PushOp>, prio: u16) -> u64 {
+        self.write_tid += 1;
+        let tid = self.write_tid;
+        let echoes_tid = self.push_reply_echoes_tid(to.osd);
+        for op in &pushes {
+            if let Some(pi) = self.rec.pushes.get_mut(&(op.soid.clone(), to.osd)) {
+                pi.tid = Some(tid);
+            }
+            match self
+                .push_acks
+                .0
+                .entry((op.soid.clone(), to, self.last_peering_reset))
+            {
+                Entry::Occupied(mut e) => {
+                    let p = e.get_mut();
+                    p.echoes_tid |= echoes_tid;
+                    if p.echoes_tid {
+                        p.earlier.clear();
+                    } else {
+                        p.earlier.push_back(p.latest);
+                    }
+                    p.latest = tid;
+                }
+                Entry::Vacant(e) => {
+                    e.insert(PushAcks {
+                        latest: tid,
+                        earlier: VecDeque::new(),
+                        prio,
+                        echoes_tid,
+                    });
+                }
+            }
+        }
+        let m = self.push_msg(to, pushes);
+        self.send_prio(to.osd, Body::Repl(m.into()), tid, prio);
+        tid
+    }
+
+    /// Resolve the reply to its sent chunk before consulting live recovery work. Even a reply for a cancelled
+    /// op must consume its own position in a classic stream.
+    pub(crate) fn take_push_ack(&mut self, from: PgShard, oid: &Hobject, tid: u64) -> Option<u64> {
+        let echoes_tid = self.push_reply_echoes_tid(from.osd);
+        self.push_acks
+            .take(from, oid, self.last_peering_reset, tid, echoes_tid)
     }
 
     /// One `MOSDPGRecoveryDelete` for `objects` (spec replication.md 6.5: at most `osd_max_push_objects` per message).
@@ -1358,6 +2099,17 @@ impl Pg {
         &mut self,
         to: PgShard,
         objects: &mut Vec<(Hobject, Eversion)>,
+    ) {
+        let prio = self.recovery_message_priority();
+        self.flush_recovery_deletes_at(to, objects, prio);
+    }
+
+    /// [`Pg::flush_recovery_deletes`] at an explicit messenger priority (see [`Pg::flush_push_batch_at`]).
+    fn flush_recovery_deletes_at(
+        &mut self,
+        to: PgShard,
+        objects: &mut Vec<(Hobject, Eversion)>,
+        prio: u16,
     ) {
         let objects = std::mem::take(objects);
         if objects.is_empty() {
@@ -1374,94 +2126,176 @@ impl Pg {
             cost: REC_MSG_COST * objects.len() as u64,
             objects,
         };
-        self.send_repl(to.osd, m, 0);
+        self.send_prio(to.osd, Body::Repl(m.into()), 0, prio);
     }
 
     /// Primary: a replica acked a push chunk.
     pub(crate) fn on_push_reply(
         &mut self,
         from: i32,
+        tid: u64,
         prio: u16,
         m: MOSDPGPushReply,
         store: &impl PgStoreOps,
     ) {
-        if self.pool.is_erasure {
-            return self.ec_on_push_reply(from, m, store);
-        }
-        if !matches!(
-            self.st,
-            St::Primary(PSt::Active(ASt::Recovering | ASt::Backfilling))
-        ) {
-            self.discard("push reply outside Recovering/Backfilling");
+        if !matches!(self.st, St::Primary(PSt::Active(_))) {
+            self.push_acks.drain_reply(from, tid, &m);
+            self.discard("push reply at non-primary");
             return;
         }
+        if m.min_epoch != self.last_peering_reset {
+            self.push_acks.drain_reply(from, tid, &m);
+            self.discard("push reply of a cancelled interval");
+            return;
+        }
+        if self.pool.is_erasure {
+            return self.ec_on_push_reply(from, tid, m, store);
+        }
+        // A client-blocked push also runs outside the background round (spec replication.md 6.7).
         let p = self.pshard(from);
+        // Croit-only refusal (replication.md 6.7): a matching reply lists exactly the applied chunks. Omitted
+        // objects were refused, including an empty reply when none applied. Never infer this from a classic peer.
+        let mut continue_pushes = false;
+        let mut refused: BTreeSet<_> = self
+            .rec
+            .pushes
+            .iter()
+            .filter(|((_, to), pi)| {
+                *to == from && pi.tid == Some(tid) && self.nv_peers.contains(&from)
+            })
+            .map(|((oid, _), _)| oid.clone())
+            .collect();
         for r in m.replies {
+            let ack = self.take_push_ack(p, &r.soid, tid);
             let key = (r.soid.clone(), from);
-            let Some(pi) = self.rec.pushes.get(&key).cloned() else {
+            let Some(pi) = self.rec.pushes.get_mut(&key) else {
                 self.discard("push reply for unknown push");
                 continue;
             };
-            if pi.progress.is_complete() {
-                self.rec.pushes.remove(&key);
-                // the object counts once, with the transfer of its last finishing target (classic on_global_recover)
-                if !self
+            if ack.is_none() || pi.tid != ack {
+                self.discard("push reply of a cancelled or already acknowledged chunk");
+                continue;
+            }
+            pi.tid = None; // consume before a continuation's reads can wait; duplicate replies cannot advance it
+            refused.remove(&r.soid);
+            if !pi.progress.is_complete() {
+                self.rec.cont_due.insert(key, prio); // built below
+                continue_pushes = true;
+                continue;
+            }
+            let Some(pi) = self.rec.pushes.remove(&key) else {
+                continue;
+            };
+            self.backfill_push_done(p, &r.soid);
+            let v = pi.info.version;
+            if let Some(pm) = self.prim.peer_missing.get_mut(&p) {
+                pm.got(&r.soid, v);
+                let empty = pm.is_empty();
+                if let Some(i) = self.prim.peer_info.get_mut(&p)
+                    && empty
+                {
+                    i.last_complete = i.last_update;
+                }
+            }
+            // A refused target still has a missing item even when its stream was removed. Count only after the
+            // last required copy completes, never merely because the other live streams have disappeared.
+            if !self.missing.contains(&r.soid)
+                && !self.prim.acting_recovery_backfill.iter().any(|p| {
+                    self.prim
+                        .peer_missing
+                        .get(p)
+                        .is_some_and(|m| m.contains(&r.soid))
+                })
+                && !self
                     .rec
                     .pushes
                     .range((r.soid.clone(), i32::MIN)..)
                     .next()
                     .is_some_and(|((o, _), _)| *o == r.soid)
-                {
-                    self.object_recovered(pi.stat);
-                }
-                self.backfill_push_done(p, &r.soid);
-                let v = pi.info.version;
-                if let Some(pm) = self.prim.peer_missing.get_mut(&p) {
-                    pm.got(&r.soid, v);
-                    let empty = pm.is_empty();
-                    if let Some(i) = self.prim.peer_info.get_mut(&p)
-                        && empty
-                    {
-                        i.last_complete = i.last_update;
-                    }
-                }
-            } else {
-                match store.build_push(
+            {
+                self.object_recovered(pi.stat);
+            }
+        }
+        let mut restart_backfill = false;
+        for oid in refused {
+            if self.take_push_ack(p, &oid, tid) != Some(tid) {
+                continue;
+            }
+            restart_backfill |=
+                self.bf.targets.contains_key(&p) && !self.rec.direct.contains_key(&oid);
+            self.invalidate_push(&oid, from);
+        }
+        if restart_backfill {
+            // A backfill refusal needs a new digest (e.g. a punch-only mismatch). Release the still-held slot
+            // through the ordinary exchange before re-entering backfill; direct entries survive that cancellation.
+            self.defer_backfill();
+        }
+        if continue_pushes && !self.rec.cont_due.is_empty() {
+            self.rec_reads(store, |pg| pg.push_continue_due(store));
+        }
+    }
+
+    /// Build and send the next chunks of the acked pushes ([`RecoveryState::cont_due`]) without waiting for the device
+    /// (inside [`Pg::rec_reads`]): from the reply (classic sends them there, not paced by the recovery sleep), and again
+    /// from `after_event` after a store wake for a chunk whose reads needed loads (it stays due with the ones after it).
+    pub(crate) fn push_continue_due(&mut self, store: &impl PgStoreOps) {
+        if !matches!(self.st, St::Primary(PSt::Active(_))) {
+            // like a reply that arrives outside an active primary
+            self.rec.cont_due.clear();
+            return;
+        }
+        while !self.rd_wait.refused
+            && let Some((key, prio)) = self.rec.cont_due.pop_first()
+        {
+            let Some(pi) = self.rec.pushes.get(&key) else {
+                continue; // cancelled since its reply
+            };
+            let p = self.pshard(key.1);
+            match self.rec_read(store, || {
+                store.build_push(
                     self.spg,
                     &pi.info,
                     &pi.progress,
                     self.cfg.recovery_max_chunk,
                     self.cfg.recovery_max_omap_entries,
-                ) {
-                    Ok(op) => {
-                        self.rec.pushes.insert(
-                            key,
-                            PushInfo {
-                                info: pi.info,
-                                progress: op.after_progress.clone(),
-                                stat: pi.stat.plus(&op),
-                            },
-                        );
-                        self.send_push(p, op, prio);
+                )
+            }) {
+                Ok(op) => {
+                    if let Some(pi) = self.rec.pushes.get_mut(&key) {
+                        pi.progress = op.after_progress.clone();
+                        pi.stat = pi.stat.plus(&op);
                     }
-                    Err(e) => {
-                        self.rec.pushes.remove(&key);
-                        if self.bf.targets.contains_key(&p) {
-                            // A failed chunk is still in the batch's pushing set. Cancel the whole batch without
-                            // advancing its cursor, like an initial push failure; releasing only this marker would
-                            // falsely complete the batch, while retaining it would block writes forever.
-                            self.backfill_stall(
-                                p,
-                                "backfill: build_push continuation failed (local object unreadable or corrupt)",
-                            );
+                    self.send_push(p, op, prio);
+                }
+                Err(StoreReadError::Later) => {
+                    self.rd_later(&key.0);
+                    self.rec.cont_due.insert(key, prio);
+                }
+                Err(e) => {
+                    let version = pi.info.version;
+                    self.rec.pushes.remove(&key);
+                    // Only an unreadable copy is damage: a newer version (a write to an async-recovery target's
+                    // object between chunks) or a queued removal is not, the next recovery pass pushes again.
+                    let damaged = matches!(e, StoreReadError::Corrupt | StoreReadError::Io);
+                    if self.bf.targets.contains_key(&p) {
+                        // A failed chunk is still in the batch's pushing set. Cancel the whole batch without
+                        // advancing its cursor, like an initial push failure; releasing only this marker would
+                        // falsely complete the batch, while retaining it would block writes forever.
+                        // A media failure is a damaged local copy (adr 0065): the repair stops the batch
+                        // (`stop_backfill`), pulls the object from a peer and the backfill resumes behind it, in
+                        // this same step. Only when no repair is possible does the stall with its retry stay.
+                        if damaged && self.local_damage(&key.0, Some(version)) {
                             return;
                         }
-                        self.error("build_push (continue) failed");
-                        // Only an unreadable copy is damage: a newer version (a write to an async-recovery target's
-                        // object between chunks) or a queued removal is not, the next recovery pass pushes again.
-                        if matches!(e, StoreReadError::Corrupt | StoreReadError::Io) {
-                            self.local_damage(&r.soid, Some(pi.info.version));
-                        }
+                        self.backfill_stall(
+                            p,
+                            "backfill: build_push continuation failed (local object unreadable or corrupt)",
+                        );
+                        return;
+                    }
+                    self.error("build_push (continue) failed");
+                    if damaged {
+                        self.local_damage(&key.0, Some(version));
                     }
                 }
             }
@@ -1496,7 +2330,7 @@ impl Pg {
         for (o, v) in objects {
             let ours = self.rec.deletes.remove(&(o.clone(), p));
             if let Some(pm) = self.prim.peer_missing.get_mut(&p) {
-                pm.got(&o, v);
+                pm.got_delete(&o, v);
             }
             // a recovered delete counts as one object, no bytes (spec pg-io-stats.md 2)
             let first = (
@@ -1697,12 +2531,47 @@ impl Pg {
         Ok(t.encode_v9().expect("encode push txn"))
     }
 
-    /// Translate one push chunk into transaction ops (spec replication.md 6.4).
+    /// Note one push / pull chunk of a link and say whether it completes a link object, which the receiver then punches.
+    /// The link attr travels in the first chunk only, so a push of several chunks (an omap past one chunk) remembers it
+    /// from the first (`link_pushes`); a first chunk without the attr, or the completing chunk, forgets it.
+    pub(crate) fn link_push_done(&mut self, op: &PushOp) -> bool {
+        let complete = op.after_progress.data_complete && op.after_progress.omap_complete;
+        let linked = if op.before_progress.first {
+            op.attrset.contains_key(denc::dedup::LINK_ATTR)
+        } else {
+            self.link_pushes.contains(&op.soid)
+        };
+        if linked && !complete {
+            self.link_pushes.insert(op.soid.clone());
+        } else {
+            self.link_pushes.remove(&op.soid);
+        }
+        linked && complete
+    }
+
+    /// Does this chunk keep ranges from our local copy (spec replication.md 6.4)? The sender believes we hold the
+    /// object and `copy_subset` leaves part of `[0, size)` unsent, complete chunk or not: only that part comes from our
+    /// copy and must be readable at the missing item's `have`. A full push over the whole object (`copy_subset` covers
+    /// `[0, size)`, an empty set covers a size of 0) keeps nothing and reads no local copy.
+    fn keeps_local_ranges(op: &PushOp) -> bool {
+        let ri = &op.recovery_info;
+        op.before_progress.first
+            && ri.object_exist
+            && !subtract_set(&BTreeMap::from([(0u64, ri.size)]), &ri.copy_subset).is_empty()
+    }
+
+    /// Translate one push chunk into transaction ops (spec replication.md 6.4). `local`: the read of our copy a partial
+    /// push of an existing object keeps ranges from ([`PushReads`], `None` = not such a push).
     ///
-    /// `None` = the chunk cannot be applied: a partial push (kept ranges come from the local copy) found the local
-    /// copy unreadable or damaged. Applying it would leave the unpushed ranges zeroed (silent data loss), so nothing
-    /// is applied or acknowledged; our missing item turns fully dirty so the next peering asks for a FULL push.
-    fn push_txn(&mut self, op: &PushOp, store: &impl PgStoreOps) -> Option<Vec<u8>> {
+    /// `None` = the chunk cannot be applied: a push that keeps ranges from our copy found no usable local copy (absent,
+    /// another version than the missing item's `have`, unreadable or damaged). Applying it would leave those ranges
+    /// zeroed (temp path) or hold another version's bytes in place (complete chunk), both silent data loss: nothing is
+    /// applied or acknowledged, and our missing item turns fully dirty so the next peering asks for a FULL push.
+    fn push_txn(
+        &mut self,
+        op: &PushOp,
+        local: Option<Result<ObjectRecoveryInfo, StoreReadError>>,
+    ) -> Option<Vec<u8>> {
         if self.ec_ctx().is_some() {
             return match self.push_txn_ec(op) {
                 Ok(b) => Some(b),
@@ -1724,25 +2593,37 @@ impl Pg {
         let after = &op.after_progress;
         let first = before.first;
         let complete = after.data_complete && after.omap_complete;
-        let local = if first && !complete && ri.object_exist {
-            match store.recovery_info_checked(self.spg, &op.soid) {
-                Ok(l) => Some(l),
-                Err(StoreReadError::NoObject | StoreReadError::VersionMismatch) => None,
-                Err(_) => {
-                    self.error("push: local copy unreadable for a partial push, refused");
-                    self.notes.push(format!(
-                        "pg {}: partial push of {} refused: local copy unreadable or corrupt (full push needed)",
-                        self.spg,
-                        String::from_utf8_lossy(&op.soid.oid)
-                    ));
-                    let need = self.missing.get(&op.soid).map_or(op.version, |i| i.need);
-                    self.missing.revise_need(op.soid.clone(), need, false);
-                    self.info_dirty = true;
-                    return None;
-                }
+        // The sender says we hold the base object and leaves ranges unsent: every range this chunk does not carry
+        // belongs to our copy. The primary computed `copy_subset` (the ranges it sends) against the version it
+        // believes we hold, our missing item's `have`: only a readable copy AT THAT VERSION makes those ranges valid.
+        // Any other copy = nothing they can come from; applying the chunk would install zeros or another version's
+        // bytes for them and acknowledge them as recovered (silent data loss). A complete chunk can leave ranges out
+        // just the same.
+        let keeps_local = Self::keeps_local_ranges(op);
+        debug_assert_eq!(local.is_some(), keeps_local);
+        let have = self.missing.get(&op.soid).map(|i| i.have);
+        let local = match local {
+            Some(Ok(l)) if Some(l.version) == have => Some(l),
+            read if keeps_local => {
+                self.error("push: no usable local copy for a partial push, refused");
+                let found = match &read {
+                    Some(Ok(l)) => format!("local copy at {}", l.version),
+                    Some(Err(_)) => "local copy unreadable or corrupt".to_string(),
+                    None => "no local copy".to_string(),
+                };
+                let expect = have.map_or("no missing item".to_string(), |h| h.to_string());
+                let why = format!("{found}, expected base {expect}");
+                self.notes.push(format!(
+                    "pg {}: WARNING partial push of {} refused: {why} (full push needed)",
+                    self.spg,
+                    String::from_utf8_lossy(&op.soid.oid),
+                ));
+                let need = self.missing.get(&op.soid).map_or(op.version, |i| i.need);
+                self.missing.revise_need(op.soid.clone(), need, false);
+                self.info_dirty = true;
+                return None;
             }
-        } else {
-            None
+            _ => None,
         };
         let clear_omap = !before.omap_complete;
         let final_o = op.soid.clone();
@@ -1788,10 +2669,9 @@ impl Pg {
                     },
                 );
             }
-            if !complete
-                && ri.object_exist
-                && let Some(local) = &local
-            {
+            // The kept ranges are cloned only into the temp object: a complete chunk writes in place and the ranges it
+            // does not carry are the target's own bytes (nothing is removed).
+            if !complete && let Some(local) = &local {
                 let lim = ri.size.min(local.size);
                 let keep = subtract_set(&BTreeMap::from([(0u64, lim)]), &ri.copy_subset);
                 let src = t.obj(&Ghobject::head(final_o.clone(), shard));
@@ -1880,6 +2760,8 @@ impl Pg {
                 );
                 self.temps.remove(&temp_o);
             }
+            // `clone_subset` names other local objects (a clone's sources), never ranges of our base copy: it needs no
+            // base copy and is unaffected by [`Self::keeps_local_ranges`].
             for (src, ranges) in &ri.clone_subset {
                 let so = t.obj(&Ghobject::head(src.clone(), shard));
                 let fin = t.obj(&Ghobject::head(final_o.clone(), shard));
@@ -1902,6 +2784,8 @@ impl Pg {
 
     /// Replica (push target) or primary (pull response).
     /// `prio`: the push's header priority; the reply and a pull continuation echo it (spec replication.md 6.1).
+    /// `Some` = a read of our copy waits for store loads ([`PushReads`]): nothing applied or answered, the held queue
+    /// runs the push again after the store wake (adr 0756 step 3).
     pub(crate) fn on_push(
         &mut self,
         from: i32,
@@ -1909,37 +2793,117 @@ impl Pg {
         prio: u16,
         m: MOSDPGPush,
         store: &impl PgStoreOps,
-    ) {
+        probe: &mut Probe,
+    ) -> Option<(MOSDPGPush, WaitOn)> {
         let is_pull_resp = matches!(self.st, St::Primary(PSt::Active(_)));
         if !is_pull_resp && self.st != St::ReplicaActive {
             self.discard("push in wrong state");
-            return;
+            return None;
         }
         if !is_pull_resp && from != self.acting_primary {
             self.discard("push from non-primary");
-            return;
+            return None;
         }
         if self.local_full.failsafe {
             // Classic aborts here. There is no negative PushReply: consuming a log-recovery push without applying
             // or acknowledging it strands the sender's in-flight op, even after local space returns. Fail-stop so
             // the monitor's down/up interval makes recovery start again; never apply into NoSpace or falsely ack.
             self.fatal("push refused: local fill above failsafe");
-            return;
+            return None;
         }
+        let reads = match held_reads(store, probe, is_pull_resp, || {
+            m.pushes
+                .iter()
+                .map(|op| self.push_reads(op, store))
+                .collect::<Result<Vec<_>, _>>()
+        }) {
+            Ok(r) => r,
+            Err(_) => return Some((m, WaitOn::Reads)),
+        };
+        self.push_apply(from, tid, prio, &m, reads, store);
+        None
+    }
+
+    /// A mode O nonprimary shard can legitimately still be at generation 0'0 (the primary's shard_versions
+    /// records that no write touched it). Its backfill push carries the authoritative nonzero generation in
+    /// recovery_info, even in continuation chunks without attrs. Only a pulling primary interprets a zero
+    /// generation as a missing-source response; other replica roles retain that blank-push behavior too.
+    fn push_is_blank(&self, op: &PushOp) -> bool {
+        op.version == Eversion::default()
+            && !(self.st == St::ReplicaActive
+                && self.ec_ctx().is_some_and(|c| c.opt && c.np)
+                && op.recovery_info.version != Eversion::default())
+    }
+
+    /// The store reads a push chunk needs, all before anything of the push is applied (a refused run changes nothing):
+    /// the local head's SnapSet of a final clone chunk without its own entry, our copy when the chunk keeps ranges from
+    /// it ([`Self::keeps_local_ranges`]). `Err` only [`StoreReadError::Later`].
+    fn push_reads(
+        &self,
+        op: &PushOp,
+        store: &impl PgStoreOps,
+    ) -> Result<PushReads, StoreReadError> {
+        let later = |r: Result<ObjectRecoveryInfo, StoreReadError>| match r {
+            Err(StoreReadError::Later) => Err(StoreReadError::Later),
+            r => Ok(Some(r)),
+        };
+        let mut r = PushReads::default();
+        if self.push_is_blank(op) {
+            return Ok(r); // blank: nothing to apply
+        }
+        let complete = op.after_progress.data_complete && op.after_progress.omap_complete;
+        if complete
+            && crate::snaps::is_clone(&op.soid)
+            && !op.recovery_info.ss.clone_snaps.contains_key(&op.soid.snap)
+        {
+            r.head = later(store.recovery_info_checked(self.spg, &head_of(&op.soid)))?;
+        }
+        if self.ec_ctx().is_none() && Self::keeps_local_ranges(op) {
+            r.local = later(store.recovery_info_checked(self.spg, &op.soid))?;
+        }
+        if op.attrset.contains_key(denc::dedup::LINK_PUNCH_PUSH)
+            && !matches!(self.st, St::Primary(PSt::Active(_)))
+        {
+            r.punch = Some(self.link_punch_check(op, store)?);
+        }
+        Ok(r)
+    }
+
+    /// [`Pg::on_push`] with the store reads done.
+    fn push_apply(
+        &mut self,
+        from: i32,
+        tid: u64,
+        prio: u16,
+        m: &MOSDPGPush,
+        reads: Vec<PushReads>,
+        store: &impl PgStoreOps,
+    ) {
+        let is_pull_resp = matches!(self.st, St::Primary(PSt::Active(_)));
+        let wrec = if is_pull_resp {
+            store.dedup_write_cfg(self.spg)
+        } else {
+            None
+        };
         let mut replies = Vec::new();
         let mut any_recovered = false;
         let mut refused = false;
         let mut cont_pulls: Vec<(PgShard, ObjectRecoveryInfo, ObjectRecoveryProgress)> = Vec::new();
-        for op in &m.pushes {
-            if op.version == Eversion::default() {
+        for (op, rd) in m.pushes.iter().zip(reads) {
+            if self.push_is_blank(op) {
                 // blank = the source does not have it
                 if is_pull_resp {
                     if !self.rec.pulls.get(&op.soid).is_some_and(|p| p.from == from) {
                         self.discard("blank push for unknown pull source");
                         continue;
                     }
+                    // that source is out for this object and version (spec replication.md 6.7 rule 10): the entry goes,
+                    // so a later attempt takes another known source, and recovery is queued again. No replacement pull
+                    // from here: a failed source must never look like progress, and the next attempt picks the source.
                     self.rec.pulls.remove(&op.soid);
+                    self.rec.direct.remove(&op.soid);
                     self.rec.failed_sources.insert((from, op.soid.clone()));
+                    self.damage_kick_recovery();
                 }
                 continue;
             }
@@ -1969,21 +2933,72 @@ impl Pg {
                     }
                 }
             }
-            let Some(bytes) = self.push_txn(op, store) else {
-                refused = true;
-                continue;
-            };
-            self.txn.push(StoreOp::ApplyTxn {
-                middle: bytes::Bytes::new(),
-                data: bytes.into(),
-            });
+            // The clone's mapper entry comes from the head SnapSet the sender attached. A classic sender echoes the
+            // `ss` of the pull unchanged, so when it carries no entry for this clone derive it from our local head
+            // (recovered before the clone, see `clone_waits_for_head`). No readable head SnapSet = no mapping to
+            // install: applying the clone anyway would hide it from the snap trimmer, so the chunk is refused like
+            // any other local store read failure (never a successful ack of unapplied data).
             let complete = op.after_progress.data_complete && op.after_progress.omap_complete;
-            if complete && crate::snaps::is_clone(&op.soid) {
-                // the clone now exists at the pushed version: mapper from the head SnapSet the sender attached
-                self.txn.push(StoreOp::SnapMap(crate::snaps::push_ops(
-                    &op.soid,
-                    &op.recovery_info.ss,
-                )));
+            if !is_pull_resp && op.attrset.contains_key(denc::dedup::LINK_PUNCH_PUSH) {
+                // punch-only backfill push of a link we hold at this version (adr 0777-ec-dedup-source-linking 6,
+                // am. 1); the checks were read with the chunk ([`Pg::push_reads`])
+                match rd.punch {
+                    Some(Ok(())) => self.txn.push(StoreOp::LinkPunch(op.soid.clone())),
+                    Some(Err((why, exists))) => {
+                        self.punch_refused(op, exists, why);
+                        refused = true;
+                        continue;
+                    }
+                    None => {
+                        refused = true;
+                        continue;
+                    }
+                }
+            } else {
+                let clone_ss = if complete && crate::snaps::is_clone(&op.soid) {
+                    if op.recovery_info.ss.clone_snaps.contains_key(&op.soid.snap) {
+                        Some(op.recovery_info.ss.clone())
+                    } else {
+                        match rd.head {
+                            Some(Ok(h)) => Some(h.ss),
+                            _ => {
+                                self.error("push: clone's head SnapSet unreadable, push refused");
+                                self.notes.push(format!(
+                                "pg {}: WARNING push of {} refused: head SnapSet unreadable (no snap mapper entry)",
+                                self.spg,
+                                String::from_utf8_lossy(&op.soid.oid)
+                            ));
+                                refused = true;
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(bytes) = self.push_txn(op, rd.local) else {
+                    refused = true;
+                    continue;
+                };
+                self.txn.push(StoreOp::RecoveryTxn {
+                    middle: bytes::Bytes::new(),
+                    data: bytes.into(),
+                });
+                if let Some(cfg) = &wrec
+                    && let Some(c) = pulled_cand(op, complete, cfg, store)
+                {
+                    // a complete object pulled by its primary: its candidate, queued when this txn is durable
+                    self.stage_dedup_cand(c);
+                }
+                if self.link_push_done(op) {
+                    // a link arrives without data: the store marks it punched (adr 0777-ec-dedup-source-linking 6)
+                    self.txn.push(StoreOp::LinkPunch(op.soid.clone()));
+                }
+                if let Some(ss) = clone_ss {
+                    // the clone now exists at the pushed version: its mapper entry, from the SnapSet above
+                    self.txn
+                        .push(StoreOp::SnapMap(crate::snaps::push_ops(&op.soid, &ss)));
+                }
             }
             if complete {
                 let mut got_v = op.recovery_info.version.max(op.version);
@@ -1993,7 +3008,7 @@ impl Pg {
                 {
                     // the old version a LOST_REVERT wanted arrived: it becomes the object at the revert entry's version
                     let b = self.revert_stamp_txn(&op.soid, op.recovery_info.oi.clone(), need);
-                    self.txn.push(StoreOp::ApplyTxn {
+                    self.txn.push(StoreOp::RecoveryTxn {
                         middle: bytes::Bytes::new(),
                         data: b,
                     });
@@ -2012,6 +3027,10 @@ impl Pg {
                 self.rec.had_missing = true;
                 any_recovered = true;
                 if is_pull_resp {
+                    self.failed_pull_sources_miss(&op.soid, got_v);
+                    if let Some(priority) = self.rec.direct.get_mut(&op.soid) {
+                        *priority = prio;
+                    }
                     self.rec.pulls.remove(&op.soid);
                     // recovered here; peers still missing it count it with their pushes (spec pg-io-stats.md 2)
                     if !self
@@ -2046,8 +3065,15 @@ impl Pg {
             self.flush(Pending::Plain);
             return;
         }
-        if refused && replies.is_empty() {
-            // nothing was applied: no acknowledgement (the primary keeps the push in flight until the next peering)
+        // The ordinary format has no negative result. Only toward a known flashstore primary, a reply's omitted
+        // objects mean refusal of those chunks at this tid (6.7). Classic sees only successful replies and, if we
+        // hold a granted reservation, its specified withdrawal. Neither path cancels a queued reservation.
+        let refusal_reply = refused && !self.pool.is_erasure && self.nv_peers.contains(&from);
+        if refused && !refusal_reply {
+            self.revoke_refused_push();
+        }
+        if replies.is_empty() && !refusal_reply {
+            // Nothing was applied and there is no safe reservation-free negative reply to a classic primary.
             self.flush(Pending::Plain);
             return;
         }
@@ -2071,6 +3097,88 @@ impl Pg {
             reply,
             recovered: any_recovered.then_some(self.info.last_complete),
         });
+    }
+
+    /// A source that answered one of our pulls blank cannot read its copy (adr 0065 am. 3): it misses the object at the
+    /// version recovered here, in its peer missing set. That is the ordinary push's input, so the pass pushes the object
+    /// to it once the local transaction that installs it has completed (spec replication.md 6.6), and the reply clears
+    /// the item ([`Pg::on_push_reply`]). Only peers the pass pushes to: a stray is not part of the recovery set and gets
+    /// the object at the next peering.
+    fn failed_pull_sources_miss(&mut self, oid: &Hobject, v: Eversion) {
+        for p in self.recovery_peers() {
+            if !self.rec.failed_sources.contains(&(p.osd, oid.clone())) {
+                continue;
+            }
+            if let Some(pm) = self.prim.peer_missing.get_mut(&p)
+                && !pm.contains(oid)
+            {
+                pm.add(oid.clone(), v, Eversion::default(), false);
+            }
+        }
+    }
+
+    /// A punch-only push (adr 0777-ec-dedup-source-linking 6, am. 1) applies only to an optimized EC shard, a head beyond
+    /// our `last_backfill`, at exactly the pushed version and holding exactly the pushed link; the push itself carries
+    /// nothing else.
+    fn link_punch_check(
+        &self,
+        op: &PushOp,
+        store: &impl PgStoreOps,
+    ) -> Result<Result<(), (&'static str, bool)>, StoreReadError> {
+        let exists = || match store.object_version(self.spg, &op.soid) {
+            Err(StoreReadError::Later) => Err(StoreReadError::Later),
+            Err(StoreReadError::NoObject) => Ok(false),
+            _ => Ok(true),
+        };
+        let Some(link) = op.attrset.get(denc::dedup::LINK_PUNCH_PUSH) else {
+            return Ok(Err(("no link", exists()?)));
+        };
+        if !self.ec_ctx().is_some_and(|c| c.opt) {
+            return Ok(Err(("not an optimized EC shard", exists()?)));
+        }
+        if op.attrset.len() != 1
+            || !op.data.is_empty()
+            || !op.data_included.is_empty()
+            || !op.omap_entries.is_empty()
+            || !op.omap_header.is_empty()
+            || !op.before_progress.first
+            || !op.after_progress.is_complete()
+        {
+            return Ok(Err(("malformed punch-only push", exists()?)));
+        }
+        if crate::snaps::is_clone(&op.soid) || op.soid <= self.info.last_backfill {
+            return Ok(Err(("object outside the backfill range", false)));
+        }
+        match store.object_version(self.spg, &op.soid) {
+            Ok(v) if v == op.version => {}
+            Ok(_) => return Ok(Err(("other version", true))),
+            Err(StoreReadError::Later) => return Err(StoreReadError::Later),
+            Err(StoreReadError::NoObject) => return Ok(Err(("no object", false))),
+            Err(_) => return Ok(Err(("object unreadable", true))),
+        }
+        let link_attr = store
+            .reads_refusable(|| store.ec_getattr(self.spg, &op.soid, denc::dedup::LINK_ATTR))?;
+        Ok(match link_attr {
+            Ok(Some(l)) if l == *link => Ok(()),
+            Ok(Some(_)) => Err(("other link", true)),
+            Ok(None) => Err(("no link", true)),
+            Err(_) => Err(("link attr unreadable", true)),
+        })
+    }
+
+    /// A punch-only push that does not match our copy: our copy (beyond `last_backfill`, never read) goes, and the
+    /// refusal withdraws the backfill slot. The primary restarts the backfill; its next scan finds the object absent
+    /// here and sends it in full. `exists`: we hold an object of that name (read with the chunk).
+    fn punch_refused(&mut self, op: &PushOp, exists: bool, why: &'static str) {
+        self.error("punch-only push does not match the local copy, refused");
+        self.notes.push(format!(
+            "pg {}: punch-only push of {} refused: {why} (full push follows)",
+            self.spg,
+            String::from_utf8_lossy(&op.soid.oid)
+        ));
+        if op.soid > self.info.last_backfill && !crate::snaps::is_clone(&op.soid) && exists {
+            self.txn.push(StoreOp::RemoveObject(op.soid.clone()));
+        }
     }
 
     /// After a push commit: once nothing is missing tell the primary our durable last_complete
@@ -2099,7 +3207,9 @@ impl Pg {
 
     // ---- pull serving -------------------------------------------------------------------------------------------
 
-    /// `prio`: the pull's header priority; the answering push echoes it (spec replication.md 6.1).
+    /// `prio`: the pull's header priority; the answering push echoes it (spec replication.md 6.1). `Some` = a read of our
+    /// copy waits for store loads: nothing answered or marked damaged, the held queue runs the pull again after the store
+    /// wake (adr 0756 step 3).
     pub(crate) fn on_pull(
         &mut self,
         from: i32,
@@ -2107,72 +3217,32 @@ impl Pg {
         prio: u16,
         m: MOSDPGPull,
         store: &impl PgStoreOps,
-    ) {
+        probe: &mut Probe,
+    ) -> Option<(MOSDPGPull, WaitOn)> {
         if matches!(self.st, St::Reset | St::ToDelete) {
             self.discard("pull in wrong state");
-            return;
+            return None;
         }
         if self.pool.is_erasure {
             // EC recovery never pulls (the primary reads k shards itself)
             self.discard("pull in an erasure pool");
-            return;
+            return None;
         }
-        let mut pushes = Vec::new();
-        for pull in &m.pulls {
-            let mut ri = pull.recovery_info.clone();
-            let blank = || PushOp {
-                soid: pull.soid.clone(),
-                ..Default::default()
-            };
-            let local = match store.recovery_info_checked(self.spg, &pull.soid) {
-                Ok(l) => l,
-                Err(e) => {
-                    // our copy is damaged: say "not here" to the puller and remember it as missing (adr 0065)
-                    if !matches!(
-                        e,
-                        StoreReadError::NoObject | StoreReadError::VersionMismatch
-                    ) {
-                        self.replica_damage(&pull.soid);
-                    }
-                    pushes.push(blank());
-                    continue;
-                }
-            };
-            // the puller does not know the version (damaged object older than its log): serve ours
-            if ri.version == Eversion::default() && self.missing.get(&pull.soid).is_none() {
-                ri.version = local.version;
+        let answers = match held_reads(store, probe, false, || {
+            m.pulls
+                .iter()
+                .map(|pull| self.pull_answer(pull, store))
+                .collect::<Result<Vec<_>, _>>()
+        }) {
+            Ok(a) => a,
+            Err(_) => return Some((m, WaitOn::Reads)),
+        };
+        let mut pushes = Vec::with_capacity(answers.len());
+        for (pull, (op, damaged)) in m.pulls.iter().zip(answers) {
+            if damaged {
+                self.replica_damage(&pull.soid);
             }
-            // missing here: only the old version a LOST_REVERT primary asks for (the version we hold) can be served
-            if self.missing.get(&pull.soid).is_some_and(|i| {
-                i.have == Eversion::default()
-                    || i.have != pull.recovery_info.version
-                    || local.version != i.have
-            }) {
-                pushes.push(blank());
-                continue;
-            }
-            if pull.recovery_progress.first && ri.size == u64::MAX {
-                ri.size = local.size;
-                ri.copy_subset = intersect_range(&ri.copy_subset, 0, local.size);
-                ri.oi = local.oi.clone();
-                ri.ss = local.ss.clone();
-            }
-            match store.build_push(
-                self.spg,
-                &ri,
-                &pull.recovery_progress,
-                self.cfg.recovery_max_chunk,
-                self.cfg.recovery_max_omap_entries,
-            ) {
-                Ok(op) => pushes.push(op),
-                Err(e) => {
-                    // a data / omap read of our copy failed: damaged like an unreadable object_info
-                    if matches!(e, StoreReadError::Corrupt | StoreReadError::Io) {
-                        self.replica_damage(&pull.soid);
-                    }
-                    pushes.push(blank())
-                }
-            }
+            pushes.push(op);
         }
         let cost = pushes.iter().map(|p| p.cost(REC_MSG_COST)).sum();
         let reply = MOSDPGPush {
@@ -2188,19 +3258,79 @@ impl Pg {
             is_repair: false,
         };
         self.send_prio(from, Body::Repl(reply.into()), tid, prio);
+        None
+    }
+
+    /// The push that answers `pull` from our copy (store reads only: a refused run changes nothing); `true` = a read of
+    /// our copy failed, it is damaged (adr 0065: the caller marks it missing, the puller gets "not here"). `Err` only
+    /// [`StoreReadError::Later`].
+    fn pull_answer(
+        &self,
+        pull: &PullOp,
+        store: &impl PgStoreOps,
+    ) -> Result<(PushOp, bool), StoreReadError> {
+        let blank = || PushOp {
+            soid: pull.soid.clone(),
+            ..Default::default()
+        };
+        let mut ri = pull.recovery_info.clone();
+        let local = match store.recovery_info_checked(self.spg, &pull.soid) {
+            Ok(l) => l,
+            Err(StoreReadError::Later) => return Err(StoreReadError::Later),
+            Err(e) => {
+                let damaged = !matches!(
+                    e,
+                    StoreReadError::NoObject | StoreReadError::VersionMismatch
+                );
+                return Ok((blank(), damaged));
+            }
+        };
+        // the puller does not know the version (damaged object older than its log): serve ours
+        if ri.version == Eversion::default() && self.missing.get(&pull.soid).is_none() {
+            ri.version = local.version;
+        }
+        // missing here: only the old version a LOST_REVERT primary asks for (the version we hold) can be served
+        if self.missing.get(&pull.soid).is_some_and(|i| {
+            i.have == Eversion::default()
+                || i.have != pull.recovery_info.version
+                || local.version != i.have
+        }) {
+            return Ok((blank(), false));
+        }
+        if pull.recovery_progress.first && ri.size == u64::MAX {
+            ri.size = local.size;
+            ri.copy_subset = intersect_range(&ri.copy_subset, 0, local.size);
+            ri.oi = local.oi.clone();
+            ri.ss = local.ss.clone();
+        }
+        match store.build_push(
+            self.spg,
+            &ri,
+            &pull.recovery_progress,
+            self.cfg.recovery_max_chunk,
+            self.cfg.recovery_max_omap_entries,
+        ) {
+            Ok(op) => Ok((op, false)),
+            Err(StoreReadError::Later) => Err(StoreReadError::Later),
+            // a data / omap read of our copy failed: damaged like an unreadable object_info
+            Err(e) => Ok((
+                blank(),
+                matches!(e, StoreReadError::Corrupt | StoreReadError::Io),
+            )),
+        }
     }
 
     // ---- recovery delete (replica) ----------------------------------------------------------------------------------
 
     /// MOSDPGRecoveryDelete (replication.md 6.5). The dispatch already dropped one older than this interval
-    /// (`stale_floor` = its `map_epoch`); here only the acting primary may delete, and only an object this replica
-    /// misses that the delete recovers (`got` accepts): any other object keeps its local copy and is not echoed.
+    /// (`stale_floor` = its `map_epoch`); here only the acting primary may delete. A removal applies when a delete
+    /// is pending or the removal version covers the missing version. Already recovered objects are acknowledged too.
     pub(crate) fn on_recovery_delete(
         &mut self,
         from: i32,
         tid: u64,
         prio: u16,
-        mut objects: Vec<(Hobject, Eversion)>,
+        objects: Vec<(Hobject, Eversion)>,
         min_epoch: u32,
     ) {
         if self.st != St::ReplicaActive {
@@ -2211,21 +3341,32 @@ impl Pg {
             self.error("recovery delete from non-primary");
             return;
         }
-        let n = objects.len();
-        objects.retain(|(o, v)| self.missing.got(o, *v));
-        if objects.len() != n {
-            self.error("recovery delete of an object not missing at that version");
+        // Three kinds of item: missing here and satisfied by removal, not missing (recovered by an earlier
+        // delete: acknowledged again), and still owed as a NEWER update. The last one is never acknowledged: the
+        // primary would count the object recovered on this replica while it is not (a false clean). There is no
+        // negative reply, so the reservation is withdrawn instead (as for a refused push): the primary cancels and
+        // re-derives the work.
+        let mut removed = Vec::new();
+        let mut owed = false;
+        let mut objects = objects;
+        objects.retain(|(o, v)| {
+            if self.missing.got_delete(o, *v) {
+                removed.push(o.clone());
+                true
+            } else if self.missing.contains(o) {
+                owed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if owed {
+            self.error("recovery delete of an object owed here at a newer version");
+            self.revoke_refused_push();
         }
         if objects.is_empty() {
             return;
         }
-        self.txn.extend(
-            objects
-                .iter()
-                .map(|(o, _)| StoreOp::RemoveObject(o.clone())),
-        );
-        recompute_last_complete(&self.log, &mut self.info, &self.missing);
-        self.info_dirty = true;
         let reply = MOSDPGRecoveryDeleteReply {
             pgid: self.primary_spg(),
             map_epoch: self.map.epoch(),
@@ -2233,6 +3374,13 @@ impl Pg {
             objects,
             from: self.me,
         };
+        if !removed.is_empty() {
+            self.txn
+                .extend(removed.iter().map(|o| StoreOp::RemoveObject(o.clone())));
+            recompute_last_complete(&self.log, &mut self.info, &self.missing);
+            self.info_dirty = true;
+        }
+        // the reply leaves after everything before it is durable (also an acknowledgement of an earlier removal)
         let interval = self.last_peering_reset;
         self.flush(Pending::DeleteReply {
             interval,
@@ -2245,7 +3393,15 @@ impl Pg {
 
     // ---- backfill: replica side (spec 7.2) -------------------------------------------------------------------------------
 
-    pub(crate) fn on_scan(&mut self, from: i32, m: MOSDPGScan, store: &impl PgStoreOps) {
+    /// Primary: a target's digest. Replica: the digest of the primary's GET_DIGEST; `Some` = its listing waits for store
+    /// loads: nothing sent, the held queue runs the scan again after the store wake (adr 0756 step 3).
+    pub(crate) fn on_scan(
+        &mut self,
+        from: i32,
+        m: MOSDPGScan,
+        store: &impl PgStoreOps,
+        probe: &mut Probe,
+    ) -> Option<(MOSDPGScan, WaitOn)> {
         if let St::Primary(sub) = self.st {
             if m.op == MOSDPGScan::OP_DIGEST {
                 // by pg_shard: one OSD may hold two targets (adr 0049 am. 3)
@@ -2254,43 +3410,60 @@ impl Pg {
                         || self.bf.targets.contains_key(&m.from))
                 {
                     self.discard("digest from another shard");
-                    return;
+                    return None;
                 }
                 if matches!(sub, PSt::Active(_)) && self.digest_rejected(&m) {
                     // the deadline of the scan keeps running: the target is stalled and retried there
                     self.discard("unexpected digest");
-                    return;
+                    return None;
                 }
                 self.bf_scan_answered(from, Some(m.from.shard));
                 if matches!(sub, PSt::Active(_)) {
                     self.backfill_on_digest(from, m, store);
                 }
             }
-            return;
+            return None;
         }
         if self.st != St::ReplicaActive || m.op != MOSDPGScan::OP_GET_DIGEST {
             self.discard("scan in wrong state");
-            return;
+            return None;
         }
         if from != self.acting_primary {
             self.discard("scan from non-primary");
-            return;
+            return None;
         }
         if self.local_full.backfillfull_with(0) && self.revoke_backfill_toofull() {
             // classic `do_scan`: BackfillTooFull instead of a digest; the primary stops and retries later
             self.error("backfill revoked: local fill above backfillfull");
-            return;
+            return None;
         }
-        // Damaged objects are left out of the digest (the primary then re-pushes them, which repairs the copy); a
-        // read error means no digest at all: the primary must never compare against a partial list.
-        let Ok(l) = store.list_objects(
-            self.spg,
-            &m.begin,
-            self.cfg.backfill_scan_min,
-            self.cfg.backfill_scan_max,
-        ) else {
-            self.error("backfill scan: local list failed, no digest sent");
-            return;
+        // Damaged objects are left out of the digest (the primary then re-pushes them, which repairs the copy).
+        // A listing failure yields no digest at all: the primary must never compare against a partial list, and no
+        // scan answer can carry the reason and still mean "keep going" (REVOKE is a withdrawal, REVOKE_TOOFULL only
+        // fullness). The peer cannot wait this out either: a classic primary waits on `waiting_on_backfill` with no
+        // scan deadline. So a local listing failure fail-stops this OSD (adr 0066), as classic's own listing
+        // assertion does; the listing can only answer Io (or another listing error) here, `Later` is the cold read.
+        let (min, max) = (self.cfg.backfill_scan_min, self.cfg.backfill_scan_max);
+        let l = match held_reads(store, probe, false, || {
+            store.list_objects(self.spg, &m.begin, min, max)
+        }) {
+            Ok(l) => l,
+            Err(StoreReadError::Later) => return Some((m, WaitOn::Reads)),
+            Err(e) => {
+                self.notes.push(format!(
+                    "pg {}: FATAL backfill scan list failed: scan [{:?}..{:?}) of epoch {} (scan min {}, max {}) \
+                     from osd.{}: {e:?}; fail-stop",
+                    self.spg,
+                    m.begin,
+                    m.end,
+                    m.map_epoch,
+                    min,
+                    max,
+                    from
+                ));
+                self.fatal("backfill scan: local list failed");
+                return None;
+            }
         };
         let (list, end) = (l.objs, l.next);
         let reply = MOSDPGScan {
@@ -2304,9 +3477,10 @@ impl Pg {
             digest: Some(list),
         };
         self.send_repl(from, reply, 0);
+        None
     }
 
-    pub(crate) fn on_backfill(&mut self, from: i32, m: MOSDPGBackfill) {
+    pub(crate) fn on_backfill(&mut self, from: i32, m: MOSDPGBackfill, store: &impl PgStoreOps) {
         if let St::Primary(PSt::Active(_)) = self.st {
             if m.op == MOSDPGBackfill::OP_FINISH_ACK {
                 self.backfill_on_finish_ack(from);
@@ -2337,6 +3511,12 @@ impl Pg {
                 }
                 self.info_dirty = true;
                 let pending = if m.op == MOSDPGBackfill::OP_FINISH {
+                    if (self.pool.is_erasure || self.pool.size >= 2)
+                        && self.info.last_backfill == Hobject::MAX()
+                        && store.wal_tail_loss_pending(self.spg)
+                    {
+                        self.txn.push(crate::store::StoreOp::WalTailLossComplete);
+                    }
                     let ack = MOSDPGBackfill {
                         op: MOSDPGBackfill::OP_FINISH_ACK,
                         map_epoch: self.map.epoch(),
@@ -2362,19 +3542,74 @@ impl Pg {
         }
     }
 
-    pub(crate) fn on_backfill_remove(&mut self, from: i32, m: MOSDPGBackfillRemove) {
+    /// BACKFILL_REMOVE: the objects the primary decided the target must not keep. Every entry carries the version the
+    /// target listed in its digest, the copy the decision was made for: only that copy is removed. A write
+    /// acknowledged after the decision leaves a newer version behind (its repop overtakes the removal: the removal
+    /// travels at the recovery priority, the repop at the default one, spec replication.md 3.4) and is kept. A copy
+    /// whose version cannot be read is kept too (adr 0042: never delete on doubt); it alone, the other objects of the
+    /// message are still removed.
+    pub(crate) fn on_backfill_remove(
+        &mut self,
+        from: i32,
+        m: MOSDPGBackfillRemove,
+        store: &impl PgStoreOps,
+        probe: &mut Probe,
+    ) -> Option<(MOSDPGBackfillRemove, WaitOn)> {
         if self.st != St::ReplicaActive {
             self.discard("backfill remove in wrong state");
-            return;
+            return None;
         }
         if from != self.acting_primary {
             self.discard("backfill remove from non-primary");
-            return;
+            return None;
         }
-        for (o, _) in m.ls {
-            self.txn.push(StoreOp::RemoveObject(o));
+        let spg = self.spg;
+        // One decision per object: an unreadable copy of one object never vetoes the others.
+        let versions: Vec<Result<Eversion, StoreReadError>> =
+            match held_reads(store, probe, false, || {
+                let mut reads = Vec::with_capacity(m.ls.len());
+                for (o, _) in &m.ls {
+                    match store.object_version(spg, o) {
+                        Err(StoreReadError::Later) => return Err(StoreReadError::Later),
+                        r => reads.push(r),
+                    }
+                }
+                Ok(reads)
+            }) {
+                Ok(v) => v,
+                Err(StoreReadError::Later) => return Some((m, WaitOn::Reads)),
+                Err(e) => {
+                    // The per-object read errors are in `Ok`: a run refused for store loads answers `Later`, so any
+                    // other error is a store contract violation. Keep every copy (adr 0042: never delete on doubt).
+                    self.error("backfill remove: local object version read failed");
+                    self.notes.push(format!(
+                        "pg {}: backfill remove: version read failed ({e:?}), copies kept",
+                        self.spg
+                    ));
+                    return None;
+                }
+            };
+        for ((o, version), read) in m.ls.into_iter().zip(versions) {
+            match read {
+                Ok(local) if local == version => self.txn.push(StoreOp::RemoveObject(o)),
+                // a different version is a newer acknowledged create: the newer copy stays
+                Ok(_) => {}
+                // absent: nothing to remove
+                Err(StoreReadError::NoObject) => {}
+                Err(e) => {
+                    // an unreadable local copy is never removed: the copy stays (counted), the next backfill lists
+                    // it again
+                    self.error("backfill remove: local object version unreadable");
+                    self.notes.push(format!(
+                        "pg {}: WARNING backfill remove: version of {} unreadable ({e:?}), copy kept",
+                        self.spg,
+                        String::from_utf8_lossy(&o.oid)
+                    ));
+                }
+            }
         }
         self.flush(Pending::Plain);
+        None
     }
 }
 
@@ -2613,6 +3848,7 @@ mod batching_tests {
         pg.st = St::Primary(PSt::Active(ASt::Recovering));
         pg.state = pgs::ACTIVE | pgs::RECOVERING;
         pg.rec.cap = 64;
+        pg.rec.burst = usize::MAX;
         let mut store = MemStore::new();
         store.submit(
             spg,
@@ -2639,6 +3875,34 @@ mod batching_tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn pulled_zero_candidate_is_filtered_only_by_the_background_job() {
+        let size = 8192;
+        let soid = obj("zero");
+        let mut oi = replwire::ObjectInfo::new(soid.clone());
+        oi.size = size;
+        oi.version = Eversion::new(1, 1);
+        let mut op = PushOp {
+            soid,
+            data: vec![0; size as usize].into(),
+            attrset: BTreeMap::from([(b"_".to_vec(), denc::to_vec(&oi).unwrap())]),
+            ..Default::default()
+        };
+        op.recovery_info.size = size;
+        op.before_progress.first = true;
+        op.data_included.insert(0, size);
+        let store = MemStore {
+            dedup_budget: Some(64 << 20),
+            ..Default::default()
+        };
+        let cfg = crate::store::DedupWriteCfg {
+            min: 4096,
+            max: 64 << 20,
+        };
+        let cand = pulled_cand(&op, true, &cfg, &store).expect("zeros reach copy admission");
+        assert_eq!(cand.data.len, op.data.len() as u64);
     }
 
     fn repl_sends(pg: &mut Pg) -> Vec<replwire::ReplMsg> {
@@ -2738,6 +4002,7 @@ mod batching_tests {
                 compat_stats: Vec::new(),
                 stats: vec![0xff],
             },
+            &crate::store::MemStore::default(),
         );
         assert_eq!(
             pg.counters.errors["backfill progress: peer stats undecodable"],
@@ -2747,6 +4012,115 @@ mod batching_tests {
         assert_eq!(
             pg.info.last_backfill, last_backfill,
             "the cursor still moves"
+        );
+    }
+}
+
+/// Operator deferral of recovery and backfill starts (`set_recovery_delay`, `osd_recovery_delay_start`): a primary
+/// starts no round before the deadline, starts at it, and 0 clears a pending deferral. Simulated time, nothing sleeps;
+/// the deadline is re-checked by the ordinary tick (`rb_step` runs at every PG event).
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+    use crate::pg::{ASt, PSt, St};
+    use crate::synth::SynthMap;
+    use denc::types::{PgT, ShardId, SnapId};
+    use pgwire::PgInfo;
+    use std::sync::Arc;
+
+    /// Active primary of a size-2 pool (osd.0/osd.1) that misses one object: the next pass asks for the local
+    /// recovery slot, which is where a round starts.
+    fn degraded() -> Pg {
+        let spg = SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId::NO_SHARD,
+        };
+        let mut map = SynthMap::new(3).with_pool(1, 2, 1, 1);
+        for o in 0..2 {
+            map = map.with_osd(o, 1);
+        }
+        map.up_override.insert(spg.pgid, vec![0, 1]);
+        let mut pg = Pg::blank(
+            Arc::new(Config::new(0)),
+            spg,
+            map.into_handle(),
+            PgInfo::new(spg),
+        );
+        pg.acting = vec![0, 1];
+        pg.up = pg.acting.clone();
+        pg.acting_primary = 0;
+        pg.up_primary = 0;
+        pg.st = St::Primary(PSt::Active(ASt::NotRecovering));
+        pg.state = pgs::ACTIVE | pgs::PEERED;
+        pg.missing.add(
+            Hobject::new(b"o", SnapId::NOSNAP, 1, 1, b""),
+            Eversion::new(1, 1),
+            Eversion::default(),
+            false,
+        );
+        pg
+    }
+
+    /// One housekeeping pass; true when it asked for the local recovery slot (the round started).
+    fn starts(pg: &mut Pg) -> bool {
+        pg.rb_step();
+        pg.take_actions()
+            .iter()
+            .any(|a| matches!(a, Action::Resv(_)))
+    }
+
+    fn defer(pg: &mut Pg, at: Mono) {
+        pg.cfg
+            .rec_delay
+            .store(at, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_round_starts_only_once_the_deferral_has_passed() {
+        let mut pg = degraded();
+        pg.now = 10 * SEC;
+        defer(&mut pg, 20 * SEC);
+        assert!(!starts(&mut pg), "no round starts before the deadline");
+        assert_eq!(pg.st, St::Primary(PSt::Active(ASt::NotRecovering)));
+        // the next ordinary pass after the deadline starts the round
+        pg.now = 20 * SEC;
+        assert!(starts(&mut pg), "the round starts at the deadline");
+        assert_eq!(
+            pg.st,
+            St::Primary(PSt::Active(ASt::WaitLocalRecoveryReserved))
+        );
+    }
+
+    #[test]
+    fn zero_clears_a_pending_deferral() {
+        let mut pg = degraded();
+        pg.now = 10 * SEC;
+        defer(&mut pg, 20 * SEC);
+        assert!(!starts(&mut pg));
+        defer(&mut pg, 0);
+        assert!(starts(&mut pg), "cleared: the round starts at once");
+        assert_eq!(
+            pg.st,
+            St::Primary(PSt::Active(ASt::WaitLocalRecoveryReserved))
+        );
+    }
+
+    /// `osd_recovery_delay_start` at OSD start: the deadline is start + N seconds, so no round starts before it and
+    /// the round starts at it (the boot wiring arms `rec_delay` that way).
+    #[test]
+    fn a_boot_deferral_holds_rounds_until_its_deadline() {
+        let mut pg = degraded();
+        pg.now = 0; // OSD start
+        defer(&mut pg, 30 * SEC);
+        pg.now = 29 * SEC;
+        assert!(
+            !starts(&mut pg),
+            "nothing starts before osd_recovery_delay_start"
+        );
+        pg.now = 30 * SEC;
+        assert!(
+            starts(&mut pg),
+            "the round starts when the boot deferral ends"
         );
     }
 }

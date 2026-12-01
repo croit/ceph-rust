@@ -19,10 +19,11 @@ fn norm_key(k: &str) -> String {
 
 /// Feed the command line's `--set k=v` into the option map the conf file fills (precedence: flag > `--set` > conf), so
 /// `--set flashstore_hostname=X` acts exactly like the conf key. A key nobody reads is an error, not a silent no-op
-/// (adr 0021 am. 60): a key we read is applied; a valid Ceph option we do not use is accepted and returned (the caller
-/// reports it); anything else is an error. Returns the ignored keys.
-fn merge_set(opts: &mut BTreeMap<String, String>, a: &[String]) -> Result<Vec<String>, String> {
-    let mut ignored: Vec<String> = Vec::new();
+/// (adr 0021 am. 60): a key we read is applied; a `flashstore_*` name no table declares is stored as given (spec
+/// osd-lifecycle.md 2.9) and reported by the daemon at start (`WARNING CONFIG <option>=<value> is unknown`); a valid
+/// Ceph option no consumer reads is accepted and reported by the daemon at start (`WARNING CONFIG <option>=<value> is
+/// <class>: <reason>`, [`osd::optclass`]); anything else is an error.
+fn merge_set(opts: &mut BTreeMap<String, String>, a: &[String]) -> Result<(), String> {
     let mut it = a.iter();
     while let Some(x) = it.next() {
         if x != "--set" {
@@ -38,11 +39,13 @@ fn merge_set(opts: &mut BTreeMap<String, String>, a: &[String]) -> Result<Vec<St
                 opts.retain(|ck, _| norm_key(ck) != k);
                 opts.insert(k, v.to_owned());
             }
-            KeyClass::Ignored => {
-                if !ignored.contains(&k) {
-                    ignored.push(k);
-                }
+            // an own option no table declares: kept (spec osd-lifecycle.md 2.9) and reported at start
+            KeyClass::Stored => {
+                opts.retain(|ck, _| norm_key(ck) != k);
+                opts.insert(k, v.to_owned());
             }
+            // accepted; the daemon's startup warning reports it with its class and reason
+            KeyClass::Unused => {}
             KeyClass::Unknown => {
                 return Err(format!(
                     "--set: unknown option {k:?} (not a Ceph option, not flashstore_*)"
@@ -50,7 +53,7 @@ fn merge_set(opts: &mut BTreeMap<String, String>, a: &[String]) -> Result<Vec<St
             }
         }
     }
-    Ok(ignored)
+    Ok(())
 }
 
 /// `flashstore_net` / `--net X` (single transport since adr 0682) are obsolete: one loud warning, never a start failure; the
@@ -95,6 +98,8 @@ fn drop_obsolete_net(opts: &mut BTreeMap<String, String>, a: &[String]) -> Vec<S
 pub(crate) struct Resolved {
     pub(crate) args: Vec<String>,
     pub(crate) dir: Option<OsdDir>,
+    /// The OSD data dir the flags resolved to (where the daemon reads its files).
+    pub(crate) path: PathBuf,
 }
 
 /// Daemon flag list for `run`; command line flags override the conf. Reads the conf and the OSD dir, no network.
@@ -110,7 +115,7 @@ pub(crate) fn resolve(a: &[String]) -> Result<Resolved, String> {
     let a = stripped.as_slice();
     // the conf file alone: its settings reach the daemon at conf-file level (`--conf-set`), next to the command line's
     let file_opts = opts.clone();
-    let ignored = merge_set(&mut opts, a)?;
+    merge_set(&mut opts, a)?;
     let dir = arg(a, "--data-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| osddir::data_dir(&opts, &cluster, id));
@@ -150,14 +155,17 @@ pub(crate) fn resolve(a: &[String]) -> Result<Resolved, String> {
             _ => out.push(a[i].clone()),
         }
     }
-    out.extend(osddir::run_args(&opts, od.as_ref(), &dir)?);
+    out.extend(osddir::run_args(
+        &opts,
+        od.as_ref(),
+        &dir,
+        osd::config::is_local_option,
+    )?);
     out.extend(["--place-id".to_owned(), id.to_string()]); // L3 placement rank (adr 0063)
     // ceph options the daemon interprets itself (logging, admin socket, crash dir, op tracker): `--set k=v`
     out.extend(["--set".to_owned(), format!("cluster={cluster}")]);
-    // valid Ceph options we do not use: one line each (the daemon's `status` lists them from its own local config)
-    for k in &ignored {
-        eprintln!("croit-flashstore-osd: --set {k} ignored: not used by croit-flashstore-osd");
-    }
+    // valid Ceph options no consumer reads stay in the argument vector: the daemon accepts them and reports each one
+    // with its class and reason at start (`WARNING CONFIG ...`, osd::optclass)
     // every setting reaches the daemon's local config with its source level (adr 0034 am. 6), so `config get/show`
     // answer startup-only options and `config diff` / the mgr's `config show` name the source like classic: conf file
     // and prepared OSD dir = `--conf-set`, daemon flags of the command line (`--cores 6` = `flashstore_cores`) = `--set`
@@ -201,7 +209,11 @@ pub(crate) fn resolve(a: &[String]) -> Result<Resolved, String> {
     if let Some(flag) = data_flag {
         out.extend([flag.to_owned(), format!("osd_data={}", dir.display())]);
     }
-    Ok(Resolved { args: out, dir: od })
+    Ok(Resolved {
+        args: out,
+        dir: od,
+        path: dir,
+    })
 }
 
 /// Daemon flags given on the command line as their option: `--cores 6` is `flashstore_cores = 6`, a bare flag is `true`.
@@ -269,30 +281,79 @@ fn masked_kv(kv: &str) -> String {
 }
 
 /// Mon session of the config bootstrap from the daemon's flags (`--mon-host`, `--hostname`, settings `ms_mon_cluster_mode=`,
-/// the key options `key|keyfile|keyring|osd_data=` of every setting flag) and the OSD dir (entity, cluster fsid). The key is resolved
-/// exactly as the daemon resolves it ([`osd::keysrc::resolve`]); nothing found = method NONE.
+/// the key options `key|keyfile|keyring|osd_data=` of every setting flag) and the OSD dir (entity, cluster fsid). The key is
+/// resolved exactly as the daemon resolves it ([`osd::keysrc::resolve`]); nothing found = method NONE.
 fn boot_cfg(args: &[String], dir: &OsdDir) -> Result<monc::Config, String> {
-    let mon_host = osddir::mon_host_from_args(args)?;
     let (local, _) = crate::args::local_config(args);
     let host = arg(args, "--hostname").unwrap_or_else(osd::sysinfo::short_hostname);
+    let mon_host = osddir::mon_host_from_args(args)?;
+    let mon_host = monc::parse_mon_host(&mon_host).map_err(|e| format!("mon_host: {e}"))?;
+    let fsid = denc::types::Uuid::parse(&dir.cluster_fsid)
+        .map_err(|e| format!("cluster fsid {:?}: {e}", dir.cluster_fsid))?;
     let key = osd::keysrc::resolve(&local, dir.whoami, &host)?.map(|f| f.key);
-    let mut cfg = osd::monboot::osd_config(
-        dir.whoami,
-        key,
-        &dir.cluster_fsid,
-        &mon_host,
-        host,
-        osd::auth::mon_session_modes(&local).map(|m| m.modes),
+    let wall = denc::types::Time::now_secs();
+    let sess = osd::monboot::osd_session(
+        osd::monboot::SessionInputs {
+            whoami: dir.whoami,
+            key,
+            fsid,
+            mon_host,
+            hostname: &host,
+            wall_origin: std::time::Duration::from_secs(wall),
+            // this short session's own cookie/hunt seed (the daemon seeds its from the OSD rng)
+            seed: wall ^ (u64::from(std::process::id()) << 20),
+            // no advertised address: the bootstrap session is not the OSD session yet
+            my_addrs: None,
+            local: &local,
+        },
+        |k| osd::config::local_get(&local, k),
     )?;
-    // the daemon offers `auth_cluster_required` to the mon; so does its config bootstrap session
-    cfg.methods = osd::auth::AuthLists::from_local(&local).0.cluster;
-    osd::monboot::apply_mon_client(&mut cfg, |k| osd::config::local_get(&local, k));
-    Ok(cfg)
+    for w in &sess.warnings {
+        eprintln!("croit-flashstore-osd: {w}");
+    }
+    Ok(sess.cfg)
+}
+
+/// The mon config bootstrap of a `run` start with a prepared OSD dir (spec osd-lifecycle.md 2.7, adr 0175 am. 2): one short
+/// `osd.N` session that takes the mon config db's options for this OSD before the daemon sizes its store. A direct start
+/// (no OSD dir) does not bootstrap (adr 0175 am. 2); a failure here (no mon, no key) never fails the start, the daemon then
+/// runs on its local config and the defaults.
+pub(crate) fn bootstrap(args: &[String], dir: &OsdDir) {
+    match boot_cfg(args, dir)
+        .and_then(|c| osd::monboot::fetch_config(c, osd::monboot::BOOT_TIMEOUT))
+    {
+        Ok(c) => {
+            eprintln!(
+                "croit-flashstore-osd: mon config bootstrap: {} options",
+                c.len()
+            );
+            osd::monboot::set_boot(c);
+        }
+        Err(e) => eprintln!("croit-flashstore-osd: mon config bootstrap skipped: {e}"),
+    }
+}
+
+/// The store key of an encrypted OSD (adr 0763 point 13), fetched through the same lockbox call `sed-unlock` uses,
+/// before the daemon starts a core. A build without a store backend has nothing to mount; there the OSD refuses such a
+/// store in its store mount instead.
+#[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
+fn fetch_store_key(
+    args: &[String],
+    path: &std::path::Path,
+    d: &OsdDir,
+) -> Result<(), (i32, String)> {
+    let (local, _) = crate::args::local_config(args);
+    crate::mcommon::fetch_store_key(args, path, &local, d)
+}
+
+#[cfg(not(any(feature = "lab", feature = "spdk", feature = "kernel-nvme")))]
+fn fetch_store_key(_: &[String], _: &std::path::Path, _: &OsdDir) -> Result<(), (i32, String)> {
+    Ok(())
 }
 
 #[cfg(all(feature = "knet", target_os = "linux"))]
 pub fn main(a: &[String]) -> i32 {
-    let Resolved { args, dir } = match resolve(a) {
+    let Resolved { args, dir, path } = match resolve(a) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("croit-flashstore-osd: {e}");
@@ -306,24 +367,21 @@ pub fn main(a: &[String]) -> i32 {
     // the conf file may name another crash_dir (or disable it): before the mon config bootstrap
     osd::crash::install(crate::args::early_crash_cfg(&args));
     // classic bootstrap (doc/spec/osd-lifecycle.md 2.7, adr 0175 am. 2): the mon config db's options for this OSD before
-    // the store is sized; without them the daemon starts on the local config and the defaults
+    // the store is sized; without them the daemon starts on the local config and the defaults. Only a start with a prepared
+    // OSD dir has the entity and keyring the session needs (a direct start has none: no bootstrap, adr 0175 am. 2).
     if let Some(d) = &dir {
-        match boot_cfg(&args, d)
-            .and_then(|c| osd::monboot::fetch_config(c, osd::monboot::BOOT_TIMEOUT))
-        {
-            Ok(c) => {
-                eprintln!(
-                    "croit-flashstore-osd: mon config bootstrap: {} options",
-                    c.len()
-                );
-                osd::monboot::set_boot(c);
-            }
-            Err(e) => eprintln!("croit-flashstore-osd: mon config bootstrap skipped: {e}"),
+        bootstrap(&args, d);
+        // adr 0763 point 13: an encrypted store's key is fetched before any core mounts it. A failure keeps the OSD down
+        // (non-zero exit) with the reason; the store is never mounted without its key. A plain store start does no mon
+        // call here.
+        if let Err((code, m)) = fetch_store_key(&args, &path, d) {
+            eprintln!("croit-flashstore-osd: {m}");
+            return code;
         }
     }
     let mut full = vec!["croit-flashstore-osd".to_owned()];
     full.extend(args);
-    crate::daemon(full)
+    crate::daemon(full, dir)
 }
 
 /// Every flag the daemon reads (`croit-flashstore-osd run` maps `flashstore_<key>` conf entries to `--<key>`). Keep in sync when a flag
@@ -351,7 +409,6 @@ const KNOWN_FLAGS: &[&str] = &[
     "--knet-peer-cores",
     "--knet-peer-steer",
     "--knet-send-chunk-kb",
-    "--knet-sockbuf-kb",
     "--knet-store-irq-park",
     "--knet-store-park",
     "--knet-wake",
@@ -840,6 +897,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&t);
     }
 
+    /// The config bootstrap and the daemon build one `osd.N` mon session: for the same OSD and settings the two configs
+    /// agree on everything each process does not own itself — crc mode, idle timeout, auth method lists, connection
+    /// modes, mon client timers and rank. The documented differences are `my_addrs` (the daemon advertises its public
+    /// address, the bootstrap session none) and the wall clock/seed of each process' own start.
+    #[test]
+    fn bootstrap_and_daemon_sessions_are_the_same_config() {
+        let t = std::env::temp_dir().join(format!("run-sess-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let conf = t.join("ceph.conf");
+        std::fs::write(
+            &conf,
+            "[global]\nmon_host = v2:127.0.0.1:3300\nms_crc_data = false\nms_connection_idle_timeout = 42\n\
+             mon_client_hunt_parallel = 7\nmon_client_target_rank = 2\n\
+             [osd]\nauth_cluster_required = cephx\nms_mon_cluster_mode = secure crc\n\
+             [osd.3]\nflashstore_dev = spdk:0000:03:00.0\n",
+        )
+        .unwrap();
+        let dir = t.join("osd");
+        let k = cephx::CryptoKey::generate(cephx::KeyType::Aes256Krb5, cephx::UTime::new(1, 0))
+            .unwrap();
+        OsdDir {
+            whoami: 3,
+            osd_uuid: "5e3b3e2a-4f3c-4d3f-9a59-2b1c0d6e7f80".into(),
+            cluster_fsid: "1d5c9f2e-8a1b-4c3d-9e7f-0a1b2c3d4e5f".into(),
+            dev: "spdk:0000:03:00.0".into(),
+            crush_device_class: "nvme".into(),
+            keyring: osddir::keyring_text(3, &k.to_base64().unwrap()),
+        }
+        .write(&dir)
+        .unwrap();
+        let a: Vec<String> = [
+            "--id",
+            "3",
+            "--conf",
+            conf.to_str().unwrap(),
+            "--data-dir",
+            dir.to_str().unwrap(),
+        ]
+        .map(String::from)
+        .to_vec();
+        let r = resolve(&a).unwrap();
+        let boot = boot_cfg(&r.args, r.dir.as_ref().unwrap()).unwrap();
+        assert!(!boot.crc_data, "ms_crc_data reaches the bootstrap session");
+        assert_eq!(boot.idle_timeout, std::time::Duration::from_secs(42));
+        assert_eq!(boot.timers().hunt_parallel, 7);
+        assert_eq!(boot.target_rank, Some(2));
+        assert_eq!(boot.methods, [cephx::modes::AUTH_CEPHX]);
+        assert_eq!(boot.modes, cephx::modes::parse_modes("secure crc").modes);
+        assert_eq!(boot.entity, "osd.3");
+        assert_eq!(boot.key, Some(k));
+        assert_eq!(
+            boot.fsid.to_string(),
+            "1d5c9f2e-8a1b-4c3d-9e7f-0a1b2c3d4e5f"
+        );
+        assert!(boot.my_addrs.is_none(), "no address before the OSD session");
+        // the daemon's session (`Osd::new`) from the same settings and the one input only it has
+        let (local, _) = crate::args::local_config(&r.args);
+        let addrs = monc::parse_mon_host("v2:10.0.0.3:6800").unwrap().remove(0);
+        let daemon = osd::monboot::osd_session(
+            osd::monboot::SessionInputs {
+                whoami: 3,
+                key: boot.key.clone(),
+                fsid: boot.fsid,
+                mon_host: boot.mon_host.clone(),
+                hostname: &boot.hostname,
+                wall_origin: boot.wall_origin,
+                seed: boot.seed,
+                my_addrs: Some(addrs.clone()),
+                local: &local,
+            },
+            |k| osd::config::local_get(&local, k),
+        )
+        .unwrap();
+        let d = daemon.cfg;
+        assert_eq!(d.entity, boot.entity);
+        assert_eq!(d.key, boot.key);
+        assert_eq!(d.methods, boot.methods);
+        assert_eq!(d.modes, boot.modes);
+        assert_eq!(d.fsid, boot.fsid);
+        assert_eq!(d.hostname, boot.hostname);
+        assert_eq!(d.mon_host, boot.mon_host);
+        assert_eq!(d.wall_origin, boot.wall_origin);
+        assert_eq!(d.seed, boot.seed);
+        assert_eq!(d.crc_data, boot.crc_data);
+        assert_eq!(d.idle_timeout, boot.idle_timeout);
+        assert_eq!(d.timers(), boot.timers());
+        assert_eq!(d.target_rank, boot.target_rank);
+        assert_eq!(d.my_addrs, Some(addrs));
+        assert_eq!(daemon.auth, osd::auth::AuthLists::from_local(&local).0);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
     /// Every conf option reaches the daemon (classic reads the whole file), with classic's section precedence
     /// `[global]` < `[osd]` < `[osd.N]`; a command-line `--set` wins; a name Ceph does not know is not forwarded.
     #[test]
@@ -1002,6 +1151,44 @@ mod flag_tests {
         .map(String::from)
         .to_vec();
         assert_eq!(unknown_flags(&a), ["--store-ckpt-slice"]);
+    }
+
+    /// Conf keys of the core's option table (`flashstore_rocksdb_dir`, `flashstore_scrub_slice_bytes`, ...) reach the
+    /// daemon as settings only: no `--rocksdb-dir` flag, so no `WARN unknown flag` at startup.
+    #[test]
+    fn local_options_are_settings_not_flags() {
+        let t = std::env::temp_dir().join(format!("run-local-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let conf = t.join("ceph.conf");
+        std::fs::write(
+            &conf,
+            "[osd.9]\nflashstore_dev = spdk:0000:03:00.0\nflashstore_rocksdb_dir = /var/lib/ceph/osd-rocksdb/x\nflashstore_scrub_slice_bytes = 65536\n",
+        )
+        .unwrap();
+        let a: Vec<String> = [
+            "--id",
+            "9",
+            "--conf",
+            conf.to_str().unwrap(),
+            "--data-dir",
+            "/nonexistent",
+        ]
+        .map(String::from)
+        .to_vec();
+        let args = resolve(&a).unwrap().args;
+        std::fs::remove_dir_all(&t).unwrap();
+        assert!(
+            unknown_flags(&args).is_empty(),
+            "{:?}",
+            unknown_flags(&args)
+        );
+        let s = args.join(" ");
+        for want in [
+            "--conf-set flashstore_rocksdb_dir=/var/lib/ceph/osd-rocksdb/x",
+            "--conf-set flashstore_scrub_slice_bytes=65536",
+        ] {
+            assert!(s.contains(want), "{want} missing: {s}");
+        }
     }
 
     /// `--knet-zcrx` is read by the kernel tier (`zcrx_plan`): no `WARN unknown flag` for it.

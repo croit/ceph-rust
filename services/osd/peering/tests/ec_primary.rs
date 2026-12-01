@@ -108,7 +108,7 @@ fn model_apply(m: &mut Option<Vec<u8>>, ops: &[EcOp]) {
             }
             EcOp::Trunc(sz) => m.get_or_insert_with(Vec::new).resize(*sz as usize, 0),
             EcOp::Remove => *m = None,
-            EcOp::Attr(..) | EcOp::OmapSet(_) | EcOp::OmapRmRange(..) => {
+            EcOp::Attr(..) | EcOp::RmAttr(_) | EcOp::OmapSet(_) | EcOp::OmapRmRange(..) => {
                 m.get_or_insert_with(Vec::new);
             }
         }
@@ -277,7 +277,7 @@ fn read_ec(s: &mut Sim, name: &str, off: u64, len: u64) -> Result<Vec<u8>, i32> 
         s.call(osd, |set, now, store| {
             let (r, acts) = set
                 .with_pg(now, lead, store, |pg| {
-                    pg.ec_wait(&h, off, len, store).is_none()
+                    pg.ec_wait(&h, off, len, store) == Ok(None)
                 })
                 .expect("pg");
             ready = r;
@@ -289,7 +289,9 @@ fn read_ec(s: &mut Sim, name: &str, off: u64, len: u64) -> Result<Vec<u8>, i32> 
         s.run_for(2 * MS);
     }
     let pg = s.pg(osd, lead).unwrap();
-    let size = pg.ec_obj_size(&h, &s.nodes[&osd].store).unwrap().ok_or(2)?;
+    let size = shard_obj_size(pg, &h, &s.nodes[&osd].store)
+        .unwrap()
+        .ok_or(2)?;
     let r = pg.ec_cache_read(&h, off, len, size);
     s.ec_ops_ran(osd);
     let pg = s.pg(osd, lead).unwrap();
@@ -773,6 +775,7 @@ fn ec_primary_backfills_a_wiped_shard() {
         );
         step_degraded(&mut s, &mut model, "b5", vec![EcOp::Remove]);
         s.nodes.get_mut(&victim).unwrap().store = peering::MemStore::new();
+        s.nodes[&victim].store.nb_strict.set(true);
         s.restart(victim);
         s.run_until(60_000 * MS, "backfilled and clean", |s| s.pool_clean(POOL));
         s.run_for(300 * MS);
@@ -1120,7 +1123,7 @@ fn ec_primary_read_waits_for_held_shards() {
         s.call(prim, |set, now, store| {
             let (r, acts) = set
                 .with_pg(now, lead, store, |pg| {
-                    pg.ec_wait(&h, 0, 500, store).is_none()
+                    pg.ec_wait(&h, 0, 500, store) == Ok(None)
                 })
                 .expect("pg");
             ready = r;
@@ -1137,7 +1140,9 @@ fn ec_primary_read_waits_for_held_shards() {
     for _ in 0..2000 {
         if warm(&mut s) {
             let pg = s.pg(prim, lead).unwrap();
-            let size = pg.ec_obj_size(&h, &s.nodes[&prim].store).unwrap().unwrap();
+            let size = shard_obj_size(pg, &h, &s.nodes[&prim].store)
+                .unwrap()
+                .unwrap();
             got = Some(pg.ec_cache_read(&h, 0, 500, size));
             break;
         }
@@ -1372,7 +1377,7 @@ fn ec_primary_read_waits_for_write_in_flight() {
     s.call(osd, |set, now, store| {
         let (r, acts) = set
             .with_pg(now, lead, store, |pg| {
-                pg.ec_wait(&h, 0, 300, store).is_none()
+                pg.ec_wait(&h, 0, 300, store) == Ok(None)
             })
             .expect("pg");
         ready = r;
@@ -1416,7 +1421,9 @@ fn ec_primary_client_reads_wake_per_read() {
         let mut w = None;
         s.call(osd, |set, now, store| {
             let (r, acts) = set
-                .with_pg(now, lead, store, |pg| pg.ec_wait(&h, off, len, store))
+                .with_pg(now, lead, store, |pg| {
+                    pg.ec_wait(&h, off, len, store).expect("store read")
+                })
                 .expect("pg");
             w = r;
             acts
@@ -1488,7 +1495,9 @@ fn ec_primary_reads_around_a_write_see_one_version() {
         let mut w = None;
         s.call(prim, |set, now, store| {
             let (r, acts) = set
-                .with_pg(now, lead, store, |pg| pg.ec_wait(&h, off, stripe, store))
+                .with_pg(now, lead, store, |pg| {
+                    pg.ec_wait(&h, off, stripe, store).expect("store read")
+                })
                 .expect("pg");
             w = r;
             acts
@@ -1497,7 +1506,9 @@ fn ec_primary_reads_around_a_write_see_one_version() {
     };
     let cached = |s: &Sim, off: u64| {
         let pg = s.pg(prim, lead).unwrap();
-        let size = pg.ec_obj_size(&h, &s.nodes[&prim].store).unwrap().unwrap();
+        let size = shard_obj_size(pg, &h, &s.nodes[&prim].store)
+            .unwrap()
+            .unwrap();
         pg.ec_cache_read(&h, off, stripe, size)
     };
     let part = |s: &mut Sim| peers.iter().for_each(|o| s.partition(prim, *o));
@@ -1750,7 +1761,7 @@ fn ec_read_reply_from_an_osd_not_asked_is_ignored() {
     s.call(prim, |set, now, store| {
         let (r, acts) = set
             .with_pg(now, lead, store, |pg| {
-                pg.ec_wait(&h, 0, 400, store).is_none()
+                pg.ec_wait(&h, 0, 400, store) == Ok(None)
             })
             .expect("pg");
         assert!(!r, "the read goes to the shards");
@@ -2019,7 +2030,9 @@ fn ec_primary_read_of_object_created_by_queued_write_waits() {
     let mut ready = true;
     s.call(osd, |set, now, store| {
         let (r, acts) = set
-            .with_pg(now, lead, store, |pg| pg.ec_wait(&h, 0, 1, store).is_none())
+            .with_pg(now, lead, store, |pg| {
+                pg.ec_wait(&h, 0, 1, store) == Ok(None)
+            })
             .expect("pg");
         ready = r;
         acts
@@ -2028,7 +2041,9 @@ fn ec_primary_read_of_object_created_by_queued_write_waits() {
     // the op layer sees the projected object (attrs, size) although the local shard does not have it yet
     let pg = s.pg(osd, lead).unwrap();
     assert!(
-        pg.ec_obj_size(&h, &s.nodes[&osd].store).unwrap().is_none(),
+        shard_obj_size(pg, &h, &s.nodes[&osd].store)
+            .unwrap()
+            .is_none(),
         "not generated yet"
     );
     let (size, attrs) = pg.ec_projected(&h).expect("projected").expect("exists");
@@ -2318,7 +2333,7 @@ fn ec_primary_read_of_object_missing_on_own_shard_waits_for_recovery() {
     s.call(prim, |set, now, store| {
         let (r, acts) = set
             .with_pg(now, lead, store, |pg| {
-                pg.ec_wait(&h, 0, new.len() as u64, store).is_none()
+                pg.ec_wait(&h, 0, new.len() as u64, store) == Ok(None)
             })
             .expect("pg");
         ready = r;
@@ -2505,12 +2520,11 @@ fn ec_primary_idle_rollforward_rides_on_the_next_write() {
     }
 }
 
-/// adr 0049 am. 5: our EC `num_bytes` (shard bytes x k, stripe padded) is not the logical sum of `oi.size` a classic
-/// primary keeps; classic shards copy the primary's stats from every sub-write and keep them when they lead. v20.2.x deep
-/// scrub reports a num_bytes mismatch of VALID stats as an error (PG inconsistent, lab case 20), so an EC primary flags its
-/// stats invalid (classic then takes the scrub count silently). Replicated pools keep exact, valid stats.
+/// `num_bytes` is the PG's own logical count (head sizes + clone unique bytes, spec replication.md 5.4): an EC primary
+/// reports the exact sum of `oi.size` from the op layer, not an approximation of its shard bytes, so its stats stay
+/// valid — the same path as a replicated primary.
 #[test]
-fn ec_primary_flags_its_approximate_stats_invalid() {
+fn ec_primary_reports_the_logical_num_bytes_and_valid_stats() {
     let (k, m, chunk) = (2, 1, 4096);
     let mut s = ec_cluster(23, &[0, 1, 2], k, m, chunk, true, 1);
     let be = backend(k, m, chunk, true);
@@ -2529,13 +2543,13 @@ fn ec_primary_flags_its_approximate_stats_invalid() {
     let st = n.store.clone();
     let pg = n.set.pg_mut(lead).unwrap();
     let ps = pg.build_pg_stat(&st);
-    assert_ne!(
+    assert_eq!(
         ps.stats.sum.num_bytes, 5000,
-        "padded approximation (else the flag could go)"
+        "the logical object size, not shard bytes x k"
     );
-    assert!(ps.stats_invalid, "published stats");
+    assert!(!ps.stats_invalid, "published stats");
     assert!(
-        pg.info().stats.stats_invalid,
+        !pg.info().stats.stats_invalid,
         "info stats (sent with sub-writes and peering infos)"
     );
 
@@ -2549,6 +2563,23 @@ fn ec_primary_flags_its_approximate_stats_invalid() {
         !n.set.pg_mut(spg).unwrap().build_pg_stat(&st).stats_invalid,
         "replicated stats stay valid"
     );
+    // every acting copy carries the primary's count: a replica (and later a promoted one, its `build_pg_stat`) inherits
+    // the value from the repop's stats and the `pg_info`, nothing is recomputed from its own store
+    let tid = r
+        .write_obj(POOL, 0, "b", &payload(1, 5000))
+        .expect("accepted");
+    r.wait_writes(&[tid], spg);
+    r.run_for(60 * MS);
+    for osd in [0, 1, 2] {
+        let p = r
+            .nodes
+            .get_mut(&osd)
+            .unwrap()
+            .set
+            .pg(spg)
+            .expect("instance");
+        assert_eq!(p.info().stats.stats.sum.num_bytes, 5000, "osd.{osd}");
+    }
 }
 
 /// OQ 28 O19: replica scrub reservations go out in ascending (osd, shard) order like classic's sorted acting set, so EC
@@ -2593,6 +2624,368 @@ fn operator_scrubs_of_rotated_ec_pgs_never_wait_on_each_other() {
         let p = s.pg(*prim, *lead).unwrap();
         assert_eq!(p.scrub_counts().1, 0, "{lead}: scrub aborted");
     }
+}
+
+/// adr 0756 step 9, EC sibling of the replicated `a_cold_scrub_chunk_waits_under_one_lease_and_completes`: a cold EC
+/// scrub (the primary's own shard slice and the replicas' shard maps are refusable runs) waits under one lease on
+/// every shard, reports no damage from a refused read, and completes cleanly once the store serves it.
+#[test]
+fn a_cold_ec_scrub_chunk_waits_and_completes() {
+    let (k, m, chunk) = (2, 1, 32);
+    let mut s = ec_cluster(127, &[0, 1, 2], k, m, chunk, true, 1);
+    let be = backend(k, m, chunk, true);
+    let st = be.s as usize;
+    let lead = s.lead_spg(POOL, 0);
+    let prim = s.primary_of(lead.pgid);
+    let mut model = BTreeMap::new();
+    let snapset = || {
+        EcOp::Attr(
+            "snapset",
+            denc::to_vec(&replwire::SnapSet::default()).unwrap(),
+        )
+    };
+    step(
+        &mut s,
+        &be,
+        &mut model,
+        "x",
+        vec![EcOp::Touch, EcOp::Write(0, payload(1, st * 2)), snapset()],
+    );
+    s.run_for(300 * MS);
+    let done = |s: &Sim| {
+        let p = s.pg(prim, lead).unwrap();
+        p.scrub_counts().0
+    };
+    let errs = |s: &Sim| {
+        s.pg(prim, lead)
+            .unwrap()
+            .info()
+            .stats
+            .stats
+            .sum
+            .num_scrub_errors
+    };
+    // the warm reference
+    s.call(prim, |set, now, store| {
+        set.request_scrub(now, lead, true, false, store)
+    });
+    s.run_until(60_000 * MS, "warm scrub finished", |s| {
+        let p = s.pg(prim, lead).unwrap();
+        p.scrub_counts().0 >= 1 && !p.scrub_running()
+    });
+    assert_eq!(errs(&s), 0);
+    let warm = done(&s);
+    // cold: every store read of every shard is refused
+    for o in 0..3 {
+        s.nodes[&o].store.read_waits.set(u32::MAX);
+    }
+    s.call(prim, |set, now, store| {
+        set.request_scrub(now, lead, true, false, store)
+    });
+    s.run_until(60_000 * MS, "the scrub waits for its store loads", |s| {
+        s.nodes[&prim].set.repops_waiting()
+    });
+    s.run_for(2_000 * MS);
+    assert!(
+        s.pg(prim, lead).unwrap().scrub_running(),
+        "the EC scrub session waits"
+    );
+    assert_eq!(done(&s), warm, "no scrub finished while the reads wait");
+    assert_eq!(errs(&s), 0, "a refused read is never a scrub error");
+    assert!(
+        s.pg(prim, lead).unwrap().scrub_inconsistent().is_empty(),
+        "a refused read is a wait, never damage"
+    );
+    assert_eq!(
+        s.nodes[&prim].store.leases.borrow().len(),
+        1,
+        "one lease for the waiting chunk"
+    );
+    // the loads complete: the scrub goes on and stays clean
+    for o in 0..3 {
+        s.nodes[&o].store.read_waits.set(0);
+    }
+    s.run_until(60_000 * MS, "cold scrub finished", |s| {
+        let p = s.pg(prim, lead).unwrap();
+        p.scrub_counts().0 > warm && !p.scrub_running()
+    });
+    assert_eq!(errs(&s), 0);
+    assert_eq!(s.pg(prim, lead).unwrap().scrub_counts().1, 0, "no abort");
+    for o in 0..3 {
+        assert!(
+            s.nodes[&o].store.leases.borrow().is_empty(),
+            "osd.{o}: the lease ends with the wait"
+        );
+    }
+}
+
+/// adr 0756 step 13: the EC write generation's store reads (the prior object_info and a clone's snap mapping) are one
+/// refusable run at the queue front. Cold, the accepted write waits there - nothing generated, logged or sent, no EIO and
+/// no damage note, one residency lease for what its refused runs loaded, the PG in the store-wait set - and the pump runs
+/// it again after the store wake, so it generates with the stored prior version. The generation itself reads no store
+/// page, so a cold one can never turn it into a failed write.
+#[test]
+fn an_ec_write_waits_for_a_cold_onode_and_generates_without_eio() {
+    use denc::types::Eversion;
+    use replwire::ObjectInfo;
+
+    let (k, m, chunk) = (2, 1, 32);
+    let mut s = ec_cluster(151, &[0, 1, 2], k, m, chunk, true, 1);
+    let be = backend(k, m, chunk, true);
+    let lead = s.lead_spg(POOL, 0);
+    let prim = s.primary_of(lead.pgid);
+    let sp = s.spg_on(prim, POOL, 0);
+    // the store holds the object, the PG's log does not name it (a trimmed log): the generation's prior version is the
+    // stored object_info's, and that read needs a cold store page
+    let cold = hobj(POOL, "cold");
+    let before = Eversion::new(1, 1);
+    let oi = denc::to_vec(&ObjectInfo {
+        soid: cold.clone(),
+        version: before,
+        size: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let ob = s
+        .nodes
+        .get_mut(&prim)
+        .unwrap()
+        .store
+        .pgs
+        .get_mut(&sp)
+        .expect("pg")
+        .objects
+        .entry(cold.clone())
+        .or_default();
+    ob.xattrs.insert(b"_".to_vec(), oi);
+    let ops = vec![EcOp::Write(0, payload(1, 64))];
+    let head0 = s.pg(prim, lead).unwrap().log().head();
+    // every store read inside a read scope waits for its load
+    s.nodes[&prim].store.read_waits.set(u32::MAX);
+    let tid = s
+        .write_ops(POOL, 0, "cold", &ops, Some(64))
+        .expect("accepted: its generation waits for the store");
+    s.run_for(2_000 * MS);
+    assert_eq!(
+        s.pg(prim, lead).unwrap().log().head(),
+        head0,
+        "nothing generated or logged while the read waits"
+    );
+    assert!(
+        s.nodes[&prim].set.repops_waiting(),
+        "the PG is in the store-wait set"
+    );
+    assert_eq!(
+        s.nodes[&prim].store.leases.borrow().len(),
+        1,
+        "the waiting generation holds one residency lease"
+    );
+    let notices = s.nodes.get_mut(&prim).unwrap().set.take_notices();
+    assert!(
+        !notices.iter().any(|n| n.contains("unreadable")),
+        "a refusal is never damage: {notices:?}"
+    );
+    assert!(
+        !s.pg(prim, lead)
+            .unwrap()
+            .counters()
+            .errors
+            .keys()
+            .any(|k| k.contains("unreadable")),
+        "no unreadable note: {:?}",
+        s.pg(prim, lead).unwrap().counters().errors
+    );
+    // the store wake: the loads complete, the write generates and commits with the stored prior version
+    s.nodes[&prim].store.read_waits.set(0);
+    s.wait_writes(&[tid], lead);
+    s.run_for(60 * MS);
+    assert!(
+        !s.nodes[&prim].set.repops_waiting(),
+        "the wait ended with the generation"
+    );
+    assert!(
+        s.nodes[&prim].store.leases.borrow().is_empty(),
+        "the generation released its lease"
+    );
+    let mut model = BTreeMap::new();
+    model.insert("cold".to_string(), payload(1, 64));
+    assert_shards(&s, &be, 0, &model);
+    let e = s
+        .pg(prim, lead)
+        .unwrap()
+        .log()
+        .entries()
+        .iter()
+        .rev()
+        .find(|e| e.soid == cold)
+        .expect("log entry")
+        .clone();
+    assert_eq!(
+        e.prior_version, before,
+        "the write replaces the stored version, never 0'0"
+    );
+}
+
+/// adr 0756 step 13: a clone trim (a clone DELETE) whose log entry carries no map op reads the stored snap mapping. That
+/// read belongs to the same refusable run at the queue front: cold, the accepted trim waits there - nothing logged or
+/// sent, no EIO and no damage note - and runs again after the store wake, recording the stored mapping on its entry.
+#[test]
+fn a_clone_trim_waits_for_a_cold_snapmap_and_converges() {
+    use denc::types::{CollT, Ghobject, SnapId};
+    use ec::moddesc::{ModOp, parse};
+    use peering::snaps::MapOp;
+    use peering::{StoreOp, StoreTxn, WriteEntry, WriteReq};
+    use pgwire::LogOp;
+    use replwire::{ObjectInfo, Transaction, TxnOp};
+
+    let (k, m, chunk) = (2, 1, 32);
+    let mut s = ec_cluster(152, &[0, 1, 2], k, m, chunk, true, 1);
+    let lead = s.lead_spg(POOL, 0);
+    let prim = s.primary_of(lead.pgid);
+    let sp = s.spg_on(prim, POOL, 0);
+    let mut clone = hobj(POOL, "trim");
+    clone.snap = SnapId(7);
+    // the clone's SnapMapper entry: the trim's generation records it as the old mapping
+    s.nodes.get_mut(&prim).unwrap().store.submit(
+        sp,
+        &StoreTxn {
+            ops: vec![StoreOp::SnapMap(vec![MapOp::Set {
+                clone: clone.clone(),
+                snaps: vec![7],
+            }])],
+        },
+    );
+    // the clone itself through the write path, so the log names it: the trim's prior version comes from the log and the
+    // only store read it needs is the mapping
+    let data = payload(1, 64);
+    let version = s.pg(prim, lead).unwrap().next_version();
+    let mut t = Transaction::new();
+    let cx = t.coll(&CollT::Pg(lead));
+    let ox = t.obj(&Ghobject::head(clone.clone(), lead.shard));
+    t.push(cx, TxnOp::Touch { oid: ox });
+    t.push(
+        cx,
+        TxnOp::Write {
+            oid: ox,
+            off: 0,
+            data: replwire::Data::new(&data),
+        },
+    );
+    let mut oi = ObjectInfo::new(clone.clone());
+    oi.version = version;
+    oi.size = data.len() as u64;
+    let oi_bytes = denc::to_vec(&oi).unwrap();
+    t.push(
+        cx,
+        TxnOp::SetAttr {
+            oid: ox,
+            name: b"_",
+            value: &oi_bytes,
+        },
+    );
+    let tid = s
+        .submit_raw(
+            POOL,
+            0,
+            WriteReq {
+                txn_data: t.encode_v9().unwrap().into(),
+                entries: vec![WriteEntry {
+                    op: LogOp::MODIFY,
+                    soid: clone.clone(),
+                    user_version: 1,
+                    mtime: Default::default(),
+                    snaps: vec![],
+                    return_code: 0,
+                    op_returns: vec![],
+                    prior: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("accepted");
+    s.wait_writes(&[tid], lead);
+    s.run_for(60 * MS);
+    // the trim: a clone DELETE, no data, nothing else to read from the store
+    let trim = |s: &mut Sim| {
+        let mut t = Transaction::new();
+        let cx = t.coll(&CollT::Pg(lead));
+        let ox = t.obj(&Ghobject::head(clone.clone(), lead.shard));
+        t.push(cx, TxnOp::Remove { oid: ox });
+        s.submit_raw(
+            POOL,
+            0,
+            WriteReq {
+                txn_data: t.encode_v9().unwrap().into(),
+                entries: vec![WriteEntry {
+                    op: LogOp::DELETE,
+                    soid: clone.clone(),
+                    user_version: 1,
+                    mtime: Default::default(),
+                    snaps: vec![],
+                    return_code: 0,
+                    op_returns: vec![],
+                    prior: None,
+                }],
+                ..Default::default()
+            },
+        )
+    };
+    let head0 = s.pg(prim, lead).unwrap().log().head();
+    s.nodes[&prim].store.read_waits.set(u32::MAX);
+    let tid = trim(&mut s).expect("accepted: its generation waits for the store");
+    s.run_for(2_000 * MS);
+    assert_eq!(
+        s.pg(prim, lead).unwrap().log().head(),
+        head0,
+        "nothing logged while the mapper read waits"
+    );
+    assert!(
+        s.nodes[&prim].set.repops_waiting(),
+        "the PG is in the store-wait set"
+    );
+    assert!(
+        !s.pg(prim, lead)
+            .unwrap()
+            .counters()
+            .errors
+            .keys()
+            .any(|k| k.contains("unreadable")),
+        "a refusal is never damage: {:?}",
+        s.pg(prim, lead).unwrap().counters().errors
+    );
+    // the store wake: the mapping is resident, the trim generates and records it
+    s.nodes[&prim].store.read_waits.set(0);
+    // the trim waited at the queue front, so its version was reserved but not logged at submit: wait on its ack
+    s.run_until(30_000 * MS, "the trim is acked", |s| {
+        s.acked.iter().any(|(sp, t, _)| *sp == lead && *t == tid)
+    });
+    s.run_for(60 * MS);
+    for o in s.acting_of(lead.pgid) {
+        if o == pgwire::NONE_OSD {
+            continue;
+        }
+        let sp_o = s.spg_on(o, POOL, 0);
+        assert!(
+            !s.nodes[&o].store.objects(sp_o).contains_key(&clone),
+            "osd.{o}: the clone is trimmed"
+        );
+    }
+    let e = s
+        .pg(prim, lead)
+        .unwrap()
+        .log()
+        .entries()
+        .iter()
+        .rev()
+        .find(|e| e.soid == clone)
+        .expect("log entry")
+        .clone();
+    assert_eq!(e.op, LogOp::DELETE);
+    let ops = parse(&e.mod_desc.bl).expect("mod desc");
+    assert!(
+        ops.contains(&ModOp::UpdateSnaps(vec![7])),
+        "the stored snap mapping is recorded first: {ops:?}"
+    );
 }
 
 /// An object missing on a peer shard only (the shard was down while it was written, recovery held): a write to it is
@@ -3058,4 +3451,132 @@ fn ec_snapshot_entries_restore_the_mapper_on_rollback() {
                 .contains_key(&clone)
         );
     }
+}
+
+/// The fan-out of one write encodes its pg stats and log entries once and shares the bytes with every sub-write
+/// (`Bytes::clone` per peer, the replicated `send_repops` shape): k+m sub-writes, one stats and one log encoding.
+#[test]
+fn sub_writes_of_one_write_share_one_stats_and_log_encoding() {
+    let (k, m, chunk) = (2, 2, 32);
+    let mut s = ec_cluster(35, &[0, 1, 2, 3], k, m, chunk, true, 1);
+    let lead = s.lead_spg(POOL, 0);
+    s.capture = true;
+    s.captured.clear();
+    let tid = s
+        .write_obj(POOL, 0, "shared", &payload(1, 3 * chunk as usize))
+        .expect("accepted");
+    s.wait_writes(&[tid], lead);
+    let subs: Vec<&ecwire::MOSDECSubOpWrite> = s
+        .captured
+        .iter()
+        .filter_map(|(_, _, b)| match b {
+            peering::Body::Ec(ecwire::EcMsg::Write(m)) if m.op.tid == tid => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        subs.len(),
+        (k + m - 1) as usize,
+        "one sub-write per peer of the acting set"
+    );
+    assert!(!subs[0].op.stats.is_empty() && subs[0].op.logbl.len() > 4);
+    for m in &subs {
+        assert_eq!(
+            m.op.stats.as_ptr(),
+            subs[0].op.stats.as_ptr(),
+            "one stats encoding for the whole fan-out"
+        );
+        assert_eq!(
+            m.op.logbl.as_ptr(),
+            subs[0].op.logbl.as_ptr(),
+            "one log entries encoding for the whole fan-out"
+        );
+    }
+}
+
+/// EC sibling of the scrub recount (adr 0781, spec replication.md 5.4): the shard maps carry the head's `oi.size` and its
+/// SnapSet, so an EC primary recounts the same logical `num_bytes` as a replicated one — head size plus the clone's unique
+/// bytes, never the padded shard bytes. The clone is written outside the write path here, so the PG's counter lacks its
+/// bytes: the scrub finds valid stats that disagree and corrects them.
+#[test]
+fn ec_scrub_recounts_the_logical_bytes_of_a_clone() {
+    let (k, m, chunk) = (2, 1, 4096);
+    let mut s = ec_cluster(150, &[0, 1, 2], k, m, chunk, true, 1);
+    let be = backend(k, m, chunk, true);
+    let mut model = BTreeMap::new();
+    step(
+        &mut s,
+        &be,
+        &mut model,
+        "a",
+        vec![EcOp::Write(0, payload(1, 4096))],
+    );
+    let lead = s.lead_spg(POOL, 0);
+    let prim = s.primary_of(lead.pgid);
+    assert_eq!(
+        s.pg(prim, lead).unwrap().info().stats.stats.sum.num_bytes,
+        4096,
+        "the write counted the head"
+    );
+    // a clone of the same content: every shard gets a copy of the head's shard object under snap 2, and the head's SnapSet
+    // records one byte of divergence (4096 - 4095 = 1 unique byte)
+    let head = hobj(POOL, "a");
+    let mut clone = head.clone();
+    clone.snap = denc::types::SnapId(2);
+    let mut ss = replwire::SnapSet {
+        seq: 2,
+        clones: vec![denc::types::SnapId(2)],
+        ..Default::default()
+    };
+    ss.clone_size.insert(denc::types::SnapId(2), 4096);
+    ss.clone_overlap.insert(
+        denc::types::SnapId(2),
+        replwire::IntervalSet::from([(0u64, 4095u64)]),
+    );
+    ss.clone_snaps
+        .insert(denc::types::SnapId(2), vec![denc::types::SnapId(2)]);
+    let acting = s.acting_of(lead.pgid);
+    for (pos, osd) in acting.iter().enumerate() {
+        let shard = denc::types::SpgT {
+            pgid: lead.pgid,
+            shard: denc::types::ShardId(pos as i8),
+        };
+        let store = &mut s.nodes.get_mut(osd).unwrap().store;
+        let pg = store.pgs.get_mut(&shard).expect("shard instance");
+        let mut obj = pg
+            .objects
+            .get(&head)
+            .unwrap_or_else(|| panic!("head missing on {shard}"))
+            .clone();
+        let mut oi: replwire::ObjectInfo =
+            denc::from_slice(obj.xattrs.get(b"_".as_slice()).expect("oi")).unwrap();
+        oi.soid = clone.clone();
+        obj.xattrs.insert(b"_".to_vec(), denc::to_vec(&oi).unwrap());
+        pg.objects.insert(clone.clone(), obj);
+        pg.objects
+            .get_mut(&head)
+            .expect("head")
+            .xattrs
+            .insert(b"snapset".to_vec(), denc::to_vec(&ss).unwrap());
+    }
+    s.call(prim, |set, now, st| {
+        set.request_scrub(now, lead, false, false, st)
+    });
+    s.run_until(60_000 * MS, "ec scrub finished", |s| {
+        let p = s.pg(prim, lead).unwrap();
+        p.scrub_counts().0 >= 1 && !p.scrub_running() && p.is_clean()
+    });
+    s.run_for(300 * MS);
+    let p = s.pg(prim, lead).unwrap();
+    assert_eq!(
+        p.info().stats.stats.sum.num_bytes,
+        4097,
+        "head 4096 + the clone's 1 unique byte, not the shard bytes"
+    );
+    assert_eq!(
+        p.info().stats.stats.sum.num_scrub_errors,
+        0,
+        "{:?}",
+        p.scrub_inconsistent()
+    );
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Journal writer tests (journaling S4) over `MemJournalBackend`.
@@ -29,8 +29,8 @@ impl JournalClock for FakeClock {
         self.0.get()
     }
 
-    fn timestamp(&self) -> (u32, u32) {
-        (7, 9)
+    fn timestamp(&self) -> denc::types::Time {
+        denc::types::Time::new(7, 9)
     }
 }
 
@@ -501,6 +501,30 @@ fn data_error_blocks_commit_advancement() {
 }
 
 #[test]
+fn data_error_retires_completed_requests_and_freezes_the_commit_boundary() {
+    let backend = journal(24, 2, 8);
+    let clock = FakeClock::default();
+    let mut writer = writer(&backend, &clock);
+    let first = writer.append(&backend, &[JournalEvent::Flush]).unwrap();
+    writer.complete(&backend, first, 0).unwrap();
+    let failed = writer.append(&backend, &[write(0, b"x")]).unwrap();
+    writer.complete(&backend, failed, EIO).unwrap();
+    assert!(writer.commit_blocked());
+    // The writer stays ready, so later requests are admitted and complete;
+    // their bookkeeping must not pile up behind the frozen commit position.
+    for _ in 0..64 {
+        let ticket = writer.append(&backend, &[JournalEvent::Flush]).unwrap();
+        writer.complete(&backend, ticket, 0).unwrap();
+        assert_eq!(writer.in_flight.len(), 0);
+    }
+    assert_eq!(writer.positions(), [position(0, TAG, 0)]);
+    writer.persist(&backend).unwrap();
+    assert_eq!(stored(&backend), [position(0, TAG, 0)]);
+    // The failed entry and everything after it still replay.
+    assert_eq!(tids(&replay(&backend)), (1..66).collect::<Vec<_>>());
+}
+
+#[test]
 fn eilseq_completes_only_compare_and_write() {
     let backend = journal(24, 2, 8);
     let clock = FakeClock::default();
@@ -525,15 +549,26 @@ fn eilseq_completes_only_compare_and_write() {
     assert_eq!(writer.positions(), [position(0, TAG, 0)]);
 }
 
-/// A 20 MiB compare-and-write becomes bounded sub-range records and replays
-/// back into the same compare/replacement buffers.
-fn large_compare_and_write_round_trip(order: u8) {
-    let backend = journal(order, 4, 8);
+/// A compare-and-write is one record even when its encoded entry exceeds
+/// `rbd_journal_max_payload_bytes`, and it replays back into the same
+/// compare/replacement buffers.
+#[test]
+fn compare_and_write_beyond_max_payload_is_one_record() {
+    let backend = journal(24, 4, 8);
     let clock = FakeClock::default();
-    let mut writer = writer(&backend, &clock);
-    let chunk = writer.compare_and_write_chunk_len() as usize;
-    assert!(chunk > 0);
-    let total = 20 * 1024 * 1024usize;
+    let mut writer = JournalWriter::new(
+        &backend.get_geometry().unwrap(),
+        TAG,
+        (Vec::new(), 0),
+        JournalWriterConfig {
+            commit_age: Duration::from_secs(3600),
+            max_payload_bytes: 1024,
+            image_id: "test".into(),
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let total = 2 * 1024 * 1024usize;
     let compare: Vec<u8> = (0..total).map(|i| i as u8).collect();
     let replacement: Vec<u8> = (0..total).map(|i| (i as u8) ^ 0xa5).collect();
     let ticket = writer
@@ -547,55 +582,63 @@ fn large_compare_and_write_round_trip(order: u8) {
             }],
         )
         .unwrap();
-    let expected = total.div_ceil(chunk) as u64;
-    assert_eq!(
-        (ticket.first_tid(), ticket.last_tid()),
-        (0, expected - 1),
-        "order {order}"
-    );
+    assert_eq!((ticket.first_tid(), ticket.last_tid()), (0, 0));
+    assert!(writer.max_append_size() < total as u64);
     writer.complete(&backend, ticket, 0).unwrap();
-    assert_eq!(writer.next_tid(), expected);
+    assert_eq!(writer.next_tid(), 1);
     let records = replay(&backend);
-    assert_eq!(records.len() as u64, expected);
-    let mut rebuilt_compare = Vec::new();
-    let mut rebuilt_replacement = Vec::new();
-    let mut next_offset = 4096u64;
-    for record in &records {
-        assert!(
-            record.data.len() as u64 <= writer.max_append_size(),
-            "order {order}: entry {} exceeds the maximum append size",
-            record.data.len()
-        );
-        match decode_journal_event_entry(&record.data).unwrap().event {
-            Some(JournalEvent::CompareAndWrite {
-                offset,
-                length,
-                compare,
-                replacement,
-            }) => {
-                assert_eq!(offset, next_offset, "order {order}");
-                assert_eq!(length, compare.len() as u64);
-                assert_eq!(compare.len(), replacement.len());
-                assert!(compare.len() <= chunk);
-                rebuilt_compare.extend_from_slice(compare);
-                rebuilt_replacement.extend_from_slice(replacement);
-                next_offset += length;
-            }
-            other => panic!("order {order}: unexpected event {other:?}"),
-        }
-    }
-    assert_eq!(rebuilt_compare, compare);
-    assert_eq!(rebuilt_replacement, replacement);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        decode_journal_event_entry(&records[0].data).unwrap().event,
+        Some(JournalEvent::CompareAndWrite {
+            offset: 4096,
+            length: total as u64,
+            compare: &compare,
+            replacement: &replacement,
+        })
+    );
 }
 
 #[test]
-fn twenty_mib_compare_and_write_splits_at_order_24() {
-    large_compare_and_write_round_trip(24);
-}
-
-#[test]
-fn twenty_mib_compare_and_write_splits_at_order_25() {
-    large_compare_and_write_round_trip(25);
+fn compare_and_write_that_does_not_fit_one_record_is_einval() {
+    // 4 KiB journal objects: a record holds at most 4096 - 33 event bytes, so
+    // a 2000-byte compare-and-write (81 + 2 * 2000 = 4081 bytes) fits and a
+    // 3000-byte one (6081 bytes) does not.
+    let backend = journal(12, 2, 8);
+    let probe = Probe::new(&backend);
+    let clock = FakeClock::default();
+    let mut writer = writer(&backend, &clock);
+    let fits = vec![0x33u8; 2000];
+    let ticket = writer
+        .append(
+            &probe,
+            &[JournalEvent::CompareAndWrite {
+                offset: 0,
+                length: 2000,
+                compare: &fits,
+                replacement: &fits,
+            }],
+        )
+        .unwrap();
+    assert_eq!((ticket.first_tid(), ticket.last_tid()), (0, 0));
+    writer.complete(&probe, ticket, 0).unwrap();
+    let too_big = vec![0x44u8; 3000];
+    assert_eq!(
+        writer.append(
+            &probe,
+            &[JournalEvent::CompareAndWrite {
+                offset: 0,
+                length: 3000,
+                compare: &too_big,
+                replacement: &too_big,
+            }],
+        ),
+        Err(EINVAL)
+    );
+    // Refused before anything was appended or assigned.
+    assert_eq!(writer.next_tid(), 1);
+    assert_eq!(probe.appends.get(), 1);
+    assert_eq!(writer.state(), WriterState::Ready);
 }
 
 #[test]

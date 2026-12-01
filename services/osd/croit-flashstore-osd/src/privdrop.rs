@@ -37,18 +37,11 @@ pub(crate) enum Plan {
     },
 }
 
-/// `setuser_match_path` with the meta variables of this daemon expanded.
+/// `setuser_match_path` with the daemon's identity metavariables expanded ([`crate::args::expand`]: `$cluster`, `$name`,
+/// `$id`, `$type`, `$host`, `$pid`, `$run_dir`, `$tmp_dir`, also as `${..}`, the one engine every path option uses).
 fn match_path(a: &[String]) -> Option<String> {
-    let p = arg(a, "--setuser-match-path")
-        .or_else(|| set_opt(a, "setuser_match_path"))
-        .filter(|p| !p.is_empty())?;
-    let cluster = set_opt(a, "cluster").unwrap_or_else(|| "ceph".into());
-    let id = arg(a, "--place-id").or_else(|| arg(a, "--id"));
-    let mut p = p.replace("$cluster", &cluster).replace("$type", "osd");
-    if let Some(id) = id {
-        p = p.replace("$name", &format!("osd.{id}")).replace("$id", &id);
-    }
-    Some(p)
+    let p = arg(a, "--setuser-match-path").or_else(|| set_opt(a, "setuser_match_path"))?;
+    (!p.is_empty()).then(|| crate::args::expand(a, &p))
 }
 
 /// Why this start needs root (no drop), `None` = it runs unprivileged.
@@ -201,8 +194,8 @@ fn os_err(what: &str) -> String {
 }
 
 /// Become `uid:gid` (spec 3.1a): pinned-memory limit lifted while root, supplementary groups of the user, gid, keep-caps
-/// flag on `set_keepcaps`, uid, core dumps disabled; then the paths the daemon opens read-write are checked as the new user.
-/// `Err` = start fails (exit 1).
+/// flag on `set_keepcaps`, uid, dumpable again for native cores (adr 0035 am. 5); then the paths the daemon opens
+/// read-write are checked as the new user. `Err` = start fails (exit 1).
 pub(crate) fn drop_to(
     uid: u32,
     gid: u32,
@@ -243,7 +236,7 @@ pub(crate) fn drop_to(
             return Err(os_err(&format!("unable to setuid {uid}")));
         }
     }
-    disable_core_dumps()?;
+    enable_core_dumps()?;
     for p in rw_paths {
         let c = std::ffi::CString::new(p.as_str()).map_err(|e| e.to_string())?;
         // SAFETY: access(2) on a NUL-terminated path.
@@ -307,13 +300,14 @@ pub(crate) fn apply(a: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `PR_SET_DUMPABLE=0`: no native core of this process (keys, client data), also not through a piped `core_pattern`
-/// collector, which ignores `RLIMIT_CORE` (`LimitCORE=0` alone is not enough). `main` calls it first; a uid/gid change
-/// resets the flag, so [`drop_to`] calls it again. `Err` = start fails.
-pub(crate) fn disable_core_dumps() -> Result<(), String> {
+/// `PR_SET_DUMPABLE=1` after the id change: setuid/setgid resets the flag to the `fs.suid_dumpable` default (0), and the
+/// stock daemons re-enable cores after the drop, so the host's collector (systemd-coredump, a piped `core_pattern`, which
+/// ignores `RLIMIT_CORE`) receives the core (adr 0035 am. 5). A start without a drop keeps the kernel default. `Err` =
+/// start fails.
+pub(crate) fn enable_core_dumps() -> Result<(), String> {
     // SAFETY: process-local prctl with scalar arguments; no pointers.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        return Err(os_err("unable to disable core dumps"));
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } != 0 {
+        return Err(os_err("unable to enable core dumps"));
     }
     Ok(())
 }
@@ -526,6 +520,52 @@ mod tests {
         );
     }
 
+    /// `setuser_match_path` takes every metavariable spelling the other path options take: the braced form and the
+    /// unbraced `$cluster-osd.$id` expand to the same path (a hand-rolled `$cluster`/`$type` chain left them literal
+    /// and refused the start).
+    #[test]
+    fn match_path_expands_both_metavariable_spellings() {
+        let a = |p: &str| {
+            v(&[
+                "--set",
+                "cluster=c1",
+                "--place-id",
+                "3",
+                "--hostname",
+                "h1",
+                "--set",
+                &format!("setuser_match_path={p}"),
+            ])
+        };
+        for p in [
+            "/var/lib/ceph/${cluster}-osd.${id}",
+            "/var/lib/ceph/$cluster-osd.$id",
+        ] {
+            assert_eq!(
+                match_path(&a(p)).as_deref(),
+                Some("/var/lib/ceph/c1-osd.3"),
+                "{p}"
+            );
+        }
+        assert_eq!(
+            match_path(&a("/var/lib/ceph/$name/$host")),
+            Some("/var/lib/ceph/osd.3/h1".into())
+        );
+    }
+
+    /// The drop leaves the process dumpable (adr 0035 am. 5): a cleared flag is set again, also unprivileged.
+    #[test]
+    fn enable_core_dumps_sets_the_dumpable_flag() {
+        // SAFETY: process-local prctl with scalar arguments; the flag is back to 1 before the test ends.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0), 0);
+            assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+        }
+        enable_core_dumps().unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
+    }
+
     /// The real drop, in a child process of this test binary (as root only; the runner is root): ids, groups, memlock
     /// limit, dumpable flag, and the access check naming a path the new user cannot write.
     #[test]
@@ -546,7 +586,7 @@ mod tests {
                 let mut r: libc::rlimit = std::mem::zeroed();
                 libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut r);
                 assert_eq!(r.rlim_cur, libc::RLIM_INFINITY);
-                assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
+                assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 1);
             }
             return;
         }

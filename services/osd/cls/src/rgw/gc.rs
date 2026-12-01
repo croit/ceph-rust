@@ -14,7 +14,7 @@ use crate::ctx::ClsCtx;
 use crate::env_struct;
 use crate::errno::*;
 use crate::rgw_gc::{GcObjInfo, ListOp, ListRet, SetEntryOp};
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 use denc::{Decode, Decoder};
 
 env_struct!(
@@ -47,7 +47,11 @@ fn update_entry<C: ClsCtx>(c: &mut C, secs: u32, mut info: GcObjInfo) -> Result<
         }
     }
     let now = c.now();
-    info.time = UTime::new(now.sec.wrapping_add(secs), now.nsec);
+    info.time = Time {
+        sec: now.sec.saturating_add(i64::from(secs)),
+        nsec: now.nsec,
+    }
+    .to_wire();
     let v = enc(&info)?;
     c.omap_set(&[(&name_key(&info.tag), &v), (&time_key(info.time), &v)])
 }
@@ -78,7 +82,7 @@ pub fn gc_list<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
     } else {
         op.marker.clone()
     };
-    let end = op.expired_only.then(|| time_key(c.now()));
+    let end = op.expired_only.then(|| time_key(c.now().to_wire()));
     let (vals, more) = c.omap_get_vals(&start, b"", max as u64)?;
     let mut ret = ListRet {
         truncated: more,

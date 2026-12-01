@@ -16,7 +16,7 @@
 //! delta chains. `--keep PCT` leaves PCT percent of the objects of a cycle undeleted (sparse remains).
 //! `--park` probes the object with `Store::warm` before queueing (the OSD gate); the pgmeta pages are probed only with
 //! `--park-log` (`Store::warm_omap` of the log keys the txn appends and trims, adr 0021 am. 30).
-use crate::bench::{pgc, pgmeta, pgs_arg};
+use crate::bench::{pgc, pgmeta, pgs_arg, sim_store};
 use crate::{arg, flag, num, num_opt};
 use denc::types::{Ghobject, Hobject, ShardId, SnapId};
 use std::collections::VecDeque;
@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 use store::dev::{MonoClock, SimClock, SimConfig, SimDisk};
 use store::fsck::fsck;
-use store::layout::{MkfsParams, mkfs};
+use store::layout::MkfsParams;
 use store::obj::{OTxn, Store, StoreCfg};
 use store::rng::Rng;
 
@@ -356,7 +356,8 @@ fn drive(
 const SETTLE_MAX_S: u64 = 120;
 
 fn settle(st: &mut St) -> Result<(), String> {
-    st.checkpoint().map_err(|e| e.to_string())?;
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     // lazy free drain and background compaction (adr 0021 am. 33): poll the idle store until both are done (bounded)
     let t0 = Instant::now();
     let mut acked = Vec::new();
@@ -384,7 +385,8 @@ fn settle(st: &mut St) -> Result<(), String> {
             t0.elapsed().as_secs_f64()
         );
     }
-    st.checkpoint().map_err(|e| e.to_string())
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())
 }
 
 fn report(tag: &str, p: &Phase) {
@@ -580,23 +582,18 @@ fn inner(a: &[String]) -> Result<(), String> {
     sim.jitter_ns = 2000;
     let disk = SimDisk::new(sim.clone());
     disk.reserve_media((cap / 4096) as usize);
-    {
-        let mut dev = disk.queue();
-        let mut clk = SimClock::default();
-        let p = MkfsParams {
-            shards,
-            wal_blocks: num(a, "--wal-blocks", 16384)?,
-            align_blocks: 1,
-            meta_pct: if flag(a, "--omap") || num(a, "--omap-tail", 0)? > 0 {
-                45
-            } else {
-                10
-            },
-            node_size: NODE_SIZE,
-            ..Default::default()
-        };
-        mkfs(&mut dev, &mut clk, &p).map_err(|e| format!("mkfs: {e:?}"))?;
-    }
+    let p = MkfsParams {
+        shards,
+        wal_blocks: num(a, "--wal-blocks", 16384)?,
+        align_blocks: 1,
+        meta_pct: if flag(a, "--omap") || num(a, "--omap-tail", 0)? > 0 {
+            45
+        } else {
+            10
+        },
+        node_size: NODE_SIZE,
+        ..Default::default()
+    };
     let mut cfg = StoreCfg::default();
     cfg.shard.cache_pages = num(a, "--cache-pages", 2048)? as usize;
     cfg.shard.dirty_soft_pages = cfg.shard.cache_pages / 8;
@@ -618,15 +615,7 @@ fn inner(a: &[String]) -> Result<(), String> {
     }
     cfg.shard.bg_compact = !flag(a, "--no-compact");
     cfg.shard.defrag = !flag(a, "--no-defrag");
-    let d2 = disk.clone();
-    let (mut st, _) = Store::mount(move || d2.queue(), MonoClock::default(), cfg)
-        .map_err(|e| format!("mount: {e:?}"))?;
-    for pg in 0..pgs {
-        let mut t = OTxn::new();
-        t.mkcoll(pgc(pg));
-        t.touch(pgc(pg), &pgmeta(pg));
-        st.commit(&t).map_err(|e| e.to_string())?;
-    }
+    let mut st = sim_store(&disk, &p, cfg, 0..pgs)?;
     let mut data = vec![0u8; size.max(512)];
     crate::bench::fill_pattern(&mut data, 5);
     data.truncate(size.max(512));
@@ -656,7 +645,8 @@ fn inner(a: &[String]) -> Result<(), String> {
                     keys: vec![ko.as_slice().into()],
                 });
             }
-            st.commit(&t).map_err(|e| e.to_string())?;
+            st.commit(&store::Mounting::new(), &t)
+                .map_err(|e| e.to_string())?;
         }
         env.log_seq[pg as usize] = 3 * env.log_len;
     }

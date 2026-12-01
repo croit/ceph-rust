@@ -209,8 +209,10 @@ impl Encode for ObjectInfo {
             e.u64(self.truncate_size)?;
             e.u8((self.flags & flag::LOST != 0) as u8)?;
             let mut old: BTreeMap<EntityName, &WatchInfo> = BTreeMap::new();
+            // legacy map keyed by entity: an entity with several watches keeps its lowest cookie's (the first in
+            // (cookie, entity) order), as the reference encoder does
             for ((_, name), w) in &self.watchers {
-                old.insert(*name, w);
+                old.entry(*name).or_insert(w);
             }
             e.count(old.len())?;
             for (n, w) in old {

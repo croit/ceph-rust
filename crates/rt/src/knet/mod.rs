@@ -37,12 +37,27 @@ pub use kcore::KCore;
 pub use kpull::ARENA as RDMA_PULL_ARENA;
 #[cfg(feature = "rdma")]
 pub use krdma::{Hub as RdmaHub, KRdma, process as rdma_process, start as rdma_start};
-pub use listen::{Binds, KINDS, ListenOpts, Steer, bind_all, bind_all_with, bind_listeners};
+pub use listen::{
+    Binds, KINDS, ListenOpts, Steer, bind_all, bind_all_with, bind_listeners, local_addr,
+};
 pub use spread::{KSpread, mesh as spread_mesh};
 
 /// Accept-time placement of public connections over the cores of this OSD ([`crate::place`]): a hand-off is an
 /// accepted socket.
 pub type KPlace = crate::place::Place<Adopt>;
+
+/// A connection's socket released by [`KNet::detach_connection`], on its way to the ring of another thread that resumes
+/// the connection ([`KNet::adopt_connection`]): the open socket and the bytes this ring received from it that its driver
+/// never saw, in stream order. Nothing of this ring references the socket any more.
+#[derive(Debug)]
+pub struct Detached {
+    /// Connection id the socket had here.
+    pub id: u64,
+    /// The open socket (never shut down).
+    pub fd: OwnedFd,
+    /// Received bytes not delivered to the driver (held input, receives that completed before the cancel).
+    pub rx: Vec<u8>,
+}
 
 /// An accepted socket on its way to another core.
 #[derive(Debug)]
@@ -69,7 +84,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
-pub use crate::stream::{Driver, IoCmd};
+pub use crate::stream::{Driver, IoCmd, Placed};
 
 impl<B: Backend> Driver for Osd<B> {
     fn admission_ready(&self) -> bool {
@@ -144,6 +159,10 @@ impl<B: Backend> Driver for Osd<B> {
     fn poll_output_chunks(&mut self, conn: u64) -> Vec<Bytes> {
         Osd::poll_output_chunks(self, conn)
     }
+    #[inline(always)]
+    fn poll_output_into(&mut self, conn: u64, out: &mut VecDeque<Bytes>) {
+        Osd::poll_output_into(self, conn, out)
+    }
     fn poll_output_ready(&mut self) -> Option<u64> {
         Osd::poll_output_ready(self)
     }
@@ -170,6 +189,16 @@ impl<B: Backend> Driver for Osd<B> {
     }
     fn dial_owner(&self, conn: u64) -> Option<u32> {
         Osd::dial_owner(self, conn)
+    }
+    fn net_placed(&mut self, how: Placed) {
+        match how {
+            Placed::Kept => Osd::note_net_kept(self),
+            Placed::Away => Osd::note_net_place_away(self),
+            Placed::Adopted => Osd::note_net_adopted(self),
+        }
+    }
+    fn net_dial_steered(&mut self, steered: bool) {
+        Osd::note_net_dial(self, steered);
     }
 }
 
@@ -210,7 +239,7 @@ pub struct KCfg {
     /// Peer steering: our dials bind a source port that selects our owner core on a peer with this many cores (see
     /// `ListenOpts::port_steer`; homogeneous clusters: the peer's core count); 0 or 1 = off.
     pub peer_cores: u32,
-    /// `SO_SNDBUF`/`SO_RCVBUF` bytes on dialed sockets (0 = autotuning).
+    /// `SO_SNDBUF`/`SO_RCVBUF` bytes on dialed sockets (0 = autotuning; the OSD takes it from `ms_tcp_rcvbuf`).
     pub sockbuf: u32,
     /// One send request carries at most this many bytes (0 = whole queue, up to 32 runs).
     pub send_chunk: usize,
@@ -339,10 +368,12 @@ pub struct KStats {
     pub rx_hold_budget: u64,
     /// Extra submit + reap passes of `poll` because a direct receive filled its whole piece (`KNet::rx_more`).
     pub rx_more_passes: u64,
-    /// Longest handling of one completion (ns; the OSD work an input completion drives inline) and its kind (`K_*`).
+    /// Longest handling of one reap batch of completions (ns; the OSD work an input completion drives inline) and its
+    /// kind: the completion's `K_*` when the batch held one, `K_BATCH` when it held more (no per-completion clock read,
+    /// [`KNet::poll`]).
     pub cqe_max_ns: u64,
     pub cqe_max_kind: u64,
-    /// The same since the core loop last cleared it (`NV_PHASE` stall lines: the longest completion of one iteration).
+    /// The same since the core loop last cleared it (`NV_PHASE` stall lines: the longest reap batch of one iteration).
     pub cqe_peak_ns: u64,
     pub cqe_peak_kind: u64,
 }
@@ -358,12 +389,13 @@ pub(crate) fn cqe_kind_name(kind: u64) -> &'static str {
         K_DRECV => "drecv",
         K_WAKE => "wake",
         K_HRECV => "hrecv",
-        K_STORE => "store",
         #[cfg(feature = "rdma")]
         K_RDMA => "rdma",
         K_PBUF => "pbuf",
         K_ZWAKE => "zwake",
+        K_CANCEL => "cancel",
         K_HSEND => "hsend",
+        K_BATCH => "batch",
         _ => "other",
     }
 }
@@ -376,10 +408,11 @@ const K_RECV: u64 = 2;
 const K_SEND: u64 = 3;
 const K_CONN: u64 = 4;
 const K_DRECV: u64 = 5;
+/// A wake slot of the idle sleep ([`WakeSlot`]) fired; the slot field is the slot index, the generation field the one
+/// the poll was armed under. The owner's sleep ended in its own ring, so the work behind the source runs in the same
+/// poll pass.
 const K_WAKE: u64 = 6;
 const K_HRECV: u64 = 7;
-/// Readiness of the store device ring (adr 0169): one-shot poll armed before an idle sleep with store IO in flight.
-const K_STORE: u64 = 8;
 /// Readiness of an RDMA CQ channel (the plane in the slot field): one-shot poll armed before an idle sleep.
 #[cfg(feature = "rdma")]
 const K_RDMA: u64 = 9;
@@ -391,6 +424,13 @@ const K_ZWAKE: u64 = 11;
 const K_HSEND: u64 = 12;
 /// Bounded listeners wait for readiness without consuming an application slot.
 const K_ACCEPT_READY: u64 = 13;
+/// `cqe_peak_kind` / `cqe_max_kind` of a reap batch that held more than one completion: no single completion kind
+/// names its handler time. Never a completion kind (the `K_*` field of a `user_data` is four bits, 0..=15).
+const K_BATCH: u64 = 16;
+/// fd-wide cancel of a torn-down dialing connection: its completion ends the deferral of that socket's `close` (the
+/// queued-entry backlog may hand it to the kernel later than the teardown, and a socket's number must never be reused
+/// under a cancel that is still queued).
+const K_CANCEL: u64 = 14;
 /// Bound of the drop-time drain of in-flight requests ([`KNet::retire`]); beyond it their memory is leaked (loud).
 const DROP_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 /// Default of `KCfg::direct_min`.
@@ -468,6 +508,8 @@ enum Rx {
     Direct(DirectRx),
     /// The segment buffer is out on a helper core that receives the rest (receive spread).
     Away,
+    /// Nothing is armed: the teardown withdrew the queued spread job, so it never runs.
+    Idle,
 }
 
 /// A segment buffer being filled from the socket (stable heap memory: the kernel writes into it until the last request
@@ -511,6 +553,8 @@ impl DirectRx {
             Self::Secure(buffer) => buffer.remaining(),
         }
     }
+    /// Target of the next receive request: uninitialized spare memory. Bytes become initialized only when a completed
+    /// receive committed them ([`Self::commit`]), never by taking the pointer.
     fn receive_pointer(&mut self) -> *mut u8 {
         match self {
             Self::Crc { v, left, .. } => {
@@ -524,7 +568,14 @@ impl DirectRx {
                 // SAFETY: the loan has spare capacity for `left` bytes (checked above).
                 unsafe { v.as_mut_ptr().add(v.len()) }
             }
-            Self::Secure(buffer) => buffer.recv_buf().as_mut_ptr(),
+            Self::Secure(buffer) => {
+                // SAFETY: the request writes at most `remaining()` bytes (`drecv_entry`), the window is bounded by the
+                // parsed frame end, and its capacity was reserved before the loan was taken. The loan neither grows nor
+                // relocates while the request is in flight: the connection slot owns it and `maybe_free` waits for
+                // `inflight == 0` (a spread job runs `DirectRx::Crc` loans only). Nothing reads the bytes before the
+                // completed receive commits them.
+                buffer.spare_capacity_mut().as_mut_ptr().cast()
+            }
         }
     }
     fn commit(&mut self, n: usize) {
@@ -537,7 +588,10 @@ impl DirectRx {
                 crc.update(&v[at..]);
                 *left -= n;
             }
-            Self::Secure(buffer) => buffer.commit(n),
+            Self::Secure(buffer) => {
+                // SAFETY: the constrained completed recv initialized exactly n bytes of the loan's spare window.
+                unsafe { buffer.commit_initialized(n) }
+            }
         }
     }
 }
@@ -561,9 +615,15 @@ struct Conn {
     sending: bool,
     /// The send batch is out as a send job on a spread core's ring (`KNet::send_out`): that core names this fd.
     send_away: bool,
+    /// The receive job out on a helper (`spread::Handoff`): withdrawn at teardown as long as the helper has not
+    /// started it.
+    recv_job: Option<spread::Handoff>,
+    /// The send job out on a helper, likewise (`None` while a job this core runs itself is out).
+    send_job: Option<spread::Handoff>,
     out: VecDeque<Bytes>,
-    /// The peer is an address of this host (loopback route): sends never go zero copy (see `submit_send`).
-    local_peer: bool,
+    /// The peer is an address of this host (loopback route): sends never go zero copy (see `submit_send`). Resolved on
+    /// the first read of [`KNet::local_peer`], `None` until then.
+    local_peer: Option<bool>,
     st: Box<SendState>,
     zc_seq: u32,
     /// Zero-copy batches whose notification has not arrived yet: `seq` and the runs they were sent from (their pages
@@ -593,6 +653,9 @@ struct Conn {
     zarmed: bool,
     /// Fragments held while the OSD takes no input.
     zpend: zcrx::book::Pending,
+    /// Detaching ([`KNet::detach_connection`]): received bytes collected for the next owner instead of the driver; the
+    /// socket leaves as a [`Detached`] once no request of this ring references it.
+    detach: Option<Vec<u8>>,
 }
 
 impl Conn {
@@ -630,6 +693,67 @@ pub struct Waited {
     pub timed_out: bool,
     /// ns from the first mesh poke to the end of the sleep (`None`: no poke).
     pub poke_ns: Option<u64>,
+}
+
+/// A wake source above rt that ends the owner's idle sleep ([`KNet::set_wake_slot`]): its readiness becomes a one-shot
+/// poll completion of the owner's own ring, so the work behind it runs in the pass that ends the sleep. The kinds rt
+/// owns itself are registered by their setters ([`KNet::set_wake`], [`KNet::set_store_wake`]); these are for the
+/// transports and stores of a service built on rt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeSlot {
+    /// Completion readiness fd of a client transport (another core's ring, the monitor or store client of this owner).
+    Client,
+    /// Readiness fd of a store backend (the rados-rt epoll fd).
+    Backend,
+    /// Admin peer `i` with pending output; `i` must be below [`PEER_SLOTS`].
+    Admin(u8),
+}
+
+impl WakeSlot {
+    /// Slot of this kind in [`KNet`].
+    fn index(self) -> usize {
+        match self {
+            Self::Client => SLOT_CLIENT,
+            Self::Backend => SLOT_BACKEND,
+            Self::Admin(i) => {
+                let i = usize::from(i);
+                assert!(
+                    i < PEER_SLOTS,
+                    "admin peer slot {i} is beyond the {PEER_SLOTS} peer slots"
+                );
+                SLOT_PEER + i
+            }
+        }
+    }
+}
+
+/// Admin peers with pending output that may end the owner's idle sleep ([`WakeSlot::Admin`]).
+pub const PEER_SLOTS: usize = 16;
+/// The cross-core poke eventfd ([`KNet::set_wake`]): read, not polled, so the fire drains the poke counter.
+const SLOT_CROSS: usize = 0;
+/// The store device ring of this core ([`KNet::set_store_wake`], adr 0169).
+const SLOT_DEVICE: usize = 1;
+/// Wake sources above rt ([`WakeSlot`]).
+const SLOT_CLIENT: usize = 2;
+const SLOT_BACKEND: usize = 3;
+const SLOT_PEER: usize = 4;
+/// Slots of one core: the sources rt owns plus [`PEER_SLOTS`] for an admin peer table above it.
+const SLOTS: usize = SLOT_PEER + PEER_SLOTS;
+
+/// One slot of the owner's idle sleep: its source, whether its one-shot completion is armed in the ring, and the
+/// generation that completion carries.
+#[derive(Clone, Copy, Default)]
+struct WakeSlotState {
+    /// Source fd and the poll events that end the sleep (`None`: no source, the slot never arms).
+    fd: Option<(RawFd, u32)>,
+    /// Identity of the object behind `fd` that the caller registered with it. The kernel reuses descriptor numbers, so
+    /// the number alone does not name a source: a successor object that got its predecessor's number changes `id`, and
+    /// the slot gives up the one-shot armed for the predecessor instead of standing in for the successor.
+    id: u64,
+    armed: bool,
+    /// Generation in the completion tag of the armed one-shot. A poll replaced by [`KNet::register_slot`] completes
+    /// with the generation it was armed under, so its completion never disarms the poll that took its place.
+    generation: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -671,6 +795,8 @@ pub struct KNet<const N: usize = 4> {
     wake: Option<(std::sync::Arc<crate::wake::Wake>, &'static mut u64)>,
     /// Accept-time placement over the cores of this OSD (`None` = every accepted connection stays).
     place: Option<KPlace>,
+    /// Sockets [`KNet::detach_connection`] released, for [`KNet::take_detached`].
+    detached: Vec<Detached>,
     /// Receive and send spread over the OSD's cores (`None` = off).
     spread: Option<KSpread>,
     /// Send states lent to connections whose own state is out in a send job (reused, no allocation per job).
@@ -687,14 +813,26 @@ pub struct KNet<const N: usize = 4> {
     rx_more: bool,
     /// Completion batch of `poll`, kept between calls: a stack array is zero-filled (2 KiB memset) on every poll spin.
     cq_batch: Vec<(u64, i32, u32)>,
+    /// Clock reads of the completion diagnostics ([`KNet::diag_clock`]), counted in the test build only.
+    #[cfg(test)]
+    diag_clocks: u64,
+    /// Interface dumps of [`peer_is_local`] this transport paid, counted in the test build only (MSGR-9).
+    #[cfg(test)]
+    local_dumps: u64,
+    /// Dropped-completion counter of this ring as of the last reap (see
+    /// [`uring_access::cq::check_cq_overflow`]).
+    cq_dropped: u32,
+    /// Entries this ring's SQ did not take (full), in submission order (see [`SqOverflow`]).
+    overflow: SqOverflow<Entry>,
     /// Counters.
     pub stats: KStats,
     /// Ring setup flags actually in use (diagnostics).
     pub ring_mode: &'static str,
     /// SQE flags of classic `PROVIDE_BUFFERS` entries.
     pbuf_flags: Flags,
-    /// Store device ring fd (adr 0169) and whether its one-shot poll is armed.
-    store_ring: Option<(RawFd, bool)>,
+    /// Slots of the owner's idle sleep ([`WakeSlot`]): fixed, one-shot polls in this ring, no allocation, no locks. A
+    /// slot is armed before a sleep when it is not armed and the next sleep re-arms it once it fired.
+    wake_slots: [WakeSlotState; SLOTS],
     /// RDMA planes of this core (`None` = every RDMA command is declined).
     #[cfg(feature = "rdma")]
     rdma: Option<krdma::KRdma>,
@@ -728,37 +866,140 @@ impl<const N: usize> std::fmt::Debug for KNet<N> {
     }
 }
 
-/// Longest a full submission queue may take to make room before it is reported as stalled.
-const SQ_STALL: Duration = Duration::from_secs(5);
-
-/// Queue `e`; a full SQ is handed to the kernel first (`enters` counts those enters).
-fn push_sqe(ring: &mut IoUring, enters: &mut u64, e: Entry) {
-    push_sqe_bounded(ring, enters, e, SQ_STALL);
+/// The submission side of a ring: the one operation the SQ backlog needs. A seam for tests (a fake ring with a
+/// shallow SQ), statically dispatched in production.
+trait SqPush<E> {
+    /// Place `e` on the ring's submission queue; `false` when the queue is full.
+    fn sq_push(&mut self, e: &E) -> bool;
+    /// Free slots on the submission queue.
+    fn sq_free(&mut self) -> usize;
 }
 
-/// [`push_sqe`] with an explicit bound: a ring that takes no entry for `stall` is broken (closed ring fd, no
-/// completion ever frees the SQ). It must never spin silently (`WARNING TIMEOUT`, then panic like a stalled SQ).
-fn push_sqe_bounded<S, C>(ring: &mut IoUring<S, C>, enters: &mut u64, e: S, stall: Duration)
-where
-    S: io_uring::squeue::EntryMarker,
-    C: io_uring::cqueue::EntryMarker,
+impl<S: io_uring::squeue::EntryMarker, C: io_uring::cqueue::EntryMarker> SqPush<S>
+    for IoUring<S, C>
 {
-    let mut stalled_since = None;
-    loop {
+    fn sq_push(&mut self, e: &S) -> bool {
         // SAFETY: every entry references memory that stays valid until its completion (Conn boxes / ring buffers).
-        if unsafe { ring.submission().push(&e) }.is_ok() {
+        unsafe { self.submission().push(e) }.is_ok()
+    }
+
+    fn sq_free(&mut self) -> usize {
+        let sq = self.submission();
+        sq.capacity().saturating_sub(sq.len())
+    }
+}
+
+/// Entries a ring's submission queue did not take (full), in submission order, and the retryable enters it answered.
+///
+/// A full SQ is backpressure, never a reason to block the core or to kill the OSD (adr 0175): [`push`](Self::push)
+/// never blocks and never enters the kernel, the entry waits here, and [`flush`](Self::flush) moves the waiting
+/// entries onto the SQ as completions free its slots. Bounded only by memory (no cap: the sockets stop taking output
+/// and the OSD throttles while the kernel refuses to allocate requests).
+struct SqOverflow<E> {
+    /// Waiting entries; the flag marks the first entry of a linked pair (`IO_LINK`), which must go onto the SQ
+    /// together with the entry behind it (see [`push_linked`](Self::push_linked)).
+    pending: VecDeque<(E, bool)>,
+    /// Entries that had to wait here instead of going straight onto the SQ.
+    queued: u64,
+    /// Enters the kernel answered with a retryable error (diagnostics: first occurrence, then each power of two).
+    retry_errs: u64,
+}
+
+impl<E> SqOverflow<E> {
+    fn new() -> Self {
+        SqOverflow {
+            pending: VecDeque::new(),
+            queued: 0,
+            retry_errs: 0,
+        }
+    }
+
+    /// Queue `e`: straight onto the SQ when nothing waits (the hot path: no allocation, no deque access), else behind
+    /// the waiting entries, so the SQEs reach the kernel in the order they were built.
+    fn push(&mut self, ring: &mut impl SqPush<E>, e: E) {
+        if self.pending.is_empty() && ring.sq_push(&e) {
             return;
         }
-        let since = stalled_since.get_or_insert_with(std::time::Instant::now);
-        if since.elapsed() >= stall {
-            eprintln!(
-                "WARNING TIMEOUT io_uring submission queue exceeded {:.3}s (SQ full, no progress)",
-                stall.as_secs_f64()
-            );
-            panic!("io_uring submission queue stalled");
+        self.queued += 1;
+        self.pending.push_back((e, false));
+    }
+
+    /// Queue a linked pair (`first` carries `IO_LINK`, e.g. a connect and its `LinkTimeout`) so that no submit can
+    /// split it. A submit batch ends at its last SQE and `IO_LINK` on that SQE ends the chain: the entry behind it
+    /// would run unlinked (a lone `LinkTimeout` fails with -EINVAL and the connect is bounded only by the kernel's SYN
+    /// retries, with no loud timeout). So both go onto the SQ together or both wait, and [`flush`](Self::flush) moves
+    /// them together as well.
+    fn push_linked(&mut self, ring: &mut impl SqPush<E>, first: E, second: E) {
+        if self.pending.is_empty() && ring.sq_free() >= 2 {
+            let (a, b) = (ring.sq_push(&first), ring.sq_push(&second));
+            assert!(a && b, "sq_free reported room for two entries");
+            return;
         }
-        *enters += 1;
-        let _ = ring.submit(); // SQ full: hand the queue to the kernel, then retry
+        self.queued += 2;
+        self.pending.push_back((first, true));
+        self.pending.push_back((second, false));
+    }
+
+    /// Move the waiting entries onto the SQ, in order, as far as it takes them (slots its completions freed). A
+    /// linked pair moves only when both entries fit.
+    fn flush(&mut self, ring: &mut impl SqPush<E>) {
+        while let Some((e, linked)) = self.pending.pop_front() {
+            if linked {
+                if ring.sq_free() >= 2 {
+                    let (second, _) = self
+                        .pending
+                        .pop_front()
+                        .expect("a linked entry has its partner");
+                    let (a, b) = (ring.sq_push(&e), ring.sq_push(&second));
+                    assert!(a && b, "sq_free reported room for two entries");
+                    continue;
+                }
+            } else if ring.sq_push(&e) {
+                continue;
+            }
+            self.pending.push_front((e, linked)); // takes back the slot it just freed: no allocation
+            break;
+        }
+    }
+
+    /// Account one enter (`io_uring_enter`) result.
+    ///
+    /// EINTR (interrupted), EAGAIN (the kernel cannot allocate the requests: memory pressure) and EBUSY (submits
+    /// refused while the CQ overflow is pending) are backpressure: the entries stay queued and the next reap frees SQ
+    /// slots. Counted per ring, reported on the first occurrence and then at each power of two with the ring, the
+    /// errno, this core and the queued count. Every other error means the ring is gone: stop-fail with the same facts
+    /// (an OSD that cannot submit serves nothing, it must not limp on).
+    fn entered(&mut self, ring: &'static str, r: io::Result<usize>) {
+        let Err(e) = r else { return };
+        if !matches!(
+            e.raw_os_error(),
+            Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
+        ) {
+            panic!(
+                "knet: {ring}: io_uring_enter failed: {e} (errno {}, {} SQE(s) queued)",
+                e.raw_os_error().unwrap_or(0),
+                self.pending.len()
+            );
+        }
+        self.retry_errs += 1;
+        if self.retry_errs.is_power_of_two() {
+            let core = listen::this_cpu().map_or_else(|| "?".to_string(), |c| c.to_string());
+            eprintln!(
+                "croit-flashstore-osd: WARNING: knet: {ring}: io_uring_enter: {e} (core {core}, {} SQE(s) queued, {} such enter(s)); they stay queued and go out as completions free SQ slots",
+                self.pending.len(),
+                self.retry_errs
+            );
+        }
+    }
+}
+
+/// The drain's interval enter: the wait for completions ends with `ETIME` when its interval expires, exactly as
+/// [`KNet::wait_if`] treats it, so the drain moves on. Every other result takes the regular stop-fail classification
+/// ([`SqOverflow::entered`]).
+fn drain_enter(overflow: &mut SqOverflow<Entry>, r: io::Result<usize>) {
+    match r {
+        Err(e) if e.raw_os_error() == Some(libc::ETIME) => {}
+        r => overflow.entered("knet drain", r),
     }
 }
 
@@ -905,7 +1146,7 @@ fn local_v4(fd: RawFd) -> Option<std::net::Ipv4Addr> {
 }
 
 /// Is the connected peer of `fd` an address of this host (loopback route: `127/8` or a local interface address)?
-fn local_peer(fd: RawFd) -> bool {
+fn peer_is_local(fd: RawFd) -> bool {
     peer_addr(fd).is_some_and(|sa| {
         let ip = sa.ip();
         ip.is_loopback() || crate::netaddr::local_addrs().iter().any(|a| a.ip == ip)
@@ -983,16 +1224,23 @@ impl<const N: usize> KNet<N> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(1, |d| d.as_nanos() as u64),
             place: None,
+            detached: Vec::new(),
             spread: None,
             spare_st: Vec::new(),
             held_conns,
             paused_rx: VecDeque::new(),
             rx_more: false,
             cq_batch: Vec::with_capacity(CQ_BATCH),
+            #[cfg(test)]
+            diag_clocks: 0,
+            #[cfg(test)]
+            local_dumps: 0,
+            cq_dropped: 0,
+            overflow: SqOverflow::new(),
             stats: KStats::default(),
             ring_mode,
             pbuf_flags,
-            store_ring: None,
+            wake_slots: [WakeSlotState::default(); SLOTS],
             #[cfg(feature = "rdma")]
             rdma: None,
             #[cfg(feature = "rdma")]
@@ -1014,6 +1262,27 @@ impl<const N: usize> KNet<N> {
         }
         n.kick();
         Ok(n)
+    }
+
+    /// Add a listener group to this ring: `index` is its service listener index (its front identity in the
+    /// [`Driver`]), `fds` its listeners (one per address family). A group may join after the ring was built, so a
+    /// second front of the same owner (e.g. the MDS direct client front, adr 0708) binds its own port group and is
+    /// served by the same owner pass, the same accepts and the same idle sleep.
+    pub fn bind_group(&mut self, index: usize, fds: Vec<OwnedFd>) -> io::Result<()> {
+        if index >= N || fds.is_empty() || self.lst.iter().any(|l| l.0 == index) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for fd in fds {
+            self.lst.push((index, fd));
+            let l = self.lst.len() - 1;
+            self.accepts.push(AcceptState {
+                paused: self.cfg.bounded_accept,
+                ..AcceptState::default()
+            });
+            self.rearm(l);
+        }
+        self.kick();
+        Ok(())
     }
 
     /// Stop accepting on a service listener (all its address-family entries). Call after its Driver reports
@@ -1100,6 +1369,88 @@ impl<const N: usize> KNet<N> {
         }
     }
 
+    /// Release a connection's socket to another thread's ring without shutting it down (a connection that moves to the
+    /// thread owning its session, e.g. an MDS client's msgr2 reconnect that the kernel steered to another worker). Only a
+    /// quiet socket can go: accepted, all output handed to the kernel (zero-copy notifications included), receiving
+    /// through this ring's buffer ring (no direct, spread, zcrx or RDMA state). Its driver hears nothing more about `id`;
+    /// the bytes already held here and every receive that completes before the cancel are collected, and the socket is
+    /// handed out by [`take_detached`](Self::take_detached) once no request of this ring references it. Cold path.
+    pub fn detach_connection(&mut self, id: u64) -> io::Result<()> {
+        let slot = *self
+            .by_id
+            .get(&id)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+        let c = self.slots[slot as usize]
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+        #[cfg(feature = "rdma")]
+        let rdma = c.rdma.plane.is_some() || !c.rdma.carrier.is_tcp();
+        #[cfg(not(feature = "rdma"))]
+        let rdma = false;
+        if c.dying
+            || c.reported
+            || c.dialing
+            || c.closing.is_some()
+            || c.zrx
+            || c.recv_job.is_some()
+            || c.send_job.is_some()
+            || c.send_away
+            || !matches!(c.rx, Rx::Multi | Rx::Eof)
+            || rdma
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "connection closing, dialing, or in direct receive / offload state",
+            ));
+        }
+        if c.sending || !c.out.is_empty() || !c.st.runs.is_empty() || !c.zc_hold.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "output still on its way to the kernel",
+            ));
+        }
+        let held = std::mem::take(&mut c.held);
+        let mut rx = Vec::new();
+        for (b, n) in held {
+            rx.extend_from_slice(match b {
+                HeldBuf::Provided(i) => self.bufs.buf(i, n),
+                HeldBuf::Spill(i) => self.spill.buf(i, n),
+            });
+            self.release_held(b, n);
+        }
+        let c = self.slots[slot as usize].as_mut().expect("slot");
+        c.detach = Some(rx);
+        c.reported = true;
+        c.dying = true;
+        self.by_id.remove(&id);
+        // end this ring's receive on the fd (if one is armed) without touching the socket; counted in `inflight`, so
+        // the socket leaves only after the cancel ran
+        c.inflight += 1;
+        let e = opcode::AsyncCancel2::new(CancelBuilder::fd(Fd(c.fd)).all())
+            .build()
+            .user_data(ud(K_CANCEL, slot, 0));
+        self.push(e);
+        self.flush();
+        self.enter();
+        Ok(())
+    }
+
+    /// The next socket [`detach_connection`](Self::detach_connection) released.
+    pub fn take_detached(&mut self) -> Option<Detached> {
+        self.detached.pop()
+    }
+
+    /// Resume a [`Detached`] socket here under connection id `id` (fresh on this ring): its receive is armed at once.
+    /// The bytes in [`Detached::rx`] precede everything this ring receives; the caller delivers them first.
+    pub fn adopt_connection(&mut self, fd: OwnedFd, id: u64) {
+        let slot = self.add_conn(fd.into_raw_fd(), id, false);
+        if let Some(c) = self.slots[slot as usize].as_mut() {
+            c.public = true;
+        }
+        self.arm_recv(slot);
+        self.stats.adopted += 1;
+    }
+
     /// Bytes still owned by transport send queues or awaiting TCP acknowledgement.
     /// A zero result is an acknowledgement fence, not merely a send CQE.
     pub fn send_queued(&self, id: u64) -> io::Result<usize> {
@@ -1113,25 +1464,6 @@ impl<const N: usize> KNet<N> {
             + c.out.iter().map(Bytes::len).sum::<usize>()
             + c.st.runs.iter().map(Bytes::len).sum::<usize>()
             + usize::from(c.sending))
-    }
-
-    /// Register a completion notification descriptor for an external event loop.
-    ///
-    /// Call once during startup; keep the returned descriptor until this transport
-    /// is dropped. Drain its counter before calling `poll`, never after: an input
-    /// arriving during the poll must remain latched for the next external wait.
-    /// The eventfd signals deferred task work as well as committed completions.
-    /// Polling the ring fd itself cannot reliably wake deferred-work consumers.
-    pub fn create_readiness_fd(&self) -> io::Result<OwnedFd> {
-        // SAFETY: eventfd returns a new descriptor with no borrowed storage.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: eventfd returned this newly owned descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        self.ring.submitter().register_eventfd(fd.as_raw_fd())?;
-        Ok(fd)
     }
 
     /// All userspace send buffers entered the kernel. Unlike send_queued this
@@ -1166,17 +1498,17 @@ impl<const N: usize> KNet<N> {
     }
 
     fn push(&mut self, e: Entry) {
-        push_sqe(&mut self.ring, &mut self.stats.enters, e);
+        self.overflow.push(&mut self.ring, e);
     }
 
     /// Hand the buffers given back since the last call to the kernel (see `BufRing::commit`).
     fn commit_bufs(&mut self) {
-        let (ring, enters, flags) = (&mut self.ring, &mut self.stats.enters, self.pbuf_flags);
+        let (ring, overflow, flags) = (&mut self.ring, &mut self.overflow, self.pbuf_flags);
         self.bufs.commit(|e, first, n| {
             let e = e
                 .user_data(ud(K_PBUF, u32::from(first), u32::from(n)))
                 .flags(flags);
-            push_sqe(ring, enters, e);
+            overflow.push(ring, e);
         });
     }
 
@@ -1194,16 +1526,36 @@ impl<const N: usize> KNet<N> {
         self.bufs.give_run(first as u16, n as u16);
     }
 
+    /// Move the waiting entries onto the SQ, in submission order (as far as the SQ takes them).
+    fn flush(&mut self) {
+        self.overflow.flush(&mut self.ring);
+    }
+
+    /// Enter the kernel with the queued SQEs: a retryable error leaves them queued and is counted (the next reap frees
+    /// SQ slots); a ring that is gone stop-fails (see [`SqOverflow::entered`]).
+    fn enter(&mut self) {
+        self.stats.enters += 1;
+        let r = self.ring.submit();
+        self.overflow.entered("knet", r);
+    }
+
+    /// Check this ring's dropped-completion counter after a reap (see
+    /// [`uring_access::cq::check_cq_overflow`]).
+    fn check_cq(&mut self) {
+        let now = self.ring.completion().overflow();
+        uring_access::cq::check_cq_overflow(&mut self.cq_dropped, now, "knet");
+    }
+
     /// Enter the kernel if something is queued or it flagged task work (completions waiting for us).
     fn kick(&mut self) -> bool {
+        self.flush();
         let sq = self.ring.submission();
         // CQ overflow: the kernel holds completions back until an enter with GETEVENTS (`submit` adds it when the flag is
         // set); without it a core with nothing to submit (spin idle) would never see them
         let need = !sq.is_empty() || sq.taskrun() || sq.cq_overflow();
         drop(sq);
         if need {
-            self.stats.enters += 1;
-            let _ = self.ring.submit();
+            self.enter();
         }
         need
     }
@@ -1213,8 +1565,11 @@ impl<const N: usize> KNet<N> {
         if let Some(p) = &self.place {
             p.set_waker(w.clone());
         }
+        let fd = w.raw_fd();
         self.wake = Some((w, Box::leak(Box::new(0)))); // leaked: the kernel may write it until the ring is gone
-        self.arm_wake();
+        // the poke is read (not polled): the fire drains the counter, so a poke latched while this core was awake does
+        // not end the next sleep at once
+        self.register_slot(SLOT_CROSS, Some((fd, libc::POLLIN as u32)), 0);
     }
 
     /// Cumulative eventfd writes senders issued to this core (0 without a wake handle).
@@ -1227,36 +1582,106 @@ impl<const N: usize> KNet<N> {
         self.wake.is_some()
     }
 
-    fn arm_wake(&mut self) {
-        let Some((w, buf)) = self.wake.as_mut() else {
+    /// Let completions of the store device ring (`kernel:` devices, adr 0169) end this core's idle sleep: the device
+    /// ring's readiness is one of its wake slots ([`wait_if`](Self::wait_if) arms it before a sleep).
+    pub fn set_store_wake(&mut self, fd: RawFd) {
+        self.register_slot(SLOT_DEVICE, Some((fd, libc::POLLIN as u32)), 0);
+    }
+
+    /// Register the source of a wake slot above rt ([`WakeSlot`]): readiness of `fd` in `events` ends the next idle
+    /// sleep of this core through a one-shot completion of its own ring, so the work behind the source runs in the pass
+    /// that ends the sleep. Call it before the sleep, with the fd that source has now.
+    ///
+    /// `id` names the object behind `fd`. A source whose object outlives the registration (a descriptor a core creates
+    /// once: its device ring, a transport or store client it holds) keeps one id; a source whose object is replaced
+    /// (a peer connection the kernel may hand the same descriptor number again) passes a fresh id per object, or the
+    /// one-shot of its predecessor stays armed for an open file the caller no longer means.
+    pub fn set_wake_slot(&mut self, slot: WakeSlot, fd: RawFd, events: libc::c_short, id: u64) {
+        self.register_slot(slot.index(), Some((fd, events as u32)), id);
+    }
+
+    /// Unregister a wake slot above rt ([`WakeSlot`]): it no longer ends a sleep.
+    pub fn clear_wake_slot(&mut self, slot: WakeSlot) {
+        self.register_slot(slot.index(), None, 0);
+    }
+
+    /// Point a slot at a source (or at none). A slot whose source changed gives up an armed completion: the armed
+    /// one-shot must never end a sleep for a source that changed underneath it. The cancel names the generation that
+    /// completion was armed under, so it terminates the poll it was armed for and no later one.
+    fn register_slot(&mut self, i: usize, src: Option<(RawFd, u32)>, id: u64) {
+        let s = &mut self.wake_slots[i];
+        if s.fd == src && s.id == id {
+            return;
+        }
+        let armed = std::mem::replace(&mut s.armed, false);
+        let generation = s.generation;
+        s.fd = src;
+        s.id = id;
+        if armed {
+            self.push(
+                opcode::AsyncCancel::new(ud(K_WAKE, i as u32, generation))
+                    .build()
+                    .user_data(K_IGN),
+            );
+        }
+    }
+
+    /// Arm the one-shot completion of wake slot `i`, unless it is armed already (no source: nothing to arm).
+    fn arm_slot(&mut self, i: usize) {
+        let slot = self.wake_slots[i];
+        if slot.armed {
+            return;
+        }
+        let Some((fd, events)) = slot.fd else {
             return;
         };
-        let e = opcode::Read::new(Fd(w.raw_fd()), (&raw mut **buf).cast(), 8)
-            .build()
-            .user_data(K_WAKE);
-        self.push(e);
-    }
-
-    /// Let completions of the store device ring (`kernel:` devices, adr 0169) wake this core: before an idle sleep with
-    /// store IO in flight [`arm_store_wake`](Self::arm_store_wake) arms a one-shot poll of `fd` in this ring.
-    pub fn set_store_wake(&mut self, fd: RawFd) {
-        self.store_ring = Some((fd, false));
-    }
-
-    /// Arm the store ring poll (once until it fires): the next device completion ends the sleep. One-shot, so a polling
-    /// core gets no extra completions (a multishot poll would add a task_work + enter per device completion).
-    pub fn arm_store_wake(&mut self) -> bool {
-        let Some((fd, armed)) = self.store_ring else {
-            return false;
+        let e = if i == SLOT_CROSS {
+            // a read of the poke counter (the fd is not the source of truth for the buffer, the handle is)
+            let Some((_, buf)) = self.wake.as_mut() else {
+                return;
+            };
+            opcode::Read::new(Fd(fd), (&raw mut **buf).cast(), 8).build()
+        } else {
+            opcode::PollAdd::new(Fd(fd), events).build()
         };
-        if !armed {
-            let e = opcode::PollAdd::new(Fd(fd), libc::POLLIN as u32)
-                .build()
-                .user_data(K_STORE);
-            self.push(e);
-            self.store_ring = Some((fd, true));
+        // Every arm carries its own generation: the completion of a replaced poll carries the one it was armed under
+        // and leaves its successor armed.
+        let generation = slot.generation.wrapping_add(1);
+        self.wake_slots[i].armed = true;
+        self.wake_slots[i].generation = generation;
+        self.push(e.user_data(ud(K_WAKE, i as u32, generation)));
+    }
+
+    /// Arm the wake slots of an owner about to sleep in its ring: the sources above rt and the cross-core poke. The
+    /// store device ring is not among them: the OSD arms it while it has store IO in flight
+    /// ([`arm_store_wake`](Self::arm_store_wake)).
+    fn arm_slots(&mut self) {
+        for i in 0..SLOTS {
+            if i != SLOT_DEVICE {
+                self.arm_slot(i);
+            }
         }
+    }
+
+    /// Arm the store device ring's one-shot poll now (the OSD arms it before an idle sleep with store IO in flight,
+    /// adr 0169). `false`: no device ring was registered ([`set_store_wake`](Self::set_store_wake)).
+    pub fn arm_store_wake(&mut self) -> bool {
+        if self.wake_slots[SLOT_DEVICE].fd.is_none() {
+            return false;
+        }
+        self.arm_slot(SLOT_DEVICE);
         true
+    }
+
+    /// A wake slot's completion: the source became ready and ended an idle sleep. The slot is one-shot, the next sleep
+    /// arms it again. Only the live one-shot disarms it: the completion of a poll replaced by
+    /// [`register_slot`](Self::register_slot) carries its own generation.
+    fn on_wake_slot(&mut self, i: u32, generation: u32) {
+        if let Some(s) = self.wake_slots.get_mut(i as usize)
+            && s.generation == generation
+        {
+            s.armed = false;
+        }
     }
 
     /// Submit what is queued and sleep until a completion arrives or `timeout` passes (idle cores).
@@ -1268,6 +1693,11 @@ impl<const N: usize> KNet<N> {
     /// the receive / send spread is not empty, a socket another core placed here waits, or `idle()` (the caller's
     /// re-check) turns false. The re-checks run after the announcement, which closes the lost-wake window (see
     /// [`crate::wake`]). `None`: no sleep happened (nothing of a sleep may be booked); `Some`: how the sleep ended.
+    ///
+    /// This is the owner's only idle sleep: one enter of this ring with GETEVENTS and the timeout, so the ring's own
+    /// deferred task work runs inside the sleep instead of after it. Every other wake source is a one-shot completion
+    /// in the same ring ([`WakeSlot`], armed here before the sleep, re-armed by the sleep that follows its fire).
+    /// `Duration::MAX` denotes a wait without an owner deadline.
     pub fn wait_if(&mut self, timeout: Duration, idle: impl FnOnce() -> bool) -> Option<Waited> {
         if let Some((w, _)) = &self.wake {
             let _ = w.take_poke(); // a late poke of the previous sleep
@@ -1283,15 +1713,28 @@ impl<const N: usize> KNet<N> {
             return None;
         }
         self.zwake_arm();
-        let ts = Timespec::from(timeout);
-        let args = io_uring::types::SubmitArgs::new().timespec(&ts);
+        self.arm_slots();
+        self.flush();
         self.stats.enters += 1;
         self.stats.enters_wait += 1;
+        let entered = if timeout == Duration::MAX {
+            self.ring.submitter().submit_and_wait(1)
+        } else {
+            let ts = Timespec::from(timeout);
+            let args = io_uring::types::SubmitArgs::new().timespec(&ts);
+            self.ring.submitter().submit_with_args(1, &args)
+        };
         // an enter that also submitted SQEs returns their count, not ETIME, when its wait times out: a completion that
         // ended the wait is in the CQ, so an empty CQ after the wait is the timeout
-        let timed_out = match self.ring.submitter().submit_with_args(1, &args) {
+        let timed_out = match entered {
             Ok(_) => self.ring.completion().is_empty(),
-            Err(e) => e.raw_os_error() == Some(libc::ETIME),
+            Err(e) if e.raw_os_error() == Some(libc::ETIME) => true,
+            Err(e) => {
+                // backpressure (EAGAIN/EBUSY/EINTR): no sleep happened, the next poll reaps and retries; anything else
+                // stop-fails
+                self.overflow.entered("knet wait", Err(e));
+                false
+            }
         };
         let poke_ns = self.wake.as_ref().and_then(|(w, _)| {
             w.set_sleeping(false);
@@ -1381,8 +1824,10 @@ impl<const N: usize> KNet<N> {
             inflight: 0,
             sending: false,
             send_away: false,
+            recv_job: None,
+            send_job: None,
             out: VecDeque::new(),
-            local_peer: false,
+            local_peer: None,
             st: SendState::boxed(),
             zc_seq: 0,
             zc_hold: Vec::new(),
@@ -1398,6 +1843,7 @@ impl<const N: usize> KNet<N> {
             zrx: false,
             zarmed: false,
             zpend: zcrx::book::Pending::default(),
+            detach: None,
         };
         let slot = match self.free.pop() {
             Some(s) => {
@@ -1454,6 +1900,39 @@ impl<const N: usize> KNet<N> {
         resumed
     }
 
+    /// Monotonic clock of the completion diagnostics ([`KStats::cqe_peak_ns`]). Production: `Instant::now`. The test
+    /// build also counts the reads of this transport, so a test can assert that the timing costs a constant per reap
+    /// batch instead of one read per completion (MSGR-5).
+    #[inline]
+    fn diag_clock(&mut self) -> Instant {
+        #[cfg(test)]
+        {
+            self.diag_clocks += 1;
+        }
+        Instant::now()
+    }
+
+    /// Whether the peer of connection `slot` is an address of this host (loopback route: `127/8` or a local interface
+    /// address). Resolved on the first read and kept on the connection: the interface dump
+    /// ([`crate::netaddr::local_addrs`], a netlink `getifaddrs` walk) is paid at most once per connection, and only by
+    /// something that reads the locality — a default config (`zc_min = 0`, no RDMA upgrade) reads it never, so an
+    /// accept or dial on a data core stays free of it (MSGR-9).
+    fn local_peer(&mut self, slot: u32) -> bool {
+        let Some(c) = self.slots[slot as usize].as_mut() else {
+            return false;
+        };
+        if let Some(local) = c.local_peer {
+            return local;
+        }
+        let local = peer_is_local(c.fd);
+        c.local_peer = Some(local);
+        #[cfg(test)]
+        {
+            self.local_dumps += 1;
+        }
+        local
+    }
+
     /// Reap completions and feed the OSD. Returns true if anything happened (the OSD may have output pending).
     pub fn poll<D: Driver>(&mut self, d: &mut D, now: Duration) -> bool {
         let resumed_accept = self.resume_bounded_accepts(d);
@@ -1478,10 +1957,15 @@ impl<const N: usize> KNet<N> {
             }
             let n = batch.len();
             work |= n > 0;
+            // a completion the kernel dropped would leave inflight counts (recv/send/connect) or the wake read unarmed
+            self.check_cq();
+            // The completion diagnostics cost two clock reads per reap batch (start, end) whatever it holds; per-
+            // completion reads were two `clock_gettime` per CQE. A batch of one is that completion's handler time and
+            // keeps its kind; a larger batch is reported as a whole (`K_BATCH`).
+            let t0 = if n > 0 { Some(self.diag_clock()) } else { None };
             for &(u, res, flags) in &batch {
                 let (kind, slot, seq) =
                     (u & 0xf, ((u >> 4) & 0x0fff_ffff) as u32, (u >> 32) as u32);
-                let t0 = Instant::now();
                 match kind {
                     K_ACCEPT => self.on_accept(d, slot as usize, res, flags, now),
                     K_ACCEPT_READY => {
@@ -1501,21 +1985,21 @@ impl<const N: usize> KNet<N> {
                     K_DRECV => self.on_drecv(d, slot, res, now),
                     K_SEND => self.on_send(d, slot, seq, res, flags, now),
                     K_CONN => self.on_connect(d, slot, res, now),
-                    K_WAKE => self.arm_wake(),
+                    K_WAKE => self.on_wake_slot(slot, seq),
+                    K_CANCEL => self.on_cancel_done(slot),
                     K_HRECV => self.on_hrecv(slot, res),
                     K_HSEND => self.on_hsend(slot, res),
                     K_PBUF => self.on_pbuf(slot, seq, res),
-                    K_STORE => {
-                        if let Some((_, armed)) = self.store_ring.as_mut() {
-                            *armed = false;
-                        }
-                    }
                     #[cfg(feature = "rdma")]
                     K_RDMA => self.on_rdma_wake(slot as usize),
                     K_ZWAKE => self.zwake_armed = false,
                     _ => {}
                 }
-                let ns = t0.elapsed().as_nanos() as u64;
+            }
+            if let Some(t0) = t0 {
+                let ns = self.diag_clock().duration_since(t0).as_nanos() as u64;
+                // one completion: its handler time and its kind; more: the batch (see the comment above the loop)
+                let kind = if n == 1 { batch[0].0 & 0xf } else { K_BATCH };
                 if ns > self.stats.cqe_peak_ns {
                     self.stats.cqe_peak_ns = ns;
                     self.stats.cqe_peak_kind = kind;
@@ -1669,8 +2153,14 @@ impl<const N: usize> KNet<N> {
                         }
                     }
                     match keep {
-                        Some(fd) => self.accept_here(d, l, fd, peer, false, now),
-                        None => self.stats.placed_away += 1,
+                        Some(fd) => {
+                            d.net_placed(Placed::Kept);
+                            self.accept_here(d, l, fd, peer, false, now);
+                        }
+                        None => {
+                            d.net_placed(Placed::Away);
+                            self.stats.placed_away += 1;
+                        }
                     }
                 }
                 None => {
@@ -1718,7 +2208,6 @@ impl<const N: usize> KNet<N> {
         let slot = self.add_conn_counted(fd, id, false, counted);
         if let Some(c) = self.slots[slot as usize].as_mut() {
             c.public = self.lst[l].0 == 0;
-            c.local_peer = local_peer(fd);
         }
         let zrx = self.zrx.is_some()
             && (self.znapi == 0
@@ -1743,6 +2232,7 @@ impl<const N: usize> KNet<N> {
         let mut any = false;
         while let Some(a) = self.place.as_ref().and_then(KPlace::take) {
             let fd = a.fd.into_raw_fd();
+            d.net_placed(Placed::Adopted);
             self.accept_here(d, a.l, fd, a.peer, true, now);
             self.stats.adopted += 1;
             any = true;
@@ -1797,6 +2287,9 @@ impl<const N: usize> KNet<N> {
                 } else {
                     if !silent {
                         d.on_bytes(id, self.bufs.buf(b, res as usize), now);
+                    } else if let Some(rx) = c.detach.as_mut() {
+                        // a receive that completed before the detach cancel: the next owner decodes it
+                        rx.extend_from_slice(self.bufs.buf(b, res as usize));
                     }
                     self.bufs.give(b);
                 }
@@ -1962,7 +2455,7 @@ impl<const N: usize> KNet<N> {
             c.resume(&mut self.stats, now);
             match c.rx {
                 Rx::Direct(_) => self.submit_drecv(slot),
-                Rx::Away | Rx::Eof => {}
+                Rx::Away | Rx::Idle | Rx::Eof => {}
                 Rx::Cancelling => self.start_direct(d, slot),
                 Rx::Multi => self.arm_recv(slot),
             }
@@ -2137,12 +2630,14 @@ impl<const N: usize> KNet<N> {
             id: c.id,
             fd: c.fd,
             dx,
+            idx: 0,
             got: 0,
             failed: None,
         };
         match sp.submit(job) {
-            Ok(()) => {
+            Ok(handoff) => {
                 // the fd stays open and the slot keeps its id until the job is back
+                c.recv_job = Some(handoff);
                 c.inflight += 1;
                 self.stats.spread_jobs += 1;
                 true
@@ -2219,6 +2714,7 @@ impl<const N: usize> KNet<N> {
                 continue;
             };
             c.inflight -= 1;
+            c.recv_job = None;
             c.rx = Rx::Direct(j.dx);
             self.stats.rx_bytes += j.got as u64;
             self.stats.direct_bytes += j.got as u64;
@@ -2238,12 +2734,16 @@ impl<const N: usize> KNet<N> {
             };
             c.inflight -= 1;
             c.send_away = false;
+            c.send_job = None;
             let spare = std::mem::replace(&mut c.st, j.st);
             self.spare_st.push(spare);
             #[cfg(feature = "cut-probe")]
             c.probe.tx_sent(j.sent);
             self.stats.tx_bytes += j.sent as u64;
-            d.output_written(j.id, j.sent);
+            // another connection owns the id now (a redial after close): its receipts must not take these bytes
+            if self.by_id.get(&j.id).is_none_or(|&s| s == slot) {
+                d.output_written(j.id, j.sent);
+            }
             match j.failed {
                 None => self.send_finished(d, slot),
                 Some(_) => {
@@ -2319,7 +2819,10 @@ impl<const N: usize> KNet<N> {
             return;
         }
         let sent = res as usize;
-        d.output_written(c.id, sent);
+        // another connection owns the id now (a redial after close): its receipts must not take these bytes
+        if self.by_id.get(&c.id).is_none_or(|&s| s == slot) {
+            d.output_written(c.id, sent);
+        }
         #[cfg(feature = "cut-probe")]
         c.probe.tx_sent(sent);
         self.stats.tx_bytes += sent as u64;
@@ -2347,7 +2850,11 @@ impl<const N: usize> KNet<N> {
         c.sending = false;
         // A notification consumed while this send was in flight must be retried now. Pull only
         // this connection's output; no global scan and no wait for another unrelated event.
-        if c.out.is_empty() && !c.dying {
+        if c.out.is_empty()
+            && !c.dying
+            // another connection owns the id now (a redial after close): its output is not ours to pull
+            && self.by_id.get(&c.id).is_none_or(|&s| s == slot)
+        {
             d.poll_output_into(c.id, &mut c.out);
         }
         #[cfg(feature = "cut-probe")]
@@ -2386,18 +2893,25 @@ impl<const N: usize> KNet<N> {
             id: c.id,
             fd: c.fd,
             st,
+            idx: 0,
             sent: 0,
             failed: None,
         };
         match sp.submit_send(job) {
-            Ok(local) => {
+            Ok(sent) => {
+                let here = match sent {
+                    spread::Sent::Away(handoff) => {
+                        c.send_job = Some(handoff);
+                        None
+                    }
+                    spread::Sent::Here(i) => Some(i),
+                };
                 // the fd stays open and the slot keeps its id until the job is back
                 c.inflight += 1;
                 c.sending = true;
                 c.send_away = true;
                 self.stats.send_jobs += 1;
-                if let Some(j) = local {
-                    let i = self.spread.as_mut().expect("spread").park_send(j);
+                if let Some(i) = here {
                     self.submit_hsend(i);
                 }
                 true
@@ -2472,7 +2986,6 @@ impl<const N: usize> KNet<N> {
             // closed by the OSD while dialing
         } else if res == 0 {
             c.dialing = false;
-            c.local_peer = local_peer(c.fd);
             d.on_connected(id, now);
             self.arm_recv(slot);
             self.flush_one(d, id);
@@ -2538,9 +3051,11 @@ impl<const N: usize> KNet<N> {
     /// ring-fd close tears down asynchronously, so a request still in flight could write into freed memory): stop the
     /// sockets (those lent to a spread core keep working: only this ring's requests on them are cancelled), cancel
     /// dials, the helper-side spread jobs and the zcrx wake read, then reap until none is in flight
-    /// ([`retire_pending`](Self::retire_pending)). Requests still in flight after [`DROP_DRAIN_LIMIT`] keep their memory
-    /// for good: provided buffers, connections, spread jobs and the wake target are leaked (loud). Requests that
-    /// reference no memory of ours (accepts, readiness polls, the leaked mesh wake read) end with the ring. Idempotent.
+    /// ([`retire_pending`](Self::retire_pending)). Entries the SQ refused during the drain wait in
+    /// [`SqOverflow`] and are flushed at the start of every drain pass, so the cancels reach the kernel. Requests still
+    /// in flight after [`DROP_DRAIN_LIMIT`] keep their memory for good: provided buffers, connections, spread jobs and
+    /// the wake target are leaked (loud). Entries still waiting at the end were never handed to the kernel, so the
+    /// memory that is freed here is not referenced by any request; they end with the ring. Idempotent.
     fn retire(&mut self) {
         let mut cancel = Vec::new();
         for (slot, c) in self.slots.iter().enumerate() {
@@ -2591,6 +3106,8 @@ impl<const N: usize> KNet<N> {
         }
         let t0 = Instant::now();
         loop {
+            // queued entries (the retire cancels above) ahead of the drain: they free the in-flight requests it waits for
+            self.flush();
             let left = self.retire_pending();
             if left == 0 {
                 break;
@@ -2612,12 +3129,14 @@ impl<const N: usize> KNet<N> {
             let ts = Timespec::new().nsec(100_000_000);
             let args = io_uring::types::SubmitArgs::new().timespec(&ts);
             self.stats.enters += 1;
-            let _ = self.ring.submitter().submit_with_args(1, &args);
+            let r = self.ring.submitter().submit_with_args(1, &args);
+            drain_enter(&mut self.overflow, r);
             loop {
                 let next = self.ring.completion().next();
                 let Some(cqe) = next else { break };
                 self.retire_cqe(cqe.user_data(), cqe.result(), cqe.flags());
             }
+            self.check_cq();
         }
         for c in std::mem::take(&mut self.slots).iter().flatten() {
             // a socket lent to a spread core (receive or send job out, cores stop one by one): that core issues its next
@@ -2658,7 +3177,7 @@ impl<const N: usize> KNet<N> {
         let (kind, slot) = (u & 0xf, ((u >> 4) & 0x0fff_ffff) as usize);
         match kind {
             // one count per request: multishot receives and zero-copy sends (notification) end without MORE
-            K_RECV | K_DRECV | K_CONN | K_SEND if !cqueue::more(flags) => {
+            K_RECV | K_DRECV | K_CONN | K_SEND | K_CANCEL if !cqueue::more(flags) => {
                 if let Some(c) = self.slots.get_mut(slot).and_then(Option::as_mut) {
                     c.inflight -= 1;
                 }
@@ -2733,14 +3252,71 @@ impl<const N: usize> KNet<N> {
         }
         stop_socket(c);
         if c.dialing && c.inflight > 0 {
+            // cancel every request on the fd; it counts in `inflight` so the socket is closed (and its number reused)
+            // only after the cancel ran, even when the SQ is full and the entry waits in the backlog
+            c.inflight += 1;
             let fd = c.fd;
             let e = opcode::AsyncCancel2::new(CancelBuilder::fd(Fd(fd)).all())
                 .build()
-                .user_data(K_IGN);
+                .user_data(ud(K_CANCEL, slot, 0));
             self.push(e);
-            // submitted before the fd can be closed (and its number reused): a queued cancel must never hit a new socket
-            self.stats.enters += 1;
-            let _ = self.ring.submit();
+            // ahead of every later request of this ring: the backlog keeps the submission order
+            self.flush();
+            self.enter();
+        }
+        // A spread job the helper has not started is withdrawn: no part of this teardown waits for another core. A
+        // job the helper already took goes on in its ring, where the shutdown above ends its syscall.
+        self.withdraw_job(slot, false);
+        self.withdraw_job(slot, true);
+        self.maybe_free(slot);
+    }
+
+    /// Withdraw the connection's queued spread job (`send` = the output half) if its helper has not started it: the
+    /// job never runs, so nothing of this connection waits on that core any more, and the slot and fd are the owner's
+    /// to release. A job the helper already took stays counted (`inflight`) until its ring reports it (see
+    /// [`teardown`](Self::teardown)).
+    fn withdraw_job(&mut self, slot: u32, send: bool) {
+        let Some(c) = self.slots[slot as usize].as_mut() else {
+            return;
+        };
+        let job = if send {
+            c.send_job.take()
+        } else {
+            c.recv_job.take()
+        };
+        let Some(job) = job else {
+            return;
+        };
+        if !self
+            .spread
+            .as_ref()
+            .is_some_and(|sp| sp.withdraw(job, send))
+        {
+            // the helper took it: it runs there and comes back through the done ring
+            let c = self.slots[slot as usize].as_mut().expect("slot");
+            if send {
+                c.send_job = Some(job);
+            } else {
+                c.recv_job = Some(job);
+            }
+            return;
+        }
+        let Some(c) = self.slots[slot as usize].as_mut() else {
+            return;
+        };
+        c.inflight -= 1;
+        if send {
+            c.send_away = false;
+            c.sending = false;
+        } else {
+            c.rx = Rx::Idle;
+        }
+    }
+
+    /// The fd-wide cancel of a torn-down dialing connection ran: the slot may close its fd (see [`teardown`](Self::teardown)).
+    fn on_cancel_done(&mut self, slot: u32) {
+        if let Some(c) = self.slots[slot as usize].as_mut() {
+            c.inflight -= 1;
         }
         self.maybe_free(slot);
     }
@@ -2762,8 +3338,17 @@ impl<const N: usize> KNet<N> {
                 }
             }
             self.hold_budget -= c.rmem;
-            // SAFETY: nothing references the fd any more.
-            unsafe { libc::close(c.fd) };
+            if let Some(rx) = c.detach.take() {
+                self.detached.push(Detached {
+                    id: c.id,
+                    // SAFETY: the slot owned the fd and no request of this ring references it any more.
+                    fd: unsafe { OwnedFd::from_raw_fd(c.fd) },
+                    rx,
+                });
+            } else {
+                // SAFETY: nothing references the fd any more.
+                unsafe { libc::close(c.fd) };
+            }
             self.free.push(slot);
             if let Some(p) = &self.place {
                 p.lose();
@@ -2880,17 +3465,20 @@ impl<const N: usize> KNet<N> {
             let IpAddr::V4(v4) = src else {
                 unreachable!("filtered")
             };
-            steered = matches!(to, SocketAddr::V4(_))
-                && d.dial_owner(id).is_some_and(|me| {
-                    listen::pick_src_port(
-                        fd,
-                        v4,
-                        &self.src_ports,
-                        self.cfg.peer_cores,
-                        me % self.cfg.peer_cores,
-                        &mut self.rnd,
-                    )
-                });
+            if matches!(to, SocketAddr::V4(_))
+                && let Some(me) = d.dial_owner(id)
+            {
+                steered = listen::pick_src_port(
+                    fd,
+                    v4,
+                    &self.src_ports,
+                    self.cfg.peer_cores,
+                    me % self.cfg.peer_cores,
+                    &mut self.rnd,
+                );
+                // `dump_net_cores`: the source-port class worked, or this dial asks the peer to relay
+                d.net_dial_steered(steered);
+            }
         }
         if !steered
             && let Some(src) = src
@@ -2917,8 +3505,8 @@ impl<const N: usize> KNet<N> {
         let lt = opcode::LinkTimeout::new(&raw const dl.timeout)
             .build()
             .user_data(K_IGN);
-        self.push(conn);
-        self.push(lt);
+        // one chain: the connect and its timeout reach the kernel in the same submit batch
+        self.overflow.push_linked(&mut self.ring, conn, lt);
         self.stats.dialed += 1;
     }
 
@@ -2975,6 +3563,10 @@ impl<const N: usize> KNet<N> {
 
     /// Start a send from the connection's queue.
     fn submit_send(&mut self, slot: u32) {
+        // The peer's locality (an interface dump until resolved) matters only to the zero-copy gate: a transport that
+        // cannot send zero copy (`zc_min = 0`, the default) never reads it, so no accept or dial dumps the interface
+        // list (MSGR-9).
+        let local = self.cfg.zc_min > 0 && self.zc && self.local_peer(slot);
         let Some(c) = self.slots[slot as usize].as_mut() else {
             return;
         };
@@ -3007,9 +3599,9 @@ impl<const N: usize> KNet<N> {
         // and their truesize counts every touched page (payload/truesize 237/256 for a 64 KiB segment vs 252 copied).
         // On loopback the sender's skb is the receiver's, and the receiver sizes its window from the ratio of the
         // segments it measured: a socket mixing both kinds (small copied sends between large zero-copy ones) advertised
-        // a window its rcvbuf could not hold -> prune / PROTO_MEM drop -> RTO (adr 0061, measured on ice-a kstall 4M).
+        // a window its rcvbuf could not hold -> prune / PROTO_MEM drop -> RTO (adr 0061, measured on lab-a kstall 4M).
         c.st.zc = self.zc
-            && !c.local_peer
+            && !local
             && self.cfg.zc_min > 0
             && total >= self.cfg.zc_min
             && total >= ZC_RUN * c.st.runs.len();

@@ -9,7 +9,7 @@
 //! the OSD code needs no generics over the backend; variants that are not compiled in do not exist (a build with one
 //! backend collapses every match; adr 0024 zero-cost).
 
-use crate::{BlockDev, Completion, Geometry, IoBuf, Nanos, Submit};
+use crate::{BlockDev, Completion, Geometry, IoBuf, Nanos, OldestIo, Submit};
 #[cfg(any(feature = "lab", feature = "kernel"))]
 use std::path::PathBuf;
 
@@ -33,17 +33,10 @@ pub enum DevSpec {
     Kernel { path: PathBuf },
 }
 
-/// `8G`, `512M`, `4096`, ... (binary units).
+/// `8G`, `512M`, `4096`, ... (the deployment contract's size spelling,
+/// [`cephconf::size_with_units`]).
 pub fn parse_size(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let (n, mul) = match s.chars().last()? {
-        'k' | 'K' => (&s[..s.len() - 1], 1u64 << 10),
-        'm' | 'M' => (&s[..s.len() - 1], 1 << 20),
-        'g' | 'G' => (&s[..s.len() - 1], 1 << 30),
-        't' | 'T' => (&s[..s.len() - 1], 1 << 40),
-        _ => (s, 1),
-    };
-    n.trim().parse::<u64>().ok()?.checked_mul(mul)
+    cephconf::size_with_units(s)
 }
 
 impl DevSpec {
@@ -493,6 +486,9 @@ impl IoBuf for AnyBuf {
     fn len(&self) -> usize {
         bufmatch!(self, b => IoBuf::len(b))
     }
+    fn is_shared(&self) -> bool {
+        bufmatch!(self, b => IoBuf::is_shared(b))
+    }
     fn as_slice(&self) -> &[u8] {
         bufmatch!(self, b => IoBuf::as_slice(b))
     }
@@ -580,8 +576,11 @@ macro_rules! poll_into {
         $out.extend(v.drain(..).map(|c| Completion {
             tag: c.tag,
             op: c.op,
+            lba: c.lba,
             result: c.result,
             buf: c.buf.map($wrap),
+            latency_ns: c.latency_ns,
+            device_latency_ns: c.device_latency_ns,
         }));
         $scr.with(|s| *s.borrow_mut() = v);
         n
@@ -591,6 +590,22 @@ macro_rules! poll_into {
 impl BlockDev for AnyDev {
     type Buf = AnyBuf;
 
+    fn name(&self) -> &str {
+        dispatch!(self, d => d.name())
+    }
+    fn rmw_domain(&self) -> u64 {
+        dispatch!(self, d => d.rmw_domain())
+    }
+    fn note_pass(&mut self, now: Nanos) {
+        match self {
+            #[cfg(feature = "lab")]
+            AnyDev::File(d) => d.note_pass(now),
+            #[cfg(feature = "spdk")]
+            AnyDev::Spdk(d) => d.note_pass(now),
+            #[cfg(feature = "kernel")]
+            AnyDev::Kernel(d) => d.note_pass(now),
+        }
+    }
     fn geometry(&self) -> Geometry {
         dispatch!(self, d => d.geometry())
     }
@@ -624,6 +639,16 @@ impl BlockDev for AnyDev {
             AnyDev::Kernel(d) => d.try_alloc_io_uninit(len).map(AnyBuf::K),
         }
     }
+    fn try_alloc_staging(&mut self, len: usize) -> Result<AnyBuf, Option<u64>> {
+        match self {
+            #[cfg(feature = "lab")]
+            AnyDev::File(d) => d.try_alloc_staging(len).map(AnyBuf::Mem),
+            #[cfg(feature = "spdk")]
+            AnyDev::Spdk(d) => d.try_alloc_staging(len).map(AnyBuf::Dma),
+            #[cfg(feature = "kernel")]
+            AnyDev::Kernel(d) => d.try_alloc_staging(len).map(AnyBuf::K),
+        }
+    }
     fn try_alloc_buf_uninit(&mut self, len: usize) -> Option<AnyBuf> {
         match self {
             #[cfg(feature = "lab")]
@@ -634,6 +659,13 @@ impl BlockDev for AnyDev {
             AnyDev::Kernel(d) => d.try_alloc_buf_uninit(len).map(AnyBuf::K),
         }
     }
+    fn recycles_io_bufs(&self) -> bool {
+        dispatch!(self, d => d.recycles_io_bufs())
+    }
+    fn io_buf_release_epoch(&self) -> Option<u64> {
+        dispatch!(self, d => d.io_buf_release_epoch())
+    }
+
     fn release_pooled(&mut self) {
         dispatch!(self, d => d.release_pooled())
     }
@@ -657,14 +689,14 @@ impl BlockDev for AnyDev {
             AnyDev::Kernel(d) => AnyBuf::K(d.alloc_buf_ram_uninit(len)),
         }
     }
-    fn trim_ram(&mut self) {
+    fn trim_ram(&mut self, consumer: u32, budget: u64) {
         match self {
             #[cfg(feature = "lab")]
-            AnyDev::File(d) => d.trim_ram(),
+            AnyDev::File(d) => d.trim_ram(consumer, budget),
             #[cfg(feature = "spdk")]
-            AnyDev::Spdk(d) => d.trim_ram(),
+            AnyDev::Spdk(d) => d.trim_ram(consumer, budget),
             #[cfg(feature = "kernel")]
-            AnyDev::Kernel(d) => d.trim_ram(),
+            AnyDev::Kernel(d) => d.trim_ram(consumer, budget),
         }
     }
     fn view_buf(&mut self, data: &bytes::Bytes) -> Option<AnyBuf> {
@@ -685,6 +717,12 @@ impl BlockDev for AnyDev {
     }
     fn queue_depth(&self) -> usize {
         dispatch!(self, d => d.queue_depth())
+    }
+    fn in_flight(&self) -> usize {
+        dispatch!(self, d => d.in_flight())
+    }
+    fn oldest_in_flight(&self) -> Option<OldestIo> {
+        dispatch!(self, d => d.oldest_in_flight())
     }
     fn submit_write(&mut self, lba: u64, buf: AnyBuf, tag: u64) -> Submit<AnyBuf> {
         match (self, buf) {
@@ -733,6 +771,9 @@ impl BlockDev for AnyDev {
     }
     fn wait_hint(&mut self) -> Option<std::time::Duration> {
         dispatch!(self, d => d.wait_hint())
+    }
+    fn wait_completion(&mut self, max: std::time::Duration) {
+        dispatch!(self, d => d.wait_completion(max))
     }
     fn dealloc_limits(&self) -> crate::DeallocLimits {
         dispatch!(self, d => d.dealloc_limits())
@@ -885,6 +926,62 @@ impl HealthProbe {
             HealthProbe::Spdk(c) => c.ident(),
             #[cfg(any(feature = "lab", feature = "kernel"))]
             HealthProbe::Kernel(k) => k.ident(),
+        }
+    }
+    /// Identify Controller + Namespace pages of the direct route (the device data of the smartctl-style document).
+    pub fn identify(&self) -> Result<crate::health::Identify, crate::health::SmartError> {
+        match self {
+            #[cfg(feature = "spdk")]
+            HealthProbe::Spdk(c) => c.identify().map_err(crate::health::SmartError::Failed),
+            #[cfg(any(feature = "lab", feature = "kernel"))]
+            HealthProbe::Kernel(k) => k.identify(),
+        }
+    }
+    /// One direct-route refresh for the smartctl-style document: both Identify pages, the SMART/Health log and the two
+    /// device-health logs. A route decision must see a refusal of any of these reads.
+    pub fn health(&self) -> Result<crate::health::Health, crate::health::SmartError> {
+        use crate::health::{ErrorLog, SelfTestLog, SmartError};
+        let identify = self.identify()?;
+        let smart = self.smart()?;
+        // Error Information log: the entries smartctl -x reads, with RAE so the read clears no asynchronous event
+        let mut b = vec![0u8; identify.ctrl.error_log_entries() * 64];
+        self.get_log(0x01, true, &mut b)?;
+        let error = ErrorLog::parse(&b)
+            .ok_or_else(|| SmartError::Failed("short error information log".to_owned()))?;
+        // Device Self-test log: only when the controller supports self-tests (OACS bit 4), as smartctl does
+        let self_test = if identify.ctrl.self_test() {
+            let mut b = vec![0u8; SelfTestLog::BYTES];
+            self.get_log(0x06, false, &mut b)?;
+            Some(
+                SelfTestLog::parse(&b)
+                    .ok_or_else(|| SmartError::Failed("short self-test log".to_owned()))?,
+            )
+        } else {
+            None
+        };
+        Ok(crate::health::Health {
+            identify,
+            smart,
+            error,
+            self_test,
+        })
+    }
+
+    /// One read-only Get Log Page of the direct route (broadcast NSID) into `buf`; `rae` keeps the read from clearing
+    /// asynchronous events (the Error Information log).
+    fn get_log(
+        &self,
+        log_id: u8,
+        rae: bool,
+        buf: &mut [u8],
+    ) -> Result<(), crate::health::SmartError> {
+        match self {
+            #[cfg(feature = "spdk")]
+            HealthProbe::Spdk(c) => c
+                .get_log(log_id, rae, buf)
+                .map_err(crate::health::SmartError::Failed),
+            #[cfg(any(feature = "lab", feature = "kernel"))]
+            HealthProbe::Kernel(k) => k.get_log(log_id, rae, buf),
         }
     }
     pub fn smart(&self) -> Result<crate::health::Smart, crate::health::SmartError> {

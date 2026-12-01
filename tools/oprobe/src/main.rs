@@ -4,6 +4,7 @@
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! oprobe CLI. See `oprobe help`.
+use oprobe::Failure;
 use oprobe::client::{Opts, Probe, Target};
 use oprobe::harness::{self, ScriptFile};
 use oprobe::render::{Detail, render_reply};
@@ -17,6 +18,8 @@ oprobe: dev-only RADOS client (compound MOSDOp scripts, differential harness)
 global options: --conf F  --mon ADDR  --keyring F  --entity client.admin  --mode crc|secure|auto
                 --timeout SECS  --resend (resend after timeout/connection loss; off by default)  -v
                 --osd-src-port N (local TCP port of the OSD connections: fixed 4-tuple = same OSD accept core in every run; default: kernel picks)
+                --pending-dump F (TSV of the ops still in flight when the run ends; SIGTERM/SIGINT collects all clients of the process)
+exit codes: 0 ok, 1 runtime failure (conf/keyring, mon/OSD, local I/O), 2 usage error
 commands:
   omap-workload -p POOL [options]                   configurable async OMAP cycles (see `oprobe omap-workload --help`)
   omapbench -p POOL [options]                       omap stress test (see `oprobe omapbench --help`)
@@ -111,19 +114,17 @@ fn nonce() -> String {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match run(std::env::args().skip(1).collect()) {
         Ok(code) => code,
-        Err(e) => {
-            eprintln!("oprobe: {e}");
-            ExitCode::from(2)
+        Err(failure) => {
+            eprintln!("oprobe: {}", failure.message());
+            failure.exit_code()
         }
     }
 }
 
-fn run() -> Result<ExitCode, String> {
-    let mut a = Args {
-        v: std::env::args().skip(1).collect(),
-    };
+fn run(args: Vec<String>) -> Result<ExitCode, Failure> {
+    let mut a = Args { v: args };
     if a.v.first().is_some_and(|c| c == "--version" || c == "-V") {
         println!("oprobe {}", oprobe::VERSION);
         return Ok(ExitCode::SUCCESS);
@@ -175,7 +176,9 @@ fn run() -> Result<ExitCode, String> {
     if let Some(x) = a.take(&["--mode"])? {
         // the messenger mode only: a subcommand option of the same name would be taken here silently
         if !matches!(x.as_str(), "crc" | "secure" | "auto") {
-            return Err(format!("--mode {x}: messenger mode crc|secure|auto"));
+            return Err(Failure::Usage(format!(
+                "--mode {x}: messenger mode crc|secure|auto",
+            )));
         }
         o.mode = x;
     }
@@ -188,6 +191,7 @@ fn run() -> Result<ExitCode, String> {
     if let Some(x) = a.take(&["--osd-src-port"])? {
         o.osd_src_port = Some(x.parse().map_err(|_| "bad --osd-src-port")?);
     }
+    o.pending_dump = a.take(&["--pending-dump"])?;
     o.verbose = a.flag("-v");
     o.resend_lost = a.flag("--resend");
     let pool = a.take(&["-p", "--pool"])?;
@@ -261,11 +265,11 @@ fn run() -> Result<ExitCode, String> {
     if cmd == "hotobj" {
         return oprobe::hotobj::cli(a.v, o, pool);
     }
-    let mut p = Probe::connect(o)?;
+    let mut p = Probe::connect(o).map_err(Failure::Runtime)?;
     match cmd.as_str() {
         "mon" => {
             let j = a.v.first().ok_or("mon: JSON required")?;
-            let (r, rs, data) = p.mon_command(j)?;
+            let (r, rs, data) = p.mon_command(j).map_err(Failure::Runtime)?;
             println!("r={r} rs={rs:?}\n{}", String::from_utf8_lossy(&data));
             Ok(if r == 0 {
                 ExitCode::SUCCESS
@@ -287,19 +291,22 @@ fn run() -> Result<ExitCode, String> {
                     .map_or(Ok(3), |x| x.parse())
                     .map_err(|_| "bad SIZE")?;
             let exists = p.osdmap().pool_id_by_name(&name).is_some();
-            create_pool(&name, pgs, size, exists, |cmd| p.mon_command(cmd))?;
-            let id = p.wait_pool(&name, 30)?;
+            create_pool(&name, pgs, size, exists, |cmd| p.mon_command(cmd))
+                .map_err(Failure::Runtime)?;
+            let id = p.wait_pool(&name, 30).map_err(Failure::Runtime)?;
             println!("pool {name} id {id}");
             Ok(ExitCode::SUCCESS)
         }
         "pool-delete" => {
             let name = a.v.first().ok_or("pool-delete NAME")?.clone();
-            let (r, rs, _) = p.mon_command(&oprobe::client::pool_rm_cmd(&name))?;
+            let (r, rs, _) = p
+                .mon_command(&oprobe::client::pool_rm_cmd(&name))
+                .map_err(Failure::Runtime)?;
             println!("delete r={r} {rs}");
             Ok(pool_delete_result(r, || p.wait_pool_gone(&name, 30)))
         }
         "map" => {
-            let pid = pool_id(&p, &pool_arg("map")?)?;
+            let pid = pool_id(&p, &pool_arg("map")?).map_err(Failure::Runtime)?;
             let oid = a.v.first().ok_or("map: OID required")?.clone().into_bytes();
             let t = Target {
                 pool: pid,
@@ -308,7 +315,7 @@ fn run() -> Result<ExitCode, String> {
                 key: key.into_bytes(),
                 force_osd: None,
             };
-            let pl = p.locate(&t)?;
+            let pl = p.locate(&t).map_err(Failure::Runtime)?;
             println!(
                 "epoch {} raw_pg {}.{:x} pg {}.{:x} up {:?} acting {:?} primary osd.{}",
                 pl.epoch,
@@ -323,12 +330,12 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "exec" => {
-            let pid = pool_id(&p, &pool_arg("exec")?)?;
+            let pid = pool_id(&p, &pool_arg("exec")?).map_err(Failure::Runtime)?;
             if a.v.len() < 2 {
                 return Err("exec: OID and SCRIPT required".into());
             }
             let oid = a.v[0].clone().into_bytes();
-            let text = script_text(&a.v[1..])?;
+            let text = script_text(&a.v[1..]).map_err(Failure::Runtime)?;
             let t = Target {
                 pool: pid,
                 oid,
@@ -339,7 +346,7 @@ fn run() -> Result<ExitCode, String> {
             let msgs = oprobe::script::parse_file(&text)?;
             let mut rc = 0u8;
             for m in &msgs {
-                let r = p.exec(&t, m)?;
+                let r = p.exec(&t, m).map_err(Failure::Runtime)?;
                 println!(
                     "# osd.{} pg {}.{:x} acting {:?} epoch {} attempts {} mode {}{}",
                     r.osd,
@@ -382,8 +389,8 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::from(rc))
         }
         "run" | "diff" | "capture" | "check" => {
-            let pid = pool_id(&p, &pool_arg(&cmd)?)?;
-            let files = select(harness::load_dir(&scripts)?, &a.v)?;
+            let pid = pool_id(&p, &pool_arg(&cmd)?).map_err(Failure::Runtime)?;
+            let files = select(harness::load_dir(&scripts).map_err(Failure::Runtime)?, &a.v)?;
             let nonce = nonce();
             let nsb = ns.as_bytes();
             let mut fails = 0;
@@ -391,18 +398,23 @@ fn run() -> Result<ExitCode, String> {
                 "run" => {
                     let osd = osd.ok_or("run: --osd N required")?;
                     for f in &files {
-                        print!("{}", harness::run_file(&mut p, pid, nsb, osd, f, &nonce)?);
+                        print!(
+                            "{}",
+                            harness::run_file(&mut p, pid, nsb, osd, f, &nonce)
+                                .map_err(Failure::Runtime)?
+                        );
                     }
                 }
                 "capture" => {
                     let osd = osd.ok_or("capture: --osd N required")?;
                     let dir = out_dir.ok_or("capture: --out DIR required")?;
-                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    std::fs::create_dir_all(&dir).map_err(|e| Failure::Runtime(e.to_string()))?;
                     for f in &files {
-                        let t = harness::run_file(&mut p, pid, nsb, osd, f, &nonce)?;
+                        let t = harness::run_file(&mut p, pid, nsb, osd, f, &nonce)
+                            .map_err(Failure::Runtime)?;
                         let path = Path::new(&dir).join(format!("{}.out", f.name));
                         std::fs::write(&path, &t)
-                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                            .map_err(|e| Failure::Runtime(format!("{}: {e}", path.display())))?;
                         println!("captured {}", path.display());
                     }
                 }
@@ -410,10 +422,11 @@ fn run() -> Result<ExitCode, String> {
                     let osd = osd.ok_or("check: --osd N required")?;
                     let dir = out_dir.ok_or("check: --dir DIR required")?;
                     for f in &files {
-                        let t = harness::run_file(&mut p, pid, nsb, osd, f, &nonce)?;
+                        let t = harness::run_file(&mut p, pid, nsb, osd, f, &nonce)
+                            .map_err(Failure::Runtime)?;
                         let path = Path::new(&dir).join(format!("{}.out", f.name));
                         let want = std::fs::read_to_string(&path)
-                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                            .map_err(|e| Failure::Runtime(format!("{}: {e}", path.display())))?;
                         match harness::diff("golden", &want, &format!("osd.{osd}"), &t) {
                             None => println!("PASS {}", f.name),
                             Some(d) => {
@@ -429,8 +442,10 @@ fn run() -> Result<ExitCode, String> {
                         osd_b.ok_or("diff: --b M required")?,
                     );
                     for f in &files {
-                        let ta = harness::run_file(&mut p, pid, nsb, x, f, &nonce)?;
-                        let tb = harness::run_file(&mut p, pid, nsb, y, f, &nonce)?;
+                        let ta = harness::run_file(&mut p, pid, nsb, x, f, &nonce)
+                            .map_err(Failure::Runtime)?;
+                        let tb = harness::run_file(&mut p, pid, nsb, y, f, &nonce)
+                            .map_err(Failure::Runtime)?;
                         match harness::diff(&format!("osd.{x}"), &ta, &format!("osd.{y}"), &tb) {
                             None => println!("SAME {}", f.name),
                             Some(d) => {
@@ -448,7 +463,7 @@ fn run() -> Result<ExitCode, String> {
                 ExitCode::from(1)
             })
         }
-        o => Err(format!("unknown command '{o}' (try help)")),
+        o => Err(Failure::Usage(format!("unknown command '{o}' (try help)"))),
     }
 }
 
@@ -556,6 +571,74 @@ mod tests {
         let e = script_text(&[format!("@{}", missing.display())]).unwrap_err();
         assert!(e.contains("typo.ops"), "{e}");
         assert_eq!(script_text(&["read 0 1".into()]).unwrap(), "read 0 1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An unreadable conf is a runtime failure (exit 1), a global option without its value a usage error
+    /// (exit 2): a mon that is down must not look like a mistyped flag.
+    #[test]
+    fn runtime_failures_exit_1_and_usage_errors_exit_2() {
+        let dir = std::env::temp_dir().join(format!("oprobe-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let keyring = dir.join("keyring");
+        std::fs::write(
+            &keyring,
+            "[client.admin]\n\tkey = AQAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAA==\n",
+        )
+        .expect("write keyring");
+        let conf = dir.join("typo.conf");
+        let failure = run(vec![
+            "--conf".into(),
+            conf.display().to_string(),
+            "--keyring".into(),
+            keyring.display().to_string(),
+            "map".into(),
+        ])
+        .expect_err("a missing conf must fail");
+        assert_eq!(failure.exit_code(), ExitCode::from(1));
+        assert!(
+            failure.message().contains("typo.conf"),
+            "{}",
+            failure.message()
+        );
+        let failure = run(vec!["--mon".into()]).expect_err("--mon needs a value");
+        assert_eq!(failure.exit_code(), ExitCode::from(2));
+        assert_eq!(failure.message(), "--mon needs a value");
+        // a subcommand reads the same conf: its connect failure is a runtime failure too
+        let failure = run(vec![
+            "--conf".into(),
+            conf.display().to_string(),
+            "--keyring".into(),
+            keyring.display().to_string(),
+            "-p".into(),
+            "pool".into(),
+            "omapscan".into(),
+            "--object".into(),
+            "o".into(),
+        ])
+        .expect_err("a subcommand with a missing conf must fail");
+        assert_eq!(failure.exit_code(), ExitCode::from(1));
+        assert!(
+            failure.message().contains("typo.conf"),
+            "{}",
+            failure.message()
+        );
+        // a subcommand flag typo is a usage error, reported before any connect
+        let failure = run(vec![
+            "-p".into(),
+            "pool".into(),
+            "omapscan".into(),
+            "--object".into(),
+            "o".into(),
+            "--bogus".into(),
+        ])
+        .expect_err("a subcommand with a bad flag must fail");
+        assert_eq!(failure.exit_code(), ExitCode::from(2));
+        assert!(
+            failure.message().contains("--bogus"),
+            "{}",
+            failure.message()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

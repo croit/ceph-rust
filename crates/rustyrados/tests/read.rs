@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -86,6 +86,28 @@ fn validated_eagain_retains_original_read_until_bounded_redrive_completes() {
         ReadOutcome::Remote { result: -11, .. }
     ));
     assert_eq!(q.charged_bytes(), 0);
+}
+
+#[test]
+fn eagain_for_the_sent_attempt_redrives_after_a_same_route_force_resend() {
+    // A force-resend map that keeps pool, PG, primary and session redrives the request: the redrive clears the route of
+    // the next dispatch and leaves the sent attempt in place. A recoverable EAGAIN for that attempt must resubmit the
+    // request from the attempt that went out, not reject it as NotDispatched the way the driver's resubmission does.
+    let mut q = ReadQueue::with_retry_limit(1, 100, 12, 2).unwrap();
+    let token = q.submit(request()).unwrap();
+    q.set_deadline_us(token, 1_000, 1_000).unwrap();
+    let first = q.dispatch(token, route()).unwrap();
+    q.retry(token).unwrap();
+    assert_eq!(
+        q.reply_for_recovery(token, 2, 3, again(&first)),
+        Ok(ReplyAction::Recover)
+    );
+    q.retry(token)
+        .expect("an EAGAIN for the sent attempt resubmits after a redrive");
+    let next = q.dispatch(token, route()).unwrap();
+    assert_eq!(next.token, token);
+    assert_eq!(next.message.retry_attempt, 1);
+    assert!(q.is_pending(token));
 }
 
 #[test]
@@ -375,14 +397,35 @@ fn foreign_queue_token_is_rejected_even_when_slot_and_tid_match() {
 
 #[test]
 fn retry_preserves_identity_context_credit_and_excludes_old_replies() {
+    // A redrive that has not dispatched again leaves the attempt on the wire in place: its reply still answers the
+    // request (the redrive clears the *next* route, never the sent attempt), so a waiter is never parked on an
+    // answer the peer already gave.
+    let mut answered = ReadQueue::with_retry_limit(1, 100, 77, 2).unwrap();
+    let sent_token = answered.submit(request()).unwrap();
+    let sent = answered.dispatch(sent_token, route()).unwrap();
+    let sent_reply = reply(&sent, Bytes::from_static(b"old"));
+    answered.retry(sent_token).unwrap();
+    assert!(!answered.reply_is_superseded(sent_token, 0));
+    assert!(answered.reply(sent_token, 2, 3, sent_reply).unwrap());
+    let mut sent_out = [None];
+    assert_eq!(answered.poll_into(&mut sent_out), 1);
+    assert!(matches!(
+        &sent_out[0].as_ref().unwrap().outcome,
+        ReadOutcome::Remote { data, .. } if data.as_ref() == b"old"
+    ));
+
     let mut q = ReadQueue::with_retry_limit(1, 100, 77, 2).unwrap();
     let t = q.submit(request()).unwrap();
     let first = q.dispatch(t, route()).unwrap();
     let old_reply = reply(&first, Bytes::from_static(b"old"));
     let charged = q.charged_bytes();
     q.retry(t).unwrap();
-    assert_eq!(q.reply(t, 2, 3, old_reply.clone()), Err(DriverError::Stale));
-    assert_eq!(q.retry(t), Err(DriverError::NotDispatched));
+    // With the sent attempt still the only one there is, a further redrive is idempotent; a request that was never
+    // dispatched at all is still refused.
+    assert_eq!(q.retry(t), Ok(()));
+    let mut unsent = ReadQueue::with_retry_limit(1, 100, 77, 2).unwrap();
+    let undelivered = unsent.submit(request()).unwrap();
+    assert_eq!(unsent.retry(undelivered), Err(DriverError::NotDispatched));
     let new_route = ReadRoute {
         direct_read: false,
         osd: 4,

@@ -24,6 +24,7 @@ mod dependencies;
 pub mod dev;
 pub mod devidle;
 pub mod diag;
+pub mod encrypt;
 pub mod error;
 pub mod fastclock;
 #[cfg(test)]
@@ -32,10 +33,11 @@ pub mod fsck;
 pub mod fx;
 pub mod fzarena;
 pub mod layout;
-#[cfg(feature = "elastic")]
 pub mod lend;
+pub mod mounting;
 pub mod obj;
 pub mod olsm;
+pub mod pile;
 // Shared immutable-overlay mechanics, separate from direct-owned native LSM.
 // Each selected foreign backend owns its own buffer instance in State.
 #[cfg(all(feature = "splinterdb", not(feature = "rocksdb")))]
@@ -65,8 +67,11 @@ pub(crate) mod trim;
 pub mod upgrade;
 pub mod vpool;
 pub mod wal;
+pub mod wal_tail_loss;
 
 pub use error::StoreError;
+pub use mounting::Mounting;
+pub use trim::status as trim_status;
 
 /// Engine block size (fixed, design 2.3). Device LBAs of 512 B are used 8 at a time.
 pub const BLK: usize = 4096;
@@ -155,3 +160,5 @@ pub mod dbg {
         QWAIT_NS[k].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     }
 }
+
+pub mod debt;

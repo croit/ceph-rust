@@ -35,16 +35,19 @@ RDMA needs pinned (registered) memory. It has its own budget, `flashstore_rdma_m
 - The memory is fixed per core. It never grows with the number of peers or connections. All sessions of a core share the receive slots.
 - A part below 6 MiB is refused at start. The default 256 MiB covers 8 cores on two devices (16 MiB per part).
 - A core holds at most `receive slots / 3` sessions: 113 per core at the default 256 MiB on 8 cores and one device. A connection beyond that, or beyond `flashstore_rdma_max_sessions`, stays on TCP.
+- Every upgraded session also pins its own queue-pair buffers, outside the budget: a send queue of 64 work requests (about 32 KiB with 256 bytes of inline data) and 64 entries of the core's completion queue (4 KiB). The receive buffers of a session are the shared slots of the core.
 - Large output chunks (64 KiB or more) that already lie in the OSD's payload hugepage heap are registered once per device at start and sent without a copy. That registration is memory the process already holds, but it counts against `RLIMIT_MEMLOCK` once per device, on top of the budget. Chunks outside the heap are copied into a send slot and counted in `rdma_zc_misses`. A process without a heap copies everything.
 - Pinned memory must fit `RLIMIT_MEMLOCK` (or the process needs `CAP_IPC_LOCK`). Otherwise the daemon refuses to start and names the fix.
 
-The slot size is a fixed constant of the build. The only operator knobs are the budget and the session cap.
+The slot sizes are fixed constants of the build (64 KiB on the OSD; a client receives in 16 KiB and sends in 64 KiB slots). The only operator knobs are the budget and the session cap.
+
+A client pins the same way, but with one carrier for the whole process (one per cluster handle and device): 2048 receive slots of 16 KiB (32 MiB), 512 send slots of 64 KiB (32 MiB), a completion queue of `2048 + 512 x 64` entries (2.2 MiB), the shared receive queue and the per-session queue-pair buffers. That is about `66.3 MiB + S x 32 KiB` pinned, where `S` is the number of OSD sessions on RDMA (at most 512), plus the client's registered payload pool. Its heap use is about `S x 11 KiB`.
 
 ## Credits and flow control
 
 A sender may only send as many RDMA messages as the receiver has posted receive slots for. The receiver grants these credits to each session.
 
-- Every session starts at a minimum window of 3 slots and borrows more while it is busy, up to a ceiling of 64 slots (a quarter of the core's receive slots at most; a small budget gives a smaller ceiling).
+- Every session starts at a minimum window of 3 slots and borrows more while it is busy, up to a ceiling of 64 slots on an OSD (256 on a client, whose receive slots are 16 KiB: 4 MiB in flight either way; at most a quarter of the core's receive slots; a small budget gives a smaller ceiling).
 - A session that is blocked on credits is lent more as soon as data arrives. An idle session gives its credits back, so a core can serve many sessions with a fixed pool.
 - A sender without credit waits. This is normal flow control, not an error. It shows as `rdma_credit_stalls` and `rdma_credit_stall_ns`. Persistent stalls on large transfers mean the receiver's window is the limit: more cores or a bigger budget raise the window ceiling per session.
 - `rdma_queue_stalls` counts sends that waited for a free send slot or send-queue entry on the sender itself.
@@ -60,9 +63,11 @@ A sender may only send as many RDMA messages as the receiver has posted receive 
 
 ## Clients
 
-- The native Rust client library (`rados-rt`, used by `rustyrados`) can offer the RDMA upgrade to OSD sessions. It is a library option, off by default, and needs a build with the `rdma` feature on a Linux host with rdma-core. Monitor and manager sessions never upgrade.
-- On the client the RDMA carrier works with the epoll transport backend. Zero-copy sends need write payloads built in the client's registered payload pool; this is a second opt-in, also off by default.
-- The librados-compatible C API (`rados-ffi`) can offer the upgrade too, through the option `rustyrados_rdma` (off by default, same Linux rdma-core build). Unchanged librados applications get RDMA against OSDs that offer it and stay on TCP against classic OSDs.
+- The native Rust client library (`rados-rt`, used by `rustyrados`) can offer the RDMA upgrade to OSD sessions. It is a library option, off by default, and needs a build with the `rdma` feature on a Linux build host with rdma-core headers; at run time the process loads `libibverbs.so.1` from the host package (adr 0809). Monitor and manager sessions never upgrade.
+- One client carrier upgrades up to 512 OSD sessions. It receives in 16 KiB slots (2048 of them) and sends in 64 KiB slots, so a large reply from an OSD arrives in four times as many messages while a write keeps its 64 KiB pieces. A session may have 256 credits in flight (4 MiB). A session beyond the 512 stays on TCP and is counted `capped`.
+- A QP request that the carrier's control queue cannot take at once waits in a short backlog and is resubmitted as the queue drains; it is not declined, so a client that touches many OSDs at once upgrades all of them.
+- On the client the RDMA carrier works with the epoll transport backend. Zero-copy sends need write payloads built in the client's registered payload pool; this is a second opt-in, also off by default. A payload chunk goes zero copy from one send slot (64 KiB) up.
+- The librados-compatible C API (`rados-ffi`) can offer the upgrade too, through the option `rustyrados_rdma` (off by default, same Linux build and the same run-time `libibverbs.so.1` load). Unchanged librados applications get RDMA against OSDs that offer it and stay on TCP against classic OSDs.
 - A classic Ceph client always uses TCP, also against RDMA-enabled OSDs.
 
 ## Limits

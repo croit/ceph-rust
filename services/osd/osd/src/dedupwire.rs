@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
-//! Dedup info listing request (croit fork `wip-ifed-dedup`: MOSDDedupList 137 / reply 138, doc/spec/dedup-listing.md 4;
+//! Dedup info listing request (upstream reference `wip-ifed-dedup`: MOSDDedupList 137 / reply 138, doc/spec/dedup-listing.md 4;
 //! adr 0593-dedup-deep-scrub-reformat). Served only with `flashstore_dedup_list` (the OSD then advertises feature bit 51 in
 //! MOSDBoot). The core that receives a request validates it in the fork's order (session, fsid, arguments, pool, caps) and
 //! answers errors itself; a valid request runs as the scattered `bluestore dedup list` on every core (each core's part is
@@ -10,6 +10,7 @@
 use crate::backend::Backend;
 use crate::osd::Osd;
 use crate::tell::ReplyTo;
+use crate::util::{hex_upper, unhex, wall_ns};
 use messages::{AnyMessage, DedupListEntry, DedupListResult, MOSDDedupList, MOSDDedupListReply};
 use serde_json::{Value, json};
 
@@ -18,27 +19,6 @@ const ENOENT: i32 = -2;
 const EACCES: i32 = -13;
 const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
-
-fn wall_ns() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64)
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02X}")).collect()
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    (s.len().is_multiple_of(2))
-        .then(|| {
-            (0..s.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-                .collect()
-        })
-        .flatten()
-}
 
 /// Validation of one request (dedup-listing.md 3.5 / 4.1): `Err(r)` = answer with `r` and the default result.
 pub(crate) fn check_args(m: &MOSDDedupList) -> Result<(), i32> {
@@ -72,7 +52,10 @@ pub(crate) fn reply_of(r: i32, out: &[u8], now_ns: u64) -> MOSDDedupListReply {
         .filter_map(|e| {
             Some(DedupListEntry {
                 digest: unhex(e["digest"].as_str()?)?,
+                digest_alg: e["digest_alg"].as_u64()? as u8,
                 timestamp: e["timestamp"].as_u64()?,
+                onode_id: e["onode_id"].as_u64()?,
+                incarnation: e["incarnation"].as_u64()?,
                 // the admin view shows the plain hash; the wire carries the bitwise-key form
                 oid_hash: (e["hash"].as_u64()? as u32).reverse_bits(),
             })
@@ -131,21 +114,11 @@ impl<B: Backend> Osd<B> {
         let map = self.map.as_deref().ok_or(ENOENT)?;
         map.pool(m.pool).ok_or(ENOENT)?;
         if !caps.is_allow_all() {
-            // pool-wide: empty namespace and object (records cover every namespace); write to prune
+            // The listing covers every namespace of the pool (the scan does not filter by namespace) and pruning
+            // removes across them: a grant for one namespace or one object prefix is not enough (dedup-listing.md 4.1
+            // step 5). `namespace=""` is the default namespace, not the pool.
             let (name, apps) = crate::ops::pool_caps_info(Some(map), m.pool);
-            let ctx = opexec::caps::Ctx {
-                pool: name,
-                apps,
-                ns: b"",
-                key: b"",
-                peer,
-            };
-            let need = opexec::caps::Need {
-                read: true,
-                write: m.prune_older_than > 0,
-                classes: &[],
-            };
-            if !caps.is_capable(&ctx, &need) {
+            if !caps.allows_whole_pool(name, apps, peer, m.prune_older_than > 0) {
                 return Err(EPERM);
             }
         }
@@ -158,16 +131,14 @@ impl<B: Backend> Osd<B> {
         let slice = self.conf.u64("flashstore_dedup_list_slice_ms", 5).max(1) as f64 / 1000.0;
         let budget = if max > 0.0 { max.min(slice) } else { slice };
         let v = json!({"prefix": "bluestore dedup list", "pool": m.pool, "shard": m.shard,
-            "shard_bits": m.shard_bits, "after": hex(&m.after), "max": m.max, "newer_than": m.newer_than,
+            "shard_bits": m.shard_bits, "after": hex_upper(&m.after), "max": m.max, "newer_than": m.newer_than,
             "prune_older_than": m.prune_older_than, "max_duration": budget});
         let to = ReplyTo::DedupList {
             link,
             tid,
             now_ns: wall_ns(),
         };
-        if let Some(res) = self.scatter(&v, &to) {
-            self.finish_cmd(to, res);
-        }
+        self.listing_enqueue(v, to);
     }
 }
 
@@ -218,7 +189,7 @@ mod tests {
     #[test]
     fn reply_from_the_merged_answer() {
         let out = json!({"deduplication list": {"pool": 1, "shard": 0, "shard_bits": 0, "completed": true,
-            "next": "0A0B", "entries": [{"digest": "AABB", "hash": 0x1E6A_2C48u32, "timestamp": 77, "age": 1.0}]}});
+            "next": "0A0B", "entries": [{"digest": "AABB", "digest_alg": 1, "hash": 0x1E6A_2C48u32, "timestamp": 77, "onode_id": 0, "incarnation": 0, "age": 1.0}]}});
         let r = reply_of(0, out.to_string().as_bytes(), 99);
         assert_eq!(
             r,
@@ -229,12 +200,20 @@ mod tests {
                     next: vec![10, 11],
                     now: 99,
                     entries: vec![DedupListEntry {
+                        onode_id: 0,
+                        incarnation: 0,
                         digest: vec![0xAA, 0xBB],
+                        // the wire code is the store's record code
+                        digest_alg: messages::DEDUP_DIGEST_SHA256,
                         timestamp: 77,
                         oid_hash: 0x1234_5678,
                     }],
                 },
             }
+        );
+        assert_eq!(
+            messages::DEDUP_DIGEST_SHA256,
+            store::obj::dedup::DigestAlg::Sha256 as u8
         );
         assert_eq!(
             reply_of(-5, b"", 99),

@@ -115,7 +115,7 @@ pub fn mirror_image_status_set<C: ClsCtx>(c: &mut C, inp: &[u8]) -> R {
         status: SiteStatus {
             mirror_uuid: Vec::new(),
             up: false,
-            last_update: c.now(),
+            last_update: c.now().to_wire(),
             ..site
         },
     };

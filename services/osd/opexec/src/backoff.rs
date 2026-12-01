@@ -86,6 +86,12 @@ impl Backoffs {
             .any(|c| c.recs.iter().any(|r| r.st != St::Deleting))
     }
 
+    /// Records the OSD holds now (BLOCK sent, ACKed, UNBLOCKed but not yet ACKed): the `backoffs_live` gauge. 0 after a
+    /// drain; a record that never goes away is a client that never acked a BLOCK.
+    pub fn live(&self) -> u64 {
+        self.conns.values().map(|c| c.recs.len() as u64).sum()
+    }
+
     /// No record left (test-only view of the state machine).
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
@@ -139,13 +145,18 @@ impl Backoffs {
         true
     }
 
-    /// Send BLOCK for the whole PG to `conn` (once; not while a record of the session, even a DELETING one, exists).
-    pub fn block(&mut self, spg: SpgT, pg_num: u32, epoch: u32, conn: u64, out: &mut Vec<Out>) {
-        if self.covers(conn, &Hobject::MIN()) {
-            return;
-        }
+    /// Send BLOCK for the whole PG to `conn`, once per begin (like stock, which keys its backoffs by begin): a session
+    /// with a live object-level record still gets it, the begins differ. `false` = nothing sent.
+    pub fn block(
+        &mut self,
+        spg: SpgT,
+        pg_num: u32,
+        epoch: u32,
+        conn: u64,
+        out: &mut Vec<Out>,
+    ) -> bool {
         let (begin, end) = pg_range(spg, pg_num);
-        self.add(spg, epoch, conn, begin, end, out);
+        self.add(spg, epoch, conn, begin, end, out)
     }
 
     /// Send BLOCK for exactly one object (`begin == end == head`, client-ops s6.1/16.6). `false` = such a record
@@ -161,13 +172,15 @@ impl Backoffs {
         self.add(spg, epoch, conn, head.clone(), head.clone(), out)
     }
 
-    /// ACK_BLOCK from the client (any PG state).
-    pub fn ack(&mut self, conn: u64, id: u64, begin: &Hobject) {
+    /// ACK_BLOCK from the client (any PG state). `false` = no live record with that id and begin (a BLOCK of an ended
+    /// PG incarnation, or an id this OSD never sent): harmless here, but it says the client holds a record of ours that
+    /// this OSD no longer has.
+    pub fn ack(&mut self, conn: u64, id: u64, begin: &Hobject) -> bool {
         let Some(c) = self.conns.get_mut(&conn) else {
-            return;
+            return false;
         };
         let Some(i) = c.recs.iter().position(|r| r.id == id && r.begin == *begin) else {
-            return;
+            return false;
         };
         match c.recs[i].st {
             St::New => c.recs[i].st = St::Acked,
@@ -176,16 +189,19 @@ impl Backoffs {
             }
             St::Acked => {}
         }
+        true
     }
 
-    /// UNBLOCK every live record of a connection whose `keep` decides, then drop the records the client acked.
+    /// UNBLOCK every live record of a connection whose `keep` decides, then drop the records the client acked. Returns
+    /// the number of UNBLOCK messages pushed.
     fn release(
         &mut self,
         spg: SpgT,
         epoch: u32,
         mut keep: impl FnMut(&Rec) -> bool,
         out: &mut Vec<Out>,
-    ) {
+    ) -> u64 {
+        let mut sent = 0u64;
         for (&conn, c) in self.conns.iter_mut() {
             let mut left = Vec::new();
             for mut r in std::mem::take(&mut c.recs) {
@@ -204,6 +220,7 @@ impl Backoffs {
                         end: r.end.clone(),
                     },
                 });
+                sent += 1;
                 if r.st == St::New {
                     r.st = St::Deleting;
                     left.push(r);
@@ -211,23 +228,24 @@ impl Backoffs {
             }
             c.recs = left;
         }
+        sent
     }
 
-    /// UNBLOCK every live record (activation, new interval, teardown).
-    pub fn release_all(&mut self, spg: SpgT, epoch: u32, out: &mut Vec<Out>) {
-        self.release(spg, epoch, |_| true, out);
+    /// UNBLOCK every live record (activation, new interval, teardown). Returns the number of UNBLOCK messages pushed.
+    pub fn release_all(&mut self, spg: SpgT, epoch: u32, out: &mut Vec<Out>) -> u64 {
+        self.release(spg, epoch, |_| true, out)
     }
 
     /// Release PG-wide records and object records whose heads are ready, in one
-    /// pass. Deleting records still wait for their late ACK.
+    /// pass. Deleting records still wait for their late ACK. Returns the number of UNBLOCK messages pushed.
     pub fn release_ready(
         &mut self,
         spg: SpgT,
         epoch: u32,
         mut ready: impl FnMut(&Hobject) -> bool,
         out: &mut Vec<Out>,
-    ) {
-        self.release(spg, epoch, |r| !r.is_object() || ready(&r.begin), out);
+    ) -> u64 {
+        self.release(spg, epoch, |r| !r.is_object() || ready(&r.begin), out)
     }
 }
 
@@ -300,34 +318,56 @@ mod tests {
     fn state_machine() {
         let mut b = Backoffs::default();
         let mut out = Vec::new();
-        b.block(spg(0), 8, 5, 7, &mut out);
-        b.block(spg(0), 8, 5, 7, &mut out); // only one live
+        assert!(b.block(spg(0), 8, 5, 7, &mut out));
+        assert!(!b.block(spg(0), 8, 5, 7, &mut out), "only one live");
         assert_eq!(out.len(), 1);
+        assert_eq!(b.live(), 1);
         let (begin, _) = pg_range(spg(0), 8);
-        assert!(b.covers(7, &begin) && !b.covers(7, &Hobject::MIN()));
+        assert!(b.covers(7, &begin));
         assert!(!b.covers(8, &begin));
         let id1 = match &out[0] {
             Out::Backoff { msg, .. } => msg.id,
             _ => unreachable!(),
         };
-        b.ack(7, id1, &begin);
+        assert!(b.ack(7, id1, &begin));
+        assert!(
+            b.ack(7, id1, &begin),
+            "a repeated ACK still names a live record"
+        );
+        assert_eq!(b.live(), 1);
         out.clear();
-        b.release_all(spg(0), 6, &mut out);
+        assert_eq!(b.release_all(spg(0), 6, &mut out), 1, "one UNBLOCK sent");
         assert_eq!(out.len(), 1);
         assert!(!b.covers(7, &begin) && b.is_empty());
+        assert_eq!(b.live(), 0);
         // UNBLOCK while still NEW: record kept until the late ACK
-        b.block(spg(0), 8, 5, 7, &mut out);
-        b.release_all(spg(0), 6, &mut out);
+        assert!(b.block(spg(0), 8, 5, 7, &mut out));
+        assert_eq!(b.release_all(spg(0), 6, &mut out), 1);
         assert!(!b.is_empty() && b.covers(7, &begin)); // DELETING still drops until the ACK
+        assert_eq!(b.live(), 1, "a DELETING record is still held");
         let id2 = match out.last() {
             Some(Out::Backoff { msg, .. }) => msg.id,
             _ => unreachable!(),
         };
         assert_ne!(id1, id2);
-        b.ack(7, id2, &begin);
+        assert!(b.ack(7, id2, &begin));
         assert!(b.is_empty() && !b.covers(7, &begin));
-        // unknown id ignored
-        b.ack(7, 99, &begin);
+        assert_eq!(b.live(), 0);
+        // unknown id: no record of ours, reported to the caller
+        assert!(!b.ack(7, 99, &begin));
+        assert!(!b.ack(8, id2, &begin), "no record of that session");
+    }
+
+    #[test]
+    fn a_pg_block_is_sent_once_per_begin_also_with_an_object_record_live() {
+        let mut b = Backoffs::default();
+        let mut out = Vec::new();
+        let head = Hobject::new(b"o", SnapId(0), 7, 3, b"");
+        assert!(b.block_obj(spg(0), 5, 7, &head, &mut out));
+        b.block(spg(0), 8, 5, 7, &mut out); // different begin: sent, like stock
+        assert_eq!(out.len(), 2);
+        b.block(spg(0), 8, 5, 7, &mut out); // same begin: refused
+        assert_eq!(out.len(), 2);
     }
 }
 

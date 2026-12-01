@@ -4,7 +4,8 @@
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 use super::*;
-use crate::gf::mul;
+use crate::bitmat::{BitCodec, BitTech};
+use crate::gf::{coding_matrix, inv, mul};
 
 fn pm(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
     kv.iter()
@@ -87,7 +88,6 @@ fn parse_rules() {
         &[("scalar_mds", "isa"), ("technique", "liber8tion")],
         &[("m", "3"), ("technique", "reed_sol_r6_op"), ("d", "5")],
         &[("k", "2"), ("m", "4"), ("d", "4"), ("scalar_mds", "shec")],
-        &[("k", "100"), ("m", "27"), ("d", "126")],
     ] {
         assert!(ClayProfile::parse(&pm(bad)).is_err(), "{bad:?}");
     }
@@ -95,6 +95,36 @@ fn parse_rules() {
     // classic int grammar (spec ec-parity.md 1.1)
     let p = ClayProfile::parse(&pm(&[("k", "+04"), ("m", " 2"), ("d", "")])).unwrap();
     assert_eq!((p.k, p.m, p.d), (4, 2, 5));
+}
+
+/// Item 3: no fixed S cap (spec ec-parity.md 8). S = q^t is accepted as far as the arithmetic goes; only an
+/// unrepresentable geometry is refused (passive, no outbound messages).
+///
+/// Above 2^20 there is no classic byte oracle: the largest clay geometry the v21.2.0 mon accepted in
+/// `testdata/ec-parity` is `clay,k=33,m=2,d=34,scalar_mds=isa,technique=cauchy` (tool-profiles.tsv), q=2 t=18 ->
+/// S = 2^18 = 262144 (checked at the gate in tests/ec_parity.rs); no clay pool there reaches 2^20, so these
+/// geometries are tested for profile/gate acceptance and arithmetic only, never for invented bytes.
+#[test]
+fn geom_without_fixed_cap() {
+    // (40,2,41): q=2, k+m+nu=42, t=21, S = 2^21 = 2097152 > 2^20; chunk = S*A1 = 64 MiB
+    let p = prof(40, 2, 41, "", "");
+    assert_eq!((p.q, p.t, p.nu, p.s), (2, 21, 0, 1 << 21));
+    assert_eq!(p.chunk_align(), 1 << 26);
+    assert_eq!(p.chunk_size(8192), Some(1 << 26));
+    assert!(p.primary_capable(1 << 26));
+    assert!(!p.primary_capable((1 << 26) + 32));
+    // the codec builds at that geometry (constant tables, nothing sized from S)
+    assert!(ClayCodec::new(&p).is_some());
+    // (100,27,126): q=27, t=5, S = 27^5 = 14348907 > 2^20 (classic keeps this in an int)
+    let p = prof(100, 27, 126, "", "");
+    assert_eq!((p.q, p.t, p.nu, p.s), (27, 5, 8, 14348907));
+    assert_eq!(p.chunk_align(), 14348907 * 32);
+    // overflow of q^t refuses the profile: q=3, k+m+nu=129, t=43, 3^43 > usize::MAX -> passive
+    let refused = |kv: &[(&str, &str)]| ClayProfile::parse(&pm(kv)).is_err();
+    assert!(refused(&[("k", "124"), ("m", "3"), ("d", "126")]));
+    // derived bound: S = 2^63 fits, its chunk alignment S*A1 does not, so no chunk can satisfy the spec's
+    // chunk % (S*A1) == 0 -> passive
+    assert!(refused(&[("k", "124"), ("m", "2"), ("d", "125")]));
 }
 
 /// Spec 2 table at su=4096 and the live get_chunk_size values.
@@ -135,7 +165,7 @@ fn chunk_size_table() {
     for &(k, m, d, q, t, nu, s, c, aloof) in rows {
         let p = prof(k, m, d, "", "");
         assert_eq!((p.q, p.t, p.nu, p.s), (q, t, nu, s), "{k},{m},{d}");
-        assert_eq!(p.chunk_size(k * 4096), c, "{k},{m},{d}");
+        assert_eq!(p.chunk_size(k * 4096), Some(c), "{k},{m},{d}");
         assert_eq!(m - q, aloof);
         // sc % 64 == 32 profiles (classic <= 21.1.x parity bug 0.2, fixed in 21.2.0) are primary-capable too
         assert!(p.primary_capable(c), "{k},{m},{d}");
@@ -156,13 +186,19 @@ fn chunk_size_table() {
     for &(k, m, d, sc, t, w, c) in live {
         assert_eq!(
             prof(k, m, d, sc, t).chunk_size(w),
-            c,
+            Some(c),
             "{k},{m},{d} {sc} {t}"
         );
     }
     assert!(ClayCodec::new(&prof(4, 2, 5, "shec", "")).is_some());
-    assert!(ClayCodec::new(&prof(4, 3, 5, "shec", "")).is_none());
-    assert!(ClayCodec::new(&prof(4, 2, 5, "jerasure", "cauchy_good")).is_none());
+    assert!(ClayCodec::new(&prof(4, 3, 5, "shec", "")).is_some());
+    // jerasure bit-matrix scalars: sub-chunk (regions of 65536 = w*ps*4) instead of byte lanes (spec ec-parity.md 10)
+    for tech in ["cauchy_orig", "cauchy_good", "liber8tion"] {
+        assert!(
+            ClayCodec::new(&prof(4, 2, 5, "jerasure", tech)).is_some(),
+            "{tech}"
+        );
+    }
 }
 
 fn encode_lanes(c: &ClayCodec, data: &[Vec<u8>], sc: usize) -> Vec<Vec<u8>> {
@@ -213,9 +249,8 @@ fn check_constraints(c: &ClayCodec, all: &[Vec<u8>]) {
     let p = c.profile();
     let (q, t, s, nu, k) = (p.q, p.t, p.s, p.nu, p.k);
     let n = q * t;
-    let kind = p.kind().unwrap();
-    let pm = coding_matrix(kind, 2, 2);
-    let g = coding_matrix(kind, k + nu, p.m);
+    let pm = coding_matrix(p.pft_kind().unwrap(), 2, 2);
+    let g = c.mds.matrix().expect("GF(2^8) sub-code");
     let sc = all[0].len() / s;
     let cval = |nd: usize, z: usize, b: usize| -> u8 {
         if nd < k {
@@ -468,4 +503,305 @@ fn repair_multi_stripe() {
     c.repair(lost, &hv, &mut out).unwrap();
     assert_eq!(&out[..cs], &st[0][lost][..]);
     assert_eq!(&out[cs..], &st[1][lost][..]);
+}
+
+/// Terms of `U_n(z)` over coupled values, straight from spec ec-clay.md 3.2/3.3: a dot is its own coupled value, a
+/// non-dot pair `(H, L)` maps `(C_H, C_L)` to `(U_H, U_L)` through the pft matrix `pf`.
+fn u_terms(p: &ClayProfile, pf: &[u8], n: usize, z: usize, out: &mut Vec<((usize, usize), u8)>) {
+    out.clear();
+    let (x, y) = (n % p.q, n / p.q);
+    let pw = p.q.pow((p.t - 1 - y) as u32);
+    let zy = (z / pw) % p.q;
+    if zy == x {
+        out.push(((n, z), 1));
+        return;
+    }
+    let partner = y * p.q + zy;
+    let zp = z + x * pw - zy * pw;
+    let row = if x > zy { 0 } else { 1 };
+    let (h, l) = if x > zy {
+        ((n, z), (partner, zp))
+    } else {
+        ((partner, zp), (n, z))
+    };
+    out.push((h, pf[row * 2]));
+    out.push((l, pf[row * 2 + 1]));
+}
+
+/// Independent per-lane solvability of the survivors `have`: the plane constraints of spec ec-clay.md 3.4 are `m * S`
+/// linear equations over the unknown coupled values (the data nodes and the `m` parity nodes, virtual nodes are zero),
+/// so Gauss-Jordan decides it. Written from the spec formulas, not from the layered decode order.
+fn lane_solvable(c: &ClayCodec, have: &[usize]) -> bool {
+    let p = c.profile();
+    let (k, m, q, t, s, nu) = (p.k, p.m, p.q, p.t, p.s, p.nu);
+    let kk = k + nu;
+    let n = q * t;
+    let pf = coding_matrix(p.pft_kind().unwrap(), 2, 2);
+    let g = c.mds.matrix().expect("GF(2^8) sub-code");
+    let node = |r: usize| if r < k { r } else { r + nu };
+    // the virtual nodes carry C == 0 always, so they count as known (their U is not zero and does take part)
+    let known = |x: usize| (x >= k && x < kk) || have.iter().any(|&r| node(r) == x);
+    let unk: Vec<usize> = (0..n)
+        .filter(|&x| (x < k || x >= kk) && !known(x))
+        .collect();
+    let at = |x: usize, z: usize| unk.iter().position(|&u| u == x).unwrap() * s + z;
+    let nc = unk.len() * s;
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(m * s);
+    let mut terms: Vec<((usize, usize), u8)> = Vec::new();
+    for z in 0..s {
+        for j in 0..m {
+            let mut row = vec![0u8; nc];
+            for (i, &gc) in g[j * kk..(j + 1) * kk].iter().enumerate() {
+                if gc == 0 {
+                    continue;
+                }
+                u_terms(p, &pf, i, z, &mut terms);
+                for &((nn, zz), cf) in &terms {
+                    if !known(nn) {
+                        row[at(nn, zz)] ^= mul(gc, cf);
+                    }
+                }
+            }
+            u_terms(p, &pf, kk + j, z, &mut terms);
+            for &((nn, zz), cf) in &terms {
+                if !known(nn) {
+                    row[at(nn, zz)] ^= cf;
+                }
+            }
+            rows.push(row);
+        }
+    }
+    let mut rank = 0;
+    for col in 0..nc {
+        let Some(piv) = (rank..rows.len()).find(|&r| rows[r][col] != 0) else {
+            continue;
+        };
+        rows.swap(rank, piv);
+        let iv = inv(rows[rank][col]);
+        let prow = rows[rank].clone();
+        for row in rows.iter_mut().skip(rank + 1) {
+            let f = mul(row[col], iv);
+            if f != 0 {
+                for x in col..nc {
+                    row[x] ^= mul(f, prow[x]);
+                }
+            }
+        }
+        rank += 1;
+        if rank == nc {
+            break;
+        }
+    }
+    rank == nc
+}
+
+/// First differing offset of two equal-length regions (keeps a failure message readable).
+fn first_diff(a: &[u8], b: &[u8]) -> Option<(usize, u8, u8)> {
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| x != y)
+        .map(|i| (i, a[i], b[i]))
+}
+
+/// Independent check of spec ec-clay.md 3.3/3.4 for a bit-matrix scalar: per plane, uncouple every companion pair with
+/// the (2, 2) pft region code, then require the mds region code to reproduce every parity node's U from the k+nu data
+/// nodes. No layered decode is involved, so it tests the layer math against the sub-codes' own encode.
+fn check_packet_constraints(c: &ClayCodec, all: &[Vec<u8>], pft: &BitCodec, mds: &BitCodec) {
+    let p = c.profile();
+    let (q, t, s, nu, k, m) = (p.q, p.t, p.s, p.nu, p.k, p.m);
+    let n = q * t;
+    let sc = all[0].len() / s;
+    let zero = vec![0u8; sc];
+    fn cval<'a>(
+        all: &'a [Vec<u8>],
+        zero: &'a [u8],
+        sc: usize,
+        (k, nu): (usize, usize),
+        nd: usize,
+        z: usize,
+    ) -> &'a [u8] {
+        let b = if nd < k {
+            &all[nd][..]
+        } else if nd < k + nu {
+            zero
+        } else {
+            &all[nd - nu][..]
+        };
+        &b[z * sc..(z + 1) * sc]
+    }
+    for z in 0..s {
+        // U of every node at plane z: dots take C, a non-dot takes the slot of its companion pair at that plane
+        let mut u: Vec<Vec<u8>> = vec![vec![0u8; sc]; n];
+        for (nd, un) in u.iter_mut().enumerate() {
+            let (x, y) = (nd % q, nd / q);
+            let pw = p.q.pow((t - 1 - y) as u32);
+            let zy = (z / pw) % q;
+            if zy == x {
+                un.copy_from_slice(cval(all, &zero, sc, (k, nu), nd, z));
+                continue;
+            }
+            let pt = y * q + zy;
+            let zp = z + x * pw - zy * pw;
+            let (hn, hz, ln, lz) = if x > zy {
+                (nd, z, pt, zp)
+            } else {
+                (pt, zp, nd, z)
+            };
+            let mut uh = vec![0u8; sc];
+            let mut ul = vec![0u8; sc];
+            {
+                let d = [
+                    cval(all, &zero, sc, (k, nu), hn, hz),
+                    cval(all, &zero, sc, (k, nu), ln, lz),
+                ];
+                pft.encode(&d, &mut [&mut uh[..], &mut ul[..]]);
+            }
+            un.copy_from_slice(if x > zy { &uh } else { &ul });
+        }
+        let data: Vec<&[u8]> = (0..k + nu).map(|nd| &u[nd][..]).collect();
+        let mut par: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; sc]).collect();
+        {
+            let mut po: Vec<&mut [u8]> = par.iter_mut().map(|v| &mut v[..]).collect();
+            mds.encode(&data, &mut po);
+        }
+        for (j, v) in par.iter().enumerate() {
+            if let Some((i, a, b)) = first_diff(v, &u[k + nu + j]) {
+                panic!("plane {z} parity {j} differs at byte {i}: {a} != {b}");
+            }
+        }
+    }
+}
+
+/// spec ec-parity.md 10: clay over the jerasure bit-matrix scalars (cauchy_orig / cauchy_good / liber8tion) is a
+/// primary. Encode is the same layered procedure over the sub-code regions (symbols of 8 packet bits), so every plane
+/// satisfies the cyclic constraints and every loss up to m rebuilds the chunks — and each plan (incl. the read set)
+/// must accept exactly the patterns the mds plane system determines.
+#[test]
+fn bitmatrix_mds_roundtrip_and_plane_constraints() {
+    for (k, m, d, tech) in [
+        (2usize, 2usize, 3usize, "cauchy_orig"),
+        (2, 2, 3, "cauchy_good"),
+        (2, 2, 3, "liber8tion"),
+        (4, 2, 5, "cauchy_good"),
+        (4, 2, 5, "cauchy_orig"),
+        (4, 2, 5, "liber8tion"),
+    ] {
+        let c = codec(k, m, d, "jerasure", tech);
+        let p = c.profile();
+        let cs = p.chunk_align();
+        let all = chunks(&c, cs, 71 + k as u64);
+        let bt = BitTech::parse(tech).unwrap();
+        let pft = BitCodec::try_new(bt, 2, 2, 8, BITMAT_PS).unwrap();
+        let mds = BitCodec::try_new(bt, k + p.nu, m, 8, BITMAT_PS).unwrap();
+        check_packet_constraints(&c, &all, &pft, &mds);
+        let n = k + m;
+        let (mut decodable, mut refused) = (0, 0);
+        for mask in 1u32..(1 << n) {
+            let lost: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 1).collect();
+            let avail: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 0).collect();
+            let tag = format!("({k},{m},{d}) {tech} lost {lost:?}");
+            let Some(set) = c.read_set(&lost, &avail) else {
+                assert!(lost.len() > m, "{tag}: an MDS sub-code loses at most m");
+                refused += 1;
+                continue;
+            };
+            if lost.len() > m {
+                continue;
+            }
+            decodable += 1;
+            let have: Vec<(usize, &[u8])> = set.iter().map(|&r| (r, &all[r][..])).collect();
+            let mut out = vec![vec![0u8; cs]; lost.len()];
+            let mut o: Vec<&mut [u8]> = out.iter_mut().map(|v| &mut v[..]).collect();
+            c.decode_into(&have, &lost, &mut o)
+                .unwrap_or_else(|e| panic!("{tag} {set:?} {e:?}"));
+            for (i, r) in lost.iter().enumerate() {
+                if let Some((at, a, b)) = first_diff(&out[i], &all[*r]) {
+                    panic!("{tag} chunk {r} differs at byte {at}: {a} != {b}");
+                }
+            }
+        }
+        assert!(decodable > 0 && refused > 0, "({k},{m},{d}) {tech}");
+    }
+}
+
+/// The sub-chunk repair math (spec 6.4) also runs over the bit-matrix sub-codes: every raw chunk is repaired
+/// byte-exactly from d helper chunks' repair planes.
+#[test]
+fn bitmatrix_repair_every_chunk() {
+    for (k, m, d, tech) in [
+        (2usize, 2usize, 3usize, "cauchy_good"),
+        (4, 2, 5, "liber8tion"),
+    ] {
+        let c = codec(k, m, d, "jerasure", tech);
+        let cs = c.profile().chunk_align();
+        let all = chunks(&c, cs, 5 + k as u64);
+        for lost in 0..k + m {
+            let avail: Vec<usize> = (0..k + m).filter(|r| *r != lost).collect();
+            let h = c
+                .minimum_to_repair(lost, &avail)
+                .unwrap_or_else(|| panic!("{tech}: all up => repair"));
+            assert_eq!(h.len(), d);
+            check_repair(&c, &all, lost, &h);
+        }
+    }
+}
+
+/// spec ec-parity.md 9: clay over a scalar shec with m >= 3 is a primary. The encode is the folded shec encode
+/// (ec-clay.md 4), so every byte lane satisfies the plane constraints (checked independently); the decode solves each
+/// lane and exactly the patterns whose lane system is determined rebuild the bytes — every single loss among them
+/// (spec 9.2) — while the rest is refused instead of returning classic garbage.
+#[test]
+fn shec_mds_roundtrip_and_plane_solve() {
+    for (k, m, d, tech) in [
+        (4, 3, 5, ""),
+        (4, 3, 6, "multiple"),
+        (3, 3, 5, ""),
+        (4, 4, 7, "multiple"),
+        (6, 3, 8, "multiple"),
+    ] {
+        let c = codec(k, m, d, "shec", tech);
+        let s = c.sub_chunk_count();
+        let all = chunks(&c, s, 31 + k as u64);
+        check_constraints(&c, &all);
+        let n = k + m;
+        let (mut decodable, mut refused) = (0, 0);
+        for mask in 1u32..(1 << n) {
+            if mask.count_ones() as usize > m {
+                continue;
+            }
+            let lost: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 1).collect();
+            let avail: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 0).collect();
+            let tag = format!("({k},{m},{d}) shec {tech:?} lost {lost:?}");
+            let solvable = lane_solvable(&c, &avail);
+            if lost.len() == 1 {
+                assert!(solvable, "{tag}: every single loss decodes");
+            }
+            let Some(set) = c.read_set(&lost, &avail) else {
+                assert!(!solvable, "{tag}: refused but the lane is determined");
+                refused += 1;
+                continue;
+            };
+            assert!(solvable, "{tag}: planned but the lane is not determined");
+            decodable += 1;
+            let have: Vec<(usize, &[u8])> = set.iter().map(|&r| (r, &all[r][..])).collect();
+            let mut out = vec![vec![0u8; s]; lost.len()];
+            let mut o: Vec<&mut [u8]> = out.iter_mut().map(|v| &mut v[..]).collect();
+            c.decode_into(&have, &lost, &mut o)
+                .unwrap_or_else(|e| panic!("{tag} {set:?} {e:?}"));
+            for (i, r) in lost.iter().enumerate() {
+                if let Some((at, a, b)) = first_diff(&out[i], &all[*r]) {
+                    panic!("{tag} chunk {r} differs at byte {at}: {a} != {b}");
+                }
+            }
+        }
+        assert!(decodable > 0, "({k},{m},{d})");
+        // the shingled sub-code is not MDS: some m-loss patterns leave no decodable lane
+        assert!(
+            refused > 0,
+            "({k},{m},{d}): non-MDS refusal never exercised"
+        );
+        // sub-chunk repair reads need every k nodes to decode; they are not planned for this scalar (spec 6.4)
+        let avail: Vec<usize> = (1..n).collect();
+        assert_eq!(c.minimum_to_repair(0, &avail), None, "({k},{m},{d})");
+    }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -373,6 +373,39 @@ impl CrushMap {
             .or_else(|| self.choose_args.get(&-1))
     }
 
+    /// Every device under `item` (a device id is itself; a bucket: all devices of its subtree, shadow trees included as
+    /// they are ordinary buckets). `None` when the subtree names a bucket that does not exist.
+    pub fn devices_under(&self, item: i32) -> Option<std::collections::BTreeSet<i32>> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![item];
+        while let Some(it) = stack.pop() {
+            if it >= 0 {
+                out.insert(it);
+                continue;
+            }
+            if !seen.insert(it) {
+                continue; // a malformed map with a cycle: each bucket once
+            }
+            stack.extend(self.bucket(it)?.items.iter().copied());
+        }
+        Some(out)
+    }
+
+    /// Every device rule `rule` can select: the union of the subtrees of its `take` steps (a step `take <root> class
+    /// <c>` names the shadow bucket of that class, so only devices of the class count). `None`: no such rule, no `take`
+    /// step, or a `take` of a missing bucket (a rule that cannot be resolved).
+    pub fn rule_devices(&self, rule: usize) -> Option<std::collections::BTreeSet<i32>> {
+        let r = self.rules.get(rule)?.as_ref()?;
+        let mut out = std::collections::BTreeSet::new();
+        let mut any = false;
+        for s in r.steps.iter().filter(|s| s.op == OP_TAKE) {
+            any = true;
+            out.extend(self.devices_under(s.arg1)?);
+        }
+        any.then_some(out)
+    }
+
     /// Largest bucket size (scratch sizing); cached by [`CrushMap::finalize`].
     pub fn max_bucket_size(&self) -> usize {
         self.max_bucket_size
@@ -530,3 +563,52 @@ pub use denc::features::{
     CRUSH_MSR as FEATURE_CRUSH_MSR, CRUSH_TUNABLES5 as FEATURE_CRUSH_TUNABLES5,
     SERVER_LUMINOUS as FEATURE_SERVER_LUMINOUS, SERVER_QUINCY as FEATURE_SERVER_QUINCY,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// root -1 = hosts -2 {0, 1} and -3 {2, 3}; class `croit-flashstore-osd` shadow root -4 = shadow host -5 {0, 1}.
+    fn map() -> CrushMap {
+        let mut m = CrushMap::new();
+        m.add_bucket(Bucket::straw2(-2, 1, &[(0, 0x10000), (1, 0x10000)]));
+        m.add_bucket(Bucket::straw2(-3, 1, &[(2, 0x10000), (3, 0x10000)]));
+        m.add_bucket(Bucket::straw2(-1, 10, &[(-2, 0x20000), (-3, 0x20000)]));
+        m.add_bucket(Bucket::straw2(-5, 1, &[(0, 0x10000), (1, 0x10000)]));
+        m.add_bucket(Bucket::straw2(-4, 10, &[(-5, 0x20000)]));
+        let take = |b| {
+            Rule::new(
+                RULE_REPLICATED,
+                vec![
+                    Step::new(OP_TAKE, b, 0),
+                    Step::new(OP_CHOOSELEAF_FIRSTN, 0, 1),
+                    Step::new(OP_EMIT, 0, 0),
+                ],
+            )
+        };
+        m.add_rule(0, take(-1));
+        m.add_rule(1, take(-4));
+        m.add_rule(2, take(-9));
+        m.add_rule(
+            3,
+            Rule::new(RULE_REPLICATED, vec![Step::new(OP_EMIT, 0, 0)]),
+        );
+        m
+    }
+
+    #[test]
+    fn rule_devices_walk_the_take_subtree() {
+        let m = map();
+        let s = |v: &[i32]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(m.rule_devices(0), Some(s(&[0, 1, 2, 3])), "whole root");
+        assert_eq!(
+            m.rule_devices(1),
+            Some(s(&[0, 1])),
+            "class shadow tree only"
+        );
+        assert_eq!(m.rule_devices(2), None, "take of a missing bucket");
+        assert_eq!(m.rule_devices(3), None, "no take step");
+        assert_eq!(m.rule_devices(9), None, "no such rule");
+        assert_eq!(m.devices_under(2), Some(s(&[2])), "a device is itself");
+    }
+}

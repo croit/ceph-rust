@@ -5,6 +5,7 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! `oprobe hash`: per-object content hash + one cross-cluster comparable combined digest, parallel reads, no temp files.
 
+use crate::Failure;
 use crate::client::{Opts, Probe, Target};
 use crate::omapbench::{flag, num, secs, take, target};
 use crate::script::ScriptMsg;
@@ -170,7 +171,6 @@ fn worker(
     let mut o = o;
     o.timeout = c.timeout;
     let mut p = Probe::connect(o)?;
-    p.idle_sleep = Duration::from_micros(100);
     let pool = p
         .osdmap()
         .pool_id_by_name(&c.pool)
@@ -238,7 +238,7 @@ fn worker(
     Ok((items, missing, errs))
 }
 
-pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, false)?;
     let pool_name = pool.ok_or("hash: -p POOL required")?;
     let alg = match take(&mut a, "--alg")? {
@@ -258,31 +258,33 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     let image = take(&mut a, "--image")?;
     let quiet = flag(&mut a, "--quiet");
     if !a.is_empty() {
-        return Err(format!("hash: unknown args {a:?}\n{HELP}"));
+        return Err(Failure::Usage(format!("hash: unknown args {a:?}\n{HELP}")));
     }
     let t0 = Instant::now();
-    let mut p = Probe::connect(o.clone())?;
+    let mut p = Probe::connect(o.clone()).map_err(Failure::Runtime)?;
     let pool = p
         .osdmap()
         .pool_id_by_name(&pool_name)
-        .ok_or_else(|| format!("no pool '{pool_name}'"))?;
+        .ok_or_else(|| Failure::Runtime(format!("no pool '{pool_name}'")))?;
     let work: Vec<(String, String)> = if let Some(img) = image {
-        let (pre, osz, size) = image_info(&mut p, pool, &img)?;
+        let (pre, osz, size) = image_info(&mut p, pool, &img).map_err(Failure::Runtime)?;
         (0..size.div_ceil(osz))
             .map(|n| (format!("rbd-obj-{n:016x}"), format!("{pre}.{n:016x}")))
             .collect()
     } else if let Some(src) = names_src {
         let text = if src == "-" {
-            std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?
+            std::io::read_to_string(std::io::stdin())
+                .map_err(|e| Failure::Runtime(e.to_string()))?
         } else {
-            std::fs::read_to_string(&src).map_err(|e| format!("{src}: {e}"))?
+            std::fs::read_to_string(&src).map_err(|e| Failure::Runtime(format!("{src}: {e}")))?
         };
         text.lines()
             .filter(|l| !l.is_empty())
             .map(|l| (l.to_string(), l.to_string()))
             .collect()
     } else {
-        list_pool(&mut p, pool, &prefix)?
+        list_pool(&mut p, pool, &prefix)
+            .map_err(Failure::Runtime)?
             .into_iter()
             .map(|n| (n.clone(), n))
             .collect()
@@ -303,12 +305,16 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
         .collect();
     let (mut items, mut missing, mut errs) = (Vec::new(), 0u64, Vec::new());
     for h in hs {
-        let (i, m, e) = h.join().map_err(|_| "hash: worker panicked")??;
+        let (i, m, e) = h
+            .join()
+            .map_err(|_| Failure::Runtime("hash: worker panicked".into()))?
+            .map_err(Failure::Runtime)?;
         items.extend(i);
         missing += m;
         errs.extend(e);
     }
-    let combined = hashsum::combine(&mut items).map_err(|e| format!("hash: {e}"))?; // sorts
+    let combined =
+        hashsum::combine(&mut items).map_err(|e| Failure::Runtime(format!("hash: {e}")))?; // sorts
     let bytes: u64 = items.iter().map(|i| i.1).sum();
     let elapsed_s = t0.elapsed().as_secs_f64();
     for e in &errs {

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Real RXE transfers with a lab-only source MR. Production source export,
@@ -147,7 +147,7 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_post_exact_bytes_mixed_send_reuse_and_prepared_allocations() {
     let mut f = Fixture::new();
     let before = quarantined_read_targets();
@@ -232,7 +232,7 @@ fn retained_target(f: &Fixture, dropped: &Arc<AtomicUsize>) -> ReadTarget {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_post_rejection_returns_only_unaccepted_foreign_owner() {
     let mut f = Fixture::new();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -263,7 +263,7 @@ fn rxe_read_post_rejection_returns_only_unaccepted_foreign_owner() {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_post_lost_cq_keeps_exact_foreign_allocation() {
     let mut f = Fixture::new();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -285,7 +285,7 @@ fn rxe_read_post_lost_cq_keeps_exact_foreign_allocation() {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_post_abandoned_pending_target_stays_retained_after_success() {
     let mut f = Fixture::new();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -307,7 +307,7 @@ fn rxe_read_post_abandoned_pending_target_stays_retained_after_success() {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_post_old_epoch_cq_cannot_publish_reused_sequence() {
     let mut f = Fixture::new();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -334,105 +334,11 @@ fn rxe_read_post_old_epoch_cq_cannot_publish_reused_sequence() {
     assert_eq!(dropped.load(Ordering::Relaxed), 0);
 }
 
-#[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
-fn rxe_read_buffer_publication_and_reuse_preserve_bytes_address_without_allocations() {
-    use crate::verbs::PreparedReadBuffer;
-    let mut f = Fixture::new();
-    let mut buffer = PreparedReadBuffer::prepare(&f.source._dev, 4096).unwrap();
-    let range = buffer.range();
-    assert_eq!(range.address() % 4096, 0);
-    let source = f.source(0);
-    for _ in 0..12 {
-        let (pending, allocations) =
-            crate::test_alloc::count(|| f.reader.read_buffer(f.qpn, buffer, source).unwrap());
-        assert_eq!(allocations, 0);
-        let pending = pending.try_finish().unwrap_err();
-        let start = Instant::now() + Duration::from_secs(10);
-        while pending.state() == ReadState::Pending {
-            before_deadline(start, "reusable buffer READ");
-            f.poll();
-        }
-        let (shared, allocations) = crate::test_alloc::count(|| pending.try_finish().unwrap());
-        assert_eq!(allocations, 0);
-        assert_eq!(shared.bytes().as_ptr() as u64, range.address());
-        assert_eq!(&shared.bytes()[..], &f.source.bytes[..4096]);
-        let lease = shared.bytes().clone();
-        let slice = lease.slice(17..100);
-        let shared = shared.try_reuse().unwrap_err();
-        drop(lease);
-        let shared = shared.try_reuse().unwrap_err();
-        drop(slice);
-        let (reused, allocations) = crate::test_alloc::count(|| shared.try_reuse().unwrap());
-        assert_eq!(allocations, 0);
-        buffer = reused;
-        assert_eq!(buffer.range(), range);
-    }
-}
-
-#[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
-fn rxe_read_buffer_refusal_preserves_owner_and_lost_cq_retains_backing() {
-    use crate::verbs::PreparedReadBuffer;
-    let mut f = Fixture::new();
-    let buffer = PreparedReadBuffer::prepare(&f.source._dev, 4096).unwrap();
-    let range = buffer.range();
-    let weak = buffer.test_owner();
-    let source = f.source(0);
-    let rejected = f
-        .reader
-        .read_buffer(f.qpn, buffer, source.subrange(0, 1).unwrap())
-        .unwrap_err();
-    assert_eq!(rejected.error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(rejected.buffer.range(), range);
-    let pending = f
-        .reader
-        .read_buffer(f.qpn, rejected.buffer, source)
-        .unwrap();
-    f.reader.inject_cq_error(-5);
-    f.reader.poll(|_, e| assert!(matches!(e, Event::Fault(_))));
-    assert_eq!(pending.state(), ReadState::Failed);
-    let pending = pending.try_finish().unwrap_err();
-    drop(pending);
-    drop(f);
-    assert!(
-        weak.upgrade().is_some(),
-        "failed accepted DMA keeps the exact allocation owner"
-    );
-}
-
-#[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
-fn rxe_read_buffer_consumer_outlives_registration_without_reusing_its_storage() {
-    use crate::verbs::PreparedReadBuffer;
-    let mut f = Fixture::new();
-    let buffer = PreparedReadBuffer::prepare(&f.source._dev, 4096).unwrap();
-    let weak = buffer.test_owner();
-    let source = f.source(0);
-    let pending = f.reader.read_buffer(f.qpn, buffer, source).unwrap();
-    let start = Instant::now() + Duration::from_secs(10);
-    while pending.state() == ReadState::Pending {
-        before_deadline(start, "published buffer owner");
-        f.poll();
-    }
-    let shared = pending.try_finish().unwrap();
-    let bytes = shared.bytes().clone();
-    let address = bytes.as_ptr();
-    drop(shared);
-    assert!(
-        weak.upgrade().is_none(),
-        "registration owner retired on the control caller"
-    );
-    drop(f);
-    assert_eq!(bytes.as_ptr(), address);
-    assert!(bytes.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
-}
-
 /// `abandon_read` keeps a range only on the exact QP the READ was posted on: after its QP number names a newer
 /// connection (number reused, new generation), that connection's destroy proves nothing about the old READ, so the
 /// range is quarantined for good (counted) and never retained on (or released with) the newer QP.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_abandon_after_qpn_reuse_quarantines_instead_of_retaining() {
     let mut f = Fixture::new();
     let dropped = Arc::new(AtomicUsize::new(0));

@@ -17,6 +17,7 @@
 use crate::types::ObjState;
 use denc::types::Hobject;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 
@@ -43,8 +44,11 @@ pub(crate) struct ObjCache {
     gen_: u64,
     /// Capacity in heads (0 = off).
     cap: usize,
-    new: FastMap<Hobject, ObjState>,
-    old: FastMap<Hobject, ObjState>,
+    /// The states are immutable once cached and handed to readers as the same shared owner ([`ObjCache::get_shared`]):
+    /// a warm read costs one refcount bump, not a deep clone of the object info. The cache and its `Arc`s stay on the
+    /// PG's core (one `Engine`), so the shared count is never contended across cores.
+    new: FastMap<Hobject, Arc<ObjState>>,
+    old: FastMap<Hobject, Arc<ObjState>>,
 }
 
 impl ObjCache {
@@ -74,8 +78,9 @@ impl ObjCache {
         self.new.len() + self.old.len()
     }
 
-    /// A copy of the cached state of `head` (a hit in the older half moves it to the newer one).
-    pub(crate) fn get_cloned(&mut self, head: &Hobject) -> Option<ObjState> {
+    /// The cached state of `head` as a shared owner (a hit in the older half moves it to the newer one): the caller
+    /// reads it in place or turns it into an owned state where it has to mutate it.
+    pub(crate) fn get_shared(&mut self, head: &Hobject) -> Option<Arc<ObjState>> {
         if let Some(s) = self.new.get(head) {
             return Some(s.clone());
         }
@@ -85,12 +90,13 @@ impl ObjCache {
         Some(s)
     }
 
-    /// Take the cached state of `head` out (a write: its post-write state comes back with [`Self::put`]).
-    pub(crate) fn take(&mut self, head: &Hobject) -> Option<ObjState> {
+    /// Take the cached state of `head` out for the last owner (a write: its post-write state comes back with
+    /// [`Self::put`]).
+    pub(crate) fn take(&mut self, head: &Hobject) -> Option<Arc<ObjState>> {
         self.new.remove(head).or_else(|| self.old.remove(head))
     }
 
-    pub(crate) fn put(&mut self, head: Hobject, st: ObjState) {
+    pub(crate) fn put(&mut self, head: Hobject, st: Arc<ObjState>) {
         if self.cap == 0 {
             return;
         }
@@ -124,31 +130,31 @@ mod tests {
         let mut c = ObjCache::default();
         assert_eq!(c.sync(Some((7, 4))), Some(7));
         for i in 0..4 {
-            c.put(h(i), ObjState::default());
+            c.put(h(i), Arc::new(ObjState::default()));
         }
         assert!(c.len() <= 4);
         // 0 and 1 rotated into the older half; a hit on 0 keeps it, 1 falls out with the next rotation
-        assert!(c.get_cloned(&h(0)).is_some());
-        c.put(h(4), ObjState::default());
-        c.put(h(5), ObjState::default());
+        assert!(c.get_shared(&h(0)).is_some());
+        c.put(h(4), Arc::new(ObjState::default()));
+        c.put(h(5), Arc::new(ObjState::default()));
         assert!(c.len() <= 4);
-        assert!(c.get_cloned(&h(1)).is_none());
-        assert!(c.get_cloned(&h(5)).is_some());
+        assert!(c.get_shared(&h(1)).is_none());
+        assert!(c.get_shared(&h(5)).is_some());
     }
 
     #[test]
     fn new_generation_or_off_drops_everything() {
         let mut c = ObjCache::default();
         c.sync(Some((1, 8)));
-        c.put(h(1), ObjState::default());
+        c.put(h(1), Arc::new(ObjState::default()));
         assert_eq!(c.sync(Some((1, 8))), Some(1));
-        assert!(c.get_cloned(&h(1)).is_some());
+        assert!(c.get_shared(&h(1)).is_some());
         assert_eq!(c.sync(Some((2, 8))), Some(2));
-        assert!(c.get_cloned(&h(1)).is_none());
-        c.put(h(1), ObjState::default());
+        assert!(c.get_shared(&h(1)).is_none());
+        c.put(h(1), Arc::new(ObjState::default()));
         assert_eq!(c.sync(None), None);
         assert_eq!(c.len(), 0);
-        c.put(h(1), ObjState::default());
+        c.put(h(1), Arc::new(ObjState::default()));
         assert_eq!(c.len(), 0);
     }
 
@@ -163,7 +169,7 @@ mod tests {
                         oid: i.to_le_bytes().to_vec(),
                         ..Default::default()
                     },
-                    ObjState::default(),
+                    Arc::new(ObjState::default()),
                 );
             }
             assert!(c.new.capacity() + c.old.capacity() >= 1024);
@@ -181,12 +187,17 @@ mod tests {
     fn take_and_remove() {
         let mut c = ObjCache::default();
         c.sync(Some((1, 8)));
-        c.put(h(1), ObjState::default());
-        c.put(h(2), ObjState::default());
+        c.put(h(1), Arc::new(ObjState::default()));
+        c.put(h(2), Arc::new(ObjState::default()));
         assert!(c.take(&h(1)).is_some());
-        assert!(c.get_cloned(&h(1)).is_none());
+        assert!(c.get_shared(&h(1)).is_none());
         c.remove(&h(2));
         assert_eq!(c.len(), 0);
+        // a warm read shares the cached state (one owner), it does not copy it
+        c.put(h(3), Arc::new(ObjState::default()));
+        let a = c.get_shared(&h(3)).unwrap();
+        let b = c.get_shared(&h(3)).unwrap();
+        assert_eq!(Arc::as_ptr(&a), Arc::as_ptr(&b), "same shared state");
     }
     #[test]
     fn cap_for_bytes_fits_the_tables() {
@@ -211,7 +222,7 @@ mod tests {
                         oid: i.to_le_bytes().to_vec(),
                         ..Default::default()
                     },
-                    ObjState::default(),
+                    Arc::new(ObjState::default()),
                 );
             }
             let slot = std::mem::size_of::<(Hobject, ObjState)>() as u64 + 1;

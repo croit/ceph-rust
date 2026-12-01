@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Local BIND/LOCAL_INV and exclusive ownership across optional descriptor publication.
@@ -380,6 +380,8 @@ impl LocalWindow {
             ready: completion::RETIRED,
             retire_qp: Some(self.identity.clone()),
             source: None,
+            data: None,
+            sink: None,
         });
         Ok(())
     }
@@ -495,15 +497,11 @@ impl Core {
     /// Give up a window without its retirement proof (its session ends; the peer may hold its key): the QP it is
     /// bound on keeps it until that QP is torn down. Teardown moves the QP to ERR, deallocates the MW, destroys the
     /// QP and only then drops the parent MR and its backing; an uncertain deallocation or destroy keeps them for good
-    /// (loud, counted). Call before [`Core::detach`] of that QP. Without its QP (already detached, or another QP
-    /// under the same number) the window is quarantined for good (loud, counted). No provider call.
-    pub fn abandon_window(&mut self, window: LocalWindow) {
-        self.abandon_window_with(window, None);
-    }
-
-    /// [`Core::abandon_window`]; `on_release` runs once the QP's destroy succeeded and the parent MR and backing
-    /// were released, and is dropped un-run whenever they stay quarantined.
-    fn abandon_window_with(&mut self, window: LocalWindow, on_release: Option<ReleaseHook>) {
+    /// (loud, counted). `on_release` runs once that teardown released the parent MR and backing (e.g. to return the
+    /// caller's registration budget) and is dropped un-run whenever they stay quarantined. Call before
+    /// [`Core::detach`] of that QP. Without its QP (already detached, or another QP under the same number) the window
+    /// is quarantined for good (loud, counted). No provider call.
+    pub fn abandon_window(&mut self, window: LocalWindow, on_release: Option<ReleaseHook>) {
         match self.conns.get_mut(&window.qpn) {
             Some(c) if Arc::ptr_eq(&window.identity, &c.qp.window_identity) => {
                 c.qp.retained().windows.push((window, on_release));
@@ -527,7 +525,7 @@ impl Core {
         window: AdvertisedWindow,
         on_release: Option<ReleaseHook>,
     ) {
-        self.abandon_window_with(window.into_abandoned(), on_release);
+        self.abandon_window(window.into_abandoned(), on_release);
     }
 
     /// Bind an owned, never-advertised host range on the existing RC SQ; no remote key is exposed.
@@ -553,14 +551,6 @@ impl Core {
             .destination
             .as_ref()
             .expect("unbound window owns parent");
-        if !read_only
-            && matches!(
-                parent.backing,
-                Some(super::HostBacking::ReadOnly(_) | super::HostBacking::ReadOnlyArena(_))
-            )
-        {
-            return reject(io::ErrorKind::PermissionDenied.into(), window);
-        }
         if !parent.range.contains(range.address(), range.length()) {
             return reject(
                 io::Error::new(
@@ -629,6 +619,8 @@ impl Core {
             ready: completion::BOUND,
             retire_qp: None,
             source: None,
+            data: None,
+            sink: None,
         });
         Ok(LocalWindow {
             window: Some(window),
@@ -708,7 +700,7 @@ mod tests {
 
     /// Simulate colliding QPNs across cores; the retained QP identity must reject invalidation before a provider post.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_local_window_rejects_another_qp_even_with_a_colliding_numeric_identity() {
         let ip = std::env::var("FLASHSTORE_TEST_RDMA_ADDR")
             .unwrap()

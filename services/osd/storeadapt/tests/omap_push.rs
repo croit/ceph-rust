@@ -62,7 +62,8 @@ fn apply(mem: &mut MemStore, ad: &Ad, pg: SpgT, d: Vec<u8>) {
         }],
     };
     mem.submit(pg, &t);
-    ad.try_submit(pg, &t).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), pg, &t)
+        .unwrap();
 }
 
 /// Adapter + reference store holding one object `big` with KEYS omap keys.
@@ -94,7 +95,9 @@ fn deep_scrub(
 ) -> (BTreeMap<Hobject, replwire::scrubmsgs::ScrubObject>, usize) {
     let (mut cur, mut map, mut n) = (Hobject::MIN(), BTreeMap::new(), 0);
     loop {
-        let part = s.build_scrub_map(pg, &cur, &Hobject::MAX(), true, 64, max_bytes);
+        let part = s
+            .build_scrub_map(pg, &cur, &Hobject::MAX(), true, 64, max_bytes)
+            .expect("scrub store read");
         map.extend(part.objects);
         n += 1;
         between(n);
@@ -203,8 +206,8 @@ fn large_omap_push_is_chunked_by_cursor() {
     let ri = ad.recovery_info(pg, &h).expect("info");
     assert_eq!(ri.num_omap_keys, 0, "omap keys are not counted");
     for (limit, over) in [(KEYS as u64 - 1, true), (KEYS as u64, false)] {
-        assert_eq!(ad.omap_keys_over(pg, &h, limit), Some(over));
-        assert_eq!(mem.omap_keys_over(pg, &h, limit), Some(over));
+        assert_eq!(ad.omap_keys_over(pg, &h, limit), Ok(over));
+        assert_eq!(mem.omap_keys_over(pg, &h, limit), Ok(over));
     }
     assert_eq!(mem.recovery_info(pg, &h).unwrap(), ri);
     // chunk loop: bounded entries, cursor chain, every key exactly once, identical to the reference store
@@ -338,6 +341,7 @@ fn recovery_pull_writes_omap_into_the_engine() {
             },
         );
         dst.try_submit(
+            &store::Mounting::for_tests(),
             pg,
             &StoreTxn {
                 ops: vec![StoreOp::ApplyTxn {
@@ -398,6 +402,7 @@ fn recovery_pull_writes_omap_into_the_engine() {
                 );
             }
             dst.try_submit(
+                &store::Mounting::for_tests(),
                 pg,
                 &StoreTxn {
                     ops: vec![StoreOp::ApplyTxn {
@@ -473,13 +478,13 @@ fn omap_keys_over_edges_and_first_chunk_version_check() {
             let want = n as u64 > limit.max(1);
             assert_eq!(
                 ad.omap_keys_over(pg, &h, limit),
-                Some(want),
+                Ok(want),
                 "{n} keys, limit {limit}"
             );
             if limit > 0 {
                 assert_eq!(
                     mem.omap_keys_over(pg, &h, limit),
-                    Some(want),
+                    Ok(want),
                     "ref {n}, {limit}"
                 );
             }

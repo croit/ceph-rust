@@ -1,6 +1,6 @@
 # croit ceph-rust
 
-**Ceph, rewritten in Rust for NVMe, fast networks and GPUs.**
+**Ceph, rewritten in Rust for NVMe and fast networks.**
 
 croit ceph-rust is croit's ground-up Rust implementation of Ceph services and
 client libraries. Every component speaks the Ceph wire protocol and drops into
@@ -14,25 +14,24 @@ More: [product page](https://www.croit.io/solutions/flashstore-osd) ·
 - **Built for flash.** FlashStore, our object store, is designed for NVMe from
   the first line: thread-per-core, lock-free hot paths, zero-copy data paths,
   acknowledged only when the data is durable on power-loss-protected NVMe.
-- **Drop-in compatible.** The FlashStore OSD and librustyrados are
-  wire-compatible with Ceph v21.2.0 (Umbrella) and v20.2.4 (Tentacle);
-  librustyrbd exposes the v21.2.0 librbd C API and is tested against v21.2.0
-  and v20.2.4 clusters. The OSD runs side by side with classic OSDs in the same
-  pools and placement groups.
-- **Fast networks and GPUs.** Kernel TCP over io_uring out of the box,
-  optional RDMA (RoCEv2) between clients and OSDs, and GPUDirect RDMA into GPU
-  memory through a NIXL plugin.
+- **Drop-in compatible.** The FlashStore OSD and librustyrados
+  target Ceph v21.2.0 (Umbrella). The OSD runs side by side with classic OSDs
+  in the same pools and placement groups.
+- **Fast networking.** Kernel TCP over io_uring with optional RDMA
+  (RoCEv2) between clients and OSDs.
 - **Self-tuning.** The OSD sizes its cores, queues and memory itself and tells
   you exactly which host setting to change, with the command to do it.
 - **Clean room.** Written from scratch, without reusing Ceph's C++ code: it
   implements the Ceph wire protocol and behaviour from our own specifications.
-- **Export-checked ABI.** Against Ceph v21.2.0 and v20.2.4: librustyrados
+- **Export-checked ABI.** The November preview verified that librustyrados
   exports all 407 C++ function symbols of the original librados, and the OSD
   implements all 26 methods of the original `cls-lock`.
 - **Measured, not assumed.** Every change has to pass an extensive test suite
   and benchmarks against BlueStore on the same hardware.
 
 ## Status and roadmap
+
+[Changes in the 1 December 2026 snapshot](CHANGELOG.md).
 
 FlashStore OSD, librustyrados, librustyrbd and RDMA are in **public preview**
 (since 9 November 2026): available for testing and evaluation, not yet
@@ -45,8 +44,7 @@ croit FlashStore OSD ships in the croit **frontier** release.
 | librustyrados (librados replacement) | yes | Nov 2026 | Q1 2027 |
 | librustyrbd (librbd replacement) | yes | Nov 2026 | Q1 2027 |
 | RDMA (RoCEv2) transport | yes | Nov 2026 | Q1 2027 |
-| Deduplication (replicated and erasure-coded pools) | no | Dec 2026 | Q1 2027 |
-| KVBM/NIXL plugin (GPUDirect RDMA KV-cache offload) | no | Q1 2027 | Q2 2027 |
+| Deduplication (replicated and erasure-coded pools) | OSD implementation only | Dec 2026 | Q1 2027 |
 | CephFS2 + librustycephfs2 (transaction-based CephFS) | no | Q1 2027 | Q2 2027 |
 | Rust RGW (S3 object gateway) | no | Q1 2027 | Q2 2027 |
 | ceph-mon / ceph-mgr | use classic Ceph | – | – |
@@ -74,7 +72,7 @@ BlueStore on the same 5-host EPYC cluster. Full data, method and every cell:
 - NVMe with power-loss protection (PLP) and 4 KiB sector format; whole
   namespaces, no partitions or filesystems.
 - Linux 5.14 or newer (e.g. RHEL/Alma 9) with io_uring enabled.
-- A Ceph v21.2.0 (Umbrella) or v20.2.4 (Tentacle) cluster.
+- A Ceph v21.2.0 (Umbrella) cluster.
 
 ## Get started
 
@@ -97,15 +95,21 @@ cargo build --release -p rustyrbd
 cargo test -p croit-flashstore-osd
 ```
 
+Build the RBD shared library with its C and C++ ABIs on Linux using GNU libstdc++:
+
+```sh
+cargo build --locked --profile rados -p rbd-ffi --features librbd-cxx
+```
+
 Production feature set (Linux): `knet,spdk,rdma,mimalloc`.
 
 ## What is in this snapshot
 
 - **FlashStore OSD** — `services/osd/`: the `croit-flashstore-osd` daemon and
   its internal crates (store, osd, pgwire, replwire, msgr2 peering, ...).
-- **librustyrados** — `crates/rustyrados`: rados client library (C API, C++
-  ABI on x86_64, native Rust API).
-- **librustyrbd** — `crates/rustyrbd`: rbd client library (C API).
+- **rustyrados** — `crates/rustyrados`: native Rust RADOS client.
+- **rustyrbd** — `crates/rustyrbd`: native Rust RBD client. The `rbd-ffi`
+  crate provides the C ABI and the optional C++ ABI for `librbd.so.1`.
 - **croit-flashstore-tool** — `tools/croit-flashstore-tool`: the operator CLI
   (prepare, host checks, host-tune, lifecycle) plus its dependency
   `tools/ostool`, the offline store tool (parity subset of
@@ -124,8 +128,8 @@ Production feature set (Linux): `knet,spdk,rdma,mimalloc`.
   its SPDX license header.
 
 Not included: the rest of the design documents (specs, perf, ops), test labs
-and benchmark tooling, lab/dev CLI tools (benchrun, rdma-bench, ...), and the
-components marked "no" in the roadmap table.
+and benchmark tooling, lab/dev CLI tools (benchrun, rdma-bench, ...), the standalone dedup search tool, the separate RADOS ABI adapter, and
+the components marked "no" in the roadmap table.
 
 This repository is a **read-only source snapshot** of the croit ceph-rust
 project: no issue tracker, no contribution workflow. Updates arrive as new
@@ -134,11 +138,11 @@ snapshot commits, one per snapshot.
 ## Snapshot provenance
 
 - upstream repo: croit ceph-rust (private development repo)
-- upstream commit: `c5792750020e66be3037bb1a5f2948ad678eadc0`
-- Ceph tested against: `v21.2.0` (commit `b060042deb05d33e6cc358970cfb8221240bcf3e`)
-- snapshot date: 2026-11-10
+- upstream commit: `baff7add7cf90faa69967b6dbed2ad683ec668c0`
+- Ceph compatibility target: `v21.2.0`
+- snapshot date: 2026-12-01
 
 ## License
 
 Copyright croit GmbH and contributors (`AUTHORS`). Daemons: LGPL-3.0-only;
-client libraries: MPL-2.0; documentation: CC-BY-SA-4.0. See `COPYING`.
+client libraries: MPL-2.0, LGPL-2.1-only or LGPL-3.0-only; documentation: CC-BY-SA-4.0. See `COPYING`.

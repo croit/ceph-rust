@@ -1,11 +1,12 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 use crate::{AdmissionError, Target};
-use denc::types::UTime;
+use denc::types::Time;
 use opwire::{OsdOp, op, opflag};
+use std::sync::Arc;
 
 pub(crate) fn valid_target(target: &Target, empty_allowed: bool) -> bool {
     target.pool >= 0
@@ -520,8 +521,13 @@ pub struct RequestContext {
     pub control_assert_version: u64,
     pub snapid: u64,
     pub snap_sequence: u64,
-    pub snapshots: Vec<u64>,
-    pub mtime: UTime,
+    /// Shared snapshot list (descending, at or below `snap_sequence`): the
+    /// realm cache of a client holds one `Arc` per realm and every write clones
+    /// the reference, so a write in a snapped realm allocates nothing
+    /// (`doc/spec/mds/mds-snapshots.md` s2.1).
+    pub snapshots: Arc<[u64]>,
+    /// Client write mtime; the internal time saturates at the u32 wire boundary.
+    pub mtime: Time,
     /// Captured fullness policy; explicit pre-dispatch setter may override.
     pub full_policy: crate::FullPolicy,
     /// Additional translated OSD request flags supplied by C++ operations.
@@ -549,8 +555,8 @@ impl Default for RequestContext {
             control_assert_version: 0,
             snapid: opwire::NOSNAP,
             snap_sequence: 0,
-            snapshots: vec![],
-            mtime: UTime::default(),
+            snapshots: Arc::default(),
+            mtime: Time::default(),
             full_policy: crate::FullPolicy::Wait,
             osd_flags: 0,
             read_policy: crate::ReplicaReadPolicy::Default,
@@ -725,7 +731,7 @@ impl CompoundRequest {
             .checked_add(
                 (self.operations.capacity() as u64).checked_mul(size_of::<OsdOp>() as u64)?,
             )?
-            .checked_add((self.context.snapshots.capacity() as u64).checked_mul(8)?)?;
+            .checked_add((self.context.snapshots.len() as u64).checked_mul(8)?)?;
         self.operations
             .iter()
             .try_fold(base, |n, o| n.checked_add(o.indata_len() as u64))
@@ -863,6 +869,7 @@ impl CompoundRequest {
                     | op::COPY_FROM
                     | op::COPY_FROM2
                     | op::SET_REDIRECT
+                    | op::DEDUP
                     | op::GETXATTR
                     | op::GETXATTRS
                     | op::CMPXATTR

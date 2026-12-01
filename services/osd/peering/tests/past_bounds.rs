@@ -329,7 +329,7 @@ fn pool_deletion_removes_a_stopped_pg() {
     // the interval close persists its own state first; the removal is the last write and nothing follows it
     let last = writes.last().expect("a removal transaction");
     assert!(
-        matches!(last.as_slice(), [StoreOp::RemovePg]),
+        matches!(last.as_slice(), [StoreOp::RemovePg { .. }]),
         "the removal writes only the removal, nothing that repairs the pair: {last:?}"
     );
     settle(&mut s, &mut store, acts);
@@ -395,7 +395,7 @@ fn mosdpgremove_removes_a_stopped_pg() {
         .collect();
     let last = writes.last().expect("a removal transaction");
     assert!(
-        matches!(last.as_slice(), [StoreOp::RemovePg]),
+        matches!(last.as_slice(), [StoreOp::RemovePg { .. }]),
         "only the removal: {last:?}"
     );
     settle(&mut s, &mut store, acts);
@@ -434,7 +434,7 @@ fn stale_removal_on_a_stopped_pg_is_discarded() {
         !acts.iter().any(|a| matches!(
             a,
             Action::Persist { spg: w, txn, .. }
-                if *w == spg(0) && matches!(txn.ops.as_slice(), [StoreOp::RemovePg])
+                if *w == spg(0) && matches!(txn.ops.as_slice(), [StoreOp::RemovePg { .. }])
         )),
         "no removal written: {acts:?}"
     );
@@ -468,7 +468,7 @@ fn runtime_escape_does_not_restart_a_deleting_pg() {
     assert!(
         !acts2.iter().any(|a| matches!(
             a,
-            Action::Persist { txn, .. } if matches!(txn.ops.as_slice(), [StoreOp::RemovePg])
+            Action::Persist { txn, .. } if matches!(txn.ops.as_slice(), [StoreOp::RemovePg { .. }])
         )),
         "no second removal written: {acts2:?}"
     );

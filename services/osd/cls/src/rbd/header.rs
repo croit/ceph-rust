@@ -42,7 +42,7 @@ pub fn create<C: ClsCtx>(c: &mut C, inp: &[u8]) -> Result<(), Errno> {
     } else if pool != -1 {
         return Err(EINVAL);
     }
-    let now = enc(&c.now())?;
+    let now = enc(&c.now().to_wire())?;
     let order_b = [order];
     let enc_prefix = enc(&prefix)?;
     let size_b = enc_u64(size);
@@ -172,7 +172,7 @@ pub fn get_modify_timestamp<C: ClsCtx>(c: &mut C, _i: &[u8]) -> R {
 }
 fn set_ts<C: ClsCtx>(c: &mut C, key: &str) -> Result<(), Errno> {
     check_exists(c)?;
-    let now = enc(&c.now())?;
+    let now = enc(&c.now().to_wire())?;
     wr(c, key, &now)?;
     Ok(())
 }

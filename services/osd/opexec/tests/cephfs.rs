@@ -15,6 +15,7 @@ use opwire::{
     consts::{cmp, op as code, opflag},
     errno, flag as mflag,
 };
+use peering::snaps::iv_from_pairs;
 use std::sync::Arc;
 
 fn send(pg: &mut TPg, eng: &mut Engine, tid: u64, op: MOSDOp, caps: Option<&str>) -> MOSDOpReply {
@@ -329,7 +330,7 @@ fn at_mtime(mut m: MOSDOp, sec: u32) -> MOSDOp {
 }
 fn snapc(mut m: MOSDOp, seq: u64, snaps: &[u64]) -> MOSDOp {
     m.snap_seq = seq;
-    m.snaps = snaps.to_vec();
+    m.snaps = snaps.into();
     m
 }
 fn stat_at(
@@ -390,7 +391,7 @@ fn stat_and_read_at_snapid_with_gaps() {
         &b"bbbbbb"[..]
     );
     // snap id removed (rmdir .snap, queue not yet trimmed): reads/stat -> ENOENT even though the clone exists
-    pg.removed = vec![(3, 1)];
+    pg.removed = iv_from_pairs(&[(3, 1)]);
     assert_eq!(stat_at(&mut pg, &mut eng, 10, "s", 3).0, -errno::ENOENT);
     assert_eq!(stat_at(&mut pg, &mut eng, 11, "s", 5).0, 0);
     // object never written since the snap: snap read = head content

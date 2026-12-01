@@ -27,7 +27,7 @@
 
 use crate::config::ClsConfig;
 use crate::errno::Errno;
-use denc::types::{EntityAddr, EntityName, UTime, Uuid};
+use denc::types::{EntityAddr, EntityName, Time, Uuid};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
@@ -47,7 +47,15 @@ pub struct Origin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stat {
     pub size: u64,
-    pub mtime: UTime,
+    pub mtime: Time,
+}
+
+/// Nanoseconds since the epoch of an internal clock: window and grace arithmetic keeps the
+/// sub-second part of a stamp that is past the u32 wire range.
+pub(crate) fn nanos(t: Time) -> u64 {
+    (t.sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(t.nsec))
 }
 
 /// One entry of `list_watchers` (`obj_list_watch_response_t` item).
@@ -79,8 +87,8 @@ pub trait ClsCtx {
 
     /// `cls_get_request_origin`. Direct client ops only.
     fn origin(&self) -> Origin;
-    /// OSD wall clock (utime). Must be constant within one message (all `now` of a message equal).
-    fn now(&self) -> UTime;
+    /// OSD wall clock. Must be constant within one message (all `now` of a message equal).
+    fn now(&self) -> Time;
     /// `cls_get_client_features`: msgr feature mask of the client connection (ADDR2 form decision).
     fn client_features(&self) -> u64;
     /// `cls_get_features`: AND of the feature bits of all up OSDs (mirror encodings only).

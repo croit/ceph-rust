@@ -38,7 +38,7 @@ static ALLOC: heapprof::Prof = heapprof::Prof;
 
 #[cfg(all(feature = "heapprof", not(target_os = "linux")))]
 compile_error!(
-    "feature heapprof: Linux kernel-tier builds only (lab/build-host-build.sh profiles heapprof / heapsys)"
+    "feature heapprof: Linux kernel-tier builds only (internal/build-host-build.sh profiles heapprof / heapsys)"
 );
 
 // SPDK builds: small allocations in mimalloc, payload-sized ones (>= 128 KiB) in DPDK hugepage memory once the EAL is up
@@ -53,7 +53,7 @@ static ALLOC: eal_heap::HugeAlloc<std::alloc::System> = eal_heap::HugeAlloc(std:
 
 #[cfg(all(target_os = "linux", any(feature = "kernel-probe", feature = "knet")))]
 mod addr;
-#[cfg(all(feature = "knet", target_os = "linux"))]
+#[cfg(all(target_os = "linux", any(feature = "kernel-probe", feature = "knet")))]
 mod args;
 #[cfg(all(feature = "kernel-probe", target_os = "linux"))]
 mod dev;
@@ -94,6 +94,8 @@ mod mcommon;
     all(feature = "knet", target_os = "linux")
 ))]
 mod obs;
+#[cfg(all(target_os = "linux", any(feature = "kernel-probe", feature = "knet")))]
+mod plan;
 #[cfg(all(feature = "knet", target_os = "linux"))]
 mod privdrop;
 #[cfg(all(feature = "knet", target_os = "linux"))]
@@ -109,9 +111,10 @@ mod smartctl;
 #[cfg(feature = "spdk-mp")]
 mod spdkprimary;
 
-/// Start the daemon with the flag vector `full` (argv[0] first).
+/// Start the daemon with the flag vector `full` (argv[0] first) and the prepared OSD dir `run` resolved (`None` for a
+/// direct start): its identity is admitted against the store before the store is mounted writable (adr 0034 am. 13).
 #[cfg(all(feature = "knet", target_os = "linux"))]
-pub(crate) fn daemon(full: Vec<String>) -> i32 {
+pub(crate) fn daemon(full: Vec<String>, dir: Option<osddir::OsdDir>) -> i32 {
     for f in run::unknown_flags(&full[1..]) {
         eprintln!(
             "croit-flashstore-osd: WARN unknown flag {f} ignored (a conf key flashstore_<key> becomes --<key>; store tunables flashstore_store_* go via --set)"
@@ -143,7 +146,7 @@ pub(crate) fn daemon(full: Vec<String>) -> i32 {
         Ok(p) => p,
         Err(e) => return args::die(1, e),
     };
-    kprod::main_with(full, placement, source_pull)
+    kprod::main_with(full, placement, source_pull, dir.as_ref())
 }
 
 fn main() {
@@ -151,12 +154,8 @@ fn main() {
     let argv = outfmt::normalize_args(&std::env::args().collect::<Vec<_>>());
     #[cfg(all(feature = "knet", target_os = "linux"))]
     {
-        // no native core may hold keys or client data (adr 0035 am. 4): before anything is read
-        if let Err(e) = privdrop::disable_core_dumps() {
-            eprintln!("croit-flashstore-osd: {e}");
-            std::process::exit(1);
-        }
-        // crash reports from the first instruction on, refined once config and identity are known
+        // crash reports from the first instruction on, refined once config and identity are known; native cores stay
+        // possible as in the stock daemons (adr 0035 am. 5)
         osd::crash::install(args::early_crash_cfg(&argv));
     }
     #[cfg(feature = "heapprof")]
@@ -179,6 +178,10 @@ fn main() {
         );
         std::process::exit(hwcheck::cli(&a, &id));
     }
+    if matches!(a1.as_deref(), Some("help" | "--help" | "-h")) {
+        print!("{}", help_text());
+        return;
+    }
     if matches!(a1.as_deref(), Some("version" | "--version" | "--net-caps")) {
         println!(
             "{} git {}",
@@ -186,6 +189,7 @@ fn main() {
             env!("FLASHSTORE_GIT")
         );
         println!("net tiers: {}", net_tiers());
+        println!("{}", osd::version::ATTRIBUTION);
         return;
     }
     eprintln!(
@@ -215,8 +219,11 @@ fn main() {
         );
         std::process::exit(2);
     }
+    // a direct start has no OSD dir, and only that case is exempt from the mon config bootstrap (adr 0175 am. 2: "No OSD
+    // dir (direct lab starts): no bootstrap"; spec osd-lifecycle.md 2.7 puts it on `run` with a prepared OSD dir, whose
+    // entity and keyring the session needs). The daemon then runs on the local config and the defaults.
     #[cfg(all(feature = "knet", target_os = "linux"))]
-    std::process::exit(daemon(argv));
+    std::process::exit(daemon(argv, None));
     #[cfg(not(all(feature = "knet", target_os = "linux")))]
     {
         eprintln!(
@@ -224,6 +231,30 @@ fn main() {
         );
         std::process::exit(2);
     }
+}
+
+/// `croit-flashstore-osd --help` (exit 0): identity, attribution, the start forms and the subcommands.
+fn help_text() -> String {
+    let lines = [
+        "usage: croit-flashstore-osd run --id N [--cluster C] [--conf F] [--data-dir DIR] [--set k=v]...",
+        "           production start of osd.N from its prepared OSD dir (what croit-flashstore-osd@.service runs)",
+        "       croit-flashstore-osd (--dev file:PATH|spdk:PCI | --data DIR) [--mon-host ADDR] [--public-addr IP]",
+        "           [--cluster-addr IP] [--port-base N] [--hostname H] [--set k=v]...",
+        "           direct start without an OSD dir (development and lab)",
+        "       croit-flashstore-osd check [...]     read-only host and hardware check",
+        "       croit-flashstore-osd version         version and compiled network tiers",
+        "       croit-flashstore-osd help            this text",
+        "",
+        "Provisioning, activation and offline maintenance: croit-flashstore-tool --help",
+    ];
+    format!(
+        "{} git {}\n{}\nnet tiers: {}\n\n{}\n",
+        osd::version::identity_line(),
+        env!("FLASHSTORE_GIT"),
+        osd::version::ATTRIBUTION,
+        net_tiers(),
+        lines.join("\n")
+    )
 }
 
 /// Compiled network paths, for `--version` / `--net-caps` and the startup line.

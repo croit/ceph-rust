@@ -5,9 +5,146 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Memory: RAM, hugepages per NUMA node vs the conf's need, hugetlbfs, THP, memlock.
 use crate::action::{Action, Step};
-use crate::conf::{Conf, DEFAULT_HUGEPAGES_MB};
+use crate::conf::{Conf, DEFAULT_HUGEPAGES_MB, DEFAULT_OSD_MEMORY_TARGET_BYTES, OsdConf};
 use crate::fs::{Fs, mib};
+use crate::nvmecheck;
 use crate::{Check, Facts, Section};
+
+/// RAM for the operating system (docs/how-to/choose-hardware.md, "Memory size").
+pub const OS_RAM_GIB: u64 = 16;
+/// The guide's allocation-map part: 0.08 GiB per TB (10^12 bytes) of drive capacity, in 1/100 GiB.
+const CAPACITY_CENTI_GIB_PER_TB: u64 = 8;
+/// 1 GiB in 1/100 GiB: the formula is computed in whole hundredths, so decimal 0.08 is exact and only the result
+/// is rounded up.
+const CENTI_GIB_PER_GIB: u64 = 100;
+/// Bytes per sector in `sys/block/<dev>/size` (512-byte sectors, whatever the namespace's logical block size).
+const SECTOR_BYTES: u64 = 512;
+/// Driver of the kernel NVMe tier; only then does a controller have block devices with a size.
+const KERNEL_NVME_DRIVER: &str = "nvme";
+
+/// One OSD's RAM inputs (pure: the drive capacity is resolved before).
+#[derive(Clone, Copy, Debug)]
+pub struct OsdRam {
+    /// `flashstore_hugepages_mb` of the OSD.
+    pub hugepages_mb: u64,
+    /// `osd_memory_target` in bytes.
+    pub target_bytes: u64,
+    /// Summed capacity of the OSD's drive namespaces; `None` = unknown.
+    pub capacity_bytes: Option<u64>,
+}
+
+/// RAM the host needs in whole GiB, rounded up: 16 GiB for the OS plus, per OSD, the hugepage pool,
+/// `osd_memory_target` and 0.08 GiB per TB of drive capacity. Real device sizes and targets keep every product
+/// far below 2^64.
+pub fn need_gib(osds: &[OsdRam]) -> u64 {
+    let mut centi = OS_RAM_GIB * CENTI_GIB_PER_GIB;
+    for o in osds {
+        centi += o.hugepages_mb * CENTI_GIB_PER_GIB / 1024;
+        centi += o.target_bytes * CENTI_GIB_PER_GIB / (1 << 30);
+        centi += o.capacity_bytes.unwrap_or(0) * CAPACITY_CENTI_GIB_PER_TB / 1_000_000_000_000;
+    }
+    centi.div_ceil(CENTI_GIB_PER_GIB)
+}
+
+/// An OSD's resolved RAM inputs, its name and how many namespaces the capacity was summed over.
+struct OsdMem {
+    name: String,
+    ram: OsdRam,
+    /// Namespaces summed into the capacity; 0 = capacity unknown.
+    namespaces: usize,
+}
+
+/// Block device path of a device spec (`kernel:/dev/nvme0n1` or a bare `/dev/nvme0n1`); `None` for `spdk:` and
+/// `file:` specs (lab files are not block devices with a sysfs size).
+fn dev_path(dev: &str) -> Option<&str> {
+    let p = dev.strip_prefix("kernel:").unwrap_or(dev);
+    p.starts_with('/').then_some(p)
+}
+
+/// Capacity of block device `blk` in bytes.
+fn block_bytes(fs: &Fs, blk: &str) -> Option<u64> {
+    fs.num(&format!("sys/block/{blk}/size"))?
+        .checked_mul(SECTOR_BYTES)
+}
+
+/// Block device name of a device path (`nvme0n1`); `/dev/disk/by-id/...` and by-path links are resolved below the
+/// check's root.
+fn block_name(fs: &Fs, path: &str) -> Option<String> {
+    let real = fs.realpath(path.trim_start_matches('/'))?;
+    real.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
+/// Capacity and namespace count of the block devices of a PCI NVMe controller: only a controller on the kernel nvme
+/// driver has them (SPDK binds vfio-pci/uio, an unbound controller has none).
+fn pci_capacity(fs: &Fs, bdf: &str) -> Option<(u64, usize)> {
+    let base = format!("sys/bus/pci/devices/{bdf}");
+    if fs.link_name(&format!("{base}/driver")).as_deref() != Some(KERNEL_NVME_DRIVER) {
+        return None;
+    }
+    let ctrl = fs
+        .list(&format!("{base}/nvme"))
+        .into_iter()
+        .find(|d| d.starts_with("nvme"))?;
+    let nss = nvmecheck::namespaces(fs, &format!("{base}/nvme/{ctrl}"), &ctrl);
+    let mut bytes = 0;
+    for n in &nss {
+        bytes += block_bytes(fs, &n.blk)?;
+    }
+    (!nss.is_empty()).then_some((bytes, nss.len()))
+}
+
+/// Drive capacity in bytes of one OSD and the namespaces summed for it, from its `flashstore_dev`: a block device
+/// path, or a PCI address on the kernel nvme driver. `None` = unknown (no dev, SPDK/unbound controller, path not
+/// visible below the root).
+fn capacity(fs: &Fs, o: &OsdConf) -> Option<(u64, usize)> {
+    let dev = o.dev.as_deref()?;
+    if let Some(path) = dev_path(dev) {
+        return Some((block_bytes(fs, &block_name(fs, path)?)?, 1));
+    }
+    pci_capacity(fs, &o.pci()?)
+}
+
+/// The configured OSDs with their resolved capacity, one default OSD on a host without a plan. `Err` values
+/// (nobody can act on them, the daemon reports them) fall back to the defaults and the check says so.
+fn osd_mem(fs: &Fs, cfg: &Conf) -> Vec<OsdMem> {
+    if cfg.osds.is_empty() {
+        return vec![OsdMem {
+            name: "the default OSD".into(),
+            ram: OsdRam {
+                hugepages_mb: DEFAULT_HUGEPAGES_MB,
+                target_bytes: DEFAULT_OSD_MEMORY_TARGET_BYTES,
+                capacity_bytes: None,
+            },
+            namespaces: 0,
+        }];
+    }
+    cfg.osds
+        .iter()
+        .map(|o| {
+            let cap = capacity(fs, o);
+            OsdMem {
+                name: o.name.clone(),
+                ram: OsdRam {
+                    hugepages_mb: o
+                        .hugepages_mb
+                        .as_ref()
+                        .copied()
+                        .unwrap_or(DEFAULT_HUGEPAGES_MB),
+                    target_bytes: o
+                        .memory_target_bytes
+                        .as_ref()
+                        .copied()
+                        .unwrap_or(DEFAULT_OSD_MEMORY_TARGET_BYTES),
+                    capacity_bytes: cap.map(|(b, _)| b),
+                },
+                namespaces: cap.map_or(0, |(_, n)| n),
+            }
+        })
+        .collect()
+}
 
 fn meminfo(fs: &Fs, key: &str) -> Option<u64> {
     fs.read("proc/meminfo")?.lines().find_map(|l| {
@@ -22,16 +159,53 @@ fn meminfo(fs: &Fs, key: &str) -> Option<u64> {
 
 pub fn section(fs: &Fs, cfg: &Conf, facts: &mut Facts) -> Section {
     let mut v = Vec::new();
+    let osds = osd_mem(fs, cfg);
+    let need = need_gib(&osds.iter().map(|o| o.ram).collect::<Vec<_>>());
     match meminfo(fs, "MemTotal") {
         Some(t) => {
             let avail = meminfo(fs, "MemAvailable").unwrap_or(0);
+            let mut notes = Vec::new();
+            if cfg
+                .osds
+                .iter()
+                .any(|o| o.hugepages_mb.is_err() || o.memory_target_bytes.is_err())
+            {
+                notes.push("invalid conf value assumed default".to_string());
+            }
+            let unknown: Vec<&str> = osds
+                .iter()
+                .filter(|o| o.ram.capacity_bytes.is_none())
+                .map(|o| o.name.as_str())
+                .collect();
+            if !unknown.is_empty() {
+                notes.push(format!(
+                    "device capacity unknown for {} (base only)",
+                    unknown.join(", ")
+                ));
+            }
+            for o in osds.iter().filter(|o| o.namespaces > 1) {
+                notes.push(format!("{} namespaces summed for {}", o.namespaces, o.name));
+            }
             let c = Check::new("mem.total", "RAM")
-                .val(format!("{} total, {} available", mib(t), mib(avail)))
-                .why("per OSD: hugepage pool (default 2 GiB) + memory target + page cache of nothing (userspace NVMe): size for OSDs x ~4-8 GiB");
+                .val(format!(
+                    "{} total, {} available; need {need} GiB for {} OSD(s){}",
+                    mib(t),
+                    mib(avail),
+                    osds.len(),
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", notes.join("; "))
+                    }
+                ))
+                .why("sizing of docs/how-to/choose-hardware.md: 16 GiB OS + per OSD hugepages (flashstore_hugepages_mb, default 2048 MiB) + osd_memory_target (default 4 GiB) + 0.08 GiB per TB of drive capacity (the allocation map, which does not shrink under memory pressure)");
+            let fix = format!(
+                "add RAM: need {need} GiB (6 GiB + 0.08 GiB per TB per OSD + 16 GiB OS), see docs/how-to/choose-hardware.md"
+            );
             v.push(if t < 4 << 20 {
-                c.fail().fix("add RAM (>= 8 GiB per OSD recommended)")
-            } else if t < 16 << 20 {
-                c.warn().fix("add RAM (>= 8 GiB per OSD recommended)")
+                c.fail().fix(fix)
+            } else if t < need << 20 {
+                c.warn().fix(fix)
             } else {
                 c.ok()
             });
@@ -116,10 +290,14 @@ pub fn section(fs: &Fs, cfg: &Conf, facts: &mut Facts) -> Section {
     }
     facts.hugepages_free_mb = free_mb;
     let osds = cfg.osds.len().max(1) as u64;
+    let bad = cfg.osds.iter().find_map(|o| o.hugepages_mb.as_ref().err());
     let need: u64 = if cfg.osds.is_empty() {
         DEFAULT_HUGEPAGES_MB
     } else {
-        cfg.osds.iter().map(|o| o.hugepages_mb).sum()
+        cfg.osds
+            .iter()
+            .filter_map(|o| o.hugepages_mb.as_ref().ok())
+            .sum()
     };
     let hp = Check::new("mem.hugepages", "hugepages")
         .why(format!(
@@ -131,23 +309,32 @@ pub fn section(fs: &Fs, cfg: &Conf, facts: &mut Facts) -> Section {
             }
         ))
         .w(9);
-    v.push(if !found {
-        hp.val("not available").na()
+    let val = format!(
+        "{free_mb} MiB free (unreserved) of {total_mb} MiB [{}]",
+        per_node.join("; ")
+    );
+    if let Some(e) = bad {
+        v.push(
+            hp.val(val)
+                .fail()
+                .fix(format!("fix flashstore_hugepages_mb/flashstore_mem: {e}")),
+        );
     } else {
-        let val = format!("{free_mb} MiB free (unreserved) of {total_mb} MiB [{}]", per_node.join("; "));
         // Address the 2 MiB pool explicitly; vm.nr_hugepages controls the
         // boot-selected default size, which can be 1 GiB.
         let pages = total_2m / 2 + need.saturating_sub(free_mb).div_ceil(2);
         let act = Action::new(vec![Step::Write { path: "sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages".into(), want: pages.to_string(), bracket: false }])
             .note(format!("reserves at least {need} MiB free as 2 MiB pages (N = current 2 MiB pool + missing free; a 1 GiB pool is not counted here); or kernel cmdline `hugepagesz=1G hugepages=<N>`; per NUMA node: echo N > /sys/devices/system/node/nodeX/hugepages/hugepages-2048kB/nr_hugepages"));
-        if total_mb == 0 {
+        v.push(if !found {
+            hp.val("not available").na()
+        } else if total_mb == 0 {
             hp.val(val).fail().act(act)
         } else if free_mb < need {
             hp.val(val).warn().act(act)
         } else {
             hp.val(val).ok()
-        }
-    });
+        });
+    }
     let has_proc = fs.has_proc();
     let hugefs = fs
         .read("proc/mounts")
@@ -236,6 +423,83 @@ mod tests {
             .into_iter()
             .find(|c| c.id == "mem.hugepages")
             .unwrap()
+    }
+
+    /// `mem.total` of a fixture host with `total_kb` MemTotal and the given conf.
+    fn ram(tag: &str, total_kb: u64, conf: &str) -> Check {
+        let r = root(&format!("ram-{tag}"));
+        write(
+            &r,
+            "proc/meminfo",
+            &format!("MemTotal: {total_kb} kB\nMemAvailable: {total_kb} kB\n"),
+        );
+        let cfg = Conf {
+            osds: crate::conf::parse(conf),
+            ..Default::default()
+        };
+        let c = section(&Fs::new(&r), &cfg, &mut Facts::default())
+            .checks
+            .into_iter()
+            .find(|c| c.id == "mem.total")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(r);
+        c
+    }
+
+    #[test]
+    fn ram_need_is_the_guide_formula() {
+        let osd = |capacity_bytes: Option<u64>| OsdRam {
+            hugepages_mb: 2048,
+            target_bytes: 4 << 30,
+            capacity_bytes,
+        };
+        assert_eq!(need_gib(&[]), 16);
+        // base only: 16 + (2 + 4)
+        assert_eq!(need_gib(&[osd(None)]), 22);
+        // 15.36 TB drive: 16 + 2 + 4 + 0.08 * 15.36 = 23.2288 -> 24 GiB
+        assert_eq!(need_gib(&[osd(Some(15_360_000_000_000))]), 24);
+        // 12 such drives: 16 + 12 * 7.2288 = 102.7456 -> 103 GiB
+        assert_eq!(need_gib(&[osd(Some(15_360_000_000_000)); 12]), 103);
+    }
+
+    #[test]
+    fn ram_need_reads_hugepages_and_memory_target_from_the_conf() {
+        // two OSDs at 4096 MiB hugepages and 8 GiB target: 16 + 2 * (4 + 8) = 40 GiB
+        let c = ram(
+            "conf",
+            39 << 20,
+            "[global]\nflashstore_hugepages_mb = 4096\nosd_memory_target = 8G\n[osd.0]\n[osd.1]\n",
+        );
+        assert_eq!(c.status, crate::Status::Warn, "{}", c.value);
+        assert!(c.fix.unwrap().contains("need 40 GiB"), "{}", c.value);
+    }
+
+    #[test]
+    fn ram_below_the_need_warns_with_the_guide_text() {
+        let c = ram("below", 20 << 20, "[osd.0]\n");
+        assert_eq!(c.status, crate::Status::Warn, "{}", c.value);
+        assert_eq!(
+            c.fix.as_deref(),
+            Some(
+                "add RAM: need 22 GiB (6 GiB + 0.08 GiB per TB per OSD + 16 GiB OS), see docs/how-to/choose-hardware.md"
+            )
+        );
+        assert!(
+            c.value
+                .contains("device capacity unknown for osd.0 (base only)"),
+            "{}",
+            c.value
+        );
+        // at the need: OK, no WARN
+        assert_eq!(ram("at", 22 << 20, "[osd.0]\n").status, crate::Status::Ok);
+        // below 4 GiB the FAIL keeps priority over the need check
+        let c = ram("fail", 2 << 20, "");
+        assert_eq!(c.status, crate::Status::Fail);
+        assert!(
+            c.fix.unwrap().starts_with("add RAM: need 22 GiB"),
+            "{}",
+            c.value
+        );
     }
 
     #[test]

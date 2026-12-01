@@ -10,7 +10,7 @@ mod common;
 use common::*;
 use denc::types::*;
 use messages::Segments;
-use peering::store::{MemStore, PgStoreOps, StoreOp, StoreTxn};
+use peering::store::{MemStore, StoreOp, StoreTxn};
 use pgwire::LogEntry;
 use replwire::{MOSDRepOp, ReplMsg, TxnOp, decode_repl};
 use std::collections::BTreeMap;
@@ -53,7 +53,7 @@ fn frames() -> Vec<(u16, u16, Segments)> {
 
 #[test]
 fn captured_repops_apply_like_memstore() {
-    let (mut disk, mut ad, sim) = new_adapter(512, 4, 3);
+    let (mut disk, ad, sim) = new_adapter(512, 4, 3);
     let mut mem = MemStore::new();
     let mut created = BTreeMap::<SpgT, usize>::new();
     let (mut nrep, mut nops, mut nwrites, mut bytes) = (0, 0, 0u64, 0u64);
@@ -69,7 +69,8 @@ fn captured_repops_apply_like_memstore() {
                 ops: vec![StoreOp::CreatePg],
             };
             mem.submit(spg, &t);
-            ad.submit(spg, &t);
+            ad.try_submit(&store::Mounting::for_tests(), spg, &t)
+                .unwrap();
         }
         let mut t = StoreTxn::default();
         if !op.logbl.is_empty() {
@@ -92,7 +93,8 @@ fn captured_repops_apply_like_memstore() {
             data: op.txn_data.clone(),
         });
         mem.submit(spg, &t);
-        ad.submit(spg, &t);
+        ad.try_submit(&store::Mounting::for_tests(), spg, &t)
+            .unwrap();
         nrep += 1;
         *created.get_mut(&spg).unwrap() += 1;
         if nrep % 25 == 0 {
@@ -109,7 +111,7 @@ fn captured_repops_apply_like_memstore() {
         assert_same(&mem, &ad, *spg, "capture end");
         assert_same_objects(&mem, &ad, *spg, "capture end");
     }
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let img = disk.image();
     drop(ad);
     let (d, ad) = open(&img, &sim, &store::obj::StoreCfg::default());

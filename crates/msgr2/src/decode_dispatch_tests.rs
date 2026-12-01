@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -552,4 +552,141 @@ fn admitted_frames_keep_ingress_credit_until_delivery_is_dropped_all_modes() {
         failures.is_empty(),
         "ingress credit released early: {failures:?}"
     );
+}
+
+/// A direct (CRC v2.1) decoder whose assembler wants the rest of a segment right now.
+fn direct_wanting() -> Decoder {
+    let (mut e, mut d) = pair(Revision::V21, false);
+    let w = wire(&mut e, &[7; 41], &[0x5c; 64]);
+    for end in 1..=w.len() {
+        d.feed(&w[end - 1..end]);
+        if d.direct_want() > 0 {
+            return d;
+        }
+    }
+    panic!("direct decoder never wanted a segment loan");
+}
+
+/// A secure decoder whose parsed frame wants the rest of its body right now.
+fn secure_wanting() -> Decoder {
+    let (mut e, mut d) = pair(Revision::V21, true);
+    let w = wire(&mut e, &[7; 41], &[0x5c; 64]);
+    for end in 1..=w.len() {
+        d.feed(&w[end - 1..end]);
+        assert!(
+            d.poll_owned().unwrap().is_none(),
+            "frame completed too early"
+        );
+        if d.secure_want() > 0 {
+            return d;
+        }
+    }
+    panic!("secure decoder never wanted a body loan");
+}
+
+/// The shared loan admission: every state refuses a secure loan; a direct (CRC v2.1) segment loan is refused only by
+/// the frame-storage states (failed, err, ready, held, lent, lent-asm) — dispatch credit, the gate and unreleased
+/// buffered bytes must not push a segment onto the copying path.
+///
+/// `lent` sets the secure frame loan alone, so a direct loan there is refused by the `secure_lent` term of
+/// [`Decoder::loan`] and not by `Asm::direct_want` (which already returns 0 for a lent assembler). `lent-asm` sets the
+/// assembler loan alone, which every direct loan must refuse through `Asm::direct_want` as well as through loan().
+#[test]
+fn refused_loan_states_per_mode() {
+    type State = (&'static str, fn(&mut Decoder));
+    let states: &[State] = &[
+        ("failed", |d| d.failed = true),
+        ("err", |d| d.err = Some(Error::Busy)),
+        ("ready", |d| d.ready = Some((OwnedFrame::default(), 1))),
+        ("held", |d| d.held = Some(OwnedFrame::default())),
+        ("dispatch", |d| {
+            d.asm.dispatch = Some(RxDispatch {
+                owner: Rc::new(RefCell::new(crate::DispatchBudget::new(1, 1).unwrap())),
+                guard: Default::default(),
+                granted: false,
+                blocked: Some(0),
+            })
+        }),
+        ("gate", |d| {
+            d.gate.gated = true;
+            d.gate.admitted = false;
+        }),
+        ("yielded", |d| d.yielded = Some(0)),
+        ("lent", |d| d.secure_lent = Some((0, 0, 0))),
+        ("lent-asm", |d| d.asm.lent = Some(0)),
+    ];
+    for (name, block) in states {
+        let mut direct = direct_wanting();
+        assert!(direct.direct_want() > 0, "{name}: precondition");
+        block(&mut direct);
+        let admission = matches!(*name, "dispatch" | "gate" | "yielded");
+        assert_eq!(
+            direct.direct_want() == 0,
+            !admission,
+            "direct {}: {name}",
+            if admission { "lends" } else { "refused" }
+        );
+
+        let mut secure = secure_wanting();
+        assert!(secure.secure_want() > 0, "{name}: precondition");
+        block(&mut secure);
+        assert_eq!(secure.secure_want(), 0, "secure refused: {name}");
+    }
+}
+
+/// Spec 4.4/6.5: with a dispatch domain attached, a compressed MESSAGE frame's admission must not compare the wire
+/// length of seg0 with `ceph_msg_header2` (it is the compressed length); the plaintext seg0 is required to be exactly
+/// 41 bytes after decompression, before delivery. A compressed control frame is unaffected.
+#[test]
+fn a_compressed_message_is_admitted_and_its_header_checked_after_decompression() {
+    use crate::compress::{Compress, Method};
+    for rev in [Revision::V20, Revision::V21] {
+        for secure in [false, true] {
+            let cell = format!("{rev:?}/secure={secure}");
+            let owner = budget(1 << 20, 4);
+            let (mut e, mut d) = pair(rev, secure);
+            e.set_compression(Some(Compress {
+                method: Method::Snappy,
+                min_size: 1,
+            }));
+            d.set_compression(Some(Method::Snappy));
+            d.attach_dispatch(owner.clone()).unwrap();
+            // compressible 41-byte header (its compressed length differs from 41) plus a payload above min_size
+            let mut header = [0u8; crate::payload::HEADER2_LEN];
+            header[0] = 0x11;
+            let front = vec![0x5a_u8; 4096];
+            let mut w = Vec::new();
+            e.encode_message(&header, &front, &[], &[], &mut w).unwrap();
+            if !secure {
+                let l0 = denc::le::rd_u32(&w, 2);
+                assert_ne!(l0, 41, "{cell}: seg0 goes compressed");
+            }
+            let rx = d.feed_admitted(&w).unwrap();
+            assert_eq!(rx.consumed, w.len(), "{cell}: admitted completely");
+            assert_eq!(rx.state, RxFeedState::FrameReady, "{cell}: {rx:?}");
+            let frame = d.poll_owned().unwrap().expect("frame delivered");
+            assert_eq!(&frame.segs[0][..], &header[..], "{cell}: header");
+            assert_eq!(&frame.segs[1][..], &front[..], "{cell}: front");
+
+            // the plaintext header length is checked after decompression: a 50-byte header faults before delivery
+            let (mut e, mut d) = pair(rev, secure);
+            e.set_compression(Some(Compress {
+                method: Method::Snappy,
+                min_size: 1,
+            }));
+            d.set_compression(Some(Method::Snappy));
+            d.attach_dispatch(owner.clone()).unwrap();
+            let mut w = Vec::new();
+            e.encode_message(&[0u8; 50], &front, &[], &[], &mut w)
+                .unwrap();
+            let rx = d.feed_admitted(&w).unwrap();
+            assert_eq!(rx.state, RxFeedState::FrameReady, "{cell}: admitted");
+            assert_eq!(
+                d.poll_owned().err(),
+                Some(Error::BadMessageHeaderLength(50)),
+                "{cell}: over-long plaintext header"
+            );
+            drop(owner);
+        }
+    }
 }

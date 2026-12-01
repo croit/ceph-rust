@@ -7,10 +7,18 @@
 //! batch resolved ([`WakeSet`]). Plain data, no allocation.
 
 /// Kind bits of the EC tokens: store tokens use kinds 1-3 in bits 62-63 (`store::toks`); kind 0 with bit 61 is EC, bit
-/// 60 tells a client read ([`ec_rd_tok`]) from an object ([`ec_tok`]).
+/// 60 tells a client read ([`ec_rd_tok`]) from an object ([`ec_tok`]). Kind 0 with bit 61 clear and bit 60 set is the
+/// store's client lease token (`store::toks::tok_lease`); kind 0 with only bit 59 set is [`ORDER_TOK`]; kind 0 with only
+/// bit 58 set is a shard FIFO's visibility fence on a collection (`store::toks::tok_park`), kind 0 with only bit 57 set a
+/// step of that FIFO (`store::toks::tok_fifo`); bit 56 names prefetch admission by (shard, residency lease).
 const EC_KIND: u64 = 1 << 61;
 const EC_RD: u64 = 1 << 60;
 const EC_MASK: u64 = EC_RD - 1;
+
+/// The op engine's own cause of a gated op that waits only for an earlier gated op of its object (adr 0043 am. 27). No
+/// store, EC or lease token equals it and no wake set carries it: the engine drops it from the op when the last op of
+/// the object that ordered ahead of it leaves the gate, so a wake that names none of the gated ops probes none of them.
+pub const ORDER_TOK: u64 = 1 << 59;
 
 /// Wake token of the EC primary state of object `soid` (any snap of it): a write on it finished. A read gated behind
 /// that write names it; the PG's EC wake carries it. Equal tokens of different objects (hash collision) only probe an op
@@ -31,6 +39,10 @@ pub fn ec_rd_tok(id: u64) -> u64 {
     EC_KIND | EC_RD | (id & EC_MASK)
 }
 
+/// Wake token of the EC `LINK_PROBE` warm slot (opexec `Engine::probe_slot`): its holder left the gate. Kind EC client
+/// read with the top read id (read ids count up per PG instance from 0, they never reach it).
+pub const EC_SLOT_TOK: u64 = EC_KIND | EC_RD | EC_MASK;
+
 /// Tokens one gated op can wait on (more = unknown).
 pub const CAUSE_MAX: usize = 8;
 /// Tokens one wake batch carries before it degrades to "everything" (`all`).
@@ -42,12 +54,18 @@ pub const WAKE_MAX: usize = 32;
 pub struct Cause {
     pub n: u8,
     pub t: [u64; CAUSE_MAX],
+    /// The store collected more tokens than fit (`n == 0`): unknown by overflow, not for want of a tracked cause.
+    pub overflow: bool,
 }
 
 impl Cause {
     pub fn from_tokens(toks: &[u64], overflowed: bool) -> Cause {
         let mut c = Cause::default();
-        if overflowed || toks.is_empty() || toks.len() > CAUSE_MAX {
+        if overflowed || toks.len() > CAUSE_MAX {
+            c.overflow = true;
+            return c;
+        }
+        if toks.is_empty() {
             return c;
         }
         c.t[..toks.len()].copy_from_slice(toks);
@@ -63,6 +81,18 @@ impl Cause {
         c.t[0] = tok;
         c.n = 1;
         c
+    }
+    /// A prefetch admission refusal (`store::toks::tok_admit`), which needs a data probe before execution.
+    pub fn admission(&self) -> bool {
+        self.tokens()
+            .iter()
+            .any(|t| t & 0xff00_0000_0000_0000 == 1 << 56)
+    }
+    /// Admission refused the first, unleased probe: it must open a lease and re-probe before joining the FIFO.
+    pub fn unleased_admission(&self) -> bool {
+        self.tokens()
+            .iter()
+            .any(|t| t & 0xff00_ffff_ffff_ffff == 1 << 56)
     }
     pub fn is_unknown(&self) -> bool {
         self.n == 0

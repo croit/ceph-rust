@@ -173,6 +173,10 @@ pub struct Opts {
     pub skip_shards: Vec<u32>,
     /// Explicit shard selection for a degraded read-only mount (`--shards LIST`, comma list).
     pub shards: Vec<u32>,
+    /// Store shard of the `--pgid` collection (`--store-shard N`): one copy of a duplicated PG (adr 0780).
+    pub store_shard: Option<u32>,
+    /// Delete the last copy of an instance in the store (`--force-only-copy`); `remove` refuses it otherwise.
+    pub force_only_copy: bool,
 }
 
 /// Exit status of a degraded read-only mount (`--skip-shard` / `--shards`) that refuses an operation: a mutating op,
@@ -275,7 +279,11 @@ impl Opts {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                 }
+                "--store-shard" => {
+                    o.store_shard = Some(val(&mut i, k)?.parse().map_err(|_| "bad --store-shard")?)
+                }
                 "--force" => o.force = true,
+                "--force-only-copy" => o.force_only_copy = true,
                 "--dry-run" => o.dry_run = true,
                 "--debug" => o.debug = true,
                 "--head" => o.head = true,
@@ -284,6 +292,8 @@ impl Opts {
                 "--dev" | "--id" | "--cluster" | "--conf" | "--data-path" | "--type" => {
                     val(&mut i, k)?;
                 }
+                // the caller's store build check (adr 0788): parsed and acted on there
+                "--ignore-version-mismatch" => {}
                 "--no-mon-config"
                 | "--no-superblock"
                 | "--skip-journal-replay"
@@ -333,7 +343,7 @@ pub struct Ctx<'a, D: BlockDev, C: Clock> {
 
 pub const USAGE: &str = "usage: croit-flashstore-tool objectstore (--dev SPEC | --id N | --data-path DIR) [--op OP] [--pgid PGID] [--file F] \
 [--force] [--dry-run] [--format plain|json|json-pretty] [--epoch E] [--head] [--namespace NS] [--debug] \
-[--skip-shard N]... [--shards LIST]\n\
+[--skip-shard N]... [--shards LIST] [--store-shard N] [--force-only-copy]\n\
   OP: list list-pgs info log meta-list dump-super statfs fsck fsck-deep export export-remove import remove mark-complete\n\
       reset-last-complete trim-pg-log trim-pg-log-dups fix-lost get-osdmap set-osdmap get-inc-osdmap set-inc-osdmap\n\
       get-superblock set-superblock dump-export list-slow-omap [--slow-omap-threshold S] update-mon-db (refused)\n\
@@ -344,7 +354,7 @@ pub const USAGE: &str = "usage: croit-flashstore-tool objectstore (--dev SPEC | 
 
 /// Run one invocation; returns the process exit status. `dry-run` and all safety checks live below.
 pub fn run<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> i32 {
-    match dispatch(c) {
+    match one_copy_selected(c).and_then(|()| dispatch(c)) {
         Ok(()) => {
             if c.o.dry_run {
                 let _ = if c.o.op.as_deref() == Some("export") {
@@ -360,6 +370,25 @@ pub fn run<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> i32 {
             f.code
         }
     }
+}
+
+/// `--store-shard N` (adr 0780): one PG's collection can sit in two store shards (interrupted migration); `--pgid` plus
+/// `--store-shard` make every collection lookup of this invocation use the named one.
+fn one_copy_selected<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>) -> R {
+    let Some(shard) = c.o.store_shard else {
+        return Ok(());
+    };
+    let Some(spg) = c.o.pgid.as_deref().map(crate::json::spg_of).transpose()? else {
+        return fail("--store-shard needs --pgid: it names the store shard of that PG's copy");
+    };
+    let n = c.ad.with_store(|s| s.nshards()) as u32;
+    if shard >= n {
+        return fail(format!(
+            "--store-shard {shard}: the device has {n} store shards"
+        ));
+    }
+    c.ad.with_store(|s| s.set_placement(spg.pgid.pool, spg.pgid.seed, shard));
+    Ok(())
 }
 
 fn dispatch<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> R {
@@ -448,6 +477,18 @@ pub(crate) fn superblock<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>) -> R<messages
     }
 }
 
+/// PG collections of one store shard (a duplicated PG's copies are told apart only by their shard, adr 0780).
+pub(crate) fn pg_colls_in<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>, shard: u32) -> R<Vec<SpgT>> {
+    let colls = c.ad.with_store(|s| s.list_colls_in_shard(shard))?;
+    Ok(colls
+        .into_iter()
+        .filter_map(|x| match x {
+            CollT::Pg(s) => Some(s),
+            _ => None,
+        })
+        .collect())
+}
+
 /// All PG collections.
 pub(crate) fn pg_colls<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>) -> R<Vec<SpgT>> {
     let mut v: Vec<SpgT> =
@@ -504,7 +545,7 @@ pub(crate) fn checkpoint<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>) -> R {
     if c.o.dry_run {
         return Ok(());
     }
-    c.ad.with_store(|s| s.checkpoint())?;
+    c.ad.with_store(|s| s.checkpoint(&store::Mounting::new()))?;
     Ok(())
 }
 

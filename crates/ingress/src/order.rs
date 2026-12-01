@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -98,6 +98,8 @@ pub struct Outbox<T> {
     lanes: usize,
     queues: Vec<std::collections::VecDeque<Stamped<T>>>,
     active: std::collections::VecDeque<usize>,
+    /// Queued values per destination core (all its lanes together).
+    per_dst: Vec<usize>,
     count: usize,
 }
 
@@ -109,6 +111,7 @@ impl<T> Outbox<T> {
                 .map(|_| std::collections::VecDeque::with_capacity(32))
                 .collect(),
             active: std::collections::VecDeque::with_capacity(cores * lanes),
+            per_dst: vec![0; cores],
             count: 0,
         }
     }
@@ -140,6 +143,7 @@ impl<T> Outbox<T> {
                 })
                 .collect(),
             active: std::collections::VecDeque::with_capacity(cores * lanes),
+            per_dst: vec![0; cores],
             count: 0,
         }
     }
@@ -150,6 +154,11 @@ impl<T> Outbox<T> {
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Values queued for destination core `dst` (all its lanes): the per-destination lane bound.
+    pub fn len_to(&self, dst: usize) -> usize {
+        self.per_dst[dst]
     }
 
     /// Independent samples need only their newest value; retain the existing sequence position.
@@ -168,6 +177,7 @@ impl<T> Outbox<T> {
             self.active.push_back(index);
         }
         self.queues[index].push_back(message);
+        self.per_dst[dst] += 1;
         self.count += 1;
     }
 
@@ -179,9 +189,10 @@ impl<T> Outbox<T> {
         let visits = self.active.len();
         for _ in 0..visits {
             let index = self.active.pop_front().unwrap();
+            let dst = index / self.lanes;
             let queue = &mut self.queues[index];
             let message = queue.front().unwrap();
-            if !ready(index / self.lanes, index % self.lanes, &message.value) {
+            if !ready(dst, index % self.lanes, &message.value) {
                 self.active.push_back(index);
                 continue;
             }
@@ -189,8 +200,9 @@ impl<T> Outbox<T> {
             if !queue.is_empty() {
                 self.active.push_back(index);
             }
+            self.per_dst[dst] -= 1;
             self.count -= 1;
-            return Some((index / self.lanes, message));
+            return Some((dst, message));
         }
         None
     }

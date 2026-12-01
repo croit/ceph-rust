@@ -81,7 +81,7 @@ fn dev_meta(
     kname: String,
     pci: String,
     ident: nvme::health::Ident,
-    size_bytes: u64,
+    geo: nvme::Geometry,
 ) -> nvme::health::DevMeta {
     let kernel = !kname.is_empty();
     nvme::health::DevMeta {
@@ -89,7 +89,9 @@ fn dev_meta(
         pci,
         kernel,
         ident,
-        size_bytes,
+        size_bytes: geo.capacity_bytes(),
+        iu_bytes: geo.iu_bytes,
+        nows_bytes: geo.nows_bytes,
     }
 }
 
@@ -98,7 +100,7 @@ fn dev_meta(
 enum Route {
     /// NVMe admin command on our own handle (SPDK admin queue, or kernel passthrough when the kernel allows it).
     Direct,
-    /// Classic: `sudo -n smartctl` / `sudo -n nvme <vendor> smart-log-add` (kernel tier, admin command denied).
+    /// Classic: `sudo -n <helper> smartctl|nvme-smart-log-add` (kernel tier, admin command denied).
     Sudo,
 }
 
@@ -111,14 +113,14 @@ fn route_after_direct_error(e: &nvme::health::SmartError, kernel: bool) -> Route
     }
 }
 
-const SUDO_HINT: &str = "needs smartctl, the sudoers rule of the ceph packages (/etc/sudoers.d/ceph-smartctl: `ceph ALL=NOPASSWD: \
-    /usr/sbin/smartctl -x --json=o /dev/*` and `/usr/sbin/nvme * smart-log-add --json /dev/*`) and a unit with \
-    NoNewPrivileges=false";
+const SUDO_HINT: &str = "needs smartmontools, sudo, the croit-flashstore-osd package's \
+    /etc/sudoers.d/croit-flashstore-smartctl (runs /usr/libexec/croit-flashstore-osd/croit-flashstore-health) and a unit \
+    with NoNewPrivileges=false";
 
 /// Publish the device identity and start the SMART refresh thread (`None`: not an NVMe device, or no thread). Keep the
 /// result until the daemon returns from `main` (module doc).
-pub fn start(probe: HealthProbe, pci: String, size_bytes: u64) -> Option<Refresh> {
-    let meta = dev_meta(probe.kernel_name(), pci, probe.ident(), size_bytes);
+pub fn start(probe: HealthProbe, pci: String, geo: nvme::Geometry) -> Option<Refresh> {
+    let meta = dev_meta(probe.kernel_name(), pci, probe.ident(), geo);
     // not an NVMe device (regular file, virtio): nothing to report
     if meta.ident.device_id().is_empty() && meta.kernel {
         return None;
@@ -135,13 +137,16 @@ pub fn start(probe: HealthProbe, pci: String, size_bytes: u64) -> Option<Refresh
     };
     Refresh::spawn("smart", REFRESH, move || {
         if route == Route::Direct {
-            match probe.smart() {
-                Ok(s) => {
+            match probe.health() {
+                Ok(h) => {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
                     nvme::health::set_smart_json(nvme::health::render_smartctl_json(
-                        &meta, &s, now,
+                        &meta,
+                        &h,
+                        &crate::smartctl::read_vendor(&meta.name),
+                        now,
                     ));
                     say("route: direct NVMe admin command".into());
                     return;
@@ -149,7 +154,7 @@ pub fn start(probe: HealthProbe, pci: String, size_bytes: u64) -> Option<Refresh
                 Err(e) => {
                     route = route_after_direct_error(&e, meta.kernel);
                     if route == Route::Direct {
-                        say(format!("smart log: {e}"));
+                        say(format!("direct read: {e}"));
                         return;
                     }
                     say(format!(
@@ -180,17 +185,39 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Instant;
 
+    /// A 4 KiB namespace of 1 GiB with QLC-style write granularity: 16 KiB indirection unit, 128 KiB optimal write size.
+    fn geo() -> nvme::Geometry {
+        nvme::Geometry {
+            lba_size: 4096,
+            lba_count: (1u64 << 30) / 4096,
+            iu_bytes: 16384,
+            nows_bytes: 131072,
+            awupf_lbas: 1,
+            awun_lbas: 1,
+            vwc: false,
+            cache_attested: true,
+            max_xfer_lbas: 32,
+            dealloc: true,
+            write_zeroes: true,
+        }
+    }
+
     /// Kernel tier: the kernel block name wins over the PCI address (classic `ceph device ls` shows `host:nvme2n1`);
     /// SPDK tier (no kernel name): the PCI address.
     #[test]
     fn device_name_kernel_vs_spdk() {
         let id = nvme::health::Ident::default();
-        let k = dev_meta("nvme2n1".into(), "0000:01:00.0".into(), id.clone(), 1);
+        let k = dev_meta("nvme2n1".into(), "0000:01:00.0".into(), id.clone(), geo());
         assert_eq!((k.name.as_str(), k.kernel), ("nvme2n1", true));
         assert_eq!(k.path(), "pci-0000:01:00.0-nvme-1");
-        let s = dev_meta(String::new(), "0000:01:00.0".into(), id.clone(), 1);
+        // the geometry's capacity and the QLC write-granularity facts reach the published device metadata
+        assert_eq!(
+            (k.size_bytes, k.iu_bytes, k.nows_bytes),
+            (1 << 30, 16384, 131072)
+        );
+        let s = dev_meta(String::new(), "0000:01:00.0".into(), id.clone(), geo());
         assert_eq!((s.name.as_str(), s.kernel), ("0000:01:00.0", false));
-        let n = dev_meta("nvme0n1".into(), String::new(), id, 1);
+        let n = dev_meta("nvme0n1".into(), String::new(), id, geo());
         assert_eq!((n.name.as_str(), n.path().as_str()), ("nvme0n1", ""));
     }
 
@@ -212,17 +239,16 @@ mod tests {
         );
     }
 
-    /// LIVE (lab/tests/smart-sudo-vm.sh, ignored otherwise): a kernel NVMe node the test user may not open. `start` must
+    /// LIVE (internal/tests/smart-sudo-vm.sh, ignored otherwise): a kernel NVMe node the test user may not open. `start` must
     /// fall back to the classic sudo route and publish its JSON; `SMART_LIVE_EXPECT=data` = smartctl data, `error` = the
     /// classic error object (sudo not usable in this unit).
     #[test]
-    #[ignore = "live: needs a kernel NVMe device and lab/tests/smart-sudo-vm.sh"]
+    #[ignore = "T3: live: needs a kernel NVMe device and internal/tests/smart-sudo-vm.sh"]
     fn live_denied_kernel_device_uses_the_sudo_route() {
         let dev = std::env::var("SMART_LIVE_DEV").expect("SMART_LIVE_DEV=/dev/nvmeXnY");
         let want = std::env::var("SMART_LIVE_EXPECT").expect("SMART_LIVE_EXPECT=data|error");
         let probe = HealthProbe::Kernel(nvme::kprobe::KernelProbe(dev.into()));
-        let _t =
-            start(probe, String::new(), 1 << 30).expect("device without identity or no thread");
+        let _t = start(probe, String::new(), geo()).expect("device without identity or no thread");
         let end = Instant::now() + Duration::from_secs(30);
         let j = loop {
             if let Some(j) = nvme::health::smart_json() {

@@ -14,13 +14,13 @@
 //! overwrite at a random block (fragments the free space), `del` remove, `new` create (refused like the OSD when
 //! `Store::write_room` says no: ENOSPC). Per second: acked ops, MB/s written, ENOSPC, worst single `queue` call (the core
 //! is blocked for that long: no network polling), worst op latency, checkpoints / forced, fill, held, free extents.
-use crate::bench::{pgc, pgmeta, pgs_arg};
+use crate::bench::{pgc, pgmeta, pgs_arg, sim_store};
 use crate::{arg, flag, mib, num, num_opt};
 use denc::types::{Ghobject, Hobject, ShardId, SnapId};
 use std::collections::HashMap;
 use std::time::Instant;
-use store::dev::{MonoClock, SimClock, SimConfig, SimDisk};
-use store::layout::{MkfsParams, mkfs};
+use store::dev::{MonoClock, SimConfig, SimDisk};
+use store::layout::MkfsParams;
 use store::obj::{OTxn, Store, StoreCfg, TOp};
 use store::rng::Rng;
 
@@ -303,33 +303,20 @@ fn inner(a: &[String]) -> Result<(), String> {
         None => sim.xfer_ns_per_lba,
     };
     let disk = SimDisk::new(sim);
-    {
-        let mut d = disk.queue();
-        let mut clk = SimClock::default();
-        let p = MkfsParams {
-            shards,
-            wal_blocks: 16384,
-            align_blocks: 1,
-            node_size: 8192,
-            ..Default::default()
-        };
-        mkfs(&mut d, &mut clk, &p).map_err(|e| format!("mkfs: {e:?}"))?;
-    }
+    let p = MkfsParams {
+        shards,
+        wal_blocks: 16384,
+        align_blocks: 1,
+        node_size: 8192,
+        ..Default::default()
+    };
     let mut cfg = StoreCfg::default();
     cfg.shard.cache_pages = num(a, "--cache-pages", 4096)? as usize;
     cfg.shard.dirty_soft_pages = cfg.shard.cache_pages / 8;
     cfg.shard.dirty_hard_pages = cfg.shard.cache_pages * 3 / 8;
     cfg.shard.ckpt_interval_ns = num(a, "--ckpt-ms", 5000)? * 1_000_000;
     cfg.shard.defrag = !flag(a, "--no-defrag");
-    let d2 = disk.clone();
-    let (mut st, _) = Store::mount(move || d2.queue(), MonoClock::default(), cfg)
-        .map_err(|e| format!("mount: {e:?}"))?;
-    for pg in 0..pgs {
-        let mut t = OTxn::new();
-        t.mkcoll(pgc(pg));
-        t.touch(pgc(pg), &pgmeta(pg));
-        st.commit(&t).map_err(|e| e.to_string())?;
-    }
+    let st = sim_store(&disk, &p, cfg, 0..pgs)?;
     let mut data = vec![0u8; size];
     crate::bench::fill_pattern(&mut data, 7);
     let mut b = Bench {

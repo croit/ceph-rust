@@ -16,13 +16,14 @@ use store::layout::{FEAT_LOG_DUPS, read_super};
 
 fn both(mem: &mut MemStore, ad: &mut Ad, s: SpgT, t: StoreTxn) {
     mem.submit(s, &t);
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
 }
 
 fn trim(g: &PgGen, back: u64, from_back: Option<u64>) -> StoreOp {
     StoreOp::LogTrim {
         to: Eversion::new(g.epoch, g.ver.saturating_sub(back)),
         dups_from: from_back.map(|b| Eversion::new(g.epoch, g.ver.saturating_sub(b))),
+        skipped: None,
         tail_up: false,
     }
 }
@@ -190,6 +191,7 @@ fn extra_reqids_of_a_retained_entry_are_dups() {
     t.push(StoreOp::LogTrim {
         to: e.version,
         dups_from: Some(e.version),
+        skipped: None,
         tail_up: false,
     });
     both(&mut mem, &mut ad, s, t);
@@ -239,6 +241,7 @@ fn explicit_dups_preserve_same_version_requests(replace: bool) {
     t.push(StoreOp::LogTrim {
         to: e.version,
         dups_from: Some(e.version),
+        skipped: None,
         tail_up: false,
     });
     if replace {
@@ -274,6 +277,7 @@ fn explicit_dups_preserve_same_version_requests(replace: bool) {
             ops: vec![StoreOp::LogTrim {
                 to,
                 dups_from: Some(from),
+                skipped: None,
                 tail_up: false,
             }],
         };
@@ -299,7 +303,7 @@ fn feature_bit_is_durable_from_mount() {
     };
     let unmounted = store::dev::SimDisk::from_image(&img, sim.clone());
     assert_eq!(feat(&unmounted), 0, "mkfs leaves it to the mount");
-    let (disk, mut ad) = open(&img, &sim, &store::obj::StoreCfg::default());
+    let (disk, ad) = open(&img, &sim, &store::obj::StoreCfg::default());
     assert_ne!(feat(&disk), 0, "durable before the first txn");
     let s = spg(1, 0);
     let mut g = PgGen::new(s, 5);
@@ -308,10 +312,10 @@ fn feature_bit_is_durable_from_mount() {
     for _ in 0..5 {
         t.push(StoreOp::LogAppend(vec![g.entry(LogOp::MODIFY)]));
     }
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     let mut t = StoreTxn::default();
     t.push(trim(&g, 2, Some(3)));
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     assert_ne!(feat(&disk), 0);
     drop(ad);
     let img2 = disk.image();
@@ -392,7 +396,7 @@ fn new_dup(g: &mut PgGen) -> pgwire::LogDup {
 #[test]
 fn warm_log_is_ready_for_a_warm_or_missing_pg_log() {
     // `PgStoreOps::warm_log` probes the pgmeta page of the next log key (adr 0021 am. 30): no PG, or a warm cache, is ready
-    let (_disk, mut ad, _sim) = new_adapter(64, 1, 9);
+    let (_disk, ad, _sim) = new_adapter(64, 1, 9);
     let s = spg(1, 0);
     assert!(ad.warm_log(s, Eversion::new(5, 1)), "no such PG");
     let mut g = PgGen::new(s, 9);
@@ -401,7 +405,7 @@ fn warm_log_is_ready_for_a_warm_or_missing_pg_log() {
     for _ in 0..20 {
         t.push(StoreOp::LogAppend(vec![g.entry(LogOp::MODIFY)]));
     }
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     assert!(ad.warm_log(s, Eversion::new(g.epoch, g.ver)));
     assert!(ad.warm_log(s, Eversion::new(g.epoch, g.ver + 1000)));
 }

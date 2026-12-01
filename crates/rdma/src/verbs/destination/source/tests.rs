@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Actual READ-only type-2 BIND/READ/LOCAL_INV on owned RXE.
@@ -106,7 +106,7 @@ fn retire(source: &mut Core, window: &mut AdvertisedReadSource) {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_source_reuses_exact_parent_and_window_across_key_wrap() {
     let dev = device();
     let (mut reader, mut source, qr, qs) = pair(&dev);
@@ -188,7 +188,7 @@ fn rxe_read_source_reuses_exact_parent_and_window_across_key_wrap() {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_source_requires_explicit_responder_setup_and_returns_unaccepted_parent() {
     let dev = device();
     let (mut ordinary, _peer, q, _) = crate::verbs::rxe_tests::linked(&dev);
@@ -208,7 +208,7 @@ fn rxe_read_source_requires_explicit_responder_setup_and_returns_unaccepted_pare
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_source_unpublished_retraction_still_requires_local_retirement() {
     let dev = device();
     let (_reader, mut source, _, qs) = pair(&dev);
@@ -254,7 +254,7 @@ impl Drop for ForeignSource {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_source_foreign_owner_released_once_after_peer_and_local_retirement() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dev = device();
@@ -316,7 +316,7 @@ fn rxe_read_source_foreign_owner_released_once_after_peer_and_local_retirement()
 /// while the QP lives; its teardown (ERR, MW deallocation, destroy) releases MW, parent MR and the foreign owner,
 /// nothing is quarantined.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_abandoned_read_source_released_after_qp_destroy() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dev = device();
@@ -465,7 +465,7 @@ pub(super) mod negative {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_read_source_negative_parent_and_revoked_window_keys_are_denied() {
         for parent_key in [true, false] {
             let dev = device();
@@ -514,7 +514,7 @@ pub(super) mod negative {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_read_source_negative_write_is_denied_and_unretired_grant_is_retained() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dev = device();
@@ -574,7 +574,7 @@ pub(super) mod negative {
 /// session keeps it until the QP's destroy.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_gpu_source_window_reads_exactly_its_subrange_and_holds_the_source() {
     use crate::gpu::{GpuAccess, GpuRegion, GpuSource};
     let dev = device();
@@ -657,7 +657,7 @@ fn rxe_gpu_source_window_reads_exactly_its_subrange_and_holds_the_source() {
 /// never a still-live MR it would report as a failed deregistration.
 #[cfg(feature = "gpu")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_gpu_window_release_notice_follows_parent_release() {
     use crate::gpu::{GpuAccess, GpuRegion, GpuSource};
     use std::sync::atomic::{AtomicU8, Ordering};

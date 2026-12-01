@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -92,16 +92,29 @@ pub struct MonRequest {
 pub enum MonReply {
     /// The reply answered the request in flight; its material is installed.
     Installed,
-    /// The reply answered no request or a request retired by a wipe or a timeout: nothing was installed, and the
-    /// session stays up (a late or stale reply is not an auth failure).
+    /// The reply answered no request or a request a wipe retired: nothing was installed, and the session stays up
+    /// (a late or stale reply is not an auth failure).
     Ignored,
 }
 
-/// One sent request awaiting its reply: its cephx request type and the auth generation it was sent in.
+/// One sent request awaiting its reply: its cephx request type, the auth generation it was sent in, and its
+/// send time (wall clock) for the unanswered-request detector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Outstanding {
     request_type: u16,
     generation: u64,
+    sent: Duration,
+}
+
+/// A request that left [`MonAuthClient::pending`] without an answer, oldest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Retired {
+    outstanding: Outstanding,
+    /// Retired by `wipe-rotating-secrets`: the mon still answers it (replies arrive in request order), and its
+    /// material predates the wipe, so that reply is matched first and never installed. A request retired because
+    /// the mon left it unanswered may have been dropped by the mon instead, so a reply of its type that arrives
+    /// while another request of that type is pending answers the live request.
+    wiped: bool,
 }
 
 /// cephx handshake + ticket manager toward the mon. Long-lived: survives mon reconnects
@@ -117,12 +130,12 @@ pub struct MonAuthClient {
     rotating: RotatingSecrets,
     /// Request in flight (at most one).
     pending: Option<Outstanding>,
-    /// Requests wipes retired while their replies were still on the way, oldest first: their replies belong to older
-    /// generations and are never installed. Every wipe retires at most one request; the next session
-    /// ([`Self::start`]) empties it, and the mon client re-hunts when a request stays unanswered.
-    retired: VecDeque<Outstanding>,
-    /// Auth generation: every wipe bumps it, so a reply to a request the wipe retired is told apart from the answer to
-    /// its resend.
+    /// Requests retired while their replies were still on the way (a wipe, or one keepalive interval without an
+    /// answer), oldest first: their replies belong to older generations and are never installed. At most one
+    /// request is pending, so at most one entry per retire event; the next session ([`Self::start`]) empties it.
+    retired: VecDeque<Retired>,
+    /// Auth generation: every wipe and every retire of an unanswered request bumps it, so a reply to a retired
+    /// request is told apart from the answer to its resend.
     generation: u64,
     /// Replies ignored so far because they answered no current request (diagnostics only).
     ignored_replies: u64,
@@ -226,6 +239,7 @@ impl MonAuthClient {
             self.pending = Some(Outstanding {
                 request_type: ty,
                 generation: self.generation,
+                sent: now,
             });
             return Ok(Some(MonRequest {
                 request_type: ty,
@@ -238,6 +252,7 @@ impl MonAuthClient {
             self.pending = Some(Outstanding {
                 request_type: CEPHX_GET_ROTATING_KEY,
                 generation: self.generation,
+                sent: now,
             });
             let payload = RequestHeader {
                 request_type: CEPHX_GET_ROTATING_KEY,
@@ -251,13 +266,54 @@ impl MonAuthClient {
         Ok(None)
     }
 
+    /// The mon session refused the hand-off: forget the outstanding request so the next
+    /// [`poll`](Self::poll) builds a new MAuth instead of waiting for a reply that cannot come.
+    pub fn cancel_pending(&mut self) {
+        if self
+            .pending
+            .take()
+            .is_some_and(|o| o.request_type == CEPHX_GET_ROTATING_KEY)
+        {
+            // The per-second guard was armed before the send; a refused rotating request may retry.
+            self.last_rotating_req = None;
+        }
+    }
+
+    /// The request awaiting its reply: its cephx request type and the wall time it was sent at. The mon client
+    /// retires it once it has been unanswered for one keepalive interval
+    /// ([`retire_unanswered`](Self::retire_unanswered)).
+    pub fn pending_request(&self) -> Option<(u16, Duration)> {
+        self.pending.as_ref().map(|o| (o.request_type, o.sent))
+    }
+
+    /// Retire the request in flight because the mon left it unanswered for one keepalive interval (an election
+    /// queues MAuth until quorum, a mon-side session reset can drop it): it joins the retired set, the auth
+    /// generation is bumped so material computed under it is never installed, and the next [`poll`](Self::poll)
+    /// builds a resend on the SAME session. Returns the retired request type for the caller's diagnostic.
+    ///
+    /// The session is not dropped and nothing re-hunts: a mon that dropped the request answers the resend, and a
+    /// mon that only queued it answers both, in request order.
+    pub fn retire_unanswered(&mut self) -> Option<u16> {
+        let outstanding = self.pending.take()?;
+        if outstanding.request_type == CEPHX_GET_ROTATING_KEY {
+            // The per-second guard was armed before the send; a retired rotating request may retry at once.
+            self.last_rotating_req = None;
+        }
+        self.retired.push_back(Retired {
+            outstanding,
+            wiped: false,
+        });
+        self.generation = self.generation.wrapping_add(1);
+        Some(outstanding.request_type)
+    }
+
     /// MAuthReply: `result`, `global_id`, `result_bl` (starts with CephXResponseHeader).
     ///
-    /// The wire carries no request id, so a reply is attributed to the oldest outstanding request whose response type
-    /// it carries (a failure reply has no body: the oldest outstanding request). A reply that answers no current
-    /// request, or only a request a wipe or timeout retired, is [`MonReply::Ignored`]: nothing is installed and the
-    /// session stays up. A late reply to a timed-out request or the reply to a pre-wipe request is normal traffic,
-    /// not an auth failure.
+    /// The wire carries no request id, so a reply is attributed by its response type: to a request a wipe retired
+    /// first (arrival order), else to the request in flight, else to a request retired for being unanswered. A reply
+    /// that answers no current request, or only a request that predates the current auth generation, is
+    /// [`MonReply::Ignored`]: nothing is installed and the session stays up. A late, pre-wipe or post-timeout reply
+    /// is normal traffic, not an auth failure.
     pub fn on_response(
         &mut self,
         result: i32,
@@ -280,7 +336,8 @@ impl MonAuthClient {
             return Ok(self.ignore());
         };
         if o.generation != self.generation {
-            // a reply to a request retired by a wipe or a timeout: nothing of it is installed
+            // a reply to a request an earlier generation sent (wiped, or retired as unanswered and now answered
+            // after the resend): nothing of it is installed
             return Ok(self.ignore());
         }
         if result < 0 {
@@ -294,16 +351,28 @@ impl MonAuthClient {
         Ok(MonReply::Installed)
     }
 
-    /// The outstanding request a reply with response type `ty` answers: the oldest request of that type; `None` means
-    /// a failure reply without a body, which belongs to the oldest outstanding request.
+    /// The outstanding request a reply with response type `ty` answers; `None` means a failure reply without a body,
+    /// which belongs to the oldest outstanding request.
     fn take_outstanding(&mut self, ty: Option<u16>) -> Option<Outstanding> {
         let matches = |o: &Outstanding| ty.is_none_or(|t| o.request_type == t);
-        // replies come in request order: a retired request is older than the one pending
-        if let Some(i) = self.retired.iter().position(matches) {
-            return self.retired.remove(i);
+        // Replies come in request order, so a request a wipe retired is answered before the resend that replaced
+        // it: match it first and never install its pre-wipe material.
+        if let Some(i) = self
+            .retired
+            .iter()
+            .position(|r| r.wiped && matches(&r.outstanding))
+        {
+            return self.retired.remove(i).map(|r| r.outstanding);
         }
+        // A request retired for being unanswered may have been dropped by the mon: a reply of its type that
+        // arrives while a request of that type is pending answers the live one (installing the mon's material of
+        // that type is always safe; attaching it to the retired generation would stall the renewal one reply
+        // behind forever).
         if self.pending.as_ref().is_some_and(matches) {
             return self.pending.take();
+        }
+        if let Some(i) = self.retired.iter().position(|r| matches(&r.outstanding)) {
+            return self.retired.remove(i).map(|r| r.outstanding);
         }
         None
     }
@@ -330,8 +399,11 @@ impl MonAuthClient {
         self.rotating = RotatingSecrets::default();
         // A reply still in flight carries pre-wipe material: it now answers a retired request, is never installed,
         // and is kept apart so its arrival is not taken for the answer to the resend.
-        if let Some(p) = self.pending.take() {
-            self.retired.push_back(p);
+        if let Some(outstanding) = self.pending.take() {
+            self.retired.push_back(Retired {
+                outstanding,
+                wiped: true,
+            });
         }
         self.generation = self.generation.wrapping_add(1);
         for t in self.tickets.values_mut() {

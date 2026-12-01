@@ -8,6 +8,8 @@
 //! Sans-IO, no allocation in the region loops. A [`Codec`] is built once per pool (matrix + per-coefficient nibble
 //! tables); `encode` / `decode_into` only run kernels over caller buffers.
 
+use core::ops::BitXor;
+
 const POLY: u16 = 0x11D;
 
 const fn build_tables() -> ([u8; 512], [u8; 256]) {
@@ -98,26 +100,81 @@ pub fn coding_matrix(kind: Kind, k: usize, m: usize) -> Vec<u8> {
                 }
             }
         }
-        Kind::JerVan => return jerasure_van(k, m),
+        Kind::JerVan => return van_matrix(&Gf8, k, m),
     }
     out
 }
 
-fn jerasure_van(k: usize, m: usize) -> Vec<u8> {
+/// A binary extension field the coding-matrix construction and the region kernels run in: elements are `E` (XOR is
+/// addition), `E::from(0)` / `E::from(1)` its zero / one. GF(2^8) ([`Gf8`]) and the wide fields of `crate::wide` share
+/// the extended-Vandermonde reduction, the Gauss-Jordan inversion below, and the "split tables of one coefficient"
+/// shape of [`Field::acc`].
+pub(crate) trait Field {
+    type E: Copy + PartialEq + BitXor<Output = Self::E> + From<u8>;
+    /// Split tables of one coefficient (`dst ^= c * src`).
+    type Tab;
+    fn mul(&self, a: Self::E, b: Self::E) -> Self::E;
+    fn pow(&self, a: Self::E, n: u32) -> Self::E;
+    /// `inv(0)` = 0 (callers never ask).
+    fn inv(&self, a: Self::E) -> Self::E;
+    /// Width of one field element in bits (8, 16 or 32).
+    fn bits(&self) -> u32;
+    /// Per-chunk alignment in bytes, `w * 4` for a `w`-bit code (spec ec-shec.md 2, ec-parity.md 7).
+    fn unit(&self) -> usize {
+        self.bits() as usize * 4
+    }
+    /// Split tables of the coefficient `c`.
+    fn tab(&self, c: Self::E) -> Self::Tab;
+    /// `dst ^= c * src` over equal-length regions with the tables of `c`; `c` is neither zero nor one (callers take
+    /// those two fast paths).
+    fn acc(&self, dst: &mut [u8], src: &[u8], c: Self::E, t: &Self::Tab);
+}
+
+/// GF(2^8) (poly 0x11D) as a [`Field`].
+pub(crate) struct Gf8;
+
+impl Field for Gf8 {
+    type E = u8;
+    type Tab = Nib;
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        mul(a, b)
+    }
+    fn pow(&self, a: u8, n: u32) -> u8 {
+        pow(a, n)
+    }
+    fn inv(&self, a: u8) -> u8 {
+        inv(a)
+    }
+    fn bits(&self) -> u32 {
+        8
+    }
+    fn tab(&self, c: u8) -> Nib {
+        nib(c)
+    }
+    fn acc(&self, dst: &mut [u8], src: &[u8], _c: u8, t: &Nib) {
+        mul_acc_nib(dst, src, t);
+    }
+}
+
+/// jerasure extended Vandermonde (ec.md 4.3.1) over any [`Field`]: `m x k`, row major. The top k rows are made the
+/// identity by column operations, then columns (all ones) and rows (first element one) are normalised.
+pub(crate) fn van_matrix<F: Field>(f: &F, k: usize, m: usize) -> Vec<F::E> {
+    let zero = F::E::from(0);
+    let one = F::E::from(1);
     let n = k + m;
     // extended Vandermonde (n x k)
-    let mut v = vec![0u8; n * k];
-    v[0] = 1;
-    v[(n - 1) * k + (k - 1)] = 1;
+    let mut v = vec![zero; n * k];
+    v[0] = one;
+    v[(n - 1) * k + (k - 1)] = one;
     for i in 1..n - 1 {
         for j in 0..k {
-            v[i * k + j] = pow(i as u8, j as u32);
+            v[i * k + j] = f.pow(F::E::from(i as u8), j as u32);
         }
     }
     // make the top k rows the identity with column operations
     for i in 1..k {
         let p = (i..n)
-            .find(|&p| v[p * k + i] != 0)
+            .find(|&p| v[p * k + i] != zero)
             .expect("vandermonde pivot");
         if p != i {
             for c in 0..k {
@@ -125,36 +182,36 @@ fn jerasure_van(k: usize, m: usize) -> Vec<u8> {
             }
         }
         let d = v[i * k + i];
-        if d != 1 {
-            let id = inv(d);
+        if d != one {
+            let id = f.inv(d);
             for r in 0..n {
-                v[r * k + i] = mul(v[r * k + i], id);
+                v[r * k + i] = f.mul(v[r * k + i], id);
             }
         }
         for j in 0..k {
             let e = v[i * k + j];
-            if j != i && e != 0 {
+            if j != i && e != zero {
                 for r in 0..n {
-                    let t = mul(e, v[r * k + i]);
-                    v[r * k + j] ^= t;
+                    let t = f.mul(e, v[r * k + i]);
+                    v[r * k + j] = v[r * k + j] ^ t;
                 }
             }
         }
     }
-    let mut d: Vec<u8> = v[k * k..].to_vec();
+    let mut d: Vec<F::E> = v[k * k..].to_vec();
     for j in 0..k {
-        let s = inv(d[j]);
-        if s != 1 {
+        let s = f.inv(d[j]);
+        if s != one {
             for r in 0..m {
-                d[r * k + j] = mul(d[r * k + j], s);
+                d[r * k + j] = f.mul(d[r * k + j], s);
             }
         }
     }
     for r in 1..m {
-        let s = inv(d[r * k]);
-        if s != 1 {
+        let s = f.inv(d[r * k]);
+        if s != one {
             for j in 0..k {
-                d[r * k + j] = mul(d[r * k + j], s);
+                d[r * k + j] = f.mul(d[r * k + j], s);
             }
         }
     }
@@ -163,37 +220,78 @@ fn jerasure_van(k: usize, m: usize) -> Vec<u8> {
 
 /// Invert a square matrix (`n x n`, row major) over the field; `None` when singular.
 pub fn invert(a: &[u8], n: usize) -> Option<Vec<u8>> {
+    invert_matrix(&Gf8, a, n)
+}
+
+/// Gauss-Jordan inversion of an `n x n` matrix (row major) over any [`Field`]; `None` when singular.
+pub(crate) fn invert_matrix<F: Field>(f: &F, a: &[F::E], n: usize) -> Option<Vec<F::E>> {
+    let zero = F::E::from(0);
+    let one = F::E::from(1);
     let mut m = a.to_vec();
-    let mut r = vec![0u8; n * n];
+    let mut r = vec![zero; n * n];
     for i in 0..n {
-        r[i * n + i] = 1;
+        r[i * n + i] = one;
     }
     for c in 0..n {
-        let p = (c..n).find(|&p| m[p * n + c] != 0)?;
+        let p = (c..n).find(|&p| m[p * n + c] != zero)?;
         if p != c {
             for x in 0..n {
                 m.swap(p * n + x, c * n + x);
                 r.swap(p * n + x, c * n + x);
             }
         }
-        let s = inv(m[c * n + c]);
+        let s = f.inv(m[c * n + c]);
         for x in 0..n {
-            m[c * n + x] = mul(m[c * n + x], s);
-            r[c * n + x] = mul(r[c * n + x], s);
+            m[c * n + x] = f.mul(m[c * n + x], s);
+            r[c * n + x] = f.mul(r[c * n + x], s);
         }
         for y in 0..n {
             let e = m[y * n + c];
-            if y != c && e != 0 {
+            if y != c && e != zero {
                 for x in 0..n {
-                    let t = mul(e, m[c * n + x]);
-                    m[y * n + x] ^= t;
-                    let t = mul(e, r[c * n + x]);
-                    r[y * n + x] ^= t;
+                    let t = f.mul(e, m[c * n + x]);
+                    m[y * n + x] = m[y * n + x] ^ t;
+                    let t = f.mul(e, r[c * n + x]);
+                    r[y * n + x] = r[y * n + x] ^ t;
                 }
             }
         }
     }
     Some(r)
+}
+
+/// Decode coefficients of the raw chunks `want` over the raw chunks `have` for a GF(2^8) code with `n` generator rows
+/// of `k` entries (`row` writes the generator row of one raw index; data rows are the identity): row-major
+/// `want.len() x have.len()`. `None` when `have` is not an information set of the code (its submatrix is singular) or an
+/// index is out of range; a non-MDS code (shec) has such sets, an MDS code has none.
+pub(crate) fn decode_coefficients(
+    k: usize,
+    n: usize,
+    have: &[usize],
+    want: &[usize],
+    row: impl Fn(usize, &mut [u8]),
+) -> Option<Vec<u8>> {
+    if k == 0 || have.len() != k || have.iter().chain(want).any(|&r| r >= n) {
+        return None;
+    }
+    let mut sub = vec![0u8; k * k];
+    for (i, &raw) in have.iter().enumerate() {
+        row(raw, &mut sub[i * k..(i + 1) * k]);
+    }
+    let inv = invert(&sub, k)?;
+    let mut out = vec![0u8; want.len() * k];
+    let mut r = vec![0u8; k];
+    for (wi, &w) in want.iter().enumerate() {
+        row(w, &mut r);
+        for j in 0..k {
+            let mut acc = 0u8;
+            for t in 0..k {
+                acc ^= mul(r[t], inv[t * k + j]);
+            }
+            out[wi * k + j] = acc;
+        }
+    }
+    Some(out)
 }
 
 /// Split-nibble multiplication tables of one coefficient: `c*x = lo[x & 15] ^ hi[x >> 4]`.
@@ -409,28 +507,9 @@ impl Codec {
     /// Decode coefficients: for each wanted raw chunk the k coefficients over `have` (exactly k distinct raw
     /// indexes). Row-major `want.len() x k`. `None` if unrecoverable.
     pub fn decode_matrix(&self, have: &[usize], want: &[usize]) -> Option<Vec<u8>> {
-        let k = self.k;
-        if have.len() != k || have.iter().chain(want).any(|&r| r >= k + self.m) {
-            return None;
-        }
-        let mut sub = vec![0u8; k * k];
-        for (i, &raw) in have.iter().enumerate() {
-            self.gen_row(raw, &mut sub[i * k..(i + 1) * k]);
-        }
-        let inv = invert(&sub, k)?;
-        let mut out = vec![0u8; want.len() * k];
-        let mut row = vec![0u8; k];
-        for (wi, &w) in want.iter().enumerate() {
-            self.gen_row(w, &mut row);
-            for j in 0..k {
-                let mut acc = 0u8;
-                for t in 0..k {
-                    acc ^= mul(row[t], inv[t * k + j]);
-                }
-                out[wi * k + j] = acc;
-            }
-        }
-        Some(out)
+        decode_coefficients(self.k, self.k + self.m, have, want, |raw, out| {
+            self.gen_row(raw, out)
+        })
     }
 
     /// Rebuild the raw chunks `want[i]` into `out[i]` from exactly k surviving chunks `have[j] = (raw, bytes)`.
@@ -457,7 +536,7 @@ impl Codec {
         if want.iter().any(|&r| r >= self.k + self.m) {
             return Err(DecodeError::Unrecoverable);
         }
-        // Very large duplicate wanted lists remain legal, but never grow the bounded cache.
+        // Very large duplicate wanted lists remain legal, but never grow the bounded cache: no nib tables for them.
         if DecodePlan::bytes(self.k, want.len()) > PLAN_BYTES {
             let idx: Vec<_> = have.iter().map(|h| h.0).collect();
             let coef = self
@@ -472,45 +551,43 @@ impl Codec {
             return Ok(());
         }
         DECODE_PLANS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some(i) = cache.plans.iter().position(|p| {
-                p.id == self.id && p.want == want && p.have.iter().zip(have).all(|(&a, b)| a == b.0)
-            }) {
-                let plan = cache.plans.remove(i);
-                cache.plans.push(plan);
-            } else {
-                let idx: Vec<_> = have.iter().map(|h| h.0).collect();
-                let coef = self
-                    .decode_matrix(&idx, want)
-                    .ok_or(DecodeError::Unrecoverable)?;
-                let plan = DecodePlan {
-                    id: self.id,
-                    have: idx,
-                    want: want.to_vec(),
-                    tabs: coef.iter().map(|&c| nib(c)).collect(),
-                    coef,
-                };
-                let bytes = DecodePlan::bytes(self.k, want.len());
-                while cache.plans.len() == PLAN_COUNT || cache.bytes + bytes > PLAN_BYTES {
-                    let evicted = cache.plans.remove(0);
-                    cache.bytes -= DecodePlan::bytes(evicted.have.len(), evicted.want.len());
-                }
-                cache.bytes += bytes;
-                cache.plans.push(plan);
-            }
-            let plan = cache.plans.last().unwrap();
-            for (wi, o) in out.iter_mut().enumerate() {
-                o.fill(0);
-                for (j, (_, src)) in have.iter().enumerate() {
-                    let i = wi * self.k + j;
-                    match plan.coef[i] {
-                        0 => {}
-                        1 => o.iter_mut().zip(*src).for_each(|(d, s)| *d ^= *s),
-                        _ => mul_acc_nib(o, src, &plan.tabs[i]),
-                    }
-                }
-            }
-            Ok(())
+            cache
+                .borrow_mut()
+                .with(
+                    |p: &DecodePlan| {
+                        p.id == self.id
+                            && p.want == want
+                            && p.have.iter().zip(have).all(|(&a, b)| a == b.0)
+                    },
+                    || self.decode_plan(have, want),
+                    |plan| {
+                        for (wi, o) in out.iter_mut().enumerate() {
+                            o.fill(0);
+                            for (j, (_, src)) in have.iter().enumerate() {
+                                let i = wi * self.k + j;
+                                match plan.coef[i] {
+                                    0 => {}
+                                    1 => o.iter_mut().zip(*src).for_each(|(d, s)| *d ^= *s),
+                                    _ => mul_acc_nib(o, src, &plan.tabs[i]),
+                                }
+                            }
+                        }
+                    },
+                )
+                .ok_or(DecodeError::Unrecoverable)
+        })
+    }
+
+    /// Decode coefficients of `(have, want)` as a cacheable plan (`None` = unrecoverable).
+    fn decode_plan(&self, have: &[(usize, &[u8])], want: &[usize]) -> Option<DecodePlan> {
+        let idx: Vec<_> = have.iter().map(|h| h.0).collect();
+        let coef = self.decode_matrix(&idx, want)?;
+        Some(DecodePlan {
+            id: self.id,
+            have: idx,
+            want: want.to_vec(),
+            tabs: coef.iter().map(|&c| nib(c)).collect(),
+            coef,
         })
     }
 }
@@ -518,6 +595,55 @@ impl Codec {
 /// Bound of the per-thread decode-plan caches: entries and bytes per cache (LRU, oldest evicted first).
 pub(crate) const PLAN_COUNT: usize = 32;
 pub(crate) const PLAN_BYTES: usize = 4 << 20;
+
+/// A plan in a [`PlanCache`]: its footprint (the byte bound).
+pub(crate) trait CachedPlan {
+    fn size(&self) -> usize;
+}
+
+/// Bounded per-thread decode-plan cache shared by the code families: `PLAN_COUNT` entries and `PLAN_BYTES` per cache,
+/// LRU (a hit moves to the back, the oldest entry is evicted first). The plan of a `(have, want)` pair depends only on
+/// the codec geometry, so repeated decodes of one pattern reuse it.
+pub(crate) struct PlanCache<P> {
+    plans: Vec<P>,
+    bytes: usize,
+}
+
+impl<P: CachedPlan> PlanCache<P> {
+    pub(crate) fn new() -> PlanCache<P> {
+        PlanCache {
+            plans: Vec::with_capacity(PLAN_COUNT),
+            bytes: 0,
+        }
+    }
+
+    /// Run `f` on the plan `hit` accepts, or on the one `build` makes (then cached); a plan above [`PLAN_BYTES`] is
+    /// used but never cached. `None` = `build` reported the decode unrecoverable.
+    pub(crate) fn with<R>(
+        &mut self,
+        hit: impl Fn(&P) -> bool,
+        build: impl FnOnce() -> Option<P>,
+        f: impl FnOnce(&P) -> R,
+    ) -> Option<R> {
+        if let Some(i) = self.plans.iter().position(hit) {
+            let plan = self.plans.remove(i);
+            self.plans.push(plan);
+        } else {
+            let plan = build()?;
+            let bytes = plan.size();
+            if bytes > PLAN_BYTES {
+                return Some(f(&plan));
+            }
+            while self.plans.len() == PLAN_COUNT || self.bytes + bytes > PLAN_BYTES {
+                let evicted = self.plans.remove(0);
+                self.bytes -= evicted.size();
+            }
+            self.bytes += bytes;
+            self.plans.push(plan);
+        }
+        Some(f(self.plans.last().expect("a plan was just cached")))
+    }
+}
 
 struct DecodePlan {
     id: u64,
@@ -538,15 +664,15 @@ impl DecodePlan {
     }
 }
 
-struct DecodePlans {
-    plans: Vec<DecodePlan>,
-    bytes: usize,
+impl CachedPlan for DecodePlan {
+    fn size(&self) -> usize {
+        DecodePlan::bytes(self.have.len(), self.want.len())
+    }
 }
 
 thread_local! {
-    static DECODE_PLANS: std::cell::RefCell<DecodePlans> = std::cell::RefCell::new(DecodePlans {
-        plans: Vec::with_capacity(PLAN_COUNT), bytes: 0,
-    });
+    static DECODE_PLANS: std::cell::RefCell<PlanCache<DecodePlan>> =
+        std::cell::RefCell::new(PlanCache::new());
 }
 
 #[cfg(test)]
@@ -742,7 +868,7 @@ mod tests {
 
     /// Throughput of the region kernel (`cargo test -p ec --release -- --ignored --nocapture kernel_speed`).
     #[test]
-    #[ignore]
+    #[ignore = "T4: region kernel throughput measurement; run with --release --nocapture"]
     fn kernel_speed() {
         for (k, m) in [(4usize, 2usize), (8, 3)] {
             let c = Codec::new(Kind::IsaVan, k, m);
@@ -795,7 +921,7 @@ mod tests {
         );
     }
 
-    /// SIMD vs field multiplication with independent src/dst misalignment (offsets 0..64) and random lengths,
+    /// SIMD vs field multiplication with independent upstream misalignment (offsets 0..64) and random lengths,
     /// incl. lengths around the 16/32/64 byte steps and page sizes.
     #[test]
     fn kernels_unaligned_random() {

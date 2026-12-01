@@ -35,6 +35,7 @@ fn data_object(ad: &Ad, pg: SpgT, size: usize) -> Hobject {
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -86,6 +87,7 @@ fn review_snapshot_clone_shares_data_blocks() {
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -132,7 +134,9 @@ fn review_scrub_swallows_corrupt_name_index_error() {
         Ok::<(), store::obj::ObjError>(())
     })
     .unwrap();
-    let part = ad.build_scrub_map(pg, &Hobject::MIN(), &Hobject::MAX(), true, 64, 1 << 20);
+    let part = ad
+        .build_scrub_map(pg, &Hobject::MIN(), &Hobject::MAX(), true, 64, 1 << 20)
+        .expect("scrub store read");
     assert!(part.objects.is_empty());
     assert!(
         part.error
@@ -149,7 +153,7 @@ fn review_memory_floor_exceeds_process_budget() {
 }
 
 #[test]
-#[ignore = "diagnostic simulator timing, not a production throughput benchmark"]
+#[ignore = "T4: diagnostic simulator timing, not a production throughput benchmark"]
 fn review_fragmented_delete_scaling() {
     for n in [1024usize, 2048, 4096, 8192] {
         let (_disk, ad, _sim) = new_adapter(256, 1, 905);
@@ -168,9 +172,9 @@ fn review_fragmented_delete_scaling() {
                 for i in start..(start + 1024).min(n) {
                     t.write(cid, &g, i as u64 * 4096, &data);
                 }
-                st.commit(&t).unwrap();
+                st.commit(&store::Mounting::for_tests(), &t).unwrap();
             }
-            st.checkpoint().unwrap();
+            st.checkpoint(&store::Mounting::for_tests()).unwrap();
             let exts = st.shards[0]
                 .sh
                 .dump_blocking(&mut st.clk)
@@ -182,7 +186,7 @@ fn review_fragmented_delete_scaling() {
             let mut t = store::obj::OTxn::new();
             t.remove(cid, &g);
             let begin = std::time::Instant::now();
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
             println!(
                 "review delete: {n} extents, sorted overlap validation, {:?}",
                 begin.elapsed()
@@ -224,6 +228,7 @@ fn review_clone_bypasses_admission_then_exceeds_wal() {
             },
         );
         ad.try_submit(
+            &store::Mounting::for_tests(),
             pg,
             &StoreTxn {
                 ops: vec![StoreOp::ApplyTxn {
@@ -251,6 +256,7 @@ fn review_clone_bypasses_admission_then_exceeds_wal() {
         Err(peering::WriteErr::TooBig(denc::errno::EMSGSIZE))
     );
     let result = ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {

@@ -358,7 +358,7 @@ fn clone_overlap_never_names_differing_bytes() {
         tid += 1;
         let mut m = mkop(b"model", vec![op]);
         m.snap_seq = seq;
-        m.snaps = snaps.clone();
+        m.snaps = snaps.clone().into();
         let mut out = run(&mut pg, &mut eng, 1, tid, client(7), m);
         out.extend(settle(&mut pg, &mut eng));
         let r = reply_of(&mut out, 1, tid).expect("reply");

@@ -120,10 +120,12 @@ pub const SHARE_QUARTERS: u64 = 2;
 /// parked, in a return inbox; touched only on `spdk_dma_malloc|free`), the budget they share, and the bytes of shared
 /// read data in transit. One static instance ([`BUDGET`]); tests make their own.
 #[derive(Debug)]
+#[repr(C, align(64))]
 pub struct DmaBudget {
     /// Store DMA budget in bytes; 0 = none set (tools, tests: only the heap limits).
     limit: AtomicU64,
     held: AtomicU64,
+    releases: AtomicU64,
     held_peak: AtomicU64,
     /// Block bytes of DMA buffers that left the store zero-copy as shared data and are still referenced.
     shared: AtomicU64,
@@ -150,6 +152,7 @@ impl DmaBudget {
         DmaBudget {
             limit: AtomicU64::new(0),
             held: AtomicU64::new(0),
+            releases: AtomicU64::new(0),
             held_peak: AtomicU64::new(0),
             shared: AtomicU64::new(0),
             shared_peak: AtomicU64::new(0),
@@ -276,14 +279,16 @@ impl DmaBudget {
         self.io_short.fetch_add(1, Relaxed);
     }
 
-    /// `bytes` went back to the DPDK heap.
+    /// `bytes` went back to the DPDK heap or a heap allocation returned its reservation.
     pub fn give(&self, bytes: usize) {
         self.held.fetch_sub(bytes as u64, Relaxed);
+        self.releases
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    /// A counted request of `bytes` the heap did not serve.
-    pub fn untake(&self, bytes: usize) {
-        self.held.fetch_sub(bytes as u64, Relaxed);
+    #[cfg(any(feature = "spdk", test))]
+    pub(crate) fn release_epoch(&self) -> u64 {
+        self.releases.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The heap refused a request within the budget (fragmentation, other heap users).
@@ -725,8 +730,8 @@ mod tests {
         let owner = crate::shelf::my_owner().unwrap();
         let (a, b, c) = (blk(), blk(), blk());
         // a 3 MiB + 4 KiB buffer comes back for any length of its class (4 MiB class), an 8 KiB one in its bin
-        assert!(RETURNS.put(owner, a, shelf_key((3 << 20) + 4096).unwrap()));
-        assert!(RETURNS.put(owner, b, shelf_key(8192).unwrap()));
+        assert!(RETURNS.put::<true>(owner, a, shelf_key((3 << 20) + 4096).unwrap()));
+        assert!(RETURNS.put::<true>(owner, b, shelf_key(8192).unwrap()));
         let mut p = Pool::new();
         p.adopt_returns(owner, &mut nofree);
         assert_eq!(p.take(4096, &mut nofree), None);
@@ -735,7 +740,7 @@ mod tests {
         assert_eq!(p.take(8192, &mut nofree), Some((b, true)));
         // over the thread cap the block is freed, not parked
         p.bytes = CAP_BYTES;
-        assert!(RETURNS.put(owner, c, shelf_key(8192).unwrap()));
+        assert!(RETURNS.put::<true>(owner, c, shelf_key(8192).unwrap()));
         let mut freed = Vec::new();
         p.adopt_returns(owner, &mut |x, _| freed.push(x));
         assert_eq!(freed, [c]);
@@ -783,7 +788,9 @@ mod tests {
         );
         assert!(!b.try_take_io(4096), "budget full");
         assert_eq!(b.held(), 400 << 20);
+        assert_eq!(b.release_epoch(), 0);
         b.give(150 << 20);
+        assert_eq!(b.release_epoch(), 1);
         assert!(b.try_take(50 << 20));
         assert!(!b.try_take(4096));
         assert_eq!(counter(&b, "held_peak_bytes"), 400 << 20);
@@ -855,7 +862,7 @@ mod tests {
         assert!(freed.is_empty(), "no pressure: parked blocks stay");
         // SAFETY: valid non-zero layout; parked as an address and freed below.
         let a = unsafe { alloc(l) as usize };
-        assert!(RETURNS.put(owner, a, shelf_key(8192).unwrap()));
+        assert!(RETURNS.put::<true>(owner, a, shelf_key(8192).unwrap()));
         TEST_EPOCH.fetch_add(1, Relaxed);
         p.release(Some(owner), &mut |x, _| freed.push(x));
         freed.sort_unstable();
@@ -919,7 +926,7 @@ mod tests {
         assert_eq!(TEST_EPOCH.load(Relaxed), 0);
     }
 
-    /// Codex review P1-2: core A parks most of the gate and allocates nothing, core B (empty pool) is refused. A's next
+    /// Review P1-2: core A parks most of the gate and allocates nothing, core B (empty pool) is refused. A's next
     /// sweep gives back what B needs (before: A's sweep freed nothing while everything held was below the gate, and B
     /// was refused for good).
     #[test]

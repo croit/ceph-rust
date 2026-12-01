@@ -6,16 +6,24 @@
 //! clay: coupled-layer MSR code over a scalar MDS code (spec ec-clay.md).
 //!
 //! N = q*t nodes (k data, nu virtual all-zero, m parity), S = q^t planes (sub-chunks) per chunk. Coupled values C are
-//! stored; uncoupled values U = pairwise transform (2x2 "pft" code) of companion pairs; every plane of U is an mds
-//! codeword. Every byte lane of a sub-chunk is an independent codeword (GF(2^8) scalars only).
-//! Encode = decode of the m parity nodes (spec 4, 5.2). [`ClayCodec::repair`] = single-chunk repair from d helpers'
-//! repair planes (spec 6.4); internal use only (main primaries never issue sub-chunk reads).
+//! stored; uncoupled values U = pairwise transform (2x2 "pft" code) of companion pairs; every plane of U is an
+//! mds codeword. For a GF(2^8) scalar every byte lane of a sub-chunk is an independent codeword; for the jerasure
+//! bit-matrix scalars (cauchy_orig / cauchy_good / liber8tion) the codeword unit is a symbol of 8 packet bits instead
+//! (spec ec-parity.md 10.2), so the sub-codes are [`Sub::Bit`] region codes and a coefficient is an 8x8 GF(2) packet map.
+//! Encode = decode of the m parity nodes (spec 4, 5.2). The mds sub-code is the scalar's (k+nu, m) code: an MDS matrix
+//! for jerasure / isa / the bit-matrix techniques, the shingled shec code for shec m >= 3, which is not MDS — then a
+//! plane decodes only when the nodes outside the erased set are an information set, and patterns without such a padding
+//! are unrecoverable (spec ec-parity.md 9.2). [`ClayCodec::repair`] = single-chunk repair from d helpers' repair planes
+//! (spec 6.4); internal use only, MDS scalars only (main primaries never issue sub-chunk reads).
 
-use crate::gf::{Codec, DecodeError, Kind, coding_matrix, invert, mul, mul_acc};
+use crate::bitmat::{BitCodec, BitTech};
+use crate::gf::{Codec, DecodeError, Kind, mul_acc};
+use crate::shec::ShecCodec;
 use std::collections::BTreeMap;
 
-/// Largest sub-chunk count we accept (classic has no bound; bigger = passive).
-const MAX_S: usize = 1 << 20;
+/// packetsize of the bit-matrix sub-codes: clay builds them from scratch, so only the default is copied (spec ec-clay.md
+/// 1.2), and their chunk layout has w = 8 packets per superblock.
+const BITMAT_PS: usize = 2048;
 
 /// Parsed and validated clay profile (spec 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +37,14 @@ pub struct ClayProfile {
     pub q: usize,
     pub t: usize,
     pub nu: usize,
-    /// sub_chunk_count S = q^t.
+    /// Sub-chunk count S = q^t (spec ec-clay.md 1.1 step 9, 2).
+    ///
+    /// There is no fixed cap. Classic computes q^t in an int and overflows for absurd t, so the only bounds are the
+    /// arithmetic a chunk can still satisfy (spec ec-parity.md 8): `q^t` and the derived chunk alignment `S * a1`
+    /// must be representable in a `usize`, checked in [`ClayProfile::parse`]; a geometry whose own alignment
+    /// overflows describes no chunk and stays passive, like classic's unusable pools. Run-time memory is
+    /// proportional to the stripe a call processes, never to S: the work area is `2 * nodes * chunk` bytes plus one
+    /// sub-chunk scratch and `S` plane-order entries, and `S <= chunk / a1` (a1 >= 32).
     pub s: usize,
     /// pft get_chunk_size(1) (spec 2): 32, or 65536 for the jerasure bit-matrix scalars.
     pub a1: usize,
@@ -85,10 +100,11 @@ impl ClayProfile {
             return Err("clay: k+m+nu > 254".into());
         }
         let t = (k + m + nu) / q;
-        let s = (0..t).try_fold(1usize, |a, _| a.checked_mul(q).filter(|v| *v <= MAX_S));
-        let Some(s) = s else {
-            return Err(format!("clay: sub-chunk count {q}^{t} too large"));
-        };
+        // S = q^t with no fixed cap: classic computes it in an int and overflows for absurd t, so only an
+        // unrepresentable S is refused (overflow -> passive, spec ec-parity.md 8).
+        let s = q
+            .checked_pow(t as u32)
+            .ok_or_else(|| format!("clay: sub-chunk count {q}^{t} overflows"))?;
         // sub-plugin limits on (k+nu, m) and (2, 2) (spec 1.2)
         let kk = k + nu;
         let sub_ok = match (scalar, technique) {
@@ -109,6 +125,13 @@ impl ClayProfile {
             "cauchy_orig" | "cauchy_good" | "liber8tion" => 65536,
             _ => 32,
         };
+        // derived bound: a chunk has to be a multiple of the alignment S * a1 (spec ec-parity.md 8), so the
+        // alignment itself has to be representable; no other geometry can exist in the pool's chunk space.
+        if s.checked_mul(a1).is_none() {
+            return Err(format!(
+                "clay: chunk alignment {s}*{a1} overflows (S={q}^{t})"
+            ));
+        }
         Ok(ClayProfile {
             k,
             m,
@@ -123,23 +146,26 @@ impl ClayProfile {
         })
     }
 
-    /// Chunk sizes must be a multiple of this (S * pft chunk alignment).
+    /// Chunk sizes must be a multiple of this (S * pft chunk alignment). Fits by [`ClayProfile::parse`]'s check.
     pub fn chunk_align(&self) -> usize {
         self.s * self.a1
     }
 
-    /// Classic `get_chunk_size(width)`: roundup(width, S*k*A1) / k.
-    pub fn chunk_size(&self, width: usize) -> usize {
-        width.div_ceil(self.s * self.k * self.a1) * self.s * self.a1
+    /// Classic `get_chunk_size(width)`: roundup(width, S*k*A1) / k; `None` when the rounded size does not fit a
+    /// `usize` (the alignment S*k*A1 of a very tall geometry multiplied by the rounding step).
+    pub fn chunk_size(&self, width: usize) -> Option<usize> {
+        let stripe_align = self.chunk_align().checked_mul(self.k)?;
+        width.div_ceil(stripe_align).checked_mul(self.chunk_align())
     }
 
-    /// GF(2^8) matrix kind of the scalar; `None` = no codec here (shec with m >= 3, bit-matrix: shard role only).
-    pub fn kind(&self) -> Option<Kind> {
+    /// GF(2^8) matrix kind of the 2x2 pft sub-code (spec ec-clay.md 1.4); `None` = no codec here (the jerasure
+    /// bit-matrix scalars).
+    pub fn pft_kind(&self) -> Option<Kind> {
         match (self.scalar.as_str(), self.technique.as_str()) {
             ("jerasure", "reed_sol_van") => Some(Kind::JerVan),
-            // shec with m == 2 (c = 2): every parity row is a full row = jerasure reed_sol_van (spec ec-clay.md 1.4);
-            // m >= 3 is not MDS (classic ignores the failed plane decodes): shard role only
-            ("shec", _) if self.m == 2 => Some(Kind::JerVan),
+            // shec's pft sub-code is (2, 2) with c = 2, where every shingle row is a full row = jerasure reed_sol_van,
+            // independent of m (spec ec-clay.md 1.4)
+            ("shec", _) => Some(Kind::JerVan),
             // r6_op m==2 = isa reed_sol_van rows (ec.md 4.3.2)
             ("jerasure", "reed_sol_r6_op") | ("isa", "reed_sol_van") => Some(Kind::IsaVan),
             ("isa", "cauchy") => Some(Kind::IsaCauchy),
@@ -147,9 +173,154 @@ impl ClayProfile {
         }
     }
 
-    /// Primary role allowed (spec 0.6): MDS scalar we implement and a chunk that splits into whole sub-chunks.
+    /// The (k, m) sub-code of the scalar technique (spec ec-clay.md 1.2). No other profile key is copied, so the
+    /// bit-matrix techniques get w = 8 and packetsize = [`BITMAT_PS`].
+    fn sub(&self, k: usize, m: usize) -> Option<Sub> {
+        match (self.scalar.as_str(), self.technique.as_str()) {
+            ("jerasure", "reed_sol_van") => {
+                Some(Sub::Rs(Kind::JerVan, Codec::try_new(Kind::JerVan, k, m)?))
+            }
+            ("jerasure", "reed_sol_r6_op") | ("isa", "reed_sol_van") => {
+                Some(Sub::Rs(Kind::IsaVan, Codec::try_new(Kind::IsaVan, k, m)?))
+            }
+            ("isa", "cauchy") => Some(Sub::Rs(
+                Kind::IsaCauchy,
+                Codec::try_new(Kind::IsaCauchy, k, m)?,
+            )),
+            // sub-code c = 2 (spec 1.2): m == 2 is the MDS case above, m >= 3 is shingled and not MDS
+            ("shec", _) => {
+                let single = self.technique == "single";
+                Some(Sub::Shec(single, ShecCodec::try_new(k, m, 2, single, 8)?))
+            }
+            ("jerasure", t @ ("cauchy_orig" | "cauchy_good" | "liber8tion")) => Some(Sub::Bit(
+                BitCodec::try_new(BitTech::parse(t)?, k, m, 8, BITMAT_PS)?,
+            )),
+            _ => None,
+        }
+    }
+
+    /// The mds sub-code over (k+nu, m) (spec ec-clay.md 1.2): every plane of U is a codeword of it. `None` = no codec
+    /// here (shard role only).
+    fn mds(&self) -> Option<Sub> {
+        self.sub(self.k + self.nu, self.m)
+    }
+
+    /// The (2, 2) pft sub-code (spec ec-clay.md 1.2).
+    fn pft_code(&self) -> Option<Sub> {
+        self.sub(2, 2)
+    }
+
+    /// Primary role allowed (spec 0.6): a sub-code we build, and a chunk that splits into whole sub-chunks of the
+    /// scalar's alignment (spec 8: chunk % (S * scalar unit) == 0, so every plane region is a whole sub-code chunk).
     pub fn primary_capable(&self, chunk: usize) -> bool {
-        self.kind().is_some() && chunk.is_multiple_of(self.s)
+        self.mds().is_some() && chunk.is_multiple_of(self.chunk_align())
+    }
+}
+
+/// The linear sub-code of one clay layer (spec ec-clay.md 1.2): the mds code over (k+nu, m) of the plane constraint and
+/// the (2, 2) pft code, both built from the profile's scalar technique.
+#[derive(Clone, Debug)]
+enum Sub {
+    /// GF(2^8) byte-lane MDS matrix code (jerasure reed_sol_van / reed_sol_r6_op, isa): every k nodes decode.
+    Rs(Kind, Codec),
+    /// shingled shec (k+nu, m, c = 2), `single` = technique: not MDS, so a node set may have no decodable
+    /// complement (spec ec-parity.md 9.2).
+    Shec(bool, ShecCodec),
+    /// jerasure bit-matrix region code (cauchy_orig / cauchy_good / liber8tion): the codeword unit is a symbol of 8
+    /// packet bits, so a coefficient is an 8x8 GF(2) packet map (spec ec-parity.md 10.2).
+    Bit(BitCodec),
+}
+
+/// One sub-code coefficient: how a source region contributes to a target region.
+#[derive(Clone, Copy, Debug)]
+enum Coef {
+    /// GF(2^8) byte-lane scalar: `dst ^= c * src` per byte lane.
+    Byte(u8),
+    /// Bit-matrix packet map: `dst` packet `l` ^= the source packets `x` with bit `x` of `mask[l]` set (spec
+    /// ec-parity.md 10.2, superblocks of 8 packets).
+    Pkt([u8; 8]),
+}
+
+/// Identity of the mds sub-code for the work-area coefficient cache: equal only for one construction and geometry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MdsId {
+    Rs(Kind, usize, usize),
+    Shec(bool, usize, usize),
+    Bit(BitTech, usize, usize),
+}
+
+impl Sub {
+    fn id(&self) -> MdsId {
+        match self {
+            Sub::Rs(k, c) => MdsId::Rs(*k, c.k(), c.m()),
+            Sub::Shec(single, c) => MdsId::Shec(*single, c.k(), c.m()),
+            Sub::Bit(c) => MdsId::Bit(c.tech(), c.k(), c.m()),
+        }
+    }
+
+    /// Coefficients of the nodes `want` over the nodes `have` (a size-k information set); `None` when `have` is
+    /// singular (only a non-MDS sub-code has such sets).
+    fn coefficients(&self, have: &[usize], want: &[usize]) -> Option<Vec<Coef>> {
+        match self {
+            Sub::Rs(_, c) => c.decode_matrix(have, want).map(byte_coefs),
+            Sub::Shec(_, c) => c.decode_matrix(have, want).map(byte_coefs),
+            Sub::Bit(c) => c
+                .coef_masks(have, want)
+                .map(|v| v.into_iter().map(Coef::Pkt).collect()),
+        }
+    }
+
+    /// The m x (k+nu) GF(2^8) matrix of the byte-lane sub-codes (constraint checks in tests).
+    #[cfg(test)]
+    fn matrix(&self) -> Option<&[u8]> {
+        match self {
+            Sub::Rs(_, c) => Some(c.matrix()),
+            Sub::Shec(_, c) => Some(c.matrix()),
+            Sub::Bit(_) => None,
+        }
+    }
+
+    /// Every k nodes decode: the sub-chunk repair math (spec 6.4) relies on it.
+    fn is_mds(&self) -> bool {
+        match self {
+            Sub::Rs(..) => true,
+            Sub::Shec(..) => false,
+            Sub::Bit(c) => c.is_mds(),
+        }
+    }
+}
+
+fn byte_coefs(v: Vec<u8>) -> Vec<Coef> {
+    v.into_iter().map(Coef::Byte).collect()
+}
+
+/// `dst ^= coef * src` for one term of a sub-code combination (equal-length regions; `ps` = the packet size of the
+/// bit-matrix layout, 0 for the byte-lane sub-codes).
+fn acc(dst: &mut [u8], src: &[u8], c: Coef, ps: usize) {
+    match c {
+        Coef::Byte(c) => mul_acc(dst, src, c),
+        // One symbol is bit b of the 8 packets of a superblock; a coefficient maps the source packets onto the target
+        // packets (spec ec-parity.md 10.2), so the region op is a packet XOR schedule.
+        Coef::Pkt(mask) => {
+            let sb = 8 * ps;
+            debug_assert!(ps > 0 && dst.len().is_multiple_of(sb), "packet layout");
+            let mut off = 0;
+            while off < dst.len() {
+                for (l, &bits) in mask.iter().enumerate() {
+                    if bits == 0 {
+                        continue;
+                    }
+                    let d = &mut dst[off + l * ps..off + (l + 1) * ps];
+                    for x in 0..8 {
+                        if bits >> x & 1 == 1 {
+                            let s = &src[off + x * ps..off + (x + 1) * ps];
+                            d.iter_mut().zip(s).for_each(|(a, b)| *a ^= *b);
+                        }
+                    }
+                }
+                off += sb;
+            }
+        }
     }
 }
 
@@ -160,19 +331,19 @@ const UH: usize = 2;
 const UL: usize = 3;
 
 /// pft coefficients: [known a][known b][wanted] -> (coef of a, coef of b).
-type PftTab = [[[(u8, u8); 4]; 4]; 4];
+type PftTab = [[[(Coef, Coef); 4]; 4]; 4];
 
 #[derive(Clone, Debug)]
 pub struct ClayCodec {
     p: ClayProfile,
-    /// GF(2^8) matrix kind of the scalar (the mds sub-code).
-    kind: Kind,
-    /// mds code over (k+nu, m); raw index = node index.
-    mds: Codec,
-    /// pft[a][b][w] = coefficients of slot w over known slots (a, b).
+    /// The mds sub-code of the plane constraint (the scalar's (k+nu, m) code).
+    mds: Sub,
+    /// pft[a][b][w] = coefficients of slot w over known slots (a, b) (spec ec-clay.md 3.5: any two determine the rest).
     pft: Box<PftTab>,
     /// q^(t-1-y) per column y.
     pw: Vec<usize>,
+    /// packetsize of the sub-codes' packet layout, 0 for the byte-lane sub-codes (spec ec-parity.md 10.2).
+    ps: usize,
     /// Stripe chunk size when known (pool geometry): regions are processed per chunk.
     chunk: Option<usize>,
 }
@@ -192,23 +363,30 @@ struct Work {
     tmp: Vec<u8>,
     cs: usize,
     sc: usize,
+    /// packetsize of the sub-codes' packet layout (0 = byte-lane coefficients).
+    ps: usize,
     /// Nodes with erased C values (layered) / raw chunks already stored (decode `known`, sized k+m there).
     in_e: Vec<bool>,
     /// Source nodes of the mds step, ascending.
     have: Vec<usize>,
     /// Raw nodes the mds step rebuilds (the `e` argument, kept for reuse).
     e: Vec<usize>,
+    /// Erased nodes of the current pattern (input of the padding search), its parity-node candidates and its
+    /// combination cursor.
+    lost: Vec<usize>,
+    cand: Vec<usize>,
+    idx: Vec<usize>,
     /// mds coefficients: `have.len()` per rebuilt node, row major.
-    coef: Vec<u8>,
+    coef: Vec<Coef>,
     /// Codec/geometry of `coef` and the sources/targets it was built from.
-    coef_id: Option<(Kind, usize, usize)>,
+    coef_id: Option<MdsId>,
     coef_have: Vec<usize>,
     coef_e: Vec<usize>,
     /// Per-plane count of rebuilt companion pairs, and the node columns the rebuild spans.
     ord: Vec<usize>,
     cols: Vec<usize>,
     /// Terms of one mds/pft step (sources may alias the destination).
-    terms: Vec<(B, usize, usize, u8)>,
+    terms: Vec<(B, usize, usize, Coef)>,
 }
 
 impl Work {
@@ -219,9 +397,13 @@ impl Work {
             tmp: Vec::new(),
             cs: 0,
             sc: 0,
+            ps: 0,
             in_e: Vec::new(),
             have: Vec::new(),
             e: Vec::new(),
+            lost: Vec::new(),
+            cand: Vec::new(),
+            idx: Vec::new(),
             coef: Vec::new(),
             coef_id: None,
             coef_have: Vec::new(),
@@ -232,8 +414,9 @@ impl Work {
         }
     }
 
-    /// Size for a codeword of `nodes` chunks of `cs` bytes (`sc` = bytes per sub-chunk); zeroed, like a fresh area.
-    fn fit(&mut self, nodes: usize, cs: usize, sc: usize) {
+    /// Size for a codeword of `nodes` chunks of `cs` bytes (`sc` = bytes per sub-chunk, `ps` = packetsize of the
+    /// sub-code's packet layout); zeroed, like a fresh area.
+    fn fit(&mut self, nodes: usize, cs: usize, sc: usize, ps: usize) {
         if (self.cs, self.sc) != (cs, sc) || self.c.len() != nodes * cs {
             self.c = vec![0; nodes * cs];
             self.u = vec![0; nodes * cs];
@@ -242,6 +425,7 @@ impl Work {
             self.sc = sc;
             self.coef_id = None;
         }
+        self.ps = ps;
         self.c.fill(0);
         self.u.fill(0);
     }
@@ -254,11 +438,12 @@ impl Work {
         }
     }
     /// dst = sum coef * src (through the scratch: sources may alias the destination's buffer).
-    fn set(&mut self, dst: (B, usize, usize), terms: &[(B, usize, usize, u8)]) {
+    fn set(&mut self, dst: (B, usize, usize), terms: &[(B, usize, usize, Coef)]) {
         let mut tmp = std::mem::take(&mut self.tmp);
+        let ps = self.ps;
         tmp.fill(0);
         for &(b, n, z, c) in terms {
-            mul_acc(&mut tmp, self.at(b, n, z), c);
+            acc(&mut tmp, self.at(b, n, z), c, ps);
         }
         let o = dst.1 * self.cs + dst.2 * self.sc;
         match dst.0 {
@@ -268,11 +453,12 @@ impl Work {
         self.tmp = tmp;
     }
 
-    /// mds coefficients of [`Work::e`] over [`Work::have`], computed once per codec and node set.
-    fn prepare(&mut self, codec: &Codec, id: (Kind, usize, usize)) -> Result<(), DecodeError> {
+    /// mds coefficients of [`Work::e`] over [`Work::have`], computed once per codec and node set. `None` inside the
+    /// error when the source set is not an information set (a non-MDS sub-code, spec ec-parity.md 9.2).
+    fn prepare(&mut self, mds: &Sub, id: MdsId) -> Result<(), DecodeError> {
         if self.coef_id != Some(id) || self.coef_e != self.e || self.coef_have != self.have {
-            let coef = codec
-                .decode_matrix(&self.have, &self.e)
+            let coef = mds
+                .coefficients(&self.have, &self.e)
                 .ok_or(DecodeError::Unrecoverable)?;
             self.coef = coef;
             self.coef_have.clear();
@@ -295,41 +481,44 @@ fn with_work<T>(f: impl FnOnce(&mut Work) -> T) -> T {
 }
 
 impl ClayCodec {
-    /// `None` for scalars without a GF(2^8) codec here.
+    /// `None` for a sub-code we do not build (a bit-matrix technique whose (k+nu, m) or (2, 2) geometry the sub-plugin
+    /// rejects there; the profile's own range checks let those pools fall back to the shard role).
     pub fn new(p: &ClayProfile) -> Option<ClayCodec> {
-        let kind = p.kind()?;
-        let mds = Codec::try_new(kind, p.k + p.nu, p.m)?;
-        let pm = coding_matrix(kind, 2, 2);
-        let g = [[1, 0], [0, 1], [pm[0], pm[1]], [pm[2], pm[3]]];
-        let mut pft = Box::new([[[(0u8, 0u8); 4]; 4]; 4]);
+        let mds = p.mds()?;
+        let pft_code = p.pft_code()?;
+        let mut pft = Box::new([[[(Coef::Byte(0), Coef::Byte(0)); 4]; 4]; 4]);
         for a in 0..4 {
             for b in 0..4 {
                 if a == b {
                     continue;
                 }
-                let inv = invert(&[g[a][0], g[a][1], g[b][0], g[b][1]], 2)?;
                 for w in 0..4 {
-                    // value_w = g[w] . basis, basis = inv * (val_a, val_b)
-                    let ca = mul(g[w][0], inv[0]) ^ mul(g[w][1], inv[2]);
-                    let cb = mul(g[w][0], inv[1]) ^ mul(g[w][1], inv[3]);
-                    pft[a][b][w] = (ca, cb);
+                    // value_w = g[w] . basis over the sub-code's coefficients (spec ec-clay.md 3.5: any two of the four
+                    // slots determine the other two)
+                    let c = pft_code.coefficients(&[a, b], &[w])?;
+                    pft[a][b][w] = (c[0], c[1]);
                 }
             }
         }
         let pw = (0..p.t).map(|y| p.q.pow((p.t - 1 - y) as u32)).collect();
+        let ps = if matches!(&mds, Sub::Bit(_)) {
+            BITMAT_PS
+        } else {
+            0
+        };
         Some(ClayCodec {
             p: p.clone(),
-            kind,
             mds,
             pft,
             pw,
+            ps,
             chunk: None,
         })
     }
 
     /// Identity of the mds sub-code for the work-area coefficient cache.
-    fn mds_id(&self) -> (Kind, usize, usize) {
-        (self.kind, self.p.k + self.p.nu, self.p.m)
+    fn mds_id(&self) -> MdsId {
+        self.mds.id()
     }
 
     pub fn profile(&self) -> &ClayProfile {
@@ -411,7 +600,7 @@ impl ClayCodec {
     }
 
     /// mds step of plane z: U of `e` from U of `have` (coefficients `coef`, |e| x |have|).
-    fn mds_plane(&self, w: &mut Work, z: usize, have: &[usize], e: &[usize], coef: &[u8]) {
+    fn mds_plane(&self, w: &mut Work, z: usize, have: &[usize], e: &[usize], coef: &[Coef]) {
         let kk = have.len();
         let mut terms = std::mem::take(&mut w.terms);
         for (i, &en) in e.iter().enumerate() {
@@ -426,7 +615,8 @@ impl ClayCodec {
         w.terms = terms;
     }
 
-    /// decode_layered (spec 5.2): recover C of the nodes in [`Work::e`] (sorted, |e| == m, no virtual node).
+    /// decode_layered (spec 5.2): recover C of the nodes in [`Work::e`] (sorted, |e| == m, no virtual node). The mds
+    /// step decodes each plane from the nodes outside `e` (the information set of the sub-code).
     fn layered(&self, w: &mut Work) -> Result<(), DecodeError> {
         let (q, t, s, n) = (self.p.q, self.p.t, self.p.s, self.nodes());
         let kk = self.p.k + self.p.nu;
@@ -468,7 +658,7 @@ impl ClayCodec {
                         }
                         let zy = self.digit(z, y);
                         if zy == x {
-                            w.set((B::U, nd, z), &[(B::C, nd, z, 1)]);
+                            w.set((B::U, nd, z), &[(B::C, nd, z, Coef::Byte(1))]);
                             continue;
                         }
                         let (p, zp) = self.partner(nd, z);
@@ -486,7 +676,7 @@ impl ClayCodec {
                     let (x, y) = (nd % q, nd / q);
                     let zy = self.digit(z, y);
                     if zy == x {
-                        w.set((B::C, nd, z), &[(B::U, nd, z, 1)]);
+                        w.set((B::C, nd, z), &[(B::U, nd, z, Coef::Byte(1))]);
                         continue;
                     }
                     let (p, zp) = self.partner(nd, z);
@@ -509,6 +699,14 @@ impl ClayCodec {
         Ok(())
     }
 
+    /// A stripe region: whole sub-chunks and, for the bit-matrix sub-codes, sub-chunks that are whole superblocks (8
+    /// packets of the sub-code's packetsize, spec ec-parity.md 10.2). The byte-lane sub-codes take any sub-chunk length.
+    fn region_ok(&self, cs: usize) -> bool {
+        cs != 0
+            && cs.is_multiple_of(self.p.s)
+            && (self.ps == 0 || (cs / self.p.s).is_multiple_of(8 * self.ps))
+    }
+
     /// Codeword length: the set chunk (len must be a multiple, else 0 = invalid), or the whole region.
     fn stripe_len(&self, len: usize) -> usize {
         match self.chunk {
@@ -518,7 +716,8 @@ impl ClayCodec {
         }
     }
 
-    /// parity[r] of the k data chunks; equal lengths, a multiple of S (per chunk when [`set_chunk`](Self::set_chunk)).
+    /// parity[r] of the k data chunks; equal lengths of whole sub-chunks ([`region_ok`](Self::region_ok)), per chunk
+    /// when [`set_chunk`](Self::set_chunk) is set.
     pub fn encode(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) {
         let (k, m) = (self.p.k, self.p.m);
         assert_eq!(data.len(), k);
@@ -529,11 +728,11 @@ impl ClayCodec {
             return;
         }
         assert!(
-            cs != 0 && cs.is_multiple_of(self.p.s),
-            "clay region not a multiple of the chunk / S"
+            self.region_ok(cs),
+            "clay region not a multiple of the chunk / sub-chunk / superblock"
         );
         with_work(|w| {
-            w.fit(self.nodes(), cs, cs / self.p.s);
+            w.fit(self.nodes(), cs, cs / self.p.s, self.ps);
             w.e.clear();
             w.e.extend(k + self.p.nu..self.nodes());
             for off in (0..len).step_by(cs) {
@@ -549,7 +748,8 @@ impl ClayCodec {
         })
     }
 
-    /// Rebuild raw chunks `want` from surviving `have` (any >= k distinct; at most m missing).
+    /// Rebuild raw chunks `want` from surviving `have` (any >= k distinct; at most m missing); regions as
+    /// [`encode`](Self::encode).
     pub fn decode_into(
         &self,
         have: &[(usize, &[u8])],
@@ -576,30 +776,23 @@ impl ClayCodec {
         if len == 0 {
             return Ok(());
         }
-        if cs == 0 || !cs.is_multiple_of(self.p.s) {
+        if !self.region_ok(cs) {
             return Err(DecodeError::BadLen);
         }
         with_work(|w| {
-            w.fit(n, cs, cs / self.p.s);
-            // missing raw chunks -> nodes; pad with parity nodes (spec 5.2 step 1)
-            w.in_e.clear();
-            w.in_e.resize(k + m, false);
-            for (r, _) in have {
-                w.in_e[*r] = true;
+            w.fit(n, cs, cs / self.p.s, self.ps);
+            // unread raw chunks -> nodes, padded to m with parity nodes (spec 5.2 step 1). A non-MDS mds sub-code
+            // needs a padding whose nodes outside `e` are an information set (spec ec-parity.md 9.2).
+            w.lost.clear();
+            for r in 0..k + m {
+                if !have.iter().any(|(h, _)| *h == r) {
+                    w.lost.push(self.node_of(r));
+                }
             }
-            w.e.clear();
-            w.e.extend((0..k + m).filter(|r| !w.in_e[*r]).map(|r| self.node_of(r)));
-            if w.e.len() > m {
+            if w.lost.len() > m {
                 return Err(DecodeError::Unrecoverable);
             }
-            let mut pn = k + self.p.nu;
-            while w.e.len() < m {
-                if !w.e.contains(&pn) {
-                    w.e.push(pn);
-                }
-                pn += 1;
-            }
-            w.e.sort_unstable();
+            self.padded(w).ok_or(DecodeError::Unrecoverable)?;
             for off in (0..len).step_by(cs) {
                 for (r, b) in have {
                     let nd = self.node_of(*r);
@@ -615,7 +808,61 @@ impl ClayCodec {
         })
     }
 
-    /// Base minimum_to_decode (spec 6.2): `want` if all available, else the first k available ascending.
+    /// Erased nodes [`Work::lost`] padded to m with parity nodes that keep every plane decodable, into [`Work::e`]
+    /// (spec 5.2 step 1, ec-parity.md 9.2). Ascending parity-node combinations, so an MDS sub-code keeps classic's
+    /// ascending padding (no plane check: every k nodes decode); a non-MDS one gets the first padding whose complement
+    /// is an information set. `None` when no padding decodes: the lane has no solution (`EIO`, never garbage).
+    fn padded(&self, w: &mut Work) -> Option<()> {
+        let (m, kk, n) = (self.p.m, self.p.k + self.p.nu, self.nodes());
+        let need = m.checked_sub(w.lost.len())?;
+        let mds = self.mds.is_mds();
+        w.e.clear();
+        w.e.extend_from_slice(&w.lost);
+        w.cand.clear();
+        w.cand.extend((kk..n).filter(|x| !w.e.contains(x)));
+        if w.cand.len() < need {
+            return None;
+        }
+        w.idx.clear();
+        w.idx.extend(0..need);
+        loop {
+            w.e.clear();
+            w.e.extend_from_slice(&w.lost);
+            w.e.extend(w.idx.iter().map(|&i| w.cand[i]));
+            w.e.sort_unstable();
+            debug_assert!(w.e.len() == m && w.lost.iter().all(|n| w.e.contains(n)));
+            if mds || self.planes_decode(w) {
+                return Some(());
+            }
+            // next combination in ascending order
+            let next = (0..need)
+                .rev()
+                .find(|&i| w.idx[i] < w.cand.len() - need + i);
+            let i = next?;
+            w.idx[i] += 1;
+            for j in i + 1..need {
+                w.idx[j] = w.idx[j - 1] + 1;
+            }
+        }
+    }
+
+    /// The nodes outside [`Work::e`] are an information set of the mds sub-code: every plane of the lane decodes
+    /// (spec 5.2). Pattern dependent for a non-MDS sub-code (spec ec-parity.md 9.2). Leaves the coefficient cache set
+    /// for the decode itself.
+    fn planes_decode(&self, w: &mut Work) -> bool {
+        w.have.clear();
+        for x in 0..self.nodes() {
+            if !w.e.contains(&x) {
+                w.have.push(x);
+            }
+        }
+        w.prepare(&self.mds, self.mds_id()).is_ok()
+    }
+
+    /// Read plan (minimum_to_decode, spec 6.2): `want` if all available, else the first k available ascending. A
+    /// non-MDS mds sub-code can leave that set undecodable while other survivors still solve the lane, so the plan then
+    /// grows to every available chunk and the padding search of [`padded`](Self::padded) decides (spec ec-parity.md
+    /// 9.2); no decodable set at all -> `None` (`EIO`).
     pub fn read_set(&self, want: &[usize], avail: &[usize]) -> Option<Vec<usize>> {
         if want.iter().all(|r| avail.contains(r)) {
             return Some(want.to_vec());
@@ -630,8 +877,23 @@ impl ClayCodec {
         if a.len() < self.p.k {
             return None;
         }
-        a.truncate(self.p.k);
-        Some(a)
+        let mut first = a.clone();
+        first.truncate(self.p.k);
+        if with_work(|w| self.plan_decodes(w, &first)) {
+            return Some(first);
+        }
+        (a.len() > self.p.k && with_work(|w| self.plan_decodes(w, &a))).then_some(a)
+    }
+
+    /// Can the raw chunks `read` rebuild every unread chunk (the decode of that plan solves)?
+    fn plan_decodes(&self, w: &mut Work, read: &[usize]) -> bool {
+        w.lost.clear();
+        for r in 0..self.p.k + self.p.m {
+            if !read.contains(&r) {
+                w.lost.push(self.node_of(r));
+            }
+        }
+        w.lost.len() <= self.p.m && self.padded(w).is_some()
     }
 
     // ---- repair path (spec 6; internal, default-off) ----------------------------------------------------------
@@ -675,9 +937,10 @@ impl ClayCodec {
     }
 
     /// minimum_to_repair (spec 6.2): d helper raw ids (column-mates first, then ascending `avail`); `None` when
-    /// `is_repair` is false.
+    /// `is_repair` is false or the mds sub-code is not MDS: the 6.4 math decodes every plane from any k of its nodes,
+    /// which a shingled shec sub-code does not guarantee (the caller then reads and decodes whole chunks).
     pub fn minimum_to_repair(&self, lost: usize, avail: &[usize]) -> Option<Vec<usize>> {
-        if !self.is_repair(&[lost], avail) {
+        if !self.mds.is_mds() || !self.is_repair(&[lost], avail) {
             return None;
         }
         let (q, l) = (self.p.q, self.node_of(lost));
@@ -733,7 +996,7 @@ impl ClayCodec {
         if len == 0 {
             return Ok(());
         }
-        if cs == 0 || !cs.is_multiple_of(s) {
+        if !self.region_ok(cs) {
             return Err(DecodeError::BadLen);
         }
         let sc = cs / s;
@@ -780,7 +1043,7 @@ impl ClayCodec {
         have.extend((0..n).filter(|x| !in_e[*x]).take(k + self.p.nu));
         w.e = e;
         w.have = have;
-        w.fit(n, cs, sc);
+        w.fit(n, cs, sc, self.ps);
         w.prepare(&self.mds, self.mds_id())?;
         let coef = std::mem::take(&mut w.coef);
         let e = std::mem::take(&mut w.e);
@@ -815,7 +1078,7 @@ impl ClayCodec {
                             }
                             let zy = self.digit(z, y);
                             if zy == x {
-                                w.set((B::U, nd, z), &[(B::C, nd, z, 1)]);
+                                w.set((B::U, nd, z), &[(B::C, nd, z, Coef::Byte(1))]);
                                 continue;
                             }
                             let (p, zp) = self.partner(nd, z);
@@ -830,7 +1093,7 @@ impl ClayCodec {
                     self.mds_plane(w, z, &have, &e, &coef);
                     for &nd in e.iter().filter(|x| !in_a[**x]) {
                         if nd == l {
-                            w.set((B::C, l, z), &[(B::U, l, z, 1)]);
+                            w.set((B::C, l, z), &[(B::U, l, z, Coef::Byte(1))]);
                             continue;
                         }
                         // column-mate: its partner at z is L at plane z' (non-repair plane of L)

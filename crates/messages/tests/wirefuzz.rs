@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Wire-fuzz robustness tests for every messages decoder (AGENTS.md wire-fuzz goal, target 3).
@@ -32,106 +32,20 @@
 //! from valid encodings (the crate's own `Message::encode`) and disturb them.
 //!
 //! Default case count is small (this crate's wirefuzz tests finish in < 20 s in debug);
-//! `WIREFUZZ_CASES` raises it for long runs (lab/wirefuzz-long.sh).
+//! `WIREFUZZ_CASES` raises it for long runs (internal/wirefuzz-long.sh).
 
 use bytes::Bytes;
 use denc::types::entity::{AF_INET, AF_INET6};
-use denc::types::{EntityAddr, EntityAddrVec, EntityName, Eversion, PgT, Timespan, UTime, Uuid};
+use denc::types::{EntityAddr, EntityAddrVec, Eversion, PgT, Timespan, UTime, Uuid};
 use denc::{Encode, from_slice, to_vec};
 use messages::*;
 use proptest::prelude::*;
+use wirefuzz_kit::{Mutation, allocs, apply, bytes, cfg, entity_name, mutation, u8s, utime};
+
+#[global_allocator]
+static GLOBAL: allocs::Counting = allocs::Counting;
+
 use std::collections::BTreeMap;
-
-/// Case count: 256 by default, `WIREFUZZ_CASES` raises it for long runs.
-fn cases() -> u32 {
-    std::env::var("WIREFUZZ_CASES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(256)
-}
-
-/// The proptest! blocks below all share this case-count config.
-fn cfg() -> ProptestConfig {
-    ProptestConfig::with_cases(cases())
-}
-
-/// Counting global allocator (W3): a decoder must not allocate more than a bound proportional
-/// to the input (no length-field-driven huge `Vec::with_capacity`). Tracks peak live bytes for
-/// the whole test binary; [`baseline`] re-arms it right before the decode under test so only the
-/// decode's own growth is measured (the 1 MiB slack covers concurrent tests' transient
-/// allocations in this process).
-mod allocs {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
-    // Per-thread counters: the decoders run on the calling thread, so the measurement sees only the decode under
-    // test, never the allocations of tests running in parallel threads (no noise, no re-runs). `const` thread
-    // locals with `Cell` need no allocation, so the allocator can use them.
-    thread_local! {
-        static LIVE: Cell<i64> = const { Cell::new(0) };
-        static PEAK: Cell<i64> = const { Cell::new(0) };
-    }
-
-    struct Counting;
-
-    #[global_allocator]
-    static GLOBAL: Counting = Counting;
-
-    fn bump(delta: i64) {
-        // `try_with`: allocations during thread-local teardown are simply not counted
-        let _ = LIVE.try_with(|live| {
-            let now = live.get() + delta;
-            live.set(now);
-            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
-        });
-    }
-
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let p = unsafe { System.alloc(layout) };
-            if !p.is_null() {
-                bump(layout.size() as i64);
-            }
-            p
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) };
-            bump(-(layout.size() as i64));
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let p = unsafe { System.realloc(ptr, layout, new_size) };
-            if !p.is_null() {
-                bump(new_size as i64 - layout.size() as i64);
-            }
-            p
-        }
-    }
-
-    /// W3 bound, measured once around one decode on this thread: the growth of live heap memory during the decode
-    /// (peak live bytes minus the live total right before it) must stay `<= 64 * input_len + 1 MiB`. A decoder that
-    /// sizes an allocation from an untrusted length field instead of the remaining input fails deterministically.
-    pub fn measure<F: FnMut()>(input_len: usize, what: &str, mut decode: F) {
-        let bound = 64 * input_len + 1024 * 1024;
-        let base = LIVE.with(Cell::get);
-        PEAK.with(|peak| peak.set(base));
-        decode();
-        let growth = usize::try_from(PEAK.with(Cell::get) - base).unwrap_or(0);
-        assert!(
-            growth <= bound,
-            "{what}: live heap growth {growth} B during one decode exceeds 64 * {input_len} B + 1 MiB"
-        );
-    }
-}
-
-/// Arbitrary bytes, biased short (decoders must fail fast, not grind).
-fn bytes() -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(any::<u8>(), 0..2048)
-}
-
-fn u8s(n: usize) -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(any::<u8>(), 0..n)
-}
 
 /// Feature mask for encodings: all features, so `ObjectstorePerfStat` takes its exact v2 form.
 const FEATURES: u64 = u64::MAX;
@@ -139,87 +53,12 @@ const FEATURES: u64 = u64::MAX;
 /// Short ASCII strings (names, hostnames, command JSON).
 const STR_ASCII_0_8: &str = r"[a-z]{0,8}";
 
-/// Extreme values written into a u32 length field.
-#[derive(Clone, Copy, Debug)]
-enum LenExtreme {
-    Zero,
-    Max,
-    IMin,
-    MinusOne,
-    PlusOne,
-}
-
-/// One local mutation of a valid encoding.
-#[derive(Clone, Copy, Debug)]
-enum Mutation {
-    Flip(usize, u8),
-    Delete(usize),
-    Insert(usize, u8),
-    Len(usize, LenExtreme),
-}
-
-fn mutation() -> impl Strategy<Value = Mutation> {
-    prop_oneof!(
-        (0usize..512, any::<u8>()).prop_map(|(p, b)| Mutation::Flip(p, b)),
-        (0usize..512).prop_map(Mutation::Delete),
-        (0usize..=512, any::<u8>()).prop_map(|(p, b)| Mutation::Insert(p, b)),
-        (0usize..512, 0..5usize).prop_map(|(p, i)| {
-            Mutation::Len(
-                p,
-                match i {
-                    0 => LenExtreme::Zero,
-                    1 => LenExtreme::Max,
-                    2 => LenExtreme::IMin,
-                    3 => LenExtreme::MinusOne,
-                    _ => LenExtreme::PlusOne,
-                },
-            )
-        })
-    )
-}
-
-fn apply(enc: &[u8], m: &Mutation) -> Vec<u8> {
-    let mut v = enc.to_vec();
-    match m {
-        Mutation::Flip(p, b) => {
-            if !v.is_empty() {
-                let i = *p % v.len();
-                v[i] = *b;
-            }
-        }
-        Mutation::Delete(p) => {
-            if *p < v.len() {
-                v.remove(*p);
-            }
-        }
-        Mutation::Insert(p, b) => v.insert((*p).min(v.len()), *b),
-        Mutation::Len(p, x) if v.len() >= 4 => {
-            let p = (*p).min(v.len() - 4);
-            let cur = u32::from_le_bytes(v[p..p + 4].try_into().unwrap());
-            let val = match x {
-                LenExtreme::Zero => 0,
-                LenExtreme::Max => u32::MAX,
-                LenExtreme::IMin => i32::MIN as u32,
-                LenExtreme::MinusOne => cur.wrapping_sub(1),
-                LenExtreme::PlusOne => cur.wrapping_add(1),
-            };
-            v[p..p + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        _ => {}
-    }
-    v
-}
-
 // ---------------------------------------------------------------------------
 // building-block strategies
 // ---------------------------------------------------------------------------
 
 fn uuid() -> impl Strategy<Value = Uuid> {
     prop::array::uniform::<_, 16>(any::<u8>()).prop_map(Uuid)
-}
-
-fn entity_name() -> impl Strategy<Value = EntityName> {
-    (any::<u8>(), any::<i64>()).prop_map(|(ty, num)| EntityName::new(ty, num))
 }
 
 fn entity_addr() -> impl Strategy<Value = EntityAddr> {
@@ -245,10 +84,6 @@ fn entity_addr() -> impl Strategy<Value = EntityAddr> {
 
 fn entity_addr_vec() -> impl Strategy<Value = EntityAddrVec> {
     prop::collection::vec(entity_addr(), 0..4).prop_map(EntityAddrVec)
-}
-
-fn utime() -> impl Strategy<Value = UTime> {
-    (any::<u32>(), any::<u32>()).prop_map(|(sec, nsec)| UTime::new(sec, nsec))
 }
 
 fn timespan() -> impl Strategy<Value = Timespan> {
@@ -618,8 +453,11 @@ fn dedup_result() -> impl Strategy<Value = DedupListResult> {
                 .into_iter()
                 .map(|(digest, timestamp, oid_hash)| DedupListEntry {
                     digest,
+                    digest_alg: 1,
                     timestamp,
                     oid_hash,
+                    onode_id: timestamp ^ 0x5a5a,
+                    incarnation: u64::from(oid_hash),
                 })
                 .collect(),
         })
@@ -1034,11 +872,16 @@ fn mlogack() -> impl Strategy<Value = MLogAck> {
     })
 }
 fn mcommand() -> impl Strategy<Value = MCommand> {
-    (uuid(), prop::collection::vec(STR_ASCII_0_8, 0..4), u8s(64))
-        .prop_map(|(fsid, cmd, data)| MCommand { fsid, cmd, data })
+    (uuid(), prop::collection::vec(STR_ASCII_0_8, 0..4), u8s(64)).prop_map(|(fsid, cmd, data)| {
+        MCommand {
+            fsid,
+            cmd,
+            data: data.into(),
+        }
+    })
 }
 fn mcommandreply() -> impl Strategy<Value = MCommandReply> {
-    (any::<i32>(), STR_ASCII_0_8, u8s(64)).prop_map(|(r, rs, data)| MCommandReply { r, rs, data })
+    (any::<i32>(), STR_ASCII_0_8, u8s(64)).prop_map(|(r, rs, data)| MCommandReply { r, rs, data: data.into() })
 }
 fn mosddeduplist() -> impl Strategy<Value = MOSDDedupList> {
     (
@@ -1815,6 +1658,48 @@ fn unknown_type_large_front_stays_shared() {
         }
         other => panic!("expected Unknown, got {other:?}"),
     }
+}
+
+/// A small front of an unknown type (an ordinary client op or replication message) is a reference to the received
+/// buffer as well, because the message's data segment already keeps that buffer alive. The segments are those of the
+/// copying dispatcher, and an empty front stays inline bytes.
+#[test]
+fn unknown_type_small_front_stays_shared_with_a_shared_data_segment() {
+    let h = Header2::new(1, 0x999, 1, 0);
+    let front = Bytes::from(vec![7u8; 300]);
+    let data = Bytes::from(vec![9u8; 4096]);
+    let AnyMessage::Unknown { segments, .. } =
+        decode_with_header_owned(&h, &front, &[], &data).unwrap()
+    else {
+        panic!("expected Unknown");
+    };
+    let shared = segments
+        .front_shared()
+        .expect("a small front with a shared data segment stays a reference");
+    assert_eq!(shared.as_ptr(), front.as_ptr());
+    assert!(segments.front.is_empty());
+    assert_eq!(segments.front_bytes().unwrap().as_ref(), &front[..]);
+    let AnyMessage::Unknown {
+        segments: copied, ..
+    } = decode_with_header(&h, &front, &[], &data).unwrap()
+    else {
+        panic!("expected Unknown");
+    };
+    assert_ne!(
+        copied.front.as_ptr(),
+        front.as_ptr(),
+        "the copying dispatcher allocates its own front"
+    );
+    assert_eq!(segments.front_bytes().unwrap().as_ref(), &copied.front[..]);
+    assert_eq!(segments.data, copied.data);
+    // an empty front stays inline bytes, never an empty reference
+    let empty = Bytes::new();
+    let AnyMessage::Unknown { segments, .. } =
+        decode_with_header_owned(&h, &empty, &[], &data).unwrap()
+    else {
+        panic!("expected Unknown");
+    };
+    assert!(segments.front_zc.is_empty() && segments.front.is_empty());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -7,7 +7,6 @@
 //! module (cephx, none, ...) implements these traits. Everything is synchronous and sans-IO.
 use core::fmt;
 use denc::types::EntityName;
-use denc::{Decoder, Encoder};
 
 /// Auth method ids.
 pub const AUTH_METHOD_NONE: u32 = 1;
@@ -149,16 +148,8 @@ pub trait AuthServerHandler: fmt::Debug {
     ) -> AuthServerStep;
 }
 
-fn none_payload(name: &EntityName, global_id: u64) -> Vec<u8> {
-    let mut e = Encoder::new();
-    let _ = e.u8(1);
-    let _ = e.u32(name.ty as u32);
-    let _ = e.bytes(name.num.to_string().as_bytes());
-    let _ = e.u64(global_id);
-    e.into_vec()
-}
-
-/// Method NONE, client side: sends `{v=1, entity_name, global_id}`; CRC mode only; no session key.
+/// Method NONE, client side: sends the cephx "none authorizer" payload `{v=1, entity_name,
+/// global_id}`; CRC mode only; no session key.
 #[derive(Clone, Debug)]
 pub struct AuthNoneClient {
     /// Our entity name.
@@ -169,10 +160,14 @@ pub struct AuthNoneClient {
 
 impl AuthClientHandler for AuthNoneClient {
     fn get_auth_request(&mut self, _peer_type: u8) -> Result<AuthRequestOut, AuthError> {
+        let name = cephx::none::EntityName {
+            ty: u32::from(self.name.ty),
+            id: self.name.num.to_string(),
+        };
         Ok(AuthRequestOut {
             method: AUTH_METHOD_NONE,
             preferred_modes: vec![MODE_CRC],
-            payload: none_payload(&self.name, self.global_id),
+            payload: cephx::none::none_authorizer(&name, self.global_id),
         })
     }
     fn handle_auth_reply_more(&mut self, _payload: &[u8]) -> Result<Vec<u8>, AuthError> {
@@ -200,7 +195,8 @@ impl AuthClientHandler for AuthNoneClient {
     }
 }
 
-/// Method NONE, server side. Assigns global ids from `next_global_id` when the client sends 0.
+/// Method NONE, server side: accepts the cephx NONE authorizer (mode byte `1..=9`). Assigns global
+/// ids from `next_global_id` when the client sends 0.
 #[derive(Clone, Debug)]
 pub struct AuthNoneServer {
     /// Next global id to hand out.
@@ -233,35 +229,29 @@ impl AuthServerHandler for AuthNoneServer {
         if more || method != AUTH_METHOD_NONE || mode != MODE_CRC {
             return AuthServerStep::Reject(EOPNOTSUPP);
         }
-        let mut d = Decoder::new(payload);
-        let parsed = (|| {
-            let v = d.u8()?;
-            let ty = d.u32()?;
-            let id = d.bytes()?;
-            let gid = d.u64()?;
-            Ok::<_, denc::Error>((v, ty, id.to_vec(), gid))
-        })();
-        let Ok((1, ty, id, gid)) = parsed else {
+        let Ok(peer) = cephx::none::verify_none(payload) else {
             return AuthServerStep::Reject(-22);
         };
         // the peer's type is untrusted input: narrowing it into the mine-type byte would turn 0x0104 into OSD
-        let Ok(ty) = u8::try_from(ty) else {
+        let Ok(ty) = u8::try_from(peer.name.ty) else {
             return AuthServerStep::Reject(-22);
         };
-        let global_id = if gid != 0 {
-            gid
+        let global_id = if peer.global_id != 0 {
+            peer.global_id
         } else {
             let g = self.next_global_id;
             self.next_global_id += 1;
             g
         };
-        let num = std::str::from_utf8(&id)
-            .ok()
-            .and_then(|s| s.parse::<i64>().ok());
         AuthServerStep::Done {
             reply: Vec::new(),
             global_id,
-            peer_name: num.map(|n| EntityName::new(ty, n)),
+            peer_name: peer
+                .name
+                .id
+                .parse::<i64>()
+                .ok()
+                .map(|n| EntityName::new(ty, n)),
             secrets: AuthSecrets::default(),
         }
     }
@@ -279,6 +269,11 @@ mod tests {
         };
         let r = c.get_auth_request(1).unwrap();
         assert_eq!((r.method, r.preferred_modes.as_slice()), (1, &[1u32][..]));
+        // the cephx none authorizer: u8 1 | u32 4 | "3" | u64 0 (wire bytes unchanged)
+        assert_eq!(
+            r.payload,
+            [1, 4, 0, 0, 0, 1, 0, 0, 0, b'3', 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         let mut s = AuthNoneServer::default();
         match s.handle_auth_request(4, false, 1, 1, &r.payload) {
             AuthServerStep::Done {
@@ -305,14 +300,16 @@ mod tests {
     /// narrowed into another type (0x0104 would pass as OSD).
     #[test]
     fn none_rejects_an_entity_type_that_does_not_fit_u8() {
-        let mut e = Encoder::new();
-        e.u8(1).unwrap();
-        e.u32(0x0104).unwrap();
-        e.bytes(b"3").unwrap();
-        e.u64(7).unwrap();
+        let payload = cephx::none::none_authorizer(
+            &cephx::none::EntityName {
+                ty: 0x0104,
+                id: "3".to_owned(),
+            },
+            7,
+        );
         let mut s = AuthNoneServer::default();
         assert_eq!(
-            s.handle_auth_request(4, false, AUTH_METHOD_NONE, MODE_CRC, &e.into_vec()),
+            s.handle_auth_request(4, false, AUTH_METHOD_NONE, MODE_CRC, &payload),
             AuthServerStep::Reject(-22)
         );
     }

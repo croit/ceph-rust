@@ -5,12 +5,15 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Class `lock` (spec/cls_lock.md): advisory object locks stored in xattr `lock.<name>`.
 
+pub use cls_lock::{
+    AssertOp, BreakOp, GetInfoOp, GetInfoReply, ListLocksReply, LockInfo, LockOp, LockerId,
+    LockerInfo, SetCookieOp, UnlockOp,
+};
+
 use crate::ctx::ClsCtx;
-use crate::env_struct;
 use crate::errno::*;
-use denc::types::{EntityAddr, EntityName, UTime};
-use denc::{BufMut, Decode, Decoder, Encode, Encoder};
-use std::collections::BTreeMap;
+use denc::types::{EntityAddr, Time, UTime};
+use denc::{Decode, Decoder, Encode};
 
 pub const LOCK_NONE: u8 = 0;
 pub const LOCK_EXCLUSIVE: u8 = 1;
@@ -20,98 +23,6 @@ pub const FLAG_MAY_RENEW: u8 = 1;
 pub const FLAG_MUST_RENEW: u8 = 2;
 
 const PREFIX: &[u8] = b"lock.";
-
-/// `rados::cls::lock::locker_id_t`: (locker entity, cookie). Ordered (type, num, cookie).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub struct LockerId {
-    pub locker: EntityName,
-    pub cookie: Vec<u8>,
-}
-impl Encode for LockerId {
-    fn encode<B: BufMut>(&self, e: &mut Encoder<B>) -> denc::Result<()> {
-        e.versioned(1, 1, |e| {
-            self.locker.encode(e)?;
-            self.cookie.encode(e)
-        })
-    }
-}
-impl<'a> Decode<'a> for LockerId {
-    fn decode(d: &mut Decoder<'a>) -> denc::Result<Self> {
-        d.versioned(1, |d, _| {
-            Ok(LockerId {
-                locker: EntityName::decode(d)?,
-                cookie: <Vec<u8>>::decode(d)?,
-            })
-        })
-    }
-}
-
-env_struct! {
-    /// `locker_info_t` (featured: addr form follows MSG_ADDR2).
-    LockerInfo (1, 1) {
-        /// Absolute expiration; zero = never.
-        expiration: UTime,
-        addr: EntityAddr,
-        description: Vec<u8>,
-    }
-}
-
-env_struct! {
-    /// `lock_info_t` (the stored xattr value) == `cls_lock_get_info_reply` body layout.
-    LockInfo (1, 1) {
-        lockers: BTreeMap<LockerId, LockerInfo>,
-        lock_type: u8,
-        tag: Vec<u8>,
-    }
-}
-
-/// `cls_lock_get_info_reply`: same layout as [`LockInfo`].
-pub type GetInfoReply = LockInfo;
-
-macro_rules! op_struct {
-    ($(#[$m:meta])* $name:ident { $($f:ident : $t:ty),* }) => {
-        $(#[$m])*
-        #[derive(Debug, Clone, PartialEq, Eq, Default)]
-        pub struct $name { $(pub $f: $t),* }
-        impl Encode for $name {
-            fn encode<B: BufMut>(&self, e: &mut Encoder<B>) -> denc::Result<()> {
-                e.versioned(1, 1, |e| { $(self.$f.encode(e)?;)* Ok(()) })
-            }
-        }
-        impl<'a> Decode<'a> for $name {
-            fn decode(d: &mut Decoder<'a>) -> denc::Result<Self> {
-                d.versioned(1, |d, _| Ok($name { $($f: <$t>::decode(d)?),* }))
-            }
-        }
-    };
-}
-op_struct!(
-    /// `cls_lock_lock_op`
-    LockOp { name: Vec<u8>, ty: u8, cookie: Vec<u8>, tag: Vec<u8>, description: Vec<u8>, duration: UTime, flags: u8 });
-op_struct!(UnlockOp {
-    name: Vec<u8>,
-    cookie: Vec<u8>
-});
-op_struct!(BreakOp {
-    name: Vec<u8>,
-    locker: EntityName,
-    cookie: Vec<u8>
-});
-op_struct!(GetInfoOp { name: Vec<u8> });
-op_struct!(ListLocksReply { locks: Vec<Vec<u8>> });
-op_struct!(AssertOp {
-    name: Vec<u8>,
-    ty: u8,
-    cookie: Vec<u8>,
-    tag: Vec<u8>
-});
-op_struct!(SetCookieOp {
-    name: Vec<u8>,
-    ty: u8,
-    cookie: Vec<u8>,
-    tag: Vec<u8>,
-    new_cookie: Vec<u8>
-});
 
 fn valid_type(t: u8) -> bool {
     (1..=3).contains(&t)
@@ -145,7 +56,7 @@ fn read_lock<C: ClsCtx>(c: &mut C, key: &[u8]) -> Result<LockInfo, Errno> {
     };
     let now = c.now();
     info.lockers
-        .retain(|_, l| l.expiration == UTime::default() || l.expiration >= now);
+        .retain(|_, l| l.expiration == UTime::default() || Time::from_wire(l.expiration) >= now);
     if info.lockers.is_empty() && info.lock_type == LOCK_EXCLUSIVE_EPHEMERAL {
         // quirk kept bit-identical: the object goes away (EIO in an RD-only method via counters)
         c.remove()?;
@@ -200,7 +111,7 @@ pub fn lock<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
     let expiration = if op.duration == UTime::default() {
         UTime::default()
     } else {
-        UTime::saturating_add(c.now(), op.duration)
+        c.now().to_wire().saturating_add(op.duration)
     };
     let mut addr = c.origin().addr;
     addr.ty = EntityAddr::TYPE_LEGACY;

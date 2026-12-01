@@ -11,18 +11,23 @@
 //! ([`crate::ctrsnap`]).
 use crate::backend::Backend;
 use crate::ctrsnap::{Catalogue, ControlCounters, CoreCounters, CounterSnap, Ctr};
+use crate::loglevel::{Subsys, dout};
 use crate::osd::Osd;
+use denc::types::{PgT, SpgT};
 use messages::{CounterValue, PerfCounterType, pct};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Sum of nanoseconds + count (a `time_avg` counter).
+/// Sum of nanoseconds + count (a `time_avg` counter), and the largest single sample (classic's `max_inc`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Avg {
     pub sum_ns: u64,
     pub n: u64,
+    /// Longest single sample in ns (0 = none yet). Kept across `perf reset`: a maximum cannot be differenced from a
+    /// snapshot.
+    pub max_ns: u64,
 }
 
 impl Avg {
@@ -30,10 +35,12 @@ impl Avg {
     pub fn add(&mut self, ns: u64) {
         self.sum_ns += ns;
         self.n += 1;
+        self.max_ns = self.max_ns.max(ns);
     }
     pub(crate) fn merge(&mut self, o: &Avg) {
         self.sum_ns += o.sum_ns;
         self.n += o.n;
+        self.max_ns = self.max_ns.max(o.max_ns);
     }
 }
 
@@ -54,21 +61,32 @@ fn bucket(v: u64, quant: u64) -> usize {
     }
 }
 
-/// 2-D histogram: latency (rows) x request size (columns).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Hist(pub [[u64; HB]; HB]);
+/// Latency log2 quantum of the EC sub-write round trip and op queue wait histograms: 1 us rows, so a sub-write round
+/// trip or a queue wait lands in `[2^(i-2), 2^(i-1))` us instead of all in `[0, 100)` us.
+const US_QUANT: u64 = 1_000;
 
-impl Hist {
+/// Latency (log2, quantum `Q` ns) x request size (log2 [`SIZE_QUANT`] bytes) histogram: row 1 = below `Q`, row i >= 2 =
+/// `[Q*2^(i-2), Q*2^(i-1))`, the last row is open-ended. [`LAT_QUANT`] is the stock osd latency axis.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Hist<const Q: u64 = LAT_QUANT>(pub [[u64; HB]; HB]);
+
+impl<const Q: u64> Hist<Q> {
     #[inline]
     pub fn add(&mut self, lat_ns: u64, bytes: u64) {
-        self.0[bucket(lat_ns, LAT_QUANT)][bucket(bytes, SIZE_QUANT)] += 1;
+        self.note(bucket(lat_ns, Q), bytes);
     }
-    fn merge(&mut self, o: &Hist) {
+    /// One sample in latency row `row` ([`bucket`] of the latency) and the row of `bytes`: a caller that already
+    /// classified the latency (the per-peer buckets use the same edges) computes the log2 once.
+    #[inline]
+    pub fn note(&mut self, row: usize, bytes: u64) {
+        self.0[row][bucket(bytes, SIZE_QUANT)] += 1;
+    }
+    fn merge(&mut self, o: &Hist<Q>) {
         for (a, b) in self.0.iter_mut().flatten().zip(o.0.iter().flatten()) {
             *a += *b;
         }
     }
-    fn since(&self, b: &Hist) -> Hist {
+    fn since(&self, b: &Hist<Q>) -> Hist<Q> {
         let mut o = *self;
         for (a, b) in o.0.iter_mut().flatten().zip(b.0.iter().flatten()) {
             *a = a.saturating_sub(*b);
@@ -80,6 +98,19 @@ impl Hist {
 /// Per-core cumulative op counters (plain integers, owned by the PG core).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OpPerf {
+    /// Dedup primary-side counters; promote latency includes budget wait, fetch and durable txn.
+    pub dedup_promotes: u64,
+    pub dedup_promote_bytes: u64,
+    pub dedup_promote_ns: u64,
+    pub dedup_master_reads: u64,
+    pub dedup_master_read_bytes: u64,
+    pub dedup_sources_linked: u64,
+    /// Successful first quarantine transactions since mount (not a gauge).
+    pub dedup_master_quarantined: u64,
+    /// Master verification of EC tier PGs in deep scrub: masters found clean, failed or mismatching, bytes hashed.
+    pub dedup_master_verified: u64,
+    pub dedup_master_verify_errors: u64,
+    pub dedup_master_verify_bytes: u64,
     /// Loop parks with an output notification still queued (adr 0074 am. 4): must stay 0.
     pub wake_parked_ready: u64,
     /// Idle sleeps of the core loop, wall ns slept, sleeps ended by a mesh poke and their summed poke-to-running ns
@@ -125,6 +156,16 @@ pub struct OpPerf {
     pub h_w_in: Hist,
     pub h_rw_in: Hist,
     pub h_rw_out: Hist,
+    /// EC sub-write round trip on a primary (send -> matching `WriteReply`), log2 us x transaction bytes. Roll-forward
+    /// dummy sub-writes (no client write behind them) stay out of it; the stock `subop_w*` counters include them.
+    pub h_ec_sw: Hist<US_QUANT>,
+    /// Client op queue wait on this core (queue entry -> execution start), log2 us x bytes in.
+    pub h_qw: Hist<US_QUANT>,
+    /// EC sub-writes whose start could not be recorded (the in-flight table was full; its entries are kept) / whose
+    /// reply found no recorded start (a send of an ended interval, or from before a restart): diagnostics of the
+    /// counters above.
+    pub ec_sw_pending_full: u64,
+    pub ec_sw_no_start: u64,
     pub subop: u64,
     pub subop_in: u64,
     pub subop_lat: Avg,
@@ -183,6 +224,39 @@ pub struct OpPerf {
     pub gate_probe: u64,
     pub gate_skip: u64,
     pub gate_direct: u64,
+    /// Store wakes that probed every gated op of an engine (`all`: an unnamed store event, not a FIFO step,
+    /// adr 0082 am. 6).
+    pub gate_wake_all: u64,
+    /// Ordering entries and queries processed by retry sweeps (adr 0043 am. 25, 27).
+    pub gate_scan_steps: u64,
+    /// Actual retry visits, including named hits, skips and successful runs.
+    pub gate_visit_steps: u64,
+    /// Gate depth (gauges): the deepest client op gate of a PG on the core now, and the deepest it ever was there
+    /// (high-water); both merged across cores by max, not summed.
+    pub gate_depth: u64,
+    pub gate_depth_max: u64,
+    pub scan_wake_steps: u64,
+    pub parked_retry_steps: u64,
+    pub parked_transfer_holds: u64,
+    /// Store refusals that left a gated client op without a named cause (issue #5): no token tracked (the op has no
+    /// wake of its own) / more wake tokens than a cause holds; gate arrivals that walked the gate for such ops and the
+    /// probes those walks ran.
+    pub gate_refused_notoken: u64,
+    pub gate_refused_overflow: u64,
+    pub gate_arrival_passes: u64,
+    pub gate_arrival_probes: u64,
+    /// Parked client ops the 1 s lost-wake check ran although no wake had released them (OSD-4; expected 0).
+    pub lost_wake: u64,
+    /// Prepared output frames the 1 s tick-driven pump found on a connection with no queued output wake, and that its
+    /// own new frames on that connection then carried out (the new wake makes the transport pull every frame the
+    /// connection holds; a lost output wake the tick hid; expected 0). See [`tick_pump_frames`](Self::tick_pump_frames).
+    pub tick_pump_rescues: u64,
+    /// Frames counted by the rescue events of [`tick_pump_rescues`](Self::tick_pump_rescues): the frames that had no
+    /// wake when the tick fired and left with the pump's own new output.
+    pub tick_pump_frames: u64,
+    /// PGs the 1 s full timer sweep ran that were already due while no core-loop deadline pass had been offered them
+    /// since the deadline was set: only the sweep moved them (a lost timer wake-up; expected 0).
+    pub pg_sweep_rescues: u64,
     /// Send-first (adr 0008 am. 2, 3): client writes whose local txn was held back until the repops left / of those, applied by
     /// the driver after it moved them (the rest: applied earlier by another entry point, repops still queued).
     pub late_held: u64,
@@ -191,17 +265,50 @@ pub struct OpPerf {
     pub list_deferred: u64,
     /// Damaged local objects repaired from a peer (summed from the PGs, `num_shards_repaired`).
     pub shards_repaired: u64,
-    /// Gauges: slow store commits / EIO reads inside the alert lifetime, payload bytes of the ops in flight.
+    /// PG log trims that sent the full dup list and the dup records those wrote (summed from the PGs).
+    pub pglog_dups_rewrites: u64,
+    pub pglog_dups_records: u64,
+    /// Snap trim engine (adr 0037 am. 5, summed over the PGs' engines): steps committed, steps refused or failed (plus
+    /// unreadable-mapper and pre-slot seek errors), clones deleted by committed steps, and queued snap ids the pre-slot
+    /// batch purged because this PG had no clone of them.
+    pub snaptrim_steps: u64,
+    pub snaptrim_errors: u64,
+    pub snaptrim_clones_removed: u64,
+    pub snaptrim_snaps_purged_empty: u64,
+    /// Backoff protocol (client-ops s6), summed over the PGs' engines and their intervals: BLOCK / UNBLOCK sent,
+    /// ACK_BLOCK received, ACKs that named no live record, and client ops dropped because a live record covered them
+    /// (the liveness suite's path coverage; a rising `covered_drop` with `backoffs_live` 0 is a lost UNBLOCK).
+    pub backoff_block_sent: u64,
+    pub backoff_unblock_sent: u64,
+    pub backoff_ack_rcvd: u64,
+    pub backoff_ack_unknown: u64,
+    pub backoff_covered_drop: u64,
+    /// Gauge: backoff records this core's engines hold now (live BLOCK / ACKed / UNBLOCK-not-yet-ACKed records).
+    pub backoffs_live: u64,
+    /// Client ops dropped without a reply, per reason ([`opexec::DropReason`]).
+    pub dropped_noreply: [u64; opexec::DropReason::COUNT],
+    /// Recovery / backfill data movement of this core's PGs: pushes built and sent, and objects a recovery or backfill
+    /// pass held because a client write of the object was still in flight (`write_in_flight`).
+    pub recovery_pushes: u64,
+    pub backfill_pushes: u64,
+    pub recovery_waiting_for_write: u64,
+    /// Gauges: slow store commits / slow scrub store ops / slow device commands / EIO reads inside the alert lifetime,
+    /// payload bytes of the ops in flight.
     pub slow_store_win: u64,
+    pub slow_scrub_win: u64,
+    pub slow_io_win: u64,
     pub eio_win: u64,
     pub inflight_bytes: u64,
     /// Gauges, repop credits (adr 0084): peer shard lanes with sub-writes waiting for credit; age of the oldest credit
     /// still out (ms, max over the cores). Detection only: a leaked credit shows as an age that only grows.
     pub credit_blocked_lanes: u64,
     pub credit_oldest_ms: u64,
-    /// Time in PG states, one sample per visit ([`crate::perfx::RS`]).
-    pub rs: [Avg; crate::perfx::RS_N],
+    /// Time in PG state bits per visit, from the exact transitions (`peering::rsperf`).
+    pub rs: peering::rsperf::RsPerf,
     pub scrub: crate::perfx::ScrubPerf,
+    /// Op QoS of this core (spec op-qos.md 5.4, adr 0752-op-qos-behaviour): charged units per class with their phase
+    /// split, strict units, and the units of each class waiting for admission now.
+    pub qos: peering::qos::QosStats,
     /// Closed vulnerability windows / rebuild episodes of the primary PGs (peering.md 9.6), from `PgSet::latch_perf`.
     pub latch: peering::LatchPerf,
 }
@@ -246,6 +353,16 @@ impl OpPerf {
     pub fn merge(&mut self, o: &OpPerf) {
         macro_rules! sum { ($($f:ident),*) => { $(self.$f += o.$f;)* } }
         sum!(
+            dedup_promotes,
+            dedup_promote_bytes,
+            dedup_promote_ns,
+            dedup_master_reads,
+            dedup_master_read_bytes,
+            dedup_sources_linked,
+            dedup_master_quarantined,
+            dedup_master_verified,
+            dedup_master_verify_errors,
+            dedup_master_verify_bytes,
             wake_parked_ready,
             idle_sleeps,
             idle_sleep_ns,
@@ -295,10 +412,39 @@ impl OpPerf {
             gate_probe,
             gate_skip,
             gate_direct,
+            gate_wake_all,
+            gate_scan_steps,
+            gate_visit_steps,
+            scan_wake_steps,
+            parked_retry_steps,
+            parked_transfer_holds,
+            gate_refused_notoken,
+            gate_refused_overflow,
+            gate_arrival_passes,
+            gate_arrival_probes,
+            lost_wake,
+            tick_pump_rescues,
+            tick_pump_frames,
+            pg_sweep_rescues,
             late_held,
             late_driver,
             list_deferred,
             shards_repaired,
+            pglog_dups_rewrites,
+            pglog_dups_records,
+            snaptrim_steps,
+            snaptrim_errors,
+            snaptrim_clones_removed,
+            snaptrim_snaps_purged_empty,
+            backoff_block_sent,
+            backoff_unblock_sent,
+            backoff_ack_rcvd,
+            backoff_ack_unknown,
+            backoff_covered_drop,
+            backoffs_live,
+            recovery_pushes,
+            backfill_pushes,
+            recovery_waiting_for_write,
             comp_ok,
             comp_rejected,
             comp_sampled_out,
@@ -313,20 +459,28 @@ impl OpPerf {
             probe_refused_log,
             probe_refused_data,
             slow_store_win,
+            slow_scrub_win,
+            slow_io_win,
             eio_win,
             inflight_bytes,
-            credit_blocked_lanes
+            credit_blocked_lanes,
+            ec_sw_pending_full,
+            ec_sw_no_start
         );
+        for (a, b) in self.dropped_noreply.iter_mut().zip(&o.dropped_noreply) {
+            *a += *b;
+        }
         self.oldest_s = self.oldest_s.max(o.oldest_s);
+        self.gate_depth = self.gate_depth.max(o.gate_depth);
+        self.gate_depth_max = self.gate_depth_max.max(o.gate_depth_max);
         self.credit_oldest_ms = self.credit_oldest_ms.max(o.credit_oldest_ms);
         self.rdma.merge(&o.rdma);
         self.store_lat.merge(&o.store_lat);
         self.comp_lat.merge(&o.comp_lat);
         self.decomp_lat.merge(&o.decomp_lat);
-        for (a, b) in self.rs.iter_mut().zip(&o.rs) {
-            a.merge(b);
-        }
+        self.rs.merge(&o.rs);
         self.scrub.merge(&o.scrub);
+        self.qos.merge(&o.qos);
         self.latch.merge(&o.latch);
         for (a, b) in [
             (&mut self.lat, &o.lat),
@@ -342,6 +496,8 @@ impl OpPerf {
         self.h_w_in.merge(&o.h_w_in);
         self.h_rw_in.merge(&o.h_rw_in);
         self.h_rw_out.merge(&o.h_rw_out);
+        self.h_ec_sw.merge(&o.h_ec_sw);
+        self.h_qw.merge(&o.h_qw);
     }
 }
 
@@ -368,17 +524,35 @@ pub(crate) struct Perf {
     /// Replica side: start of every RepOp awaiting its commit, `(pool, seed, client, tid)` -> ns.
     pub sub_start:
         std::collections::HashMap<(u64, u32, i64, u64), u64, foldhash::fast::RandomState>,
+    /// EC sub-writes in flight on this core (both roles), and the per-peer round-trip summary (`dump_ec_subwrite_latency`):
+    /// preallocated, no allocation and no lock on the send / reply path.
+    pub ec_sw_pend: EcSwPending,
+    pub ec_sw_peers: EcSwPeers,
+    /// Per-core network counters: connections, bytes and messages by kind, accept-time placement and the steering of
+    /// peer connections (`dump_net_cores`, `netct.rs`). Owned by the core, plain counters.
+    pub net: crate::netct::NetCores,
     /// Last time slow ops were logged.
     pub last_slow_log: std::time::Duration,
-    /// Slow store commits since the last `slow store commit` line, and the worst latency (ns) among them.
+    /// Slow store commits since the last `slow store commit` line, their worst latency (ns) and this core's store state
+    /// when that commit was reported slow (read at completion, so it is the state at detection time).
     pub slow_commits: u64,
     pub slow_commit_worst_ns: u64,
+    pub slow_commit_state: store::shard::CommitState,
     /// Last time slow store commits were logged.
     pub last_slow_commit_log: std::time::Duration,
+    /// Slow scrub store ops since the last `slow scrub op` line, their worst age (ns) and the last log time.
+    pub slow_scrub_ops: u64,
+    pub slow_scrub_worst_ns: u64,
+    pub last_slow_scrub_log: std::time::Duration,
+    /// Slow device commands seen so far and the worst latency among them, ns (`flashstore_slow_io_ms`, adr 0785).
+    pub slow_io_ops: u64,
+    pub slow_io_worst_ns: u64,
     /// PG state sampler (recoverystate_perf, scrub counters).
     pub obs: crate::perfx::PgObs,
-    /// Slow store commits / EIO client reads, for the os_alerts windows.
+    /// Slow store commits / slow scrub store ops / slow device commands / EIO client reads, for the os_alerts windows.
     pub slow_win: crate::perfx::Window,
+    pub slow_scrub_win: crate::perfx::Window,
+    pub slow_io_win: crate::perfx::Window,
     pub eio_win: crate::perfx::Window,
     /// `clear_shards_repaired`: repaired objects already acknowledged (osd_stat shows `total - cleared`).
     pub repaired_cleared: u64,
@@ -409,6 +583,309 @@ impl PersistTimes {
     }
 }
 
+/// `(shard PG, tid, interval)` of an EC sub-write: the primary numbers its tids per PG (one tid per sub-write round),
+/// so the shard position is part of the key and one core never confuses two sub-writes; the PG interval
+/// (`min_epoch`, what both directions carry) keeps a stale entry of an ended interval from ever matching a newer
+/// sub-write, e.g. after a PG was rebuilt and its tid counter restarted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EcSwKey {
+    pgid: PgT,
+    shard: i8,
+    interval: u32,
+    tid: u64,
+}
+
+impl EcSwKey {
+    #[inline]
+    fn new(spg: SpgT, interval: u32, tid: u64) -> Self {
+        EcSwKey {
+            pgid: spg.pgid,
+            shard: spg.shard.0,
+            interval,
+            tid,
+        }
+    }
+}
+
+/// Home slot of `key`: a Fibonacci mix of the key fields (no hasher state to build, the table needs none).
+#[inline]
+fn ec_sw_hash(k: EcSwKey) -> u64 {
+    const M: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = k.tid.wrapping_mul(M);
+    h = (h ^ u64::from(k.pgid.seed)).wrapping_mul(M);
+    h = (h ^ u64::from(k.interval)).wrapping_mul(M);
+    h ^ (k.pgid.pool.wrapping_mul(M) ^ u64::from(k.shard as u8)).wrapping_mul(M)
+}
+
+/// A roll-forward dummy sub-write (`ec_idle_rollforward`): it carries `Hobject::MIN()` as its object, so no client
+/// write stands behind it. Cheap to tell apart from the message, so the round-trip counters leave it out; the stock
+/// sub-op counters (`subop`, `subop_w*`) still count it like classic.
+#[inline]
+fn ec_sw_dummy(op: &ecwire::ECSubWrite) -> bool {
+    op.soid.pool == i64::MIN
+}
+
+/// One EC sub-write in flight: when it started (ns on the OSD clock), its transaction bytes (the size axis of the
+/// round-trip histogram) and whether it is a roll-forward dummy.
+#[derive(Debug, Clone, Copy)]
+struct EcSwStart {
+    key: EcSwKey,
+    at: u64,
+    bytes: u64,
+    dummy: bool,
+}
+
+/// Start instants of EC sub-writes in flight, one per sub-write: the primary records the send (the matching
+/// `WriteReply` gives the round trip), the shard records the receipt (the reply it sends gives the apply latency).
+/// Fixed capacity with open addressing and backward-shift deletion: no allocation, no lock and no tombstone on the
+/// send / reply path, and a probe never walks a deleted cluster twice. A full table (or a full probe window) keeps its entries and refuses the
+/// new start (`ec_subwrite_pending_full`): dropping the old ones would bias every average towards the fast entries.
+/// Stale entries (a peer that went down, a sub-write whose reply never came) are freed by [`Self::forget_pg`] when
+/// their PG starts a new interval, so a dead peer cannot fill the table for good.
+pub(crate) struct EcSwPending {
+    slots: Box<[Option<EcSwStart>]>,
+    len: usize,
+}
+
+impl EcSwPending {
+    /// Unanswered EC sub-writes one core may hold (in flight: client QD x shards, far below this; a burst of them is
+    /// what fills it).
+    const CAP: usize = 1024;
+    /// Entries accepted at most (3/4 of the slots): keeps probe clusters short.
+    const LIMIT: usize = Self::CAP * 3 / 4;
+    /// Longest probe sequence of insert / take / miss: an entry is never placed farther from its home, so every
+    /// operation costs O(MAX_PROBE) even on a full table. An insert whose window is full is refused like a full table.
+    const MAX_PROBE: usize = 16;
+
+    #[inline]
+    fn mask(&self) -> usize {
+        self.slots.len() - 1
+    }
+    #[inline]
+    fn home(&self, k: EcSwKey) -> usize {
+        ec_sw_hash(k) as usize & self.mask()
+    }
+    /// EC sub-writes still waiting for their reply on this core.
+    pub(crate) fn pending(&self) -> u64 {
+        self.len as u64
+    }
+
+    /// Record the start of `key` (`at` ns, `bytes` of sub-write transaction) unless it is already there (a resend
+    /// keeps the first instant). `false` = the table is full: the entry was NOT added and no other entry was touched,
+    /// so this sample is lost but every in-flight one keeps its start.
+    fn insert(&mut self, key: EcSwKey, at: u64, bytes: u64, dummy: bool) -> bool {
+        let mask = self.mask();
+        let mut i = self.home(key);
+        let mut free = None;
+        // every entry sits within MAX_PROBE slots of its home, so an unseen key is decided in a constant number of
+        // probes however full the table is
+        for _ in 0..Self::MAX_PROBE {
+            match self.slots[i] {
+                Some(s) if s.key == key => return true,
+                Some(_) => {}
+                None => {
+                    free = free.or(Some(i));
+                    break;
+                }
+            }
+            i = (i + 1) & mask;
+        }
+        match free {
+            Some(f) if self.len < Self::LIMIT => {
+                self.slots[f] = Some(EcSwStart {
+                    key,
+                    at,
+                    bytes,
+                    dummy,
+                });
+                self.len += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The recorded start of `key`, removed from the table.
+    fn take(&mut self, key: EcSwKey) -> Option<EcSwStart> {
+        let mask = self.mask();
+        let mut i = self.home(key);
+        // bounded: an entry is never placed beyond MAX_PROBE from its home, so a lookup gives up there
+        let mut found = false;
+        for _ in 0..Self::MAX_PROBE {
+            match &self.slots[i] {
+                None => return None,
+                Some(s) if s.key == key => {
+                    found = true;
+                    break;
+                }
+                Some(_) => i = (i + 1) & mask,
+            }
+        }
+        if !found {
+            return None;
+        }
+        let start = self.slots[i].take()?;
+        self.len -= 1;
+        // backward shift: pull the entries of this probe cluster into the hole, so no lookup stops at it
+        let mut hole = i;
+        let mut j = i;
+        loop {
+            j = (j + 1) & mask;
+            let Some(s) = self.slots[j] else {
+                return Some(start);
+            };
+            let home = self.home(s.key);
+            // `s` may move up when its home slot is not cyclically inside (hole, j]
+            let movable = if hole <= j {
+                home <= hole || home > j
+            } else {
+                home <= hole && home > j
+            };
+            if movable {
+                self.slots[hole] = self.slots[j].take();
+                hole = j;
+            }
+        }
+    }
+
+    /// Drop every entry of PG `pgid` (both roles: its primary sends and its shard receipts): its interval ended, so no
+    /// reply that still matters comes for them. Cold path (one PG interval change), no allocation. Returns how many
+    /// entries went.
+    pub(crate) fn forget_pg(&mut self, pgid: PgT) -> usize {
+        if self.len == 0 {
+            return 0; // the usual interval change: nothing of any PG is in flight
+        }
+        let mut n = 0;
+        // `take` shifts the entries of its probe cluster down, and a cluster that wraps past the end of the table
+        // moves an entry from a low slot into a high one this pass has already seen: passes repeat until one removes
+        // nothing, which only happens on a table no pass shifted (so every slot was examined).
+        loop {
+            let mut removed = 0;
+            for i in 0..self.slots.len() {
+                let Some(start) = self.slots[i] else { continue };
+                if start.key.pgid == pgid && self.take(start.key).is_some() {
+                    removed += 1;
+                }
+            }
+            if removed == 0 {
+                return n;
+            }
+            n += removed;
+        }
+    }
+}
+
+impl Default for EcSwPending {
+    fn default() -> Self {
+        EcSwPending {
+            slots: vec![None; Self::CAP].into_boxed_slice(),
+            len: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for EcSwPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EcSwPending")
+            .field("pending", &self.len)
+            .field("cap", &Self::CAP)
+            .finish()
+    }
+}
+
+/// Peer slots of the per-peer EC sub-write summary (`dump_ec_subwrite_latency`): fixed, found by open addressing on
+/// the peer OSD id (one or two probes on the reply path, no allocation, no lock). A core with more distinct EC peers
+/// than [`EC_SW_PEERS`] counts their round trips in `overflow` instead of attributing them; the histogram is exact
+/// either way.
+pub(crate) const EC_SW_PEERS: usize = 128;
+
+/// One peer's EC sub-write round trips: count, summed / longest ns and the log2 us buckets ([`US_QUANT`] rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EcSwPeer {
+    /// OSD id of the peer, -1 = slot never used.
+    pub peer: i32,
+    pub count: u64,
+    pub sum_ns: u64,
+    pub max_ns: u64,
+    pub buckets: [u64; HB],
+}
+
+impl Default for EcSwPeer {
+    fn default() -> Self {
+        EcSwPeer {
+            peer: -1,
+            count: 0,
+            sum_ns: 0,
+            max_ns: 0,
+            buckets: [0; HB],
+        }
+    }
+}
+
+impl EcSwPeer {
+    #[inline]
+    fn add(&mut self, row: usize, ns: u64) {
+        self.count += 1;
+        self.sum_ns += ns;
+        self.max_ns = self.max_ns.max(ns);
+        self.buckets[row] += 1;
+    }
+}
+
+/// Per-peer EC sub-write summary of one PG core.
+pub(crate) struct EcSwPeers {
+    slots: Box<[EcSwPeer]>,
+    /// Round trips of peers that found no free slot (more than [`EC_SW_PEERS`] peers on this core).
+    pub overflow: u64,
+}
+
+impl Default for EcSwPeers {
+    fn default() -> Self {
+        EcSwPeers {
+            slots: vec![EcSwPeer::default(); EC_SW_PEERS].into_boxed_slice(),
+            overflow: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for EcSwPeers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EcSwPeers")
+            .field("peers", &self.iter().count())
+            .field("cap", &EC_SW_PEERS)
+            .field("overflow", &self.overflow)
+            .finish()
+    }
+}
+
+impl EcSwPeers {
+    /// Attribute one round trip of `ns` in log2 us row `row` to `peer`.
+    pub(crate) fn add(&mut self, peer: i32, row: usize, ns: u64) {
+        let mask = self.slots.len() - 1;
+        let mut i = peer as usize & mask;
+        for _ in 0..=mask {
+            let s = &mut self.slots[i];
+            if s.peer == peer {
+                return s.add(row, ns);
+            }
+            if s.peer < 0 {
+                *s = EcSwPeer {
+                    peer,
+                    ..EcSwPeer::default()
+                };
+                return s.add(row, ns);
+            }
+            i = (i + 1) & mask;
+        }
+        self.overflow += 1;
+    }
+
+    /// The peers that have a slot (dump order: slot order, the merge sorts).
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &EcSwPeer> {
+        self.slots.iter().filter(|s| s.peer >= 0)
+    }
+}
+
 /// `(type, value)` per counter path (`logger.name`), sorted by path: the mgr report's input.
 pub(crate) type Map = BTreeMap<String, (PerfCounterType, CounterValue)>;
 
@@ -425,7 +902,7 @@ impl Adder<'_> {
     #[expect(clippy::too_many_arguments)]
     fn put(
         &mut self,
-        name: &'static str,
+        name: impl Into<Cow<'static, str>>,
         ty: u8,
         prio: u8,
         unit: u8,
@@ -434,22 +911,30 @@ impl Adder<'_> {
         v: CounterValue,
     ) {
         let c = Ctr {
-            name: Cow::Borrowed(name),
+            name: name.into(),
             ty,
             prio,
             unit,
             nick,
             desc,
             v,
+            max_inc: 0,
         };
         self.cat.push(self.lg, c);
     }
-    fn gauge(&mut self, name: &'static str, prio: u8, unit: u8, desc: &'static str, v: u64) {
+    fn gauge(
+        &mut self,
+        name: impl Into<Cow<'static, str>>,
+        prio: u8,
+        unit: u8,
+        desc: &'static str,
+        v: u64,
+    ) {
         self.put(name, pct::GAUGE, prio, unit, "", desc, cv(v));
     }
     fn ctr(
         &mut self,
-        name: &'static str,
+        name: impl Into<Cow<'static, str>>,
         prio: u8,
         unit: u8,
         nick: &'static str,
@@ -460,7 +945,7 @@ impl Adder<'_> {
     }
     fn avg(
         &mut self,
-        name: &'static str,
+        name: impl Into<Cow<'static, str>>,
         prio: u8,
         nick: &'static str,
         desc: &'static str,
@@ -472,7 +957,18 @@ impl Adder<'_> {
             avgcount: a.n,
             avgcount2: a.n,
         };
-        self.put(name, pct::TIME_AVG, prio, pct::UNIT_NONE, nick, desc, v);
+        // the longest single sample ships as classic's `max_inc` with the average
+        let c = Ctr {
+            name: name.into(),
+            ty: pct::TIME_AVG,
+            prio,
+            unit: pct::UNIT_NONE,
+            nick,
+            desc,
+            v,
+            max_inc: a.max_ns,
+        };
+        self.cat.push(self.lg, c);
     }
 }
 
@@ -491,6 +987,8 @@ pub(crate) fn sub_avg(a: Avg, b: Avg) -> Avg {
     Avg {
         sum_ns: sub(a.sum_ns, b.sum_ns),
         n: sub(a.n, b.n),
+        // a maximum cannot be differenced from a snapshot: `perf reset` restarts the average but keeps it
+        max_ns: a.max_ns,
     }
 }
 
@@ -500,6 +998,16 @@ impl OpPerf {
         let mut o = *self;
         macro_rules! d { ($($f:ident),*) => { $(o.$f = sub(self.$f, b.$f);)* } }
         d!(
+            dedup_promotes,
+            dedup_promote_bytes,
+            dedup_promote_ns,
+            dedup_master_reads,
+            dedup_master_read_bytes,
+            dedup_sources_linked,
+            dedup_master_quarantined,
+            dedup_master_verified,
+            dedup_master_verify_errors,
+            dedup_master_verify_bytes,
             wake_parked_ready,
             idle_sleeps,
             idle_sleep_ns,
@@ -546,10 +1054,39 @@ impl OpPerf {
             gate_probe,
             gate_skip,
             gate_direct,
+            gate_wake_all,
+            gate_scan_steps,
+            gate_visit_steps,
+            scan_wake_steps,
+            parked_retry_steps,
+            parked_transfer_holds,
+            gate_refused_notoken,
+            gate_refused_overflow,
+            gate_arrival_passes,
+            gate_arrival_probes,
+            lost_wake,
+            tick_pump_rescues,
+            tick_pump_frames,
+            pg_sweep_rescues,
             late_held,
             late_driver,
             list_deferred,
             shards_repaired,
+            pglog_dups_rewrites,
+            pglog_dups_records,
+            snaptrim_steps,
+            snaptrim_errors,
+            snaptrim_clones_removed,
+            snaptrim_snaps_purged_empty,
+            backoff_block_sent,
+            backoff_unblock_sent,
+            backoff_ack_rcvd,
+            backoff_ack_unknown,
+            backoff_covered_drop,
+            backoffs_live,
+            recovery_pushes,
+            backfill_pushes,
+            recovery_waiting_for_write,
             comp_ok,
             comp_rejected,
             comp_sampled_out,
@@ -562,16 +1099,20 @@ impl OpPerf {
             probe_refused_admission,
             probe_refused_obj,
             probe_refused_log,
-            probe_refused_data
+            probe_refused_data,
+            ec_sw_pending_full,
+            ec_sw_no_start
         );
+        for (a, b) in o.dropped_noreply.iter_mut().zip(&b.dropped_noreply) {
+            *a = sub(*a, *b);
+        }
         o.rdma = self.rdma.since(&b.rdma);
         o.store_lat = sub_avg(self.store_lat, b.store_lat);
         o.comp_lat = sub_avg(self.comp_lat, b.comp_lat);
         o.decomp_lat = sub_avg(self.decomp_lat, b.decomp_lat);
-        for (i, a) in o.rs.iter_mut().enumerate() {
-            *a = sub_avg(self.rs[i], b.rs[i]);
-        }
+        o.rs = self.rs.since(&b.rs);
         o.scrub = self.scrub.since(&b.scrub);
+        o.qos = self.qos.since(&b.qos);
         // perf reset: the time averages restart, the min gauges keep their value (they only move down)
         for (d, b) in [
             (&mut o.latch.vulnerability, b.latch.vulnerability),
@@ -590,6 +1131,8 @@ impl OpPerf {
         o.h_w_in = self.h_w_in.since(&b.h_w_in);
         o.h_rw_in = self.h_rw_in.since(&b.h_rw_in);
         o.h_rw_out = self.h_rw_out.since(&b.h_rw_out);
+        o.h_ec_sw = self.h_ec_sw.since(&b.h_ec_sw);
+        o.h_qw = self.h_qw.since(&b.h_qw);
         o
     }
 }
@@ -677,6 +1220,21 @@ impl<B: Backend> Osd<B> {
         p.slow_n = n;
         p.oldest_s = oldest / 1_000_000_000;
         p.inflight_bytes = self.tracker.inflight_bytes();
+        // the deepest client op gate of a PG on this core now / ever (per-PG values in `dump_pgs`): max, not sum, and
+        // the high-water survives the PG whose engine reached it (the previous snapshot's value is in `p`)
+        let (depth, max) = self.pg.eng.values().fold((0usize, 0usize), |(d, m), e| {
+            let (ed, em) = e.gate_depth();
+            (d.max(ed), m.max(em))
+        });
+        p.gate_depth = depth as u64;
+        p.gate_depth_max = p.gate_depth_max.max(max as u64);
+        // backoff records the engines of this core hold now (a PG that is dropped takes its records with it: the gauge
+        // never counts a record of an engine that is gone)
+        p.backoffs_live = self.pg.eng.values().map(|e| e.backoff_live()).sum();
+        // QoS: the scheduler's cumulative counters and the units waiting now (cold: one walk of the wait list)
+        p.qos = self.pg.set.qos().snapshot();
+        p.qos.waiting = self.pg.set.qos_waiting_by_class();
+        p.qos.waiting[peering::qos::Class::Client as usize] = self.qos_held_len() as u64;
         (p.credit_blocked_lanes, p.credit_oldest_ms) = self.flow_gauges();
         let c = peering::PgStoreOps::comp_perf(&self.pg.store);
         p.comp_ok = c.ok;
@@ -695,17 +1253,29 @@ impl<B: Backend> Osd<B> {
         p.comp_lat = Avg {
             sum_ns: c.comp_ns,
             n: c.ok + c.rejected + c.sampled_out,
+            max_ns: 0,
         };
         p.decomp_lat = Avg {
             sum_ns: c.decomp_ns,
             n: c.decomp,
+            max_ns: 0,
         };
         p.latch = self.pg.set.latch_perf();
+        // the state-visit table of this core, from the exact transitions (peering::rsperf)
+        p.rs = self.pg.set.rs_perf();
         let now = self.mnow().as_nanos() as u64;
         let life = |k: &str| self.conf.u64(k, 86400).saturating_mul(1_000_000_000);
         p.slow_store_win = self
             .perf
             .slow_win
+            .count(now, life("bluestore_slow_ops_warn_lifetime"));
+        p.slow_scrub_win = self
+            .perf
+            .slow_scrub_win
+            .count(now, life("bluestore_slow_ops_warn_lifetime"));
+        p.slow_io_win = self
+            .perf
+            .slow_io_win
             .count(now, life("bluestore_slow_ops_warn_lifetime"));
         p.eio_win = self
             .perf
@@ -752,6 +1322,89 @@ impl CounterSnap {
         let (all, o) = self.op_perf();
         let lg = cat.logger("osd");
         let mut a = Adder { cat, lg };
+        a.ctr(
+            "dedup_promotes",
+            5,
+            pct::UNIT_NONE,
+            "",
+            "dedup promotes",
+            o.dedup_promotes,
+        );
+        a.ctr(
+            "dedup_promote_bytes",
+            5,
+            pct::UNIT_BYTES,
+            "",
+            "dedup promote bytes",
+            o.dedup_promote_bytes,
+        );
+        a.ctr(
+            "dedup_master_reads",
+            5,
+            pct::UNIT_NONE,
+            "",
+            "dedup master reads",
+            o.dedup_master_reads,
+        );
+        a.ctr(
+            "dedup_master_read_bytes",
+            5,
+            pct::UNIT_BYTES,
+            "",
+            "dedup master read bytes",
+            o.dedup_master_read_bytes,
+        );
+        a.ctr(
+            "dedup_sources_linked",
+            5,
+            pct::UNIT_NONE,
+            "",
+            "dedup sources linked",
+            o.dedup_sources_linked,
+        );
+        a.ctr(
+            "dedup_master_quarantined",
+            5,
+            pct::UNIT_NONE,
+            "",
+            "dedup masters durably quarantined since mount",
+            o.dedup_master_quarantined,
+        );
+        a.ctr(
+            "dedup_master_verified",
+            5,
+            pct::UNIT_NONE,
+            "",
+            "dedup masters verified clean by deep scrub (EC tier)",
+            o.dedup_master_verified,
+        );
+        a.ctr(
+            "dedup_master_verify_errors",
+            5,
+            pct::UNIT_NONE,
+            "",
+            "dedup master verifications that found an error or failed (EC tier)",
+            o.dedup_master_verify_errors,
+        );
+        a.ctr(
+            "dedup_master_verify_bytes",
+            5,
+            pct::UNIT_BYTES,
+            "",
+            "dedup master bytes hashed by deep scrub (EC tier)",
+            o.dedup_master_verify_bytes,
+        );
+        a.avg(
+            "dedup_promote_latency",
+            5,
+            "",
+            "Successful promote: budget wait, master fetch and durable txn",
+            Avg {
+                sum_ns: o.dedup_promote_ns,
+                n: o.dedup_promotes,
+                max_ns: 0,
+            },
+        );
         use pct::*;
         let none = UNIT_NONE;
         let bytes = UNIT_BYTES;
@@ -1061,7 +1714,7 @@ impl CounterSnap {
             "delete_objects_rate",
             PRIO_USEFUL,
             none,
-            "Background PG deletion rate (objects per second, last window)",
+            "Background PG deletion rate (integer objects per second, rounded, last window)",
             rrate,
         );
         a.gauge(
@@ -1086,6 +1739,42 @@ impl CounterSnap {
             "",
             "OSD map epochs",
             self.ctl.map_message_epochs,
+        );
+        a.ctr(
+            "map_reasks",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Map asks re-sent after the re-ask interval without a newer epoch (flashstore_map_reask_s)",
+            self.ctl.map_reasks,
+        );
+        a.gauge(
+            "map_parked_creates",
+            PRIO_USEFUL,
+            none,
+            "Mon creates parked for a newer osdmap epoch",
+            self.ctl.map_parked_creates,
+        );
+        a.gauge(
+            "map_parked_msgs",
+            PRIO_USEFUL,
+            none,
+            "Peering messages parked for a newer osdmap epoch",
+            self.ctl.map_parked_msgs,
+        );
+        a.gauge(
+            "map_parked_scrub_cmds",
+            PRIO_USEFUL,
+            none,
+            "Scrub commands parked for a newer osdmap epoch",
+            self.ctl.map_parked_scrub_cmds,
+        );
+        a.gauge(
+            "map_parked_client_ops",
+            PRIO_USEFUL,
+            none,
+            "Client ops parked for a newer osdmap epoch",
+            self.ctl.map_parked_client_ops,
         );
         a.put(
             "stat_bytes",
@@ -1517,6 +2206,132 @@ impl CounterSnap {
             o.gate_direct,
         );
         a.ctr(
+            "gate_wake_all",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Store wakes that probed every gated op of a PG (an unnamed store event)",
+            o.gate_wake_all,
+        );
+        a.ctr(
+            "gate_scan_steps",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Gate ordering entries and queries processed by retry sweeps",
+            o.gate_scan_steps,
+        );
+        a.ctr(
+            "gate_visit_steps",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Gate entries visited by retry sweeps, including skips and successful runs",
+            o.gate_visit_steps,
+        );
+        a.gauge(
+            "gate_depth",
+            PRIO_DEBUGONLY,
+            none,
+            "Deepest client op gate of a PG on this OSD now",
+            o.gate_depth,
+        );
+        a.gauge(
+            "gate_depth_max",
+            PRIO_DEBUGONLY,
+            none,
+            "Deepest client op gate of a PG ever (high-water)",
+            o.gate_depth_max,
+        );
+        a.ctr(
+            "scan_wake_steps",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Refused read sessions checked for eligible wakes during budgeted visits",
+            o.scan_wake_steps,
+        );
+        a.ctr(
+            "parked_retry_steps",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Parked requests retried or moved to the gate during budgeted visits",
+            o.parked_retry_steps,
+        );
+        a.ctr(
+            "parked_transfer_holds",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Gate visits held for an object follower transfer or a PG-wide operation",
+            o.parked_transfer_holds,
+        );
+        a.ctr(
+            "gate_refused_notoken",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Store refusals of gated client ops that tracked no wake token (the op has no named cause)",
+            o.gate_refused_notoken,
+        );
+        a.ctr(
+            "gate_refused_overflow",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Store refusals of gated client ops with more wake tokens than a cause holds (the op has no named cause)",
+            o.gate_refused_overflow,
+        );
+        a.ctr(
+            "gate_arrival_passes",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Gate arrivals that walked the gate for the ops without a named cause",
+            o.gate_arrival_passes,
+        );
+        a.ctr(
+            "gate_arrival_probes",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Probes of gated client ops run by the walks of gate arrivals",
+            o.gate_arrival_probes,
+        );
+        a.ctr(
+            "lost_wake",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Parked client ops the 1 s lost-wake check ran although no wake had released them (a lost wake-up, expected 0)",
+            o.lost_wake,
+        );
+        a.ctr(
+            "tick_pump_rescues",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "1 s tick-driven pumps that found queued output frames on a connection with no output wake and carried them out with new frames of its own (a lost output wake, expected 0)",
+            o.tick_pump_rescues,
+        );
+        a.ctr(
+            "tick_pump_frames",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Queued output frames those tick-pump rescues carried out",
+            o.tick_pump_frames,
+        );
+        a.ctr(
+            "pg_sweep_rescues",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "PGs the 1 s full timer sweep found due without a core-loop deadline pass since their deadline was set (a lost timer wake-up, expected 0)",
+            o.pg_sweep_rescues,
+        );
+        a.ctr(
             "list_deferred",
             PRIO_DEBUGONLY,
             none,
@@ -1531,6 +2346,38 @@ impl CounterSnap {
             "",
             "Damaged local objects repaired from a peer",
             o.shards_repaired,
+        );
+        a.ctr(
+            "pglog_dups_rewrites",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "PG log trims that sent the full dup list (the boundary entry shares a version with a dropped record)",
+            o.pglog_dups_rewrites,
+        );
+        a.ctr(
+            "pglog_dups_records",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "Dup records written by those full-list rewrites",
+            o.pglog_dups_records,
+        );
+        a.ctr(
+            "ec_subwrite_pending_full",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "EC sub-writes whose start was not recorded: the per-core in-flight table was full (its entries are kept, the sample is lost)",
+            o.ec_sw_pending_full,
+        );
+        a.ctr(
+            "ec_subwrite_no_start",
+            PRIO_DEBUGONLY,
+            none,
+            "",
+            "EC sub-write replies a primary could not pair with a recorded send (no round-trip sample for them)",
+            o.ec_sw_no_start,
         );
 
         // bluestore: space + commit/read latencies the dashboards and ceph-exporter read (mapping: spec 2c)
@@ -1765,23 +2612,29 @@ impl CounterSnap {
             o.ec_direct_eagain,
         );
 
-        // recoverystate_perf: time per PG state visit (the states with a state bit)
+        // recoverystate_perf: time per visit of a PG state bit, from the exact transitions of the state machine
+        // (`peering::rsperf`; classic samples the bits once a second). One sample per completed visit, plus the
+        // per-sample maximum (classic's `max_inc`).
         a.logger("recoverystate_perf");
         let o_rs = self.since_for("recoverystate_perf");
         let o = &o_rs;
-        for (i, (n, _)) in crate::perfx::RS.iter().enumerate() {
+        for (n, v) in o.rs.iter() {
             a.avg(
                 n,
                 PRIO_DEBUGONLY,
                 "",
-                "Time spent in the recovery state (sampled once a second)",
-                o.rs[i],
+                "Time spent in the recovery state",
+                Avg {
+                    sum_ns: v.sum_ns,
+                    n: v.n,
+                    max_ns: v.max_ns,
+                },
             );
         }
 
         // 21.2.0 vulnerability/rebuild duration counters (delta spec B3, peering.md 9.6): one sample per closed window /
         // rebuild episode of a primary PG (rebuild = active Recovering/Backfilling time only); min = smallest non-zero
-        // sample over all cores, 0 until the first. The classic per-sample `max` is not served.
+        // sample over all cores, 0 until the first; the time average carries the longest sample as `max_inc`.
         for (n, nmin, d, dmin, v) in [
             (
                 "pg_vulnerability_duration",
@@ -1806,6 +2659,7 @@ impl CounterSnap {
                 Avg {
                     sum_ns: v.sum_ns,
                     n: v.n,
+                    max_ns: v.max_ns,
                 },
             );
             a.put(
@@ -1876,6 +2730,197 @@ impl CounterSnap {
             a.ctr("put", PRIO_DEBUGONLY, none, "", "Puts", puts);
             a.ctr("put_sum", PRIO_DEBUGONLY, none, "", "Put data", put_sum);
         }
+
+        // Op QoS (spec op-qos.md 5.4, adr 0752-op-qos-behaviour). Classic's per-shard loggers
+        // `mclock-shard-queue-<n>` do not exist here (am. 4); the same numbers are summed over the cores in this
+        // logger. The queue lengths keep classic's names; the per-class charge and phase counters are ours (classic
+        // has no counter for them).
+        a.logger("osd");
+        for (k, s) in peering::qos::Class::ALL.into_iter().zip(&o.qos.class) {
+            let c = k.short();
+            let g = |n: &str| format!("mclock_{c}_{n}");
+            let q = |n: &str| format!("qos_{c}_{n}");
+            a.gauge(
+                g("queue_len"),
+                PRIO_USEFUL,
+                none,
+                "Units of the class waiting for admission now (client: held at the client limit)",
+                all.qos.waiting[k as usize],
+            );
+            a.ctr(
+                q("ops"),
+                PRIO_USEFUL,
+                none,
+                "",
+                "Units of the class started (charged)",
+                s.ops,
+            );
+            a.ctr(
+                q("bytes"),
+                PRIO_USEFUL,
+                bytes,
+                "",
+                "Cost of those units (mclock: bytes at the cost floor; wpq: the configured cost)",
+                s.cost,
+            );
+            a.ctr(
+                q("by_res"),
+                PRIO_USEFUL,
+                none,
+                "",
+                "Started below the class's reservation rate (reservation phase)",
+                s.by_res,
+            );
+            a.ctr(
+                q("by_weight"),
+                PRIO_USEFUL,
+                none,
+                "",
+                "Started in the weight phase (start-time fair queuing)",
+                s.by_wgt,
+            );
+            a.ctr(
+                q("held_limit"),
+                PRIO_USEFUL,
+                none,
+                "",
+                "Admissions held at the class's limit",
+                s.held_limit,
+            );
+            a.ctr(
+                q("held_weight"),
+                PRIO_USEFUL,
+                none,
+                "",
+                "Admissions held behind a class ahead in the weight phase",
+                s.held_wgt,
+            );
+        }
+        a.ctr(
+            "qos_strict_ops",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Units at or above osd_op_queue_cut_off: never held, never charged",
+            o.qos.strict,
+        );
+        // Snap trim engine (adr 0037 am. 4): work the trimmer finished, summed over this OSD's cores.
+        a.ctr(
+            "snaptrim_steps",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Snap trim steps committed (logged and acked by every replica)",
+            o.snaptrim_steps,
+        );
+        a.ctr(
+            "snaptrim_errors",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Snap trim steps refused or failed, plus unreadable-mapper and pre-slot seek errors",
+            o.snaptrim_errors,
+        );
+        a.ctr(
+            "snaptrim_clones_removed",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Clone objects deleted by committed snap trim steps (a shrink deletes none)",
+            o.snaptrim_clones_removed,
+        );
+        a.ctr(
+            "snaptrim_snaps_purged_empty",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Queued snap ids the pre-slot batch purged (no clone of them in the PG)",
+            o.snaptrim_snaps_purged_empty,
+        );
+        // Backoff protocol and client drops without a reply (client-ops s6): the liveness suite's path coverage. Cheap
+        // per-core sums of the PGs' engines, monotonic across a re-created engine (perfx `PgObs` takes the delta).
+        a.ctr(
+            "backoff_block_sent",
+            PRIO_USEFUL,
+            none,
+            "",
+            "MOSDBackoff BLOCK messages sent to clients",
+            o.backoff_block_sent,
+        );
+        a.ctr(
+            "backoff_unblock_sent",
+            PRIO_USEFUL,
+            none,
+            "",
+            "MOSDBackoff UNBLOCK messages sent to clients",
+            o.backoff_unblock_sent,
+        );
+        a.ctr(
+            "backoff_ack_rcvd",
+            PRIO_USEFUL,
+            none,
+            "",
+            "ACK_BLOCK messages received for a live record",
+            o.backoff_ack_rcvd,
+        );
+        a.ctr(
+            "backoff_ack_unknown",
+            PRIO_USEFUL,
+            none,
+            "",
+            "ACK_BLOCK messages received for no live record (BLOCK of an ended interval)",
+            o.backoff_ack_unknown,
+        );
+        a.ctr(
+            "backoff_covered_drop",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Client ops dropped because a live backoff record covered them",
+            o.backoff_covered_drop,
+        );
+        a.gauge(
+            "backoffs_live",
+            PRIO_USEFUL,
+            none,
+            "Backoff records the OSD holds now (0 after a drain)",
+            all.backoffs_live,
+        );
+        for r in opexec::DropReason::ALL {
+            a.ctr(
+                r.counter_name(),
+                PRIO_USEFUL,
+                none,
+                "",
+                "Client ops dropped without a reply, by reason",
+                o.dropped_noreply[r.index()],
+            );
+        }
+        // Recovery / backfill data movement, summed over the PGs (the backfill-of-hot-objects cell's coverage).
+        a.ctr(
+            "recovery_pushes",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Recovery pushes sent (one per object and target, EC shard chunks included)",
+            o.recovery_pushes,
+        );
+        a.ctr(
+            "backfill_pushes",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Backfill pushes sent (one per object and target)",
+            o.backfill_pushes,
+        );
+        a.ctr(
+            "recovery_waiting_for_write",
+            PRIO_USEFUL,
+            none,
+            "",
+            "Recovery / backfill passes that held an object because a client write of it was in flight",
+            o.recovery_waiting_for_write,
+        );
     }
 
     /// `perf histogram dump|schema [logger] [counter]`: the 2-D latency x size histograms of logger `osd`.
@@ -1889,31 +2934,51 @@ impl CounterSnap {
             return json!({});
         }
         let (_, o) = self.op_perf();
-        let axes = json!([
+        let stock = json!([
             hist_axis("Latency (usec)", LAT_QUANT),
             hist_axis("Request size (bytes)", SIZE_QUANT)
         ]);
+        let us = json!([
+            hist_axis("Latency (usec)", US_QUANT),
+            hist_axis("Request size (bytes)", SIZE_QUANT)
+        ]);
         let mut osd = serde_json::Map::new();
-        for (name, desc, h) in [
+        for (name, desc, axes, h) in [
             (
                 "op_r_latency_out_bytes_histogram",
                 "Histogram of operation latency (including queue time) + data read",
-                &o.h_r_out,
+                &stock,
+                &o.h_r_out.0,
             ),
             (
                 "op_w_latency_in_bytes_histogram",
                 "Histogram of operation latency (including queue time) + data written",
-                &o.h_w_in,
+                &stock,
+                &o.h_w_in.0,
             ),
             (
                 "op_rw_latency_in_bytes_histogram",
                 "Histogram of rw operation latency (including queue time) + data written",
-                &o.h_rw_in,
+                &stock,
+                &o.h_rw_in.0,
             ),
             (
                 "op_rw_latency_out_bytes_histogram",
                 "Histogram of rw operation latency (including queue time) + data read",
-                &o.h_rw_out,
+                &stock,
+                &o.h_rw_out.0,
+            ),
+            (
+                "ec_subwrite_rtt_in_bytes_histogram",
+                "Histogram of EC client sub-write round trips on a primary (send to the matching WriteReply, roll-forward dummies excluded) + transaction bytes",
+                &us,
+                &o.h_ec_sw.0,
+            ),
+            (
+                "op_queue_wait_in_bytes_histogram",
+                "Histogram of client op queue wait on the PG core (queue entry to execution start) + bytes in",
+                &us,
+                &o.h_qw.0,
             ),
         ] {
             if counter.is_some_and(|c| !c.is_empty() && c != name) {
@@ -1923,7 +2988,7 @@ impl CounterSnap {
                 json!({"type": pct::U64 | pct::HISTOGRAM, "metric_type": "gauge", "value_type": "histogram",
                     "description": desc, "nick": "", "priority": 5, "units": "none"})
             } else {
-                json!({"axes": axes, "values": h.0})
+                json!({"axes": axes, "values": h})
             };
             osd.insert(name.to_owned(), v);
         }
@@ -1945,8 +3010,46 @@ impl<B: Backend> Osd<B> {
                 .saturating_mul(1_000_000_000);
             self.perf.slow_win.push(now, life);
             self.perf.slow_commits += 1;
-            self.perf.slow_commit_worst_ns = self.perf.slow_commit_worst_ns.max(el);
+            // only a commit that becomes the new worst of the interval pays for the store snapshot (plain reads)
+            if el > self.perf.slow_commit_worst_ns {
+                self.perf.slow_commit_worst_ns = el;
+                self.perf.slow_commit_state = B::commit_state(&self.pg.store);
+            }
         }
+    }
+
+    /// `n` device commands were slow (`flashstore_slow_io_ms`, drained from the store): they feed the
+    /// `FLASHSTORE_SLOW_IO` alert window (`bluestore_slow_ops_warn_threshold`/`_lifetime`, adr 0785).
+    pub(crate) fn note_slow_io(&mut self, n: u64, worst_ns: u64, now: u64) {
+        if n == 0 {
+            return;
+        }
+        let life = self
+            .conf
+            .u64("bluestore_slow_ops_warn_lifetime", 86400)
+            .saturating_mul(1_000_000_000);
+        for _ in 0..n {
+            self.perf.slow_io_win.push(now, life);
+        }
+        self.perf.slow_io_ops += n;
+        self.perf.slow_io_worst_ns = self.perf.slow_io_worst_ns.max(worst_ns);
+    }
+
+    /// `n` scrub store ops were slow (`bluestore_log_scrub_op_age`, drained from the store adapter): they feed the
+    /// scrub alert window (`bluestore_slow_scrub_ops_warn_threshold`) and the rate-limited `slow scrub op` line.
+    pub(crate) fn note_slow_scrub_ops(&mut self, n: u64, worst_ns: u64, now: u64) {
+        if n == 0 {
+            return;
+        }
+        let life = self
+            .conf
+            .u64("bluestore_slow_ops_warn_lifetime", 86400)
+            .saturating_mul(1_000_000_000);
+        for _ in 0..n {
+            self.perf.slow_scrub_win.push(now, life);
+        }
+        self.perf.slow_scrub_ops += n;
+        self.perf.slow_scrub_worst_ns = self.perf.slow_scrub_worst_ns.max(worst_ns);
     }
 
     /// A client op got its reply: account it (counters, history). Only a successful reply moves a counter (spec
@@ -1984,37 +3087,61 @@ impl<B: Backend> Osd<B> {
                 .saturating_mul(1_000_000_000);
             self.perf.eio_win.push(now, life);
         }
-        if let Some(d) = done
-            && self.log_level >= 20
-        {
-            self.logl(
+        if let Some(d) = done {
+            dout!(
+                self,
+                Subsys::Optracker,
                 20,
-                format!(
-                    "op {conn}:{tid} done in {} us, result {}",
-                    d.lat / 1000,
-                    reply.result
-                ),
+                "op {conn}:{tid} done in {} us, result {}",
+                d.lat / 1000,
+                reply.result
             );
         }
     }
 
-    /// A PG message from a peer arrived on this PG core (sub-op counters).
+    /// A PG message from a peer arrived on this PG core (sub-op counters, EC sub-write round trips of a primary).
     pub(crate) fn sub_in(&mut self, body: &peering::Body) {
         use replwire::ReplMsg;
+        let now = self.now.as_nanos() as u64;
         if let peering::Body::Ec(e) = body {
-            // EC shard role: sub-writes count like replicated sub-ops (no per-op latency: replies carry no reqid)
             let p = &mut self.perf;
+            // EC shard role: sub-writes count like replicated sub-ops; the primary records the send -> reply round trip
             p.op.subop += 1;
-            if let ecwire::EcMsg::Write(w) = e {
-                let n = (w.op.txn_data.len() + w.op.txn_middle.len()) as u64;
-                p.op.subop_in += n;
-                p.op.subop_w += 1;
-                p.op.subop_w_in += n;
+            match e {
+                ecwire::EcMsg::Write(w) => {
+                    let n = (w.op.txn_data.len() + w.op.txn_middle.len()) as u64;
+                    p.op.subop_in += n;
+                    p.op.subop_w += 1;
+                    p.op.subop_w_in += n;
+                    // the reply this shard sends finds the receipt here: its apply latency (subop_latency)
+                    let key = EcSwKey::new(w.pgid, w.min_epoch, w.op.tid);
+                    if !p.ec_sw_pend.insert(key, now, n, ec_sw_dummy(&w.op)) {
+                        p.op.ec_sw_pending_full += 1;
+                    }
+                }
+                ecwire::EcMsg::WriteReply(w) => {
+                    // primary: send -> commit ack, attributed to the replier (`op.from` names it and its shard); a
+                    // roll-forward dummy is no client sub-write and stays out of the round-trip counters
+                    let spg = SpgT {
+                        pgid: w.pgid.pgid,
+                        shard: w.op.from.shard,
+                    };
+                    match p.ec_sw_pend.take(EcSwKey::new(spg, w.min_epoch, w.op.tid)) {
+                        Some(start) if !start.dummy => {
+                            let rtt = now.saturating_sub(start.at);
+                            let row = bucket(rtt, US_QUANT);
+                            p.op.h_ec_sw.note(row, start.bytes);
+                            p.ec_sw_peers.add(w.op.from.osd, row, rtt);
+                        }
+                        Some(_) => {}
+                        None => p.op.ec_sw_no_start += 1,
+                    }
+                }
+                _ => {}
             }
             return;
         }
         let peering::Body::Repl(m) = body else { return };
-        let now = self.now.as_nanos() as u64;
         let p = &mut self.perf;
         match m {
             ReplMsg::RepOp(r) => {
@@ -2045,12 +3172,41 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    /// A PG message leaves this PG core (sub-op latency, recovery counters).
+    /// A PG message leaves this PG core (sub-op latency, recovery counters, EC sub-write round trips).
     pub(crate) fn sub_out(&mut self, body: &peering::Body) {
         use replwire::ReplMsg;
-        let peering::Body::Repl(m) = body else { return };
         let now = self.now.as_nanos() as u64;
         let p = &mut self.perf;
+        if let peering::Body::Ec(e) = body {
+            match e {
+                ecwire::EcMsg::Write(w) => {
+                    // primary: the round trip of this sub-write starts here (the reply carries the same tid, shard
+                    // and interval)
+                    let n = (w.op.txn_data.len() + w.op.txn_middle.len()) as u64;
+                    let key = EcSwKey::new(w.pgid, w.min_epoch, w.op.tid);
+                    if !p.ec_sw_pend.insert(key, now, n, ec_sw_dummy(&w.op)) {
+                        p.op.ec_sw_pending_full += 1;
+                    }
+                }
+                ecwire::EcMsg::WriteReply(w) => {
+                    // shard: receipt -> reply = the sub-write's apply latency (stock subop_latency / subop_w_latency,
+                    // dummies included like `subop_w` counts them)
+                    let spg = SpgT {
+                        pgid: w.pgid.pgid,
+                        shard: w.op.from.shard,
+                    };
+                    let key = EcSwKey::new(spg, w.min_epoch, w.op.tid);
+                    if let Some(start) = p.ec_sw_pend.take(key) {
+                        let l = now.saturating_sub(start.at);
+                        p.op.subop_lat.add(l);
+                        p.op.subop_w_lat.add(l);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let peering::Body::Repl(m) = body else { return };
         match m {
             ReplMsg::RepOpReply(r) => {
                 if let Some(t) = p.sub_start.remove(&(
@@ -2080,21 +3236,43 @@ impl<B: Backend> Osd<B> {
     }
 
     /// Log (every 10 s) while ops are older than `osd_op_complaint_time`, and the slow store commits of the
-    /// interval as one line (count, worst latency), so a sustained store slowdown cannot flood the log.
+    /// interval as one line (count, worst latency and the store state at that commit), so a sustained store slowdown
+    /// cannot flood the log.
     pub(crate) fn slow_ops_note(&mut self) {
         if self.perf.slow_commits > 0
             && self.now.saturating_sub(self.perf.last_slow_commit_log)
                 >= std::time::Duration::from_secs(10)
         {
             self.perf.last_slow_commit_log = self.now;
-            let (n, worst) = (
+            let (n, worst, state) = (
                 std::mem::take(&mut self.perf.slow_commits),
                 std::mem::take(&mut self.perf.slow_commit_worst_ns),
+                std::mem::take(&mut self.perf.slow_commit_state),
             );
-            self.log(format!(
-                "slow store commit: {n} commits slower than bluestore_log_op_age, worst {} ms",
+            dout!(
+                self,
+                Subsys::Bluestore,
+                1,
+                "slow store commit: {n} commits slower than bluestore_log_op_age, worst {} ms (state at worst: {state})",
                 worst / 1_000_000
-            ));
+            );
+        }
+        if self.perf.slow_scrub_ops > 0
+            && self.now.saturating_sub(self.perf.last_slow_scrub_log)
+                >= std::time::Duration::from_secs(10)
+        {
+            self.perf.last_slow_scrub_log = self.now;
+            let (n, worst) = (
+                std::mem::take(&mut self.perf.slow_scrub_ops),
+                std::mem::take(&mut self.perf.slow_scrub_worst_ns),
+            );
+            dout!(
+                self,
+                Subsys::Bluestore,
+                1,
+                "slow scrub op: {n} scrub store ops slower than bluestore_log_scrub_op_age, worst {} ms",
+                worst / 1_000_000
+            );
         }
         let (n, oldest) = self.slow_ops();
         if n > 0
@@ -2121,6 +3299,207 @@ mod tests {
     fn host_load_average_and_cpu_count_are_readable() {
         assert!(online_cpus() >= 1);
         assert!(load_average_1m().is_none_or(|l| l >= 0.0));
+    }
+
+    /// The 1 us quantum of the EC sub-write round trip and queue-wait histograms: row 1 = below 1 us, row k >= 2 =
+    /// `[2^(k-2), 2^(k-1))` us, the last row is open-ended.
+    #[test]
+    fn log2_microsecond_buckets() {
+        assert_eq!(bucket(0, US_QUANT), 1);
+        assert_eq!(bucket(999, US_QUANT), 1);
+        assert_eq!(bucket(1_000, US_QUANT), 2);
+        assert_eq!(bucket(1_999, US_QUANT), 2);
+        assert_eq!(bucket(2_000, US_QUANT), 3);
+        assert_eq!(bucket(63_999, US_QUANT), 7, "[32, 64) us");
+        assert_eq!(bucket(64_000, US_QUANT), 8, "[64, 128) us");
+        assert_eq!(bucket(1_000_000, US_QUANT), 11, "[512, 1024) us");
+        assert_eq!(bucket(u64::MAX, US_QUANT), HB - 1);
+        let mut h: Hist<US_QUANT> = Hist::default();
+        h.add(3_000, 1);
+        // the row of a latency already classified (`dump_ec_subwrite_latency` uses the same edges per peer)
+        h.note(5, 4096);
+        assert_eq!(h.0[3][1], 1);
+        assert_eq!(h.0[5][bucket(4096, SIZE_QUANT)], 1);
+        let mut q = Hist::<US_QUANT>::default();
+        q.merge(&h);
+        q.merge(&h);
+        assert_eq!(q.since(&h), h);
+    }
+
+    /// The pending table pairs a start with its reply exactly once, keeps the first instant of a resend, and stays
+    /// bounded: deleting keys leaves every survivor reachable (backward shift, no tombstone), and a full table refuses
+    /// the new start while every entry in flight keeps its own.
+    #[test]
+    fn ec_subwrite_pending_pairs_and_stays_bounded() {
+        let key = |seed: u32, shard: i8, interval: u32, tid: u64| {
+            EcSwKey::new(
+                SpgT {
+                    pgid: PgT::new(1, seed),
+                    shard: denc::types::ShardId(shard),
+                },
+                interval,
+                tid,
+            )
+        };
+        let mut t = EcSwPending::default();
+        assert!(t.insert(key(0, 1, 1, 7), 100, 4096, false));
+        assert_eq!(t.pending(), 1);
+        assert_eq!(
+            t.take(key(0, 1, 1, 7)).map(|s| (s.at, s.bytes)),
+            Some((100, 4096))
+        );
+        assert!(t.take(key(0, 1, 1, 7)).is_none());
+        assert_eq!(t.pending(), 0);
+        // a resend of the same sub-write keeps the first instant
+        assert!(t.insert(key(3, 2, 1, 9), 10, 1, false));
+        assert!(t.insert(key(3, 2, 1, 9), 20, 1, false));
+        assert_eq!(t.take(key(3, 2, 1, 9)).map(|s| s.at), Some(10));
+        // two PGs with the same tid are two sub-writes
+        assert!(t.insert(key(4, 1, 1, 5), 1, 0, false));
+        assert!(t.insert(key(5, 1, 1, 5), 2, 0, false));
+        assert_eq!(t.take(key(4, 1, 1, 5)).map(|s| s.at), Some(1));
+        assert_eq!(t.take(key(5, 1, 1, 5)).map(|s| s.at), Some(2));
+        // a loaded table: every accepted key is found again past the holes of removed ones
+        let fill = |t: &mut EcSwPending, pg: u32| -> Vec<u64> {
+            (0..4 * EcSwPending::CAP as u64)
+                .filter(|i| t.insert(key(pg, 0, 1, *i), *i, 0, false))
+                .collect()
+        };
+        let ok = fill(&mut t, 6);
+        assert!(
+            ok.len() > EcSwPending::LIMIT / 2,
+            "most inserts are accepted"
+        );
+        for i in ok.iter().step_by(2) {
+            assert_eq!(t.take(key(6, 0, 1, *i)).map(|s| s.at), Some(*i));
+        }
+        for i in ok.iter().skip(1).step_by(2) {
+            assert_eq!(t.take(key(6, 0, 1, *i)).map(|s| s.at), Some(*i));
+        }
+        assert_eq!(t.pending(), 0);
+        // full: further starts are refused (the counter shows it), never more than LIMIT are held and every old
+        // entry keeps its start
+        let ok = fill(&mut t, 7);
+        let held = ok.len() as u64;
+        assert_eq!(held, EcSwPending::LIMIT as u64, "filled to the load cap");
+        assert!(!t.insert(key(7, 0, 1, 1_000_000), 1, 0, false), "refused");
+        // a reply without a recorded start on a full table ends within MAX_PROBE
+        assert!(t.take(key(7, 0, 1, 1_000_001)).is_none());
+        assert_eq!(t.pending(), held, "no entry was thrown away");
+        for i in &ok {
+            assert_eq!(
+                t.take(key(7, 0, 1, *i)).map(|s| s.at),
+                Some(*i),
+                "old entry {i} survived the full table"
+            );
+        }
+        assert_eq!(t.pending(), 0);
+        // the interval is part of the key: the same tid in a later interval is a different sub-write
+        assert!(t.insert(key(8, 0, 1, 3), 1, 0, false));
+        assert!(t.insert(key(8, 0, 2, 3), 5, 0, false));
+        assert_eq!(t.take(key(8, 0, 1, 3)).map(|s| s.at), Some(1));
+        assert_eq!(t.take(key(8, 0, 2, 3)).map(|s| s.at), Some(5));
+    }
+
+    /// A PG's interval change frees exactly that PG's entries (both roles) and leaves the other PGs' in flight ones.
+    #[test]
+    fn ec_subwrite_pending_forgets_one_pg_at_its_interval_change() {
+        let spg = |seed: u32, shard: i8| SpgT {
+            pgid: PgT::new(1, seed),
+            shard: denc::types::ShardId(shard),
+        };
+        let mut t = EcSwPending::default();
+        for seed in 0..8u32 {
+            for shard in 0..4u8 {
+                for tid in 0..8u64 {
+                    assert!(t.insert(
+                        EcSwKey::new(spg(seed, shard as i8), 1, tid),
+                        tid,
+                        512,
+                        false
+                    ));
+                }
+            }
+        }
+        assert_eq!(t.pending(), 8 * 4 * 8);
+        assert_eq!(t.forget_pg(PgT::new(1, 3)), 4 * 8);
+        assert_eq!(t.pending(), 7 * 4 * 8);
+        // a forgotten key never matches again; the other PGs still do
+        assert!(t.take(EcSwKey::new(spg(3, 1), 1, 4)).is_none());
+        assert_eq!(t.take(EcSwKey::new(spg(4, 1), 1, 4)).map(|s| s.at), Some(4));
+        // a PG with nothing in flight changes interval: no effect
+        assert_eq!(t.forget_pg(PgT::new(1, 99)), 0);
+    }
+
+    /// A probe cluster that wraps past the end of the table: removing its highest entry shifts the low entry (here of
+    /// the same dying PG) into that highest slot. A single backwards scan has passed it, so `forget_pg` must go again.
+    #[test]
+    fn ec_subwrite_pending_forget_handles_a_wrapping_cluster() {
+        let cap = EcSwPending::CAP;
+        let mask = cap - 1;
+        let key = |seed: u32, tid: u64| {
+            EcSwKey::new(
+                SpgT {
+                    pgid: PgT::new(1, seed),
+                    shard: denc::types::ShardId(1),
+                },
+                1,
+                tid,
+            )
+        };
+        // the slot a key probes to first
+        let home = |k: EcSwKey| ec_sw_hash(k) as usize & mask;
+        // two entries of the dying PG whose cluster starts in the last slot: the second one wraps to slot 0
+        let mut hits = (0..1_000_000u64)
+            .map(|tid| key(11, tid))
+            .filter(|k| home(*k) == mask);
+        let a = hits.next().expect("a key hashing into the last slot");
+        let b = hits
+            .next()
+            .expect("a second key hashing into the last slot");
+        assert_ne!(a, b);
+        let other = (0..1_000_000u64)
+            .map(|tid| key(12, tid))
+            .find(|k| home(*k) == 5)
+            .expect("a key hashing into slot 5");
+        let mut t = EcSwPending::default();
+        assert!(t.insert(a, 1, 512, false));
+        assert!(t.insert(b, 2, 512, false));
+        assert!(t.insert(other, 3, 512, false));
+        assert_eq!(t.slots[mask].unwrap().key, a, "cluster head at the end");
+        assert_eq!(t.slots[0].unwrap().key, b, "the cluster wraps to slot 0");
+        assert_eq!(t.pending(), 3);
+        assert_eq!(t.forget_pg(PgT::new(1, 11)), 2, "both entries of the PG");
+        assert_eq!(t.pending(), 1, "only the other PG's entry is left");
+        assert!(t.take(a).is_none());
+        assert!(t.take(b).is_none());
+        assert!(t.take(other).is_some(), "the other PG keeps its entry");
+    }
+
+    /// The per-peer summary attributes count, sum, max and the log2 us buckets per peer OSD, and counts the round trips
+    /// of peers it has no slot left for instead of dropping them silently.
+    #[test]
+    fn ec_subwrite_peer_summary() {
+        let mut p = EcSwPeers::default();
+        p.add(7, 3, 3_000);
+        p.add(7, 5, 40_000);
+        p.add(9, 4, 9_000);
+        let peers: Vec<&EcSwPeer> = p.iter().collect();
+        assert_eq!(peers.len(), 2);
+        let seven = peers.iter().find(|s| s.peer == 7).expect("peer 7");
+        assert_eq!(
+            (seven.count, seven.sum_ns, seven.max_ns),
+            (2, 43_000, 40_000)
+        );
+        assert_eq!((seven.buckets[3], seven.buckets[5]), (1, 1));
+        assert_eq!(peers.iter().find(|s| s.peer == 9).unwrap().count, 1);
+        let mut full = EcSwPeers::default();
+        for peer in 0..EC_SW_PEERS as i32 {
+            full.add(peer, 1, 1_500);
+        }
+        assert_eq!(full.iter().count(), EC_SW_PEERS);
+        full.add(EC_SW_PEERS as i32, 1, 1_500);
+        assert_eq!(full.overflow, 1);
     }
 
     #[test]
@@ -2174,7 +3553,8 @@ mod tests {
             p.lat,
             Avg {
                 sum_ns: 6_000,
-                n: 3
+                n: 3,
+                max_ns: 3_000
             }
         );
         assert_eq!(p.w_lat.n, 1);
@@ -2256,5 +3636,43 @@ mod eio_tests {
             (opwire::op::CALL, 0),
             (opwire::op::READ, e)
         ])));
+    }
+}
+
+#[cfg(test)]
+mod dedup_counter_tests {
+    use super::*;
+    #[test]
+    fn merge_and_reset_dedup_counters() {
+        let base = OpPerf {
+            dedup_promotes: 2,
+            dedup_promote_bytes: 8192,
+            dedup_promote_ns: 100,
+            dedup_master_reads: 3,
+            dedup_master_read_bytes: 4096,
+            dedup_sources_linked: 4,
+            dedup_master_quarantined: 5,
+            ..Default::default()
+        };
+        let mut total = base;
+        total.merge(&base);
+        assert_eq!(total.since(&base), base);
+        assert_eq!(total.since(&total), OpPerf::default());
+        let mut cat = Catalogue::default();
+        let lg = cat.logger("osd");
+        Adder { cat: &mut cat, lg }.avg(
+            "dedup_promote_latency",
+            5,
+            "",
+            "",
+            Avg {
+                sum_ns: total.dedup_promote_ns,
+                n: total.dedup_promotes,
+                max_ns: 0,
+            },
+        );
+        let (_, counter) = cat.iter().next().unwrap();
+        assert_eq!(counter.name, "dedup_promote_latency");
+        assert_eq!((counter.v.value, counter.v.avgcount), (200, 4));
     }
 }

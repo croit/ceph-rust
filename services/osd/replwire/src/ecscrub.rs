@@ -78,7 +78,8 @@ impl From<bool> for EcScrubMode {
 /// Finish the deep-scrub digest of an EC shard object whose whole shard file was read (`crc` over `bytes_read`
 /// bytes, seed `DIGEST_SEED`). `o.size` is the stored size, `o.attrs` holds all xattrs. `chunk` = chunk size (0 =
 /// unknown: skip the stride check). The omap digest is always -1. Successful L0/L1 objects have
-/// known-zero OMAP counters; optimized objects require a separate OMAP scan to fill counters.
+/// known-zero OMAP counters; optimized objects require a separate OMAP scan to fill counters. A linked optimized
+/// shard (`dedup_link`) was not read: no digest.
 pub fn ec_deep_finish(
     o: &mut ScrubObject,
     shard: usize,
@@ -92,8 +93,11 @@ pub fn ec_deep_finish(
     let mode = mode.into();
     if mode == EcScrubMode::Optimized {
         // omap of optimized pools is not digested by the shard (classic reports -1 too)
-        o.digest = crc;
-        o.digest_present = true;
+        // a linked shard was not read: no digest (compare skips the CRC linearity check)
+        if !o.attrs.contains_key(denc::dedup::LINK_ATTR) {
+            o.digest = crc;
+            o.digest_present = true;
+        }
         return;
     }
     let legacy_overwrites = mode == EcScrubMode::Overwrites;

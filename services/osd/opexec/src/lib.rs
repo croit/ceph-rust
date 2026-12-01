@@ -22,15 +22,24 @@ pub mod clsx;
 pub mod engine;
 pub mod exec;
 mod fast;
+pub mod link;
+pub mod master;
 mod objcache;
 pub use objcache::{OBJ_HEAD_BYTES, obj_cache_cap};
 pub mod pgop;
 pub mod snap;
+pub mod tmap;
 pub mod trim;
 pub mod types;
 pub mod view;
 pub mod watch;
 
-pub use engine::{ClientReq, Dropped, Engine, Env, Out, head_of};
+pub use engine::{ClientReq, Counters, DropReason, Dropped, Engine, Env, Out, head_of};
 pub use types::*;
 pub use view::ObjView;
+
+#[cfg(test)]
+extern crate self as opexec;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;

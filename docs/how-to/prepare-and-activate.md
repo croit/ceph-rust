@@ -8,20 +8,26 @@
 - Hugepages are reserved for the OSD (`flashstore_hugepages_mb`, default 2048 per OSD).
 - `prepare` is destructive. It deallocates the whole namespace. Confirm the device holds no data you need.
 - `prepare` and direct `mkfs` refuse a device that is not empty unless `--wipe` is passed. The probe
-  reads the first 8 KiB plus the btrfs superblock windows at 64 KiB and 256 KiB; any signature or non-zero data there
-  counts as used.
+  reads the first 1 MiB (GPT primary header and entries, MBR, ext2/3/4, bluestore, XFS, LUKS, the btrfs superblock, our
+  own store superblock and shard directory) and the last 1 MiB of the namespace (GPT backup header and entries); any
+  non-zero byte there counts as used and the refusal names its offset. Data between those two ranges is not seen, so an
+  all-zero probe proves the device blank within those ranges only.
+- `--wipe` decides before it destroys: the store on the device is read read-only and one mon session must confirm that
+  its OSD may be retired (the mon no longer has it in service) and that a requested `--id N` is not in service. A device
+  without a store is destroyed too, so the requested id is checked there as well. Until then nothing is erased, formatted
+  or written (adr 0034 am. 14). `--sed-opal` runs the same decision before it claims the drive and before the first Opal
+  state change, since a failed provisioning crypto-erases it.
 - Stop any running OSD on the device first. A device held by a running OSD is refused with exit 3.
 
 ## Prepare
 
 ```
-croit-flashstore-tool prepare --dev spdk:0000:03:00.0 --id 7 [--store-shards auto|N] [--cores N] [--base-pct N]
+croit-flashstore-tool prepare --dev spdk:0000:03:00.0 --id 7 [--store-shards auto|N] [--base-pct N]
 ```
 
 | Flag | Default | Meaning | Fixed after prepare? |
 |---|---|---|---|
-| `--store-shards` | `auto` | Number of store shards (one WAL ring and one NVMe queue pair each). `auto` = configured cores. | Yes |
-| `--cores` | from `flashstore_cores` / `flashstore_lcores` | Overrides the core count used for `auto`. | Yes, for `auto` |
+| `--store-shards` | `8` | Number of store shards (one WAL ring and one NVMe queue pair each). `auto` = the same 8, not the configured cores. | Yes |
 | `--base-pct` | 25 (production devices >= 256 GiB) | Share of each shard's space as static chunks. `100` = plain static layout. | Yes, re-mkfs to change |
 | `--crush-device-class` | `nvme` | Device class the OSD registers with. | No (CRUSH side) |
 | `--no-discard` | off | Skip the whole-namespace deallocate before format (runtime trims stay enabled). | Per run |
@@ -46,6 +52,16 @@ croit-flashstore-tool activate --id 7
 ```
 
 Exit 0 means the preconditions hold.
+
+## At-rest encryption (TCG Opal SED)
+
+Add `--sed-opal` to `prepare` to encrypt the namespace at rest with the drive's own TCG Opal 2 self-encryption:
+
+```
+croit-flashstore-tool prepare --dev kernel:/dev/nvme0n1 --id 7 --sed-opal
+```
+
+Kernel tier only, and only with `flashstore_sed_opal_enable = true` (off by default; `prepare` refuses otherwise). The mon holds the key; `sed-unlock` unlocks the drive itself at boot. See [how-to/sed-opal-encryption.md](sed-opal-encryption.md) for what is protected, the firmware-trust model, and how to recover a drive with `sed-reset`.
 
 ## List
 

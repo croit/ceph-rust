@@ -379,3 +379,17 @@ fn positive_persisted_verdict_cannot_enable_mapped_passthrough_even_in_cmd_mode(
     assert!(ctrl.probe_dsm_at_mkfs().is_err());
     assert!(ctrl.open_queue(1).deallocate_all().is_err());
 }
+
+/// A linear LV whose backing is not a partition (a whole disk, another mapped device: no `partition` sysfs attribute) is
+/// refused as such, naming the rule, instead of reporting a missing sysfs value.
+#[test]
+fn a_backing_without_a_partition_attribute_names_the_partition_rule() {
+    let f = Fixture::new();
+    let e = backing_namespace(&f.0).unwrap_err();
+    assert_eq!(e, "linear backing must be an NVMe partition");
+    f.put("partition", "0");
+    assert_eq!(
+        backing_namespace(&f.0).unwrap_err(),
+        "linear backing must be an NVMe partition"
+    );
+}

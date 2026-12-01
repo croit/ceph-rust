@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 use super::*;
-use crate::dev::{CrashPolicy, SimClock, SimConfig, SimDev, SimDisk};
+use crate::dev::{Clock, CrashPolicy, Nanos, SimClock, SimConfig, SimDev, SimDisk};
 use crate::layout::{MkfsParams, ShardDir, mkfs};
+use crate::obj::keys::OmapId;
 use crate::olsm::wire::OOp;
 use crate::rocks_omap::Config;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -69,7 +70,7 @@ fn put(id: u64, k: &[u8], v: &[u8]) -> Op {
     b.extend_from_slice(&(v.len() as u32).to_le_bytes());
     b.extend_from_slice(v);
     Op::Omap(OOp::Put {
-        id,
+        id: OmapId::test(id),
         n: 1,
         blob: Bytes::from(b),
     })
@@ -110,6 +111,13 @@ fn pump(sh: &mut Shard<SimDev>, mut done: impl FnMut(&Shard<SimDev>, &[Event<Vec
         now += 1_000_000;
         std::thread::yield_now();
     }
+}
+
+/// Step until a small active table is old enough to freeze (ADR 0747 batching).
+fn step_aged(sh: &mut Shard<SimDev>) {
+    sh.rocks_step();
+    sh.poll_now += super::FREEZE_AGE_NS;
+    sh.rocks_step();
 }
 
 fn get(sh: &mut Shard<SimDev>, id: u64, k: &[u8]) -> Option<Bytes> {
@@ -281,7 +289,7 @@ fn credit_wait_keeps_polling_but_never_blocks_durable_materialization() {
     pump(&mut sh, |_, events| {
         events.iter().any(|e| matches!(e, Event::Acked(99)))
     });
-    sh.rocks_step();
+    step_aged(&mut sh);
     assert!(
         sh.rocks.as_ref().unwrap().client.materializing(),
         "an idle worker must materialize native-durable data despite a credit waiter"
@@ -457,7 +465,7 @@ fn immutable_scan_reply_survives_credit_refusal_expiry_mutation_and_store_drop()
     st.set_nonblock_reads(false);
     let mut txn = OTxn::new();
     txn.omap_set(c, &object, b"k/00000", b"changed");
-    st.commit(&txn).unwrap();
+    st.commit(&crate::Mounting::for_tests(), &txn).unwrap();
     st.set_nonblock_reads(true);
     let changed = immutable_scan(&mut st, &c, &object, (91, 3), limits);
     assert_ne!(changed.as_ptr(), before_mutation.as_ptr());
@@ -490,7 +498,7 @@ fn immutable_scan_reply_rechecks_trailer_growth_before_export() {
     st.set_nonblock_reads(false);
     let mut tx = OTxn::new();
     tx.omap_set(c, &object, b"k/00255", &last_value);
-    st.commit(&tx).unwrap();
+    st.commit(&crate::Mounting::for_tests(), &tx).unwrap();
     st.set_nonblock_reads(true);
     st.shards[0]
         .sh
@@ -564,13 +572,33 @@ fn admission_store_fixture(
     n: usize,
     value: &[u8],
 ) -> (Temp, ScanStore, denc::types::CollT, denc::types::Ghobject) {
+    admission_store_with(SimClock::default(), n, value, |i| {
+        format!("k/{i:05}").into_bytes()
+    })
+}
+
+/// [`admission_store_fixture`] on any clock: `n` keys named by `key`, flushed to RocksDB, nonblocking reads.
+fn admission_store_with<C: Clock>(
+    clk: C,
+    n: usize,
+    value: &[u8],
+    key: impl Fn(usize) -> Vec<u8>,
+) -> (
+    Temp,
+    crate::obj::Store<SimDev, C>,
+    denc::types::CollT,
+    denc::types::Ghobject,
+) {
     use crate::obj::{OTxn, Store, StoreCfg};
     use denc::types::{CollT, Ghobject, Hobject, PgT, ShardId, SnapId, SpgT};
     let (temp, disk, _, _, cfg) = fixture();
     let mut st = Store::mount(
         move || disk.queue(),
-        SimClock::default(),
-        StoreCfg { shard: cfg },
+        clk,
+        StoreCfg {
+            shard: cfg,
+            ..Default::default()
+        },
     )
     .unwrap()
     .0;
@@ -585,15 +613,15 @@ fn admission_store_fixture(
     );
     let mut txn = OTxn::new();
     txn.mkcoll(c);
-    st.commit(&txn).unwrap();
-    let keys: Vec<_> = (0..n).map(|i| format!("k/{i:05}").into_bytes()).collect();
+    st.commit(&crate::Mounting::for_tests(), &txn).unwrap();
+    let keys: Vec<_> = (0..n).map(key).collect();
     let batch_entries = ((256 << 10) / value.len().max(1)).clamp(1, 64);
     for batch in keys.chunks(batch_entries) {
         let mut txn = OTxn::new();
         for key in batch {
             txn.omap_set(c, &object, key, value);
         }
-        st.commit(&txn).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &txn).unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     while !st.shards[0].sh.olsm_flushed() {
@@ -603,7 +631,7 @@ fn admission_store_fixture(
     (temp, st, c, object)
 }
 
-fn pump_admission_store(st: &mut ScanStore, deadline: Instant) {
+fn pump_admission_store<C: Clock>(st: &mut crate::obj::Store<SimDev, C>, deadline: Instant) {
     st.poll(&mut Vec::new()).unwrap();
     st.idle();
     assert!(
@@ -1168,7 +1196,7 @@ fn external_sync_before_native_publication_catches_up_without_resurrection() {
     pump(&mut sh, |s, _| s.olsm_flushed());
     let mut t = Txn::new(2);
     t.ops.push(Op::Omap(OOp::Range {
-        id: 9,
+        id: OmapId::test(9),
         first: Bytes::new(),
         end: None,
     }));
@@ -1215,6 +1243,12 @@ fn restored_stale_database_refuses_after_native_checkpoint() {
     t.ops.push(put(42, b"key", b"value"));
     sh.submit(t).unwrap();
     pump(&mut sh, |s, _| s.olsm_flushed());
+    // Published (persisted) before the checkpoint: only then may the native WAL
+    // drop the records, and only then is an empty DB provably stale.
+    let written = sh.rocks.as_ref().unwrap().client.watermark;
+    pump(&mut sh, |s, _| {
+        s.state.olsm.as_ref().unwrap().man.flushed_lsn >= written
+    });
     let checkpoint = sh.state.lsn;
     sh.request_checkpoint();
     pump(&mut sh, |s, _| s.ckpt_lsn >= checkpoint);
@@ -1309,7 +1343,7 @@ fn filesystem_full_refuses_before_log_and_does_not_block_pure_delete() {
     let mut t = Txn::new(2);
     t.shrink = true;
     t.ops.push(Op::Omap(OOp::Range {
-        id: 3,
+        id: OmapId::test(3),
         first: Bytes::new(),
         end: None,
     }));
@@ -1324,7 +1358,7 @@ fn frozen_native_undurable_table_never_reaches_external_database() {
     t.ops.push(put(3, b"unacked", b"value"));
     sh.submit(t).unwrap();
     assert!(sh.state.lsn > sh.durable_lsn);
-    sh.rocks_step();
+    step_aged(&mut sh);
     assert!(sh.state.rocks_mem.as_ref().unwrap().frozen.is_some());
     assert!(!sh.rocks.as_ref().unwrap().client.busy());
     assert_eq!(sh.rocks.as_ref().unwrap().client.watermark, 0);
@@ -1344,11 +1378,12 @@ fn profiling_freeze_wait_keeps_native_durability_gate_and_eager_progress() {
     t.ops.push(put(3, b"key", b"value"));
     sh.submit(t).unwrap();
     assert!(sh.state.lsn > sh.durable_lsn);
-    for _ in 0..4 {
+    step_aged(&mut sh);
+    for _ in 0..3 {
         sh.rocks_step();
     }
     let s = sh.rocks_profile_gauges().unwrap();
-    assert_eq!(s[27], 1, "one eager freeze across repeated polls");
+    assert_eq!(s[27], 1, "one freeze across repeated polls");
     assert_eq!(s[29], 1, "frozen before native durability");
     assert_eq!(s[30], 0, "undurable table must not enqueue");
     assert_eq!(
@@ -1406,4 +1441,369 @@ fn readonly_mount_reads_native_redo_without_materializing_and_reports_db_bytes()
     assert!(sh.olsm_bytes().unwrap() > 0);
     drop(sh);
     assert_eq!(files(), before);
+}
+
+/// Clock of a core that must not wait: idling while armed fails the test. A core that waits for a read credit held by
+/// another request of the same core idles until the owner's 30 s idle expiry, because the owner cannot run on the core
+/// that waits for it.
+struct WaitFreeClock {
+    inner: SimClock,
+    armed: Arc<AtomicBool>,
+}
+
+impl Clock for WaitFreeClock {
+    fn now(&mut self) -> Nanos {
+        self.inner.now()
+    }
+    fn idle(&mut self, hint: Option<Nanos>) {
+        assert!(
+            !self.armed.load(Ordering::Relaxed),
+            "the core idle-waited for a read credit that only another request of this core can release"
+        );
+        self.inner.idle(hint);
+    }
+    fn wall_time(&self) -> bool {
+        false
+    }
+}
+
+fn wait_free_clock() -> (WaitFreeClock, Arc<AtomicBool>) {
+    let armed = Arc::new(AtomicBool::new(false));
+    (
+        WaitFreeClock {
+            inner: SimClock::default(),
+            armed: armed.clone(),
+        },
+        armed,
+    )
+}
+
+/// A blocking listing (no memo session) lists the RocksDB engine's entries, not only the native redo tail.
+#[test]
+fn rocks_omap_blocking_list_reads_the_engine() {
+    let (_temp, mut st, c, object) = admission_store_fixture(512, b"v");
+    st.set_nonblock_reads(false);
+    for session in [None, Some((95, 1))] {
+        st.read_session(session, false);
+        let (_, n, more) = st
+            .omap_list_enc(&c, &object, b"", b"k/", 512, usize::MAX, true, 4)
+            .unwrap();
+        st.read_session(None, false);
+        assert_eq!((n, more), (512, false), "session={session:?}");
+    }
+}
+
+/// An admitted scan parks holding the shard's read credit. A request of the same core that cannot get the credit yields
+/// (`WouldBlock`, a local wait) in a blocking read too: the owner cannot run while the core waits for it, so the
+/// wait ends only with the owner's 30 s idle expiry (a 30 s core stall of a cold bucket-index workload).
+#[test]
+fn rocks_omap_blocking_read_behind_a_foreign_credit_yields_instead_of_waiting() {
+    use crate::obj::ObjError;
+    let (clk, armed) = wait_free_clock();
+    let (_temp, mut st, c, object) =
+        admission_store_with(clk, 512, b"v", |i| format!("k/{i:05}").into_bytes());
+    let owner = (91, 1);
+    st.read_session(Some(owner), true);
+    let r = st.omap_list_enc(&c, &object, b"", b"k/", 512, usize::MAX, true, 4);
+    st.read_session(None, true);
+    assert!(matches!(r, Err(ObjError::WouldBlock)), "{r:?}");
+    assert!(st.shards[0].sh.rocks_session_admitted(owner));
+
+    st.set_nonblock_reads(false); // blocking reads
+    for (waiter, scan) in [((92, 1), false), ((93, 1), true)] {
+        let before = st.clk.inner.t;
+        st.read_session(Some(waiter), true);
+        armed.store(true, Ordering::Relaxed);
+        let r = if scan {
+            st.omap_list_enc(&c, &object, b"", b"k/", 512, usize::MAX, true, 4)
+                .map(|_| ())
+        } else {
+            st.omap_get(&c, &object, &[b"k/00001"]).map(|_| ())
+        };
+        armed.store(false, Ordering::Relaxed);
+        assert!(matches!(r, Err(ObjError::WouldBlock)), "scan={scan}: {r:?}");
+        assert!(st.take_blocked(), "scan={scan}");
+        assert!(st.take_local_wait(), "scan={scan}: not an IO miss");
+        assert!(!st.take_rm_progress(), "scan={scan}: a wait is no progress");
+        st.read_session(None, true);
+        assert_eq!(st.clk.inner.t, before, "scan={scan}: the core waited");
+        assert!(
+            st.shards[0].sh.rocks_session_admitted(owner),
+            "scan={scan}: the live owner kept its credit"
+        );
+    }
+
+    // The owner ends: the waiter now takes the credit and waits only for the worker's read.
+    st.read_session(Some(owner), true);
+    st.read_session(None, false);
+    st.read_session(Some((92, 1)), true);
+    let got = st.omap_get(&c, &object, &[b"k/00001"]).unwrap();
+    st.read_session(None, false);
+    assert_eq!(got.get(&b"k/00001"[..]), Some(&b"v".to_vec()));
+}
+
+/// 16 requests (four per connection) scan disjoint ranges of one shard through the single read credit. Everything that
+/// does not hold it reads blocking: it must yield at once and still finish with exact results.
+#[test]
+fn rocks_omap_competing_scans_yield_credit_even_in_blocking_fallback() {
+    use crate::obj::ObjError;
+    const LANES: usize = 16;
+    const PER_LANE: usize = 300;
+    let (clk, armed) = wait_free_clock();
+    let (_temp, mut st, c, object) = admission_store_with(clk, LANES * PER_LANE, b"v", |i| {
+        format!("l{:02}/{:04}", i / PER_LANE, i % PER_LANE).into_bytes()
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut done = [false; LANES];
+    let (mut yields, mut slices) = (0, 0);
+    while done.iter().any(|d| !d) {
+        // Reverse sweep: newer requests contend before the owner resumes.
+        for lane in (0..LANES).rev() {
+            if done[lane] {
+                continue;
+            }
+            let session = (1 + lane as u64 / 4, 1 + lane as u64 % 4);
+            let prefix = format!("l{lane:02}/").into_bytes();
+            let owner = st.shards[0]
+                .sh
+                .rocks
+                .as_ref()
+                .unwrap()
+                .client
+                .retained_session();
+            let foreign = owner.is_some_and(|o| o != session);
+            st.set_nonblock_reads(!foreign);
+            st.cause_begin();
+            st.read_session(Some(session), false);
+            armed.store(foreign, Ordering::Relaxed);
+            let before = st.clk.inner.t;
+            let r = st.omap_list_enc(&c, &object, &prefix, &prefix, 1000, usize::MAX, true, 4);
+            armed.store(false, Ordering::Relaxed);
+            let (blocked, local, progressed) = (
+                st.take_blocked(),
+                st.take_local_wait(),
+                st.take_rm_progress(),
+            );
+            st.read_session(None, blocked);
+            match r {
+                Err(ObjError::WouldBlock) => {
+                    assert!(blocked);
+                    assert_eq!(local, foreign, "lane {lane}");
+                    if foreign {
+                        yields += 1;
+                        assert!(!progressed, "admission is not progress");
+                        assert_eq!(st.clk.inner.t, before, "lane {lane}: the core waited");
+                    } else {
+                        slices += u32::from(progressed);
+                    }
+                }
+                Ok((enc, n, more)) => {
+                    assert!(!foreign && !blocked && !local, "lane {lane}");
+                    assert_eq!((n, more), (PER_LANE, false), "lane {lane}");
+                    let mut want = vec![0; 4];
+                    for i in 0..PER_LANE {
+                        want.extend_from_slice(&8u32.to_le_bytes());
+                        want.extend_from_slice(format!("l{lane:02}/{i:04}").as_bytes());
+                        want.extend_from_slice(&1u32.to_le_bytes());
+                        want.push(b'v');
+                    }
+                    assert_eq!(enc, want, "lane {lane}");
+                    done[lane] = true;
+                }
+                Err(e) => panic!("lane {lane}: {e:?}"),
+            }
+        }
+        pump_admission_store(&mut st, deadline);
+    }
+    assert!(
+        yields > 64 && slices >= LANES as u32,
+        "yields={yields} slices={slices}"
+    );
+}
+
+/// Copy every RocksDB file of `cfg` into a fresh root: with no flush running
+/// (persistence held, worker idle) this is exactly what a crash leaves on disk,
+/// since batches without the RocksDB WAL exist only in its memtables.
+fn rocks_crash_copy(cfg: &ShardCfg) -> (Temp, ShardCfg) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), &target).unwrap();
+            }
+        }
+    }
+    let from = cfg.rocksdb.as_ref().unwrap().root.clone();
+    let to = std::env::temp_dir().join(format!(
+        "croit-flashstore-shard-rocks-crash-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    copy(&from, &to);
+    let mut crashed = cfg.clone();
+    crashed.rocksdb.as_mut().unwrap().root = to.clone();
+    (Temp(to), crashed)
+}
+
+#[track_caller]
+fn wait_applied(sh: &mut Shard<SimDev>, lsn: u64) {
+    pump(sh, |s, _| {
+        s.rocks.as_ref().unwrap().client.watermark >= lsn && s.olsm_flushed()
+    });
+}
+
+#[test]
+fn applied_unpersisted_batch_keeps_native_wal_across_checkpoint_and_double_crash() {
+    let (_temp, disk, sb, dir, cfg) = fixture();
+    let mut sh = mounted(&disk, &sb, &dir, &cfg);
+    sh.rocks.as_ref().unwrap().client.test_hold_persist(true);
+    let mut t = Txn::new(1);
+    t.ops.push(put(42, b"key", b"applied-only"));
+    sh.submit(t).unwrap();
+    let lsn = sh.state.lsn;
+    wait_applied(&mut sh, lsn);
+    // Readable from the DB, frozen table gone, nothing persisted or published.
+    let r = &sh.rocks.as_ref().unwrap().client;
+    assert!(r.unpersisted());
+    assert_eq!(r.persisted, 0);
+    assert_eq!(sh.state.olsm.as_ref().unwrap().man.flushed_lsn, 0);
+    assert!(sh.state.rocks_mem.as_ref().unwrap().is_empty());
+    assert_eq!(
+        get(&mut sh, 42, b"key"),
+        Some(Bytes::from_static(b"applied-only"))
+    );
+    // The floor keeps the batch's native records through a checkpoint.
+    assert!(sh.olsm_floor().is_some_and(|f| f <= lsn));
+    let checkpoint = sh.state.lsn;
+    sh.request_checkpoint();
+    pump(&mut sh, |s, _| s.ckpt_lsn >= checkpoint);
+    assert!(sh.olsm_floor().is_some_and(|f| f <= lsn));
+    // Crash both: RocksDB loses its memtable, native keeps durable blocks only.
+    let (_copy, crashed) = rocks_crash_copy(&cfg);
+    drop(sh);
+    let recovered = SimDisk::from_image(
+        &disk.crash_image(CrashPolicy::DROP_ALL),
+        SimConfig::new(64 << 20),
+    );
+    let mut sh = mounted(&recovered, &sb, &dir, &crashed);
+    assert_eq!(sh.rocks.as_ref().unwrap().client.watermark, 0);
+    assert_eq!(
+        get(&mut sh, 42, b"key"),
+        Some(Bytes::from_static(b"applied-only")),
+        "native replay restores the applied, unpersisted batch"
+    );
+}
+
+#[test]
+fn persisted_batch_is_published_releases_the_floor_and_survives_double_crash() {
+    let (_temp, disk, sb, dir, cfg) = fixture();
+    let mut sh = mounted(&disk, &sb, &dir, &cfg);
+    let mut t = Txn::new(1);
+    t.ops.push(put(42, b"key", b"persisted"));
+    sh.submit(t).unwrap();
+    let lsn = sh.state.lsn;
+    wait_applied(&mut sh, lsn);
+    // The idle worker persists; publication then moves the native marker.
+    pump(&mut sh, |s, _| {
+        s.state.olsm.as_ref().unwrap().man.flushed_lsn >= lsn
+    });
+    let r = &sh.rocks.as_ref().unwrap().client;
+    assert!(!r.unpersisted());
+    assert!(r.persisted >= lsn);
+    assert_eq!(sh.olsm_floor(), None, "nothing left for the WAL to hold");
+    let checkpoint = sh.state.lsn;
+    sh.request_checkpoint();
+    pump(&mut sh, |s, _| s.ckpt_lsn >= checkpoint);
+    let (_copy, crashed) = rocks_crash_copy(&cfg);
+    drop(sh);
+    let recovered = SimDisk::from_image(
+        &disk.crash_image(CrashPolicy::DROP_ALL),
+        SimConfig::new(64 << 20),
+    );
+    let mut sh = mounted(&recovered, &sb, &dir, &crashed);
+    assert!(sh.rocks.as_ref().unwrap().client.watermark >= lsn);
+    assert_eq!(
+        get(&mut sh, 42, b"key"),
+        Some(Bytes::from_static(b"persisted"))
+    );
+}
+
+#[test]
+fn ring_pressure_asks_the_worker_to_persist_applied_batches() {
+    let (_temp, disk, sb, dir, cfg) = fixture();
+    let mut sh = mounted(&disk, &sb, &dir, &cfg);
+    sh.rocks.as_ref().unwrap().client.test_hold_persist(true);
+    let mut t = Txn::new(1);
+    t.ops.push(put(42, b"key", b"value"));
+    sh.submit(t).unwrap();
+    let lsn = sh.state.lsn;
+    wait_applied(&mut sh, lsn);
+    assert!(!sh.rocks.as_ref().unwrap().client.test_persist_requested());
+    sh.olsm_ring_pressure();
+    sh.rocks_step();
+    assert!(sh.rocks.as_ref().unwrap().client.test_persist_requested());
+    sh.rocks.as_ref().unwrap().client.test_hold_persist(false);
+    pump(&mut sh, |s, _| {
+        s.state.olsm.as_ref().unwrap().man.flushed_lsn >= lsn
+    });
+    assert!(!sh.rocks.as_ref().unwrap().client.test_persist_requested());
+}
+
+#[test]
+fn small_writes_batch_by_age_instead_of_one_db_write_per_poll() {
+    let (_temp, disk, sb, dir, cfg) = fixture();
+    let mut sh = mounted(&disk, &sb, &dir, &cfg);
+    for (i, k) in [b"a", b"b", b"c"].into_iter().enumerate() {
+        let mut t = Txn::new(i as u64 + 1);
+        t.ops.push(put(42, k, b"v"));
+        sh.submit(t).unwrap();
+        let id = i as u64 + 1;
+        pump(&mut sh, |_, ev| {
+            ev.iter().any(|e| matches!(e, Event::Acked(x) if *x == id))
+        });
+        // Durable and idle, but young and small: not yet frozen.
+        sh.rocks_step();
+        assert!(sh.state.rocks_mem.as_ref().unwrap().frozen.is_none());
+        assert!(!sh.rocks.as_ref().unwrap().client.materializing());
+    }
+    let lsn = sh.state.lsn;
+    sh.poll_now += super::FREEZE_AGE_NS;
+    wait_applied(&mut sh, lsn);
+    assert_eq!(
+        sh.rocks.as_ref().unwrap().client.metrics().work[0],
+        1,
+        "three small transactions, one DB write"
+    );
+}
+
+#[test]
+fn synced_rocks_wal_mode_publishes_each_batch_when_written() {
+    let (_temp, disk, sb, dir, mut cfg) = fixture();
+    cfg.rocksdb.as_mut().unwrap().tuning.wal = true;
+    let mut sh = mounted(&disk, &sb, &dir, &cfg);
+    let mut t = Txn::new(1);
+    t.ops.push(put(42, b"key", b"synced"));
+    sh.submit(t).unwrap();
+    let lsn = sh.state.lsn;
+    pump(&mut sh, |s, _| {
+        s.state.olsm.as_ref().unwrap().man.flushed_lsn >= lsn
+    });
+    assert!(!sh.rocks.as_ref().unwrap().client.unpersisted());
+    // RocksDB keeps the batch in its own synced WAL: a crash copy has it.
+    let (_copy, crashed) = rocks_crash_copy(&cfg);
+    drop(sh);
+    let recovered = SimDisk::from_image(
+        &disk.crash_image(CrashPolicy::DROP_ALL),
+        SimConfig::new(64 << 20),
+    );
+    let mut sh = mounted(&recovered, &sb, &dir, &crashed);
+    assert!(sh.rocks.as_ref().unwrap().client.watermark >= lsn);
+    assert_eq!(
+        get(&mut sh, 42, b"key"),
+        Some(Bytes::from_static(b"synced"))
+    );
 }

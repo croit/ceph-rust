@@ -49,7 +49,7 @@ fn wait_counter(client: &Client, index: usize, count: u64) {
 fn rejected_page_pushes_are_not_accepted_and_disabled_or_point_pushes_read_no_clock() {
     let on = metrics::Profile::new(true);
     let off = metrics::Profile::default();
-    let (mut tx, mut rx) = RingBuffer::new(1);
+    let (mut tx, mut rx) = spsc::channel_power_of_two(1);
     let at = Instant::now();
     let point = || {
         Request::Read(
@@ -65,7 +65,7 @@ fn rejected_page_pushes_are_not_accepted_and_disabled_or_point_pushes_read_no_cl
     let mut request = Request::Page(page(), [None, None, None], 1000, None, None);
     for n in 1..=2 {
         request = match push_request_with(&mut tx, request, &on, || at + Duration::from_nanos(n)) {
-            Err(rtrb::PushError::Full(request)) => request,
+            Err(request) => request,
             Ok(()) => panic!("full request ring accepted a page"),
         };
         assert_eq!(on.sample()[p::HANDOFF_ACCEPTED], 0);
@@ -88,7 +88,7 @@ fn rejected_page_pushes_are_not_accepted_and_disabled_or_point_pushes_read_no_cl
         panic!("page")
     };
     assert!(queued.is_none());
-    let (mut tx, _rx) = RingBuffer::new(1);
+    let (mut tx, _rx) = spsc::channel_power_of_two(1);
     push_response_with(
         &mut tx,
         Response::unprofiled(Completion::Failed(err("unprofiled"))),
@@ -188,7 +188,7 @@ fn cancellation_and_full_response_owner_drop_leave_explicit_incomplete_windows()
         loop {
             match push_request_with(&mut c.tx, request, &c.metrics.profile, Instant::now) {
                 Ok(()) => break,
-                Err(rtrb::PushError::Full(value)) => request = value,
+                Err(value) => request = value,
             }
             assert!(
                 Instant::now() < end,

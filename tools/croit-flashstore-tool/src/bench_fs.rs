@@ -29,7 +29,7 @@ const DELETE_ACK_LIMIT_S: u64 = 60;
 /// In-flight window (and token ring size) of a journal mode: one issued store op per slot, as `bench` itself caps it.
 const QD_MAX: usize = 4096;
 
-struct Lat(Vec<u32>);
+struct Lat(Vec<u64>);
 impl Lat {
     fn line(&mut self, name: &str, secs: f64, bytes: u64) {
         self.0.sort_unstable();
@@ -40,10 +40,10 @@ impl Lat {
             self.0.len(),
             n / secs,
             bytes as f64 / secs / 1e6,
-            pct(&self.0, 0.5),
-            pct(&self.0, 0.9),
-            pct(&self.0, 0.99),
-            pct(&self.0, 0.999),
+            outfmt::percentile(&self.0, 0.5).unwrap_or(0),
+            outfmt::percentile(&self.0, 0.9).unwrap_or(0),
+            outfmt::percentile(&self.0, 0.99).unwrap_or(0),
+            outfmt::percentile(&self.0, 0.999).unwrap_or(0),
             self.0.last().copied().unwrap_or(0),
         );
     }
@@ -84,7 +84,8 @@ pub fn run(a: &[String], modes: &str) -> Result<(), String> {
             exist_ok: true,
         });
         t.touch(pgc(pg), &pgmeta(pg));
-        st.commit(&t).map_err(|e| e.to_string())?;
+        st.commit(&store::Mounting::new(), &t)
+            .map_err(|e| e.to_string())?;
     }
     for m in modes.split(',') {
         let (n, qd) = m.split_once(':').unwrap_or((m, "1"));
@@ -234,7 +235,7 @@ fn journal(
             let (ti, b) = issue[tk as usize % qd];
             inflight -= 1;
             if !rm_tokens.remove(&tk) {
-                lat.0.push(((now - ti) / 1000) as u32);
+                lat.0.push((now - ti) / 1000);
                 bytes += b;
             }
         }
@@ -277,7 +278,8 @@ fn journal(
             oid: jname(i),
         });
     }
-    st.commit(&t).map_err(|e| e.to_string())?;
+    st.commit(&store::Mounting::new(), &t)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -302,7 +304,8 @@ fn dirfrag(st: &mut St, cn: &Counters, data: &[u8], keys: usize, secs: f64) -> R
         bits: 0,
         exist_ok: true,
     });
-    st.commit(&t).map_err(|e| e.to_string())?;
+    st.commit(&store::Mounting::new(), &t)
+        .map_err(|e| e.to_string())?;
     let mut rng = Rng::new(5);
     let nobj = 4usize;
     // ---- build: nobj dirfrags, keys in ~10 MiB batches (one txn each)
@@ -314,7 +317,8 @@ fn dirfrag(st: &mut St, cn: &Counters, data: &[u8], keys: usize, secs: f64) -> R
         let o = dname(oi);
         let mut t = OTxn::new();
         t.touch(c, &o);
-        st.commit(&t).map_err(|e| e.to_string())?;
+        st.commit(&store::Mounting::new(), &t)
+            .map_err(|e| e.to_string())?;
         let mut ks: Vec<Vec<u8>> = (0..keys).map(|i| dkey(&mut rng, i)).collect();
         ks.sort();
         for chunk in ks.chunks(4000) {
@@ -333,8 +337,9 @@ fn dirfrag(st: &mut St, cn: &Counters, data: &[u8], keys: usize, secs: f64) -> R
                 pairs,
             });
             let t1 = Instant::now();
-            st.commit(&t).map_err(|e| format!("build batch: {e}"))?;
-            lat.0.push(t1.elapsed().as_micros() as u32);
+            st.commit(&store::Mounting::new(), &t)
+                .map_err(|e| format!("build batch: {e}"))?;
+            lat.0.push(t1.elapsed().as_micros() as u64);
             built_bytes += b as u64;
         }
         all.push(ks);
@@ -344,7 +349,8 @@ fn dirfrag(st: &mut St, cn: &Counters, data: &[u8], keys: usize, secs: f64) -> R
         tb.elapsed().as_secs_f64(),
         built_bytes,
     );
-    st.sync().map_err(|e| e.to_string())?;
+    st.sync(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     // ---- commit churn: dirty dentries per commit
     for (dirty, qd) in [(1usize, 1usize), (16, 1), (256, 1), (16, 8), (256, 8)] {
         let mut lat = Lat(Vec::new());
@@ -406,7 +412,7 @@ fn dirfrag(st: &mut St, cn: &Counters, data: &[u8], keys: usize, secs: f64) -> R
             st.poll(&mut acked).map_err(|e| format!("poll: {e}"))?;
             let now = t0.elapsed().as_nanos() as u64;
             for &tk in &acked {
-                lat.0.push(((now - issue[tk as usize % qd]) / 1000) as u32);
+                lat.0.push((now - issue[tk as usize % qd]) / 1000);
                 inflight -= 1;
             }
             if stop && inflight == 0 {
@@ -433,7 +439,7 @@ fn dirfrag(st: &mut St, cn: &Counters, data: &[u8], keys: usize, secs: f64) -> R
             let (kv, more) = st
                 .omap_iter(&c, &o, &from, 1024)
                 .map_err(|e| e.to_string())?;
-            lat.0.push(t1.elapsed().as_micros() as u32);
+            lat.0.push(t1.elapsed().as_micros() as u64);
             n += kv.len();
             b += kv
                 .iter()

@@ -5,7 +5,7 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! CPU: model, topology, instruction flags, clock, power states, isolation, cgroup limits.
 use crate::action::{Action, Step};
-use crate::conf::{CORE_BUDGET, Conf};
+use crate::conf::{CORE_LADDER_WHY, Conf, MIN_CORES_PER_OSD};
 use crate::fs::{Fs, fmt_cpulist, parse_cpulist};
 use crate::{Check, Facts, Section};
 use std::collections::{BTreeSet, HashMap};
@@ -30,7 +30,7 @@ pub fn generation(vendor: &str, family: u32, model: u32, stepping: u32) -> &'sta
     match (vendor, family, model) {
         ("AuthenticAMD", 0x17, 0x31 | 0x30 | 0x70..=0x7f) => "AMD Zen 2 (Rome/Matisse)",
         ("AuthenticAMD", 0x17, _) => "AMD Zen/Zen+",
-        ("AuthenticAMD", 0x19, 0x00..=0x0f | 0x30..=0x5f) => "AMD Zen 3 (Milan)",
+        ("AuthenticAMD", 0x19, 0x00..=0x0f | 0x20..=0x5f) => "AMD Zen 3 (Milan)",
         ("AuthenticAMD", 0x19, _) => "AMD Zen 4 (Genoa/Bergamo)",
         ("AuthenticAMD", 0x1a, _) => "AMD Zen 5 (Turin)",
         ("GenuineIntel", 6, 0x3f) => "Intel Haswell-EP",
@@ -43,6 +43,150 @@ pub fn generation(vendor: &str, family: u32, model: u32, stepping: u32) -> &'sta
         ("GenuineIntel", 6, 0xad | 0xae) => "Intel Granite Rapids",
         _ => "",
     }
+}
+
+/// A physical core as sysfs reports it: `(physical_package_id, core_id)` of one sibling cpu.
+pub(crate) type PhysCore = (String, String);
+
+/// One logical cpu as sysfs reports it; an id sysfs does not provide stays `None` (never guessed).
+#[derive(Debug)]
+struct CpuEntry {
+    id: u32,
+    package: Option<String>,
+    core: Option<String>,
+}
+
+/// The host's cpu topology, read once from `sys/devices/system/cpu/cpu<N>/topology` (one implementation for the
+/// topology display, the core-budget checks and the conf cross-check).
+#[derive(Debug)]
+pub(crate) struct CpuTopology {
+    cpus: Vec<CpuEntry>,
+}
+
+impl CpuTopology {
+    pub(crate) fn read(fs: &Fs) -> CpuTopology {
+        let mut cpus = Vec::new();
+        for d in fs.list("sys/devices/system/cpu") {
+            let Some(id) = d.strip_prefix("cpu").and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            let base = format!("sys/devices/system/cpu/{d}/topology");
+            cpus.push(CpuEntry {
+                id,
+                package: fs.read(&format!("{base}/physical_package_id")),
+                core: fs.read(&format!("{base}/core_id")),
+            });
+        }
+        cpus.sort_unstable_by_key(|c| c.id);
+        CpuTopology { cpus }
+    }
+
+    /// Logical cpus (threads) of the host.
+    pub(crate) fn threads(&self) -> usize {
+        self.cpus.len()
+    }
+
+    /// Distinct physical cores of the host; without a readable topology every cpu counts as one empty core, as the
+    /// topology row always showed it.
+    pub(crate) fn cores(&self) -> usize {
+        self.cpus
+            .iter()
+            .map(|c| {
+                (
+                    c.package.clone().unwrap_or_default(),
+                    c.core.clone().unwrap_or_default(),
+                )
+            })
+            .collect::<BTreeSet<PhysCore>>()
+            .len()
+    }
+
+    /// Distinct physical packages (sockets) of the host.
+    pub(crate) fn packages(&self) -> usize {
+        self.cpus
+            .iter()
+            .map(|c| c.package.clone().unwrap_or_default())
+            .collect::<BTreeSet<String>>()
+            .len()
+    }
+
+    /// Logical cpus per physical core (the SMT factor); 1 when the topology is not fully readable.
+    pub(crate) fn threads_per_core(&self) -> usize {
+        if self
+            .cpus
+            .iter()
+            .any(|c| c.package.is_none() || c.core.is_none())
+        {
+            return 1;
+        }
+        (self.threads() / self.cores().max(1)).max(1)
+    }
+
+    /// [`PhysCore`] of `cpu`, `None` when sysfs does not report it.
+    fn phys(&self, cpu: u32) -> Option<PhysCore> {
+        let c = self.cpus.iter().find(|c| c.id == cpu)?;
+        Some((c.package.clone()?, c.core.clone()?))
+    }
+
+    /// Distinct physical cores of `lcores` and how many of those cpus had no topology (each counts as its own
+    /// core: a sibling is never guessed).
+    pub(crate) fn count(&self, lcores: &[u32]) -> CoreCount {
+        let mut cores: BTreeSet<PhysCore> = BTreeSet::new();
+        let mut unknown = 0;
+        for l in lcores {
+            match self.phys(*l) {
+                Some(c) => {
+                    cores.insert(c);
+                }
+                None => unknown += 1,
+            }
+        }
+        CoreCount {
+            physical: cores.len() + unknown,
+            unknown,
+        }
+    }
+}
+
+/// Physical cores of a set of logical cpus, plus the cpus whose topology was unreadable.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CoreCount {
+    pub(crate) physical: usize,
+    pub(crate) unknown: usize,
+}
+
+/// Physical cores one OSD runs on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OsdCores {
+    pub(crate) physical: usize,
+    /// Logical cpus the OSD uses.
+    pub(crate) threads: usize,
+    /// `flashstore_cores` only (no lcores): the physical count is derived from the host's SMT factor.
+    pub(crate) assumed: bool,
+    /// lcores whose topology is unreadable (each counted as its own core).
+    pub(crate) unknown: usize,
+}
+
+/// Physical cores of an OSD from its conf. `flashstore_lcores` lists logical cpus, so it is mapped through the
+/// topology; a bare `flashstore_cores = N` names no physical ids, and the daemon pins one logical cpu per core, so
+/// `physical = ceil(N / threads per core)` (the SMT factor, 1 when the topology is unknown).
+pub(crate) fn osd_cores(topo: &CpuTopology, o: &crate::conf::OsdConf) -> Option<OsdCores> {
+    if !o.lcores.is_empty() {
+        let c = topo.count(&o.lcores);
+        return Some(OsdCores {
+            physical: c.physical,
+            threads: o.lcores.len(),
+            assumed: false,
+            unknown: c.unknown,
+        });
+    }
+    let n = o.cores?;
+    Some(OsdCores {
+        physical: n.div_ceil(topo.threads_per_core()),
+        threads: n,
+        assumed: true,
+        unknown: 0,
+    })
 }
 
 pub fn section(fs: &Fs, cfg: &Conf, facts: &mut Facts) -> Section {
@@ -97,27 +241,8 @@ pub fn section(fs: &Fs, cfg: &Conf, facts: &mut Facts) -> Section {
     }
 
     // topology
-    let mut cores: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut threads = 0usize;
-    let mut pkgs: BTreeSet<String> = BTreeSet::new();
-    for d in fs.list("sys/devices/system/cpu") {
-        if let Some(n) = d.strip_prefix("cpu")
-            && !n.is_empty()
-            && n.chars().all(|c| c.is_ascii_digit())
-        {
-            threads += 1;
-            let p = fs
-                .read(&format!(
-                    "sys/devices/system/cpu/{d}/topology/physical_package_id"
-                ))
-                .unwrap_or_default();
-            let c = fs
-                .read(&format!("sys/devices/system/cpu/{d}/topology/core_id"))
-                .unwrap_or_default();
-            pkgs.insert(p.clone());
-            cores.insert((p, c));
-        }
-    }
+    let topo = CpuTopology::read(fs);
+    let threads = topo.threads();
     let mut nodes: Vec<(u32, Vec<u32>)> = Vec::new();
     for n in fs.list("sys/devices/system/node") {
         if let Some(i) = n.strip_prefix("node").and_then(|s| s.parse::<u32>().ok())
@@ -139,8 +264,8 @@ pub fn section(fs: &Fs, cfg: &Conf, facts: &mut Facts) -> Section {
             Check::new("cpu.topology", "topology")
                 .val(format!(
                     "{} socket(s), {} cores, {} threads, {} NUMA node(s){}",
-                    pkgs.len(),
-                    cores.len(),
+                    topo.packages(),
+                    topo.cores(),
                     threads,
                     nodes.len().max(1),
                     if nodes.is_empty() {
@@ -340,16 +465,31 @@ pub fn section(fs: &Fs, cfg: &Conf, facts: &mut Facts) -> Section {
     }
     v.push(c);
     // core budget
-    let max_cores = cfg.osds.iter().filter_map(|o| o.core_count()).max();
-    v.push(match max_cores {
+    let plan: Vec<OsdCores> = cfg
+        .osds
+        .iter()
+        .filter_map(|o| osd_cores(&topo, o))
+        .collect();
+    let min_cores = plan.iter().map(|c| c.physical).min();
+    v.push(match min_cores {
         Some(n) => Check::new("cpu.budget", "core budget")
-            .val(format!("{} OSD(s) configured, max {n} cores/OSD, {threads} threads on host", cfg.osds.len()))
-            .why("benchmarks and the supported budget are <= 8 cores per OSD (more cores/OSD does not scale, add OSDs)")
-            .warn_if(n > CORE_BUDGET)
-            .fix("set flashstore_lcores/flashstore_cores to at most 8 per OSD"),
+            .val(format!(
+                "{} OSD(s) configured, min {n} physical cores/OSD, {threads} threads on host{}",
+                cfg.osds.len(),
+                if plan.iter().any(|c| c.assumed) {
+                    " (assumed for flashstore_cores counts)"
+                } else {
+                    ""
+                }
+            ))
+            .why(CORE_LADDER_WHY)
+            .warn_if(n < MIN_CORES_PER_OSD)
+            .fix(format!(
+                "give every OSD at least {MIN_CORES_PER_OSD} physical cores (flashstore_lcores/flashstore_cores) or run fewer OSDs per host"
+            )),
         None => Check::new("cpu.budget", "core budget")
             .val("no per-OSD core plan in the conf")
-            .why("budget is <= 8 cores per OSD; unset = auto (adr 0063)")
+            .why(format!("{CORE_LADDER_WHY}; unset = auto (adr 0063)"))
             .na(),
     });
     Section {
@@ -365,13 +505,82 @@ fn yn(b: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// An SMT-2 host: `cpuN` and `cpuN+8` share physical core `N` (16 threads, 8 physical cores).
+    fn smt_root(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("hwcheck-cpu-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        for c in 0..16 {
+            let base = p.join(format!("sys/devices/system/cpu/cpu{c}/topology"));
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::write(base.join("physical_package_id"), "0").unwrap();
+            std::fs::write(base.join("core_id"), (c % 8).to_string()).unwrap();
+        }
+        p
+    }
+
+    fn budget(root: &Path, conf: &str) -> Check {
+        let cfg = Conf {
+            osds: crate::conf::parse(conf),
+            ..Default::default()
+        };
+        section(&Fs::new(root), &cfg, &mut Facts::default())
+            .checks
+            .into_iter()
+            .find(|c| c.id == "cpu.budget")
+            .unwrap()
+    }
+
     #[test]
     fn gens() {
         assert_eq!(
             generation("AuthenticAMD", 25, 0x11, 1),
             "AMD Zen 4 (Genoa/Bergamo)"
         );
+        // Ryzen 5000 (Vermeer) is family 0x19 model 0x21: Zen 3, not Zen 4
+        assert_eq!(
+            generation("AuthenticAMD", 0x19, 0x21, 0),
+            "AMD Zen 3 (Milan)"
+        );
         assert_eq!(generation("GenuineIntel", 6, 106, 6), "Intel Ice Lake-SP");
         assert_eq!(generation("GenuineIntel", 6, 1, 1), "");
+    }
+
+    /// The budget uses the smallest OSD and counts physical cores: SMT siblings do not make a 4th core.
+    #[test]
+    fn core_budget_uses_the_smallest_physical_core_count() {
+        let r = smt_root("budget");
+        assert_eq!(
+            budget(&r, "[osd.0]\nflashstore_lcores = 0-2\n").status,
+            crate::Status::Warn,
+            "3 physical cores"
+        );
+        let c = budget(&r, "[osd.0]\nflashstore_lcores = 0-3\n");
+        assert_eq!(c.status, crate::Status::Ok, "{}", c.value);
+        assert!(c.value.contains("min 4 physical cores/OSD"), "{}", c.value);
+        assert!(!c.value.contains("assumed"), "{}", c.value);
+        // 8 and 12 logical cpus of this host are 8 physical cores: never too many
+        for n in [8, 12] {
+            assert_eq!(
+                budget(&r, &format!("[osd.0]\nflashstore_lcores = 0-{}\n", n - 1)).status,
+                crate::Status::Ok
+            );
+        }
+        // one OSD below the minimum warns although the other one has 8 physical cores
+        let c = budget(
+            &r,
+            "[osd.1]\nflashstore_lcores = 0-7\n[osd.2]\nflashstore_lcores = 8-10\n",
+        );
+        assert_eq!(c.status, crate::Status::Warn, "{}", c.value);
+        assert!(c.value.contains("min 3 physical cores/OSD"), "{}", c.value);
+        // a bare flashstore_cores count is assumed at the host's SMT factor (4 / 2 = 2 physical cores)
+        let c = budget(&r, "[osd.0]\nflashstore_cores = 4\n");
+        assert_eq!(c.status, crate::Status::Warn, "{}", c.value);
+        assert!(c.value.contains("assumed"), "{}", c.value);
+        assert!(c.value.contains("min 2 physical cores/OSD"), "{}", c.value);
+        // no core plan: N/A
+        assert_eq!(budget(&r, "[osd.0]\n").status, crate::Status::Na);
+        let _ = std::fs::remove_dir_all(r);
     }
 }

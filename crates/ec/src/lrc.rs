@@ -370,6 +370,28 @@ struct Layer {
     usable: bool,
 }
 
+impl Layer {
+    fn recoverable(&self, erased: u128) -> bool {
+        if erased.count_ones() as usize > self.ml {
+            return false;
+        }
+        let Code::Bit(code) = &self.code else {
+            return true;
+        };
+        if code.is_mds() {
+            return true;
+        }
+        let available: Vec<usize> = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter_map(|(raw, &position)| (erased >> position & 1 == 0).then_some(raw))
+            .collect();
+        let want: Vec<usize> = (0..self.chunks.len()).collect();
+        self.code.read_set(&want, &available).is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LrcCodec {
     n: usize,
@@ -379,8 +401,6 @@ pub struct LrcCodec {
     /// position -> raw
     inv: Vec<usize>,
     layers: Vec<Layer>,
-    /// Some encoded layer codes into a mapping data position (spec ec-parity.md 14.2): [`LrcCodec::encode_all`].
-    rewrites: bool,
     /// First layer a full-stripe encode runs (spec ec-lrc.md 3.1): when a later layer touches every position, the layers
     /// before it are never encoded (their parity positions stay zero, as classic writes them) and must not serve decodes.
     top: usize,
@@ -471,23 +491,27 @@ impl LrcCodec {
             .iter()
             .rposition(|l| l.mask & full == full)
             .unwrap_or(0);
+        // Only layers that run in a full-stripe encode can overwrite a client data position.
+        if let Some((i, _)) = layers
+            .iter()
+            .enumerate()
+            .skip(top)
+            .find(|(_, l)| l.chunks[l.kl..].iter().any(|&p| inv[p] < k))
+        {
+            return Err(format!("lrc: layer {i} rewrites client data"));
+        }
         // coding positions of the layers after each one (classic encodes first to last, later layers overwrite)
         let mut later = 0u128;
         for l in layers[top..].iter_mut().rev() {
             l.usable = l.mask & later == 0;
             later |= l.mask & !l.chunks[..l.kl].iter().fold(0u128, |a, &p| a | 1 << p);
         }
-        let dmask = dpos.iter().fold(0u128, |a, &p| a | 1 << p);
-        let rewrites = layers[top..]
-            .iter()
-            .any(|l| l.chunks[l.kl..].iter().any(|&p| dmask >> p & 1 == 1));
         Ok(LrcCodec {
             n,
             k,
             map,
             inv,
             layers,
-            rewrites,
             top,
             unit,
         })
@@ -511,70 +535,10 @@ impl LrcCodec {
         (1u128 << self.n) - 1
     }
 
-    /// A layer codes into a data position: [`Self::encode_all`] (data chunks change).
-    pub fn rewrites_data(&self) -> bool {
-        self.rewrites
-    }
-
-    /// Every raw chunk (`out.len() == n`): data placed at the mapping D positions, then the layers first to last,
-    /// each writing its `c` positions, also over data (classic literal order, spec ec-parity.md 14.2). Positions no
-    /// layer writes stay zero (classic: uninitialised memory, oracle `pools/lrccOnD` shard 2).
-    pub fn encode_all(&self, data: &[&[u8]], out: &mut [&mut [u8]]) {
-        assert_eq!(data.len(), self.k);
-        assert_eq!(out.len(), self.n);
-        // move the caller's buffers into position slots: raw r is written at position map[r]
-        let mut slots: Vec<Option<&mut [u8]>> = (0..self.n).map(|_| None).collect();
-        for (r, o) in out.iter_mut().enumerate() {
-            slots[self.map[r]] = Some(std::mem::take(o));
-        }
-        for (r, &p) in self.map.iter().enumerate() {
-            let s = slots[p].as_mut().expect("every position has a buffer");
-            if r < self.k {
-                s.copy_from_slice(data[r]);
-            } else {
-                s.fill(0);
-            }
-        }
-        // layers write straight into their positions (in place: no per-layer copy of the codeword)
-        for l in &self.layers[self.top..] {
-            let mut outs: Vec<&mut [u8]> = Vec::with_capacity(l.ml);
-            for &p in &l.chunks[l.kl..] {
-                outs.push(slots[p].take().expect("coding position is not an input"));
-            }
-            {
-                let ins: Vec<&[u8]> = l.chunks[..l.kl]
-                    .iter()
-                    .map(|&p| &slots[p].as_ref().expect("input position is set")[..])
-                    .collect();
-                l.code.encode(&ins, &mut outs);
-            }
-            for (&p, o) in l.chunks[l.kl..].iter().zip(outs) {
-                slots[p] = Some(o);
-            }
-        }
-        for (r, o) in out.iter_mut().enumerate() {
-            *o = slots[self.map[r]]
-                .take()
-                .expect("every position has a buffer");
-        }
-    }
-
-    /// Parity raw chunks k..n. Data chunks are unchanged only when ![`Self::rewrites_data`].
+    /// Parity raw chunks k..n.
     pub fn encode(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) {
         assert_eq!(data.len(), self.k);
         assert_eq!(parity.len(), self.n - self.k);
-        if self.rewrites {
-            let len = data.first().map_or(0, |d| d.len());
-            let mut all = vec![vec![0u8; len]; self.n];
-            {
-                let mut o: Vec<&mut [u8]> = all.iter_mut().map(|v| &mut v[..]).collect();
-                self.encode_all(data, &mut o);
-            }
-            for (p, v) in parity.iter_mut().zip(&all[self.k..]) {
-                p.copy_from_slice(v);
-            }
-            return;
-        }
         // data chunks stay where the caller has them; only the parity slots are writable positions
         let mut src: Vec<Option<&[u8]>> = vec![None; self.n];
         for (r, d) in data.iter().enumerate() {
@@ -646,7 +610,7 @@ impl LrcCodec {
                 break;
             }
             let le = e & l.mask;
-            if le == 0 || le.count_ones() as usize > l.ml {
+            if le == 0 || !l.recoverable(le) {
                 continue;
             }
             let get = |p: usize| src[p].or(rec[p].as_deref());
@@ -725,7 +689,7 @@ impl LrcCodec {
                 continue;
             }
             let er = l.mask & e_nr;
-            if er.count_ones() as usize > l.ml {
+            if !l.recoverable(er) {
                 continue;
             }
             min |= l.mask & !e_nr;
@@ -739,7 +703,7 @@ impl LrcCodec {
         let mut e = e_total;
         for l in self.layers[self.top..].iter().rev().filter(|l| l.usable) {
             let le = l.mask & e;
-            if le != 0 && le.count_ones() as usize <= l.ml {
+            if le != 0 && l.recoverable(le) {
                 e &= !le;
             }
         }
@@ -1079,6 +1043,47 @@ mod tests {
     }
 
     #[test]
+    fn blaum_roth_layer_rejects_singular_survivors() {
+        let spec = LrcSpec::from_map(&pm(&[
+            ("mapping", "DDD__"),
+            (
+                "layers",
+                r#"[["DDDcc","plugin=jerasure technique=blaum_roth w=7 packetsize=4"]]"#,
+            ),
+        ]))
+        .unwrap();
+        let codec = LrcCodec::new(&spec, "isa").unwrap();
+        let len = codec.unit();
+        let chunks = encode_all(&codec, len);
+        let want = [0, 1, 2, 3, 4];
+
+        for first in 0..codec.n {
+            for second in first + 1..codec.n {
+                let avail: Vec<usize> = want
+                    .into_iter()
+                    .filter(|&raw| raw != first && raw != second)
+                    .collect();
+                let have: Vec<(usize, &[u8])> = avail
+                    .iter()
+                    .map(|&raw| (raw, chunks[raw].as_slice()))
+                    .collect();
+                let mut a = vec![0; len];
+                let mut b = vec![0; len];
+                let result = codec.decode_into(&have, &[first, second], &mut [&mut a, &mut b]);
+                if (first, second) == (0, 2) {
+                    assert_eq!(result, Err(DecodeError::Unrecoverable));
+                    assert_eq!(codec.read_set(&want, &avail), None);
+                    assert_eq!(codec.read_set(&[first], &avail), None);
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!([a, b], [chunks[first].clone(), chunks[second].clone()]);
+                    assert_eq!(codec.read_set(&want, &avail), Some(avail));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn brute_force_222_jerasure() {
         brute(
             &LrcCodec::new(&kml(2, 2, 2).unwrap(), "jerasure").unwrap(),
@@ -1095,48 +1100,26 @@ mod tests {
     }
 
     #[test]
-    fn layers_coding_into_data() {
-        // spec ec-parity.md 14.2: layer 0 codes into data position 0, layer 1 into data position 1 (an input of layer
-        // 0, whose relation then no longer holds on the stored chunks: unusable)
-        let l = "[[\"cDDc\",\"\"],[\"DcD_\",\"\"]]";
+    fn rejects_layers_coding_into_data() {
+        let l = r#"[["cDDc",""],["DcD_",""]]"#;
         let s = LrcSpec::from_map(&pm(&[("mapping", "DD__"), ("layers", l)])).unwrap();
-        let c = LrcCodec::new(&s, "isa").unwrap();
-        assert!(c.rewrites_data());
         assert_eq!(
-            c.layers.iter().map(|l| l.usable).collect::<Vec<_>>(),
-            [false, true]
+            LrcCodec::new(&s, "isa").unwrap_err(),
+            "lrc: layer 0 rewrites client data"
         );
-        let d: Vec<Vec<u8>> = (0..2u8)
-            .map(|i| (0..32u8).map(|b| b * 7 + i + 1).collect())
-            .collect();
-        let dr: Vec<&[u8]> = d.iter().map(|v| &v[..]).collect();
-        let mut all = vec![vec![0u8; 32]; 4];
-        {
-            let mut o: Vec<&mut [u8]> = all.iter_mut().map(|v| &mut v[..]).collect();
-            c.encode_all(&dr, &mut o);
+    }
+
+    #[test]
+    fn skipped_layer_coding_into_data_does_not_change_the_encode() {
+        // The later full layer is the only one that runs (ec-lrc.md 3.1).
+        let layers = r#"[["cDDc",""],["DDcc",""]]"#;
+        let s = LrcSpec::from_map(&pm(&[("mapping", "DD__"), ("layers", layers)])).unwrap();
+        let c = LrcCodec::new(&s, "isa").unwrap();
+        assert_eq!(c.top, 1);
+        let all = encode_all(&c, 32);
+        for ((p, a), b) in all[2].iter().zip(&all[0]).zip(&all[1]).take(32) {
+            assert_eq!(*p, a ^ b);
         }
-        // literal order: position 2 is never written (zero), data chunk 0 overwritten by layer 0, then position 1 by
-        // layer 1 (first parity rows are XOR: position 0 = d1 ^ 0, position 1 = position 0 ^ 0)
-        assert!(all[2].iter().all(|b| *b == 0));
-        assert_eq!((&all[0], &all[1]), (&d[1], &d[1]));
-        let mut par = vec![vec![0u8; 32]; 2];
-        {
-            let mut p: Vec<&mut [u8]> = par.iter_mut().map(|v| &mut v[..]).collect();
-            c.encode(&dr, &mut p);
-        }
-        assert_eq!(par[..], all[2..]);
-        // only the usable layer repairs: position 1 from positions 0 and 2; position 3 (layer 0 only) is lost for good
-        let set = c.read_set(&[1], &[0, 2, 3]).unwrap();
-        assert_eq!(set, [0, 2]);
-        let mut out = vec![0u8; 32];
-        c.decode_into(
-            &[(0, &all[0][..]), (2, &all[2][..])],
-            &[1],
-            &mut [&mut out[..]],
-        )
-        .unwrap();
-        assert_eq!(out, all[1]);
-        assert!(c.read_set(&[3], &[0, 1, 2]).is_none());
     }
 
     #[test]

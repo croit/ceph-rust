@@ -257,9 +257,10 @@ fn run_op(c: &mut MemCtx, s: &Stmt) -> (i32, Vec<u8>) {
         },
         b"stat" => match c.stat() {
             Ok(st) => {
+                let mtime = st.mtime.to_wire();
                 let mut o = st.size.to_le_bytes().to_vec();
-                o.extend(st.mtime.sec.to_le_bytes());
-                o.extend(st.mtime.nsec.to_le_bytes());
+                o.extend(mtime.sec.to_le_bytes());
+                o.extend(mtime.nsec.to_le_bytes());
                 (0, o)
             }
             Err(e) => (e, vec![]),
@@ -407,7 +408,7 @@ pub fn replay(name: &str) -> Vec<String> {
     let want_t = cap_time(&cap);
     assert_eq!(msgs.len(), caps.len(), "{name}: message count");
     let mut store = MemStore::new();
-    store.env.now = denc::types::UTime::new(want_t, 0); // same clock as the recording: literals near "now" normalize alike
+    store.env.now = denc::types::Time::new(i64::from(want_t), 0); // same clock as the recording: literals near "now" normalize alike
     let mut bad = Vec::new();
     for (i, (m, (text, want))) in msgs.iter().zip(&caps).enumerate() {
         let got = run_message(&mut store, "obj", m);
@@ -437,7 +438,7 @@ pub fn replay(name: &str) -> Vec<String> {
             // classic reports rval 0 for ops after the failing one only; compared ops all ran
             COMPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (gn, wn) = (
-                normalize(st, &g.1, store.env.now.sec),
+                normalize(st, &g.1, store.env.now.to_wire().sec),
                 normalize(st, &w.1, want_t),
             );
             if g.0 != w.0 || gn != wn {

@@ -15,7 +15,7 @@ use super::types::*;
 use crate::ctx::{ClsCtx, OmapMap, omap_scan};
 use crate::errno::*;
 use crate::registry::Reply;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 use denc::{Decode, Decoder, Encode};
 use std::ops::ControlFlow::{Break, Continue};
 
@@ -487,7 +487,7 @@ pub fn prepare_op<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
         &op.tag,
         PendingInfo {
             state: state::PENDING_MODIFY,
-            timestamp: c.now(),
+            timestamp: c.now().to_wire(),
             op: op.op,
         },
     );
@@ -605,8 +605,8 @@ const SUGGEST_REMOVE: u8 = b'r';
 const SUGGEST_UPDATE: u8 = b'u';
 const SUGGEST_LOG_OP: u8 = 0x80;
 
-fn utime_ns(t: UTime) -> u128 {
-    t.sec as u128 * 1_000_000_000 + t.nsec as u128
+fn utime_ns(t: UTime) -> u64 {
+    crate::ctx::nanos(Time::from_wire(t))
 }
 
 /// `dir_suggest_changes` (RW): repair suggestions from listing; input = records until the end:
@@ -622,7 +622,7 @@ pub fn dir_suggest_changes<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
     } else {
         DEFAULT_TAG_TIMEOUT
     };
-    let timeout_ns = timeout_s as u128 * 1_000_000_000;
+    let timeout_ns = timeout_s.saturating_mul(1_000_000_000);
     let now = c.now();
     let mut header_changed = false;
     let mut d = Decoder::new(input);
@@ -641,8 +641,9 @@ pub fn dir_suggest_changes<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
         if !disk_bytes.is_empty() {
             disk = DirEntry::decode(&mut Decoder::new(&disk_bytes)).inval()?;
             // drop (in memory) pending ops whose tag timeout expired
-            disk.pending
-                .retain(|(_, p)| utime_ns(now) <= utime_ns(p.timestamp) + timeout_ns);
+            disk.pending.retain(|(_, p)| {
+                crate::ctx::nanos(now) <= utime_ns(p.timestamp).saturating_add(timeout_ns)
+            });
         }
         if change.index_ver < disk.index_ver {
             continue; // a pending op completed since the suggestion was made

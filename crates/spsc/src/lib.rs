@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -184,12 +184,19 @@ impl<T> Producer<T> {
 
     /// A push would succeed now (fresh look at the consumer's position).
     pub fn has_space(&self) -> bool {
+        self.free() != 0
+    }
+
+    /// Pushes that would succeed now (fresh look at the consumer's position): the
+    /// free slots up to the ring capacity.
+    pub fn free(&self) -> usize {
         let r = &*self.ring;
-        r.tail
+        let used = r
+            .tail
             .0
             .load(Ordering::Relaxed)
-            .wrapping_sub(r.head.0.load(Ordering::Acquire))
-            <= r.mask
+            .wrapping_sub(r.head.0.load(Ordering::Acquire));
+        r.mask + 1 - used
     }
 }
 
@@ -349,6 +356,23 @@ mod tests {
         assert_eq!(p.push_or_want(3), Ok(()));
         assert_eq!(c.pop(), Some(2));
         assert!(!c.take_want());
+    }
+
+    #[test]
+    fn free_reports_the_remaining_slots() {
+        let (mut p, mut c) = super::channel::<u32>(4);
+        assert_eq!(p.free(), 4);
+        p.push(1).unwrap();
+        p.push(2).unwrap();
+        assert_eq!(p.free(), 2);
+        assert!(p.has_space());
+        assert_eq!(c.pop(), Some(1));
+        assert_eq!(p.free(), 3);
+        for v in 2..5 {
+            p.push(v).unwrap();
+        }
+        assert_eq!(p.free(), 0);
+        assert!(!p.has_space());
     }
 
     #[test]

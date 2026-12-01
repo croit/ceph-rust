@@ -49,10 +49,19 @@ pub(crate) fn my_owner() -> Option<u16> {
         .flatten()
 }
 
+/// One owner's inbox of returned blocks.
+#[derive(Debug)]
+#[cfg_attr(feature = "spdk", repr(align(64)))]
+struct Inbox {
+    head: AtomicUsize,
+    #[cfg(any(feature = "spdk", test))]
+    releases: AtomicU64,
+}
+
 /// Per-owner inboxes of returned blocks.
 #[derive(Debug)]
 pub(crate) struct Returns {
-    heads: [AtomicUsize; MAX_OWNERS],
+    inboxes: [Inbox; MAX_OWNERS],
     /// Blocks taken back by their owner / pushes refused (owner retired or unknown: the dropper keeps the block).
     hits: AtomicU64,
     refused: AtomicU64,
@@ -84,7 +93,13 @@ impl Iterator for Chain<'_> {
 impl Returns {
     pub(crate) const fn new() -> Self {
         Returns {
-            heads: [const { AtomicUsize::new(0) }; MAX_OWNERS],
+            inboxes: [const {
+                Inbox {
+                    head: AtomicUsize::new(0),
+                    #[cfg(any(feature = "spdk", test))]
+                    releases: AtomicU64::new(0),
+                }
+            }; MAX_OWNERS],
             hits: AtomicU64::new(0),
             refused: AtomicU64::new(0),
         }
@@ -92,10 +107,16 @@ impl Returns {
 
     /// Return the block at `addr` (4 KiB aligned, at least 16 bytes, no longer referenced by anyone) of pool `key` to
     /// `owner`. False = not accepted (retired or unknown owner, unusable address): the caller keeps the block.
-    pub(crate) fn put(&self, owner: u16, addr: usize, key: usize) -> bool {
-        let Some(head) = self.heads.get(owner as usize) else {
+    pub(crate) fn put<const TRACK_RELEASE: bool>(
+        &self,
+        owner: u16,
+        addr: usize,
+        key: usize,
+    ) -> bool {
+        let Some(inbox) = self.inboxes.get(owner as usize) else {
             return false;
         };
+        let head = &inbox.head;
         if addr == 0 || !addr.is_multiple_of(4096) {
             return false;
         }
@@ -111,15 +132,29 @@ impl Returns {
             // SAFETY: as above, the block is still ours until the CAS publishes it.
             unsafe { node.write(h) };
             match head.compare_exchange_weak(h, addr, Ordering::Release, Ordering::Relaxed) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    #[cfg(any(feature = "spdk", test))]
+                    if TRACK_RELEASE {
+                        inbox.releases.fetch_add(1, Ordering::Release);
+                    }
+                    return true;
+                }
                 Err(now) => h = now,
             }
         }
     }
 
+    /// Releases to this inbox, sampled by its owner when retrying a DMA allocation.
+    #[cfg(any(feature = "spdk", test))]
+    pub(crate) fn release_epoch(&self, owner: u16) -> u64 {
+        self.inboxes[owner as usize]
+            .releases
+            .load(Ordering::Acquire)
+    }
+
     /// Everything returned to `owner` so far (the owner's thread only: one consumer).
     pub(crate) fn take_all(&self, owner: u16) -> Chain<'_> {
-        let head = &self.heads[owner as usize];
+        let head = &self.inboxes[owner as usize].head;
         let at = match head.load(Ordering::Relaxed) {
             0 | DEAD => 0,
             _ => head.swap(0, Ordering::Acquire),
@@ -132,7 +167,10 @@ impl Returns {
 
     /// The owner ends: refuse further returns and hand back what is parked.
     pub(crate) fn retire(&self, owner: u16) -> Chain<'_> {
-        let at = match self.heads[owner as usize].swap(DEAD, Ordering::Acquire) {
+        let at = match self.inboxes[owner as usize]
+            .head
+            .swap(DEAD, Ordering::Acquire)
+        {
             DEAD => 0,
             h => h,
         };
@@ -172,8 +210,10 @@ mod tests {
         let r = Returns::new();
         let blocks: Vec<usize> = (0..4096).map(|_| block()).collect();
         for (i, &b) in blocks.iter().enumerate() {
-            assert!(r.put(3, b, 1 + i % 2));
+            assert!(r.put::<true>(3, b, 1 + i % 2));
         }
+        assert_eq!(r.release_epoch(3), blocks.len() as u64);
+        assert_eq!(r.release_epoch(4), 0);
         assert_eq!(
             r.take_all(4).count(),
             0,
@@ -198,9 +238,9 @@ mod tests {
     #[test]
     fn rejects_unusable_addresses_and_unknown_owners() {
         let r = Returns::new();
-        assert!(!r.put(0, 0, 1));
-        assert!(!r.put(0, 4097, 1));
-        assert!(!r.put(MAX_OWNERS as u16, 4096, 1));
+        assert!(!r.put::<false>(0, 0, 1));
+        assert!(!r.put::<false>(0, 4097, 1));
+        assert!(!r.put::<false>(MAX_OWNERS as u16, 4096, 1));
         assert_eq!(r.take_all(0).count(), 0);
     }
 
@@ -208,14 +248,14 @@ mod tests {
     fn a_retired_inbox_hands_back_its_blocks_and_refuses_more() {
         let r = Returns::new();
         let (a, b, c) = (block(), block(), block());
-        assert!(r.put(7, a, 5));
-        assert!(r.put(7, b, 6));
+        assert!(r.put::<false>(7, a, 5));
+        assert!(r.put::<false>(7, b, 6));
         let mut got: Vec<_> = r.retire(7).collect();
         got.sort_unstable();
         let mut want = vec![(a, 5), (b, 6)];
         want.sort_unstable();
         assert_eq!(got, want);
-        assert!(!r.put(7, c, 1), "retired");
+        assert!(!r.put::<false>(7, c, 1), "retired");
         assert_eq!(r.stats().1, 1);
         assert_eq!(r.take_all(7).count(), 0);
         assert_eq!(r.retire(7).count(), 0, "retiring twice is harmless");
@@ -231,7 +271,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mine: Vec<usize> = (0..per).map(|_| block()).collect();
                     for &b in &mine {
-                        assert!(R.put(9, b, 2));
+                        assert!(R.put::<false>(9, b, 2));
                     }
                     mine
                 })

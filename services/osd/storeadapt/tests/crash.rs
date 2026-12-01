@@ -45,6 +45,7 @@ fn workload(seed: u64, n: usize) -> (SpgT, Vec<StoreTxn>) {
             t.push(StoreOp::LogTrim {
                 to: Eversion::new(g.epoch, g.ver.saturating_sub(4)),
                 dups_from: Some(Eversion::new(g.epoch, g.ver.saturating_sub(4 + r.below(6)))),
+                skipped: None,
                 tail_up: false,
             });
         }
@@ -110,7 +111,7 @@ fn scenario(
     }
     let mut ok = 0;
     for t in txns {
-        match ad.try_submit(s, t) {
+        match ad.try_submit(&store::Mounting::for_tests(), s, t) {
             Ok(()) => ok += 1,
             Err(_) if disk.crashed() => break,
             Err(e) => return Err(format!("submit: {e}")),
@@ -164,6 +165,7 @@ fn matrix(seed: u64, n: usize, policies: &[CrashPolicy], stride: u64) -> (u64, u
             ckpt_wal_pct: 4,
             ..StoreCfg::default().shard
         },
+        ..StoreCfg::default()
     };
     let sim = sim_cfg(40, seed);
     let img = fresh_image(&sim, 1, 512);
@@ -173,7 +175,7 @@ fn matrix(seed: u64, n: usize, policies: &[CrashPolicy], stride: u64) -> (u64, u
     ad.submit_create(s);
     let e0 = disk.events();
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     let events = disk.events() - e0;
     drop(ad);
@@ -181,19 +183,16 @@ fn matrix(seed: u64, n: usize, policies: &[CrashPolicy], stride: u64) -> (u64, u
     let mut k = 0;
     while k < events {
         for (pi, pol) in policies.iter().enumerate() {
-            match scenario(
-                &img,
-                &sim,
-                &cfg,
-                s,
-                &txns,
-                Some(k),
-                *pol,
-                k * 5 + pi as u64 + 1,
-            ) {
-                Ok((_, c)) => {
+            // the same workload and device seed as the dry run: the cut trace is the counted one, so every boundary
+            // is really reached (a different seed would move them and silently skip the later ones)
+            match scenario(&img, &sim, &cfg, s, &txns, Some(k), *pol, seed) {
+                Ok((_, crashed)) => {
+                    assert!(
+                        crashed,
+                        "seed {seed} k={k} policy#{pi}: crash point not reached ({events} counted events)"
+                    );
                     n_s += 1;
-                    n_c += c as u64;
+                    n_c += crashed as u64;
                 }
                 Err(e) => panic!("seed {seed} k={k} policy#{pi}: {e}"),
             }
@@ -252,6 +251,7 @@ fn same_version_dups_survive_crash_during_trim_and_rewrite() {
                     StoreOp::LogTrim {
                         to: e.version,
                         dups_from: Some(e.version),
+                        skipped: None,
                         tail_up: false,
                     },
                     if replace {
@@ -273,18 +273,23 @@ fn same_version_dups_survive_crash_during_trim_and_rewrite() {
         ad.submit_create(s);
         let start = disk.events();
         for t in &txns {
-            ad.try_submit(s, t).unwrap();
+            ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
         }
         let events = disk.events() - start;
         drop(ad);
-        for k in 0..=events {
+        for k in 0..events {
             for policy in [
                 CrashPolicy::DROP_ALL,
                 CrashPolicy::PERSIST_ALL,
                 CrashPolicy::MIXED,
             ] {
-                scenario(&img, &sim, &cfg, s, &txns, Some(k), policy, 7)
+                // seed 7 = the dry run's device seed: the counted trace is the one that is cut
+                let (_, crashed) = scenario(&img, &sim, &cfg, s, &txns, Some(k), policy, 7)
                     .unwrap_or_else(|e| panic!("replace={replace} boundary={k}: {e}"));
+                assert!(
+                    crashed,
+                    "replace={replace} boundary={k}: crash point not reached ({events} counted events)"
+                );
             }
         }
     }
@@ -298,7 +303,7 @@ fn pg_txns_survive_crash_more_seeds() {
 }
 
 #[test]
-#[ignore = "soak"]
+#[ignore = "T4: soak"]
 fn pg_crash_soak() {
     for seed in 20..40 {
         matrix(
@@ -323,6 +328,7 @@ fn pg_removal_resumes_after_crash() {
             ckpt_wal_pct: 4,
             ..StoreCfg::default().shard
         },
+        ..StoreCfg::default()
     };
     let sim = sim_cfg(40, 5);
     let img = fresh_image(&sim, 1, 512);
@@ -331,36 +337,40 @@ fn pg_removal_resumes_after_crash() {
     let (disk, ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     ad.remove_batch.set(3);
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let base = disk.image();
     drop(ad);
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
     let (d0, a0) = open(&base, &sim, &cfg);
     a0.remove_batch.set(3);
     let e0 = d0.events();
-    a0.try_submit(s, &rm).unwrap();
+    a0.try_submit(&store::Mounting::for_tests(), s, &rm)
+        .unwrap();
     a0.finish_removals().unwrap();
     let events = d0.events() - e0;
     assert!(events > 10);
     let mut states = (0, 0, 0);
     for k in 0..events {
-        let mut s2 = sim.clone();
-        s2.seed = 100 + k;
-        let (d, a) = open(&base, &s2, &cfg);
+        // the dry run's device seed (`sim`): the counted trace is the one that is cut
+        let (d, a) = open(&base, &sim, &cfg);
         a.remove_batch.set(3);
         d.arm_crash(d.events() + k);
-        let r = a.try_submit(s, &rm);
+        let r = a.try_submit(&store::Mounting::for_tests(), s, &rm);
         let _ = r;
         let _ = a.finish_removals();
+        assert!(
+            d.crashed(),
+            "k={k}: crash point not reached ({events} counted events)"
+        );
         d.crash_now();
         let img = d.crash_image(CrashPolicy::MIXED);
         drop(a);
-        let (_d2, mut a2) = open(&img, &sim, &cfg);
+        let (_d2, a2) = open(&img, &sim, &cfg);
         let listed = a2.list_pgs().contains(&s);
         let pending = a2.pending_removals().unwrap().contains(&s);
         match (listed, pending) {
@@ -372,13 +382,14 @@ fn pg_removal_resumes_after_crash() {
         assert_eq!(a2.resume_removals().unwrap(), pending as usize);
         if listed {
             // not yet started: PG intact, remove it now
-            a2.submit(s, &rm);
+            a2.try_submit(&store::Mounting::for_tests(), s, &rm)
+                .unwrap();
         }
         a2.finish_removals().unwrap();
         assert!(a2.load_pg(s).is_none() && !a2.list_pgs().contains(&s));
         a2.with_store(|st| {
             assert!(st.list_colls().unwrap().is_empty(), "collections left");
-            st.checkpoint().unwrap();
+            st.checkpoint(&store::Mounting::for_tests()).unwrap();
         });
     }
     eprintln!("removal crash states (intact, resumed, gone): {states:?}");
@@ -395,6 +406,7 @@ fn queued_pg_removal_never_leaves_a_half_emptied_pg_without_its_marker() {
             ckpt_wal_pct: 4,
             ..StoreCfg::default().shard
         },
+        ..StoreCfg::default()
     };
     let sim = sim_cfg(44, 5);
     let img = fresh_image(&sim, 1, 512);
@@ -403,15 +415,15 @@ fn queued_pg_removal_never_leaves_a_half_emptied_pg_without_its_marker() {
     let (disk, ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     let nobj = ad.object_stats(s).0;
     assert!(nobj > 10, "workload has objects: {nobj}");
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let base = disk.image();
     drop(ad);
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
     let (d0, mut a0) = open(&base, &sim, &cfg);
     a0.remove_batch.set(3);
@@ -422,17 +434,20 @@ fn queued_pg_removal_never_leaves_a_half_emptied_pg_without_its_marker() {
     assert!(events > 10);
     let mut states = (0, 0, 0);
     for k in 0..events {
-        let mut s2 = sim.clone();
-        s2.seed = 200 + k;
-        let (d, mut a) = open(&base, &s2, &cfg);
+        // the dry run's device seed (`sim`): the counted trace is the one that is cut
+        let (d, mut a) = open(&base, &sim, &cfg);
         a.remove_batch.set(3);
         d.arm_crash(d.events() + k);
         let _ = a.queue(s, &rm, 1);
         let _ = a.finish_removals();
+        assert!(
+            d.crashed(),
+            "k={k}: crash point not reached ({events} counted events)"
+        );
         d.crash_now();
         let img = d.crash_image(CrashPolicy::MIXED);
         drop(a);
-        let (_d2, mut a2) = open(&img, &sim, &cfg);
+        let (_d2, a2) = open(&img, &sim, &cfg);
         let listed = a2.list_pgs().contains(&s);
         let pending = a2.pending_removals().unwrap().contains(&s);
         match (listed, pending) {
@@ -451,13 +466,121 @@ fn queued_pg_removal_never_leaves_a_half_emptied_pg_without_its_marker() {
         assert_eq!(a2.resume_removals().unwrap(), pending as usize);
         a2.finish_removals().unwrap();
         if listed {
-            a2.submit(s, &rm);
+            a2.try_submit(&store::Mounting::for_tests(), s, &rm)
+                .unwrap();
+            a2.finish_removals().unwrap();
         }
         assert!(a2.load_pg(s).is_none() && !a2.list_pgs().contains(&s));
         a2.with_store(|st| assert!(st.list_colls().unwrap().is_empty(), "collections left"));
     }
     eprintln!("queued removal crash states (intact, resumed, gone): {states:?}");
     assert!(states.0 > 0 && states.1 > 0);
+}
+
+/// A repeated `RemovePg` completes only with the first one's marker (adr 0008): two removals queued back to back, no
+/// poll between them, then a power cut that drops everything. The second one may not answer `Durable` on queue
+/// membership alone: the acked removal would be undone by the crash (the PG comes back intact).
+#[test]
+fn repeated_removal_completes_only_with_the_first_markers_durability() {
+    let cfg = StoreCfg::default();
+    let sim = sim_cfg(40, 5);
+    let img = fresh_image(&sim, 1, 512);
+    let s = spg(1, 0);
+    let (_, txns) = workload(3, 12);
+    let (disk, ad) = open(&img, &sim, &cfg);
+    ad.submit_create(s);
+    for t in &txns {
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
+    }
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
+    let base = disk.image();
+    drop(ad);
+    let rm = StoreTxn {
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
+    };
+    let queue_twice = |a: &mut Ad| -> Vec<u64> {
+        let mut acked = Vec::new();
+        for (tok, t) in [(1u64, &rm), (2, &rm)] {
+            match a.queue(s, t, tok) {
+                Queued::Durable => acked.push(tok),
+                Queued::Pending => {}
+                q => panic!("token {tok}: {q:?}"),
+            }
+        }
+        acked
+    };
+    let (d, mut a) = open(&base, &sim, &cfg);
+    let acked = queue_twice(&mut a);
+    // nothing polled: the marker is still in the queue, so nothing of it is durable
+    d.crash_now();
+    let cimg = d.crash_image(CrashPolicy::DROP_ALL);
+    drop(a);
+    let (_d2, a2) = open(&cimg, &sim, &cfg);
+    let listed = a2.list_pgs().contains(&s);
+    let pending = a2.pending_removals().unwrap().contains(&s);
+    if !acked.is_empty() {
+        assert!(
+            !listed || pending,
+            "power cut resurrected an acknowledged removal (acked {acked:?}, listed {listed}, pending {pending})"
+        );
+    }
+    // the acked removals arrive only once the marker is durable, and then in order
+    let (_d3, mut a3) = open(&base, &sim, &cfg);
+    assert_eq!(queue_twice(&mut a3), Vec::<u64>::new());
+    assert_eq!(acks(&mut a3, 2), vec![(s, 1), (s, 2)]);
+    assert!(
+        a3.pending_removals().unwrap().contains(&s),
+        "the marker is durable, the objects are not deleted yet"
+    );
+    // a removal queued once the marker is durable completes at once
+    assert_eq!(a3.queue(s, &rm, 3), Queued::Durable);
+}
+
+/// The same for `CreatePg`: the first one is queued (visible in memory, WAL not acked), the repeat translates to no
+/// ops. The repeat may not answer `Durable` before the first one's txn is durable: a power cut would lose an acked
+/// creation.
+#[test]
+fn repeated_creation_completes_only_with_the_first_ones_wal() {
+    let cfg = StoreCfg::default();
+    let sim = sim_cfg(40, 6);
+    let img = fresh_image(&sim, 1, 512);
+    let s = spg(1, 0);
+    let (d0, a0) = open(&img, &sim, &cfg);
+    a0.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
+    let base = d0.image();
+    drop(a0);
+    let create = StoreTxn {
+        ops: vec![StoreOp::CreatePg],
+    };
+    let queue_twice = |a: &mut Ad| -> Vec<u64> {
+        let mut acked = Vec::new();
+        for (tok, t) in [(1u64, &create), (2, &create)] {
+            match a.queue(s, t, tok) {
+                Queued::Durable => acked.push(tok),
+                Queued::Pending => {}
+                q => panic!("token {tok}: {q:?}"),
+            }
+        }
+        acked
+    };
+    let (d, mut a) = open(&base, &sim, &cfg);
+    let acked = queue_twice(&mut a);
+    d.crash_now();
+    let cimg = d.crash_image(CrashPolicy::DROP_ALL);
+    drop(a);
+    let (_d2, a2) = open(&cimg, &sim, &cfg);
+    let listed = a2.list_pgs().contains(&s);
+    if !acked.is_empty() {
+        assert!(
+            listed,
+            "power cut lost an acknowledged creation (acked {acked:?})"
+        );
+    }
+    // both ack, in order, only once the create's txn is durable
+    let (_d3, mut a3) = open(&base, &sim, &cfg);
+    assert_eq!(queue_twice(&mut a3), Vec::<u64>::new());
+    assert_eq!(acks(&mut a3, 2), vec![(s, 1), (s, 2)]);
+    assert!(a3.list_pgs().contains(&s));
 }
 
 // ---------------------------------------------------------------- multi-record WAL txns (ADR 0028)
@@ -524,6 +647,7 @@ fn big_workload(seed: u64, entries: usize, dups: usize, missing: usize) -> (SpgT
         t.push(StoreOp::LogTrim {
             to: Eversion::new(g.epoch, g.ver.saturating_sub(2)),
             dups_from: Some(Eversion::new(g.epoch, g.ver.saturating_sub(40))),
+            skipped: None,
             tail_up: false,
         });
         t.push(StoreOp::PutInfo(Box::new(g.info())));
@@ -553,6 +677,7 @@ fn big_matrix(
             max_unit_blocks: unit_blocks,
             ..StoreCfg::default().shard
         },
+        ..StoreCfg::default()
     };
     let sim = sim_cfg(64, seed);
     let img = fresh_image(&sim, 1, 4096);
@@ -561,7 +686,7 @@ fn big_matrix(
     ad.submit_create(s);
     let e0 = disk.events();
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     let events = disk.events() - e0;
     assert!(
@@ -573,19 +698,15 @@ fn big_matrix(
     let mut k = 0;
     while k < events {
         for (pi, pol) in policies.iter().enumerate() {
-            match scenario(
-                &img,
-                &sim,
-                &cfg,
-                s,
-                &txns,
-                Some(k),
-                *pol,
-                k * 5 + pi as u64 + 1,
-            ) {
-                Ok((_, c)) => {
+            // same workload and device seed as the dry run: the counted trace is the one that is cut
+            match scenario(&img, &sim, &cfg, s, &txns, Some(k), *pol, seed) {
+                Ok((_, crashed)) => {
+                    assert!(
+                        crashed,
+                        "big seed {seed} k={k} policy#{pi}: crash point not reached ({events} counted events)"
+                    );
                     n_s += 1;
-                    n_c += c as u64;
+                    n_c += crashed as u64;
                 }
                 Err(e) => panic!("big seed {seed} k={k} policy#{pi}: {e}"),
             }
@@ -639,13 +760,14 @@ fn pg_removal_is_incremental_and_never_blocks_the_caller() {
     let (_disk, ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     ad.remove_batch.set(2);
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
-    ad.try_submit(s, &rm).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &rm)
+        .unwrap();
     assert!(
         ad.pending_removals().unwrap().contains(&s),
         "marker set, objects still there"
@@ -662,9 +784,10 @@ fn pg_removal_is_incremental_and_never_blocks_the_caller() {
     // re-create while a deletion is queued: the old PG is finished first, the new one starts empty
     ad.submit_create(s);
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
-    ad.try_submit(s, &rm).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &rm)
+        .unwrap();
     ad.submit_create(s);
     assert!(ad.pending_removals().unwrap().is_empty());
     ad.finish_removals().unwrap();
@@ -700,11 +823,11 @@ fn pg_recreated_through_queue_while_its_deletion_is_queued_keeps_its_data() {
     let (disk, mut ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &old {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     ad.remove_batch.set(2);
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
     assert!(matches!(ad.queue(s, &rm, 1), Queued::Pending));
     assert!(ad.step_removals_sync().unwrap(), "deletion only started");
@@ -730,7 +853,7 @@ fn pg_recreated_through_queue_while_its_deletion_is_queued_keeps_its_data() {
         same(&mem, &ad, s),
         "re-created PG = MemStore after the queued deletion ran"
     );
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     drop(ad);
     let (_d2, a2) = open(&disk.image(), &sim, &cfg);
     assert_eq!(a2.resume_removals().unwrap(), 0);
@@ -751,11 +874,11 @@ fn late_write_to_a_pg_whose_deletion_is_queued_fails_the_store() {
     let (_disk, mut ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &old {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     ad.remove_batch.set(2);
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
     assert!(matches!(ad.queue(s, &rm, 1), Queued::Pending));
     assert!(ad.step_removals_sync().unwrap(), "deletion only started");
@@ -781,13 +904,14 @@ fn pg_removal_retries_smaller_on_nospace_and_never_drops_the_deletion() {
     let (_disk, ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     ad.remove_batch.set(16);
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
-    ad.try_submit(s, &rm).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &rm)
+        .unwrap();
     // slices of 4+ objects fail: the slice shrinks 16 -> 8 -> 4 -> 2 and then goes through
     ad.remove_nospace_from.set(4);
     while ad.step_removals_sync().unwrap() {}
@@ -799,9 +923,10 @@ fn pg_removal_retries_smaller_on_nospace_and_never_drops_the_deletion() {
     // even one object does not fit: back off, keep the deletion queued, finish once there is room
     ad.submit_create(s);
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
-    ad.try_submit(s, &rm).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &rm)
+        .unwrap();
     ad.remove_batch.set(1);
     ad.remove_nospace_from.set(1); // every deletion txn fails
     let mut guard = 0;
@@ -818,8 +943,9 @@ fn pg_removal_retries_smaller_on_nospace_and_never_drops_the_deletion() {
         "{:?}",
         ad.notes.borrow()
     );
-    // room again (after the back-off): it finishes
+    // room again: the stalled step runs once the store moved (a checkpoint is its progress step, no timer)
     ad.remove_nospace_from.set(0);
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while ad.step_removals_sync().unwrap() {
         assert!(
@@ -845,11 +971,11 @@ fn nospace_on_deletion_never_fails_the_start_or_the_recreate() {
     let (disk, mut ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &old {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     ad.remove_batch.set(2);
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
     assert!(matches!(ad.queue(s, &rm, 1), Queued::Pending));
     assert!(ad.step_removals_sync().unwrap(), "deletion only started");
@@ -904,7 +1030,7 @@ fn nospace_on_deletion_never_fails_the_start_or_the_recreate() {
         same(&mem, &ad, s),
         "re-created PG = MemStore, nothing of the old PG"
     );
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     drop(ad);
 
     // (b) a restart finds a queued deletion and the store is too full to delete: it starts, the PG stays queued
@@ -912,7 +1038,7 @@ fn nospace_on_deletion_never_fails_the_start_or_the_recreate() {
     let s2 = s; // the re-created PG of (a)
     a2.remove_batch.set(2);
     assert!(matches!(a2.queue(s2, &rm, 1), Queued::Pending)); // marker queued (durable at the checkpoint), objects not deleted yet
-    a2.with_store(|st| st.checkpoint().unwrap());
+    a2.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let img3 = _d2.image();
     drop(a2);
     let (_d3, a3) = open(&img3, &sim, &cfg);
@@ -925,16 +1051,15 @@ fn nospace_on_deletion_never_fails_the_start_or_the_recreate() {
         "a PG being deleted is not loaded"
     );
     // the first steps (after the start, in the background) hit the full store: the batch halves down to one object, then
-    // the back-off note, no failure
+    // the stall note, no failure
     for _ in 0..8 {
         a3.step_removals_sync().unwrap();
-        if a3.removal_paused() {
-            break;
-        }
     }
     assert!(a3.failure().is_none());
     assert!(a3.notes.borrow().iter().any(|n| n.contains("ENOSPC")));
     a3.remove_nospace_from.set(0);
+    // the stalled step runs once the store moved: a commit of another PG is its progress step (no timer)
+    a3.submit_create(spg(3, 0));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while a3.step_removals_sync().unwrap() {
         assert!(
@@ -981,6 +1106,7 @@ fn lazy_pg_info_follows_the_store_feature_bit() {
         let e = g.entry(LogOp::MODIFY);
         last = Some((e.version, e.user_version));
         ad.try_submit(
+            &store::Mounting::for_tests(),
             s,
             &StoreTxn {
                 ops: vec![StoreOp::LogAppendFast(vec![peering::EncLogEntry::of(&e)])],
@@ -988,7 +1114,7 @@ fn lazy_pg_info_follows_the_store_feature_bit() {
         )
         .unwrap();
     }
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let img2 = d.image();
     drop(ad);
     let (_, ad) = open(&img2, &sim, &StoreCfg::default());
@@ -1018,12 +1144,12 @@ fn pg_removal_restart_mid_delete_resumes_in_background() {
     let (disk, ad) = open(&img, &sim, &cfg);
     ad.submit_create(s);
     for t in &txns {
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     ad.remove_batch.set(3);
     let nobj = ad.object_stats(s).0;
     assert!(nobj > 10, "workload has objects: {nobj}");
-    ad.remove_pg_async(s).unwrap();
+    ad.remove_pg_async(s, false).unwrap();
     assert_eq!(ad.removal_progress().0, 1);
     assert_eq!(
         ad.removal_progress().2,
@@ -1038,7 +1164,7 @@ fn pg_removal_restart_mid_delete_resumes_in_background() {
     }
     let (_, done, left) = ad.removal_progress();
     assert!(done > 0 && done < nobj && left < nobj);
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let image = disk.image();
     drop(ad);
 
@@ -1078,11 +1204,12 @@ fn clean_exit_checkpoint_leaves_nothing_to_replay() {
                 );
                 let mut t = store::obj::OTxn::new();
                 t.write(c, &o, 0, &[3u8; 4096]);
-                st.commit(&t).unwrap();
+                st.commit(&store::Mounting::for_tests(), &t).unwrap();
             }
         });
         if exit {
-            ad.checkpoint_on_exit().unwrap();
+            ad.checkpoint_on_exit(&store::Mounting::for_tests())
+                .unwrap();
         }
         let img = disk.image();
         let d2 = SimDisk::from_image(&img, sim);
@@ -1096,4 +1223,339 @@ fn clean_exit_checkpoint_leaves_nothing_to_replay() {
         "the stop without the exit checkpoint replays"
     );
     assert_eq!(replayed(true), 0, "a clean exit leaves nothing to replay");
+}
+
+/// adr 0756 plan row 4: a re-create queued behind the deletion of a 10k-object PG answers `Pending` at once (no queue
+/// barrier, no wait) and is acked only after the deletion ended; the new PG's txns follow it. Only polls drive it.
+#[test]
+fn recreate_behind_a_10k_object_deletion_is_pending_and_acks_after_it() {
+    let sim = sim_cfg(256, 7);
+    let img = fresh_image(&sim, 1, 1024);
+    let s = spg(1, 0);
+    let (_disk, mut ad) = open(&img, &sim, &StoreCfg::default());
+    ad.submit_create(s);
+    ad.with_store(|st| {
+        for batch in 0..100 {
+            let mut t = store::obj::OTxn::new();
+            for i in batch * 100..(batch + 1) * 100 {
+                let h = Hobject::new(format!("old-{i}").as_bytes(), SnapId::NOSNAP, i, 1, b"");
+                t.touch(
+                    CollT::Pg(s),
+                    &Ghobject::new(h, Ghobject::NO_GEN, ShardId::NO_SHARD),
+                );
+            }
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
+        }
+    });
+    assert_eq!(ad.object_stats(s).0, 10_000);
+    let (_, new) = workload(11, 6);
+    let rm = StoreTxn {
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
+    };
+    let create = StoreTxn {
+        ops: vec![StoreOp::CreatePg],
+    };
+    let before = barriers_and_clock(&ad);
+    let txns: Vec<&StoreTxn> = [&rm, &create].into_iter().chain(&new).collect();
+    for (tok, t) in (1..).zip(&txns) {
+        assert_eq!(ad.queue(s, t, tok), Queued::Pending, "token {tok}");
+    }
+    assert_eq!(
+        barriers_and_clock(&ad),
+        before,
+        "queueing took a barrier or waited"
+    );
+    let mut out = Vec::new();
+    let deadline = before.1 + 600_000_000_000;
+    let (mut polls, mut between) = (0, 0);
+    while out.len() < txns.len() {
+        let seen = out.len();
+        ad.poll_commits(&mut out);
+        polls += 1;
+        assert!(ad.failure().is_none(), "{:?}", ad.failure());
+        if seen == 0 && !out.is_empty() {
+            between = polls;
+        }
+        if out[seen..].iter().any(|(_, t)| *t == 2) {
+            between = polls - between;
+            assert!(
+                ad.pending_removals().unwrap().is_empty(),
+                "the re-create was acked while the old PG's deletion was still queued"
+            );
+        }
+        ad.with_store(|st| {
+            assert!(st.clk.t < deadline, "acks timed out: {out:?}");
+            st.idle()
+        });
+    }
+    assert_eq!(
+        out,
+        (1..=txns.len() as u64).map(|t| (s, t)).collect::<Vec<_>>()
+    );
+    assert!(
+        between >= 10_000 / storeadapt::REMOVE_BATCH,
+        "the deletion ran in {between} polls: not sliced behind the re-create"
+    );
+    let mut mem = MemStore::new();
+    for t in [&create].into_iter().chain(&new) {
+        mem.submit(s, t);
+    }
+    assert!(
+        same(&mem, &ad, s),
+        "the new PG holds its txns and nothing of the old one"
+    );
+}
+
+/// adr 0756 step 4: a queued deletion and the re-create queued behind it never interleave on disk. Crash at every I/O
+/// boundary: after recovery the PG is the old one intact (its marker was not durable), marked and resumed (the
+/// deletion was running), gone, or the new one with a prefix of its txns and neither an old object nor the marker. An
+/// acked create always survives, an acked removal never brings the old PG back.
+#[test]
+fn queued_removal_and_recreate_never_interleave_across_a_crash() {
+    let cfg = StoreCfg {
+        shard: ShardCfg {
+            ckpt_wal_pct: 4,
+            ..StoreCfg::default().shard
+        },
+        ..StoreCfg::default()
+    };
+    let sim = sim_cfg(44, 6);
+    let img = fresh_image(&sim, 1, 512);
+    let s = spg(1, 0);
+    let (_, old) = workload(3, 25);
+    let (_, new) = workload(11, 6);
+    let (disk, ad) = open(&img, &sim, &cfg);
+    ad.submit_create(s);
+    for t in &old {
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
+    }
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
+    let base = disk.image();
+    drop(ad);
+    let rm = StoreTxn {
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
+    };
+    let create = StoreTxn {
+        ops: vec![StoreOp::CreatePg],
+    };
+    let txns: Vec<&StoreTxn> = [&rm, &create].into_iter().chain(&new).collect();
+    let mem_after = |txns: &[&StoreTxn]| {
+        let mut m = MemStore::new();
+        for t in [&create].into_iter().chain(txns.iter().copied()) {
+            m.submit(s, t);
+        }
+        m
+    };
+    let mem_old = mem_after(&old.iter().collect::<Vec<_>>());
+    // queue everything, then poll until all is acked or the device crashed: the acked tokens
+    let run = |k: Option<u64>| -> (SimDisk, Vec<u64>) {
+        // the dry run's device seed (`sim`): the counted trace is the one that is cut
+        let (d, mut a) = open(&base, &sim, &cfg);
+        a.remove_batch.set(3);
+        if let Some(k) = k {
+            d.arm_crash(d.events() + k);
+        }
+        let mut acked = Vec::new();
+        for (tok, t) in (1..).zip(&txns) {
+            match a.queue(s, t, tok) {
+                Queued::Durable => acked.push(tok),
+                Queued::Pending => {}
+                q => assert!(d.crashed(), "token {tok}: {q:?}"),
+            }
+        }
+        let mut out = Vec::new();
+        let deadline = a.with_store(|st| st.clk.t) + 60_000_000_000;
+        while !d.crashed() && a.failure().is_none() && out.len() + acked.len() < txns.len() {
+            a.poll_commits(&mut out);
+            a.with_store(|st| {
+                assert!(st.clk.t < deadline, "acks timed out: {out:?}");
+                st.idle()
+            });
+        }
+        assert!(d.crashed() || a.failure().is_none(), "{:?}", a.failure());
+        acked.extend(out.iter().map(|(_, t)| *t));
+        d.crash_now();
+        drop(a);
+        (d, acked)
+    };
+    let e0 = {
+        let (d, _) = open(&base, &sim, &cfg);
+        d.events()
+    };
+    let (d0, acked) = run(None);
+    assert_eq!(
+        acked,
+        (1..=txns.len() as u64).collect::<Vec<_>>(),
+        "dry run acks in order"
+    );
+    let events = d0.events() - e0;
+    assert!(events > 20, "{events} I/O events");
+    let mut states = [0u32; 4];
+    for k in 0..events {
+        for (pi, pol) in [CrashPolicy::MIXED, CrashPolicy::DROP_ALL]
+            .into_iter()
+            .enumerate()
+        {
+            let (d, acked) = run(Some(k));
+            assert!(
+                d.crashed(),
+                "k={k} policy#{pi}: crash point not reached ({events} counted events)"
+            );
+            let img = d.crash_image(pol);
+            {
+                let d = SimDisk::from_image(&img, sim.clone());
+                let mut dev = d.queue();
+                let mut clk = SimClock::default();
+                fsck(&mut dev, &mut clk, Some(&fsck_refs))
+                    .unwrap_or_else(|e| panic!("crash at {k}: fsck: {e}"));
+            }
+            let (_d2, a2) = open(&img, &sim, &cfg);
+            let rep = a2.with_store(|st| st.check(true)).unwrap();
+            assert!(rep.errors.is_empty(), "crash at {k}: {:?}", rep.errors);
+            let (removed, created) = (acked.contains(&1), acked.contains(&2));
+            let listed = a2.list_pgs().contains(&s);
+            let pending = a2.pending_removals().unwrap().contains(&s);
+            assert!(
+                !(listed && pending),
+                "crash at {k}: a listed PG with a REMOVE marker"
+            );
+            if listed && same(&mem_old, &a2, s) {
+                assert!(
+                    !removed && !created,
+                    "crash at {k}: acked removal undone ({acked:?})"
+                );
+                states[0] += 1;
+            } else if listed {
+                let m = acked.iter().filter(|t| **t > 2).count();
+                assert!(
+                    (m..=new.len()).any(|j| same(
+                        &mem_after(&new.iter().take(j).collect::<Vec<_>>()),
+                        &a2,
+                        s
+                    )),
+                    "crash at {k}: the new PG is no prefix of its txns from {m} acked on ({acked:?})"
+                );
+                states[3] += 1;
+            } else {
+                assert!(!created, "crash at {k}: acked create lost ({acked:?})");
+                states[pending as usize + 1] += 1;
+            }
+            assert_eq!(a2.resume_removals().unwrap(), pending as usize);
+            a2.finish_removals().unwrap();
+            assert!(a2.pending_removals().unwrap().is_empty());
+            if !listed {
+                assert!(
+                    !a2.list_pgs().contains(&s),
+                    "crash at {k}: the deletion left a PG"
+                );
+            }
+        }
+    }
+    eprintln!("queued remove + re-create crash states (old, gone, resumed, new): {states:?}");
+    assert!(states.iter().all(|n| *n > 0), "{states:?}");
+}
+
+fn churn_obj(i: u32) -> Ghobject {
+    let h = Hobject::new(format!("obj-{i}").as_bytes(), SnapId::NOSNAP, i, 1, b"");
+    Ghobject::new(h, Ghobject::NO_GEN, ShardId::NO_SHARD)
+}
+
+/// Cache churn between the paced deletion steps (another PG's reads on the same shard of a tiny cache, like client ops
+/// between two `step_removals` calls) evicts what a refused deletion step loaded. The step's residency lease keeps it, so
+/// every step ends after at most as many refusals as it has cold pages: the deletion finishes, and a re-create queued
+/// behind it meanwhile waits `Pending` and acks after it.
+#[test]
+fn a_deletion_under_cache_churn_finishes_and_the_recreate_behind_it_acks() {
+    let sim = sim_cfg(128, 8);
+    let img = fresh_image(&sim, 1, 1024);
+    let (victim, churn) = (spg(1, 0), spg(1, 1));
+    let (disk, ad) = open(&img, &sim, &StoreCfg::default());
+    ad.with_store(|st| {
+        // the churn PG has several times the cache in leaves
+        for (s, n) in [(victim, 20), (churn, 60)] {
+            let mut t = store::obj::OTxn::new();
+            t.mkcoll(CollT::Pg(s));
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
+            for batch in 0..n {
+                let mut t = store::obj::OTxn::new();
+                for i in batch * 100..(batch + 1) * 100 {
+                    t.touch(CollT::Pg(s), &churn_obj(i));
+                }
+                st.commit(&store::Mounting::for_tests(), &t).unwrap();
+            }
+        }
+        st.checkpoint(&store::Mounting::for_tests()).unwrap();
+    });
+    let img = disk.image();
+    drop(ad);
+    let mut cfg = StoreCfg::default();
+    cfg.shard.cache_pages = 24;
+    let (_d, mut ad) = open(&img, &sim, &cfg);
+    let rm = StoreTxn {
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
+    };
+    let create = StoreTxn {
+        ops: vec![StoreOp::CreatePg],
+    };
+    assert_eq!(ad.queue(victim, &rm, 1), Queued::Pending);
+    let mut out = Vec::new();
+    let deadline = ad.with_store(|st| st.clk.t) + 600_000_000_000;
+    let (mut round, mut paced) = (0u32, None);
+    while out.len() < 2 {
+        ad.poll_commits(&mut out);
+        assert!(ad.failure().is_none(), "{:?}", ad.failure());
+        ad.with_store(|st| {
+            // written back, then reads all over the other PG's key range: every page a deletion step loaded is evicted
+            st.checkpoint(&store::Mounting::for_tests()).unwrap();
+            for j in 0..128 {
+                st.read(
+                    &CollT::Pg(churn),
+                    &churn_obj((round * 7 + j * 47) % 6000),
+                    0,
+                    1,
+                )
+                .unwrap();
+            }
+        });
+        let before = ad.rm_refused.get();
+        PgStoreOps::step_removals(&ad, u64::MAX);
+        if ad.rm_refused.get() > before {
+            assert_eq!(
+                ad.with_store(|st| st.leases_open()),
+                1,
+                "a refused deletion step re-runs under its lease"
+            );
+        }
+        if paced.is_none() && ad.removal_progress().1 >= 1000 {
+            // half of the paced steps ran under churn: the re-create queues behind the rest
+            paced = Some(ad.rm_refused.get());
+            assert_eq!(ad.queue(victim, &create, 2), Queued::Pending);
+        }
+        ad.with_store(|st| {
+            assert!(
+                st.clk.t < deadline,
+                "deletion under churn timed out ({} refused steps, acks {out:?})",
+                ad.rm_refused.get()
+            );
+            st.idle()
+        });
+        round += 1;
+    }
+    assert_eq!(out, vec![(victim, 1), (victim, 2)]);
+    let steps = 1000 / storeadapt::REMOVE_BATCH as u64;
+    let refused = paced.unwrap();
+    assert!(
+        2 * refused >= steps,
+        "churn refused only {refused} of about {steps} paced deletion steps"
+    );
+    assert_eq!(
+        ad.object_stats(victim).0,
+        0,
+        "the re-created PG starts empty"
+    );
+    assert_eq!(
+        ad.with_store(|st| st.leases_open()),
+        0,
+        "deletion lease released"
+    );
 }

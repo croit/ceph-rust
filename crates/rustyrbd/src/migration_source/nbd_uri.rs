@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! The `nbd` URI grammar: the libnbd subset the client implements.
@@ -13,11 +13,11 @@
 //! ```
 //!
 //! `nbds`, `nbds+unix` and `nbds+vsock` parse identically and carry
-//! [`TlsOptions`]; the TLS handshake itself is stage 10c-tls, so the client
-//! refuses a TLS URI with `-ENOTSUP` until then. `nbd+ssh` and `nbds+ssh`
-//! are `-ENOTSUP`, userinfo and the PSK parameters (`tls-psk-file`,
-//! `tls-username`) are `-ENOTSUP` (rustls has no external-PSK client).
-//! Every other failure is `-EINVAL`.
+//! [`TlsOptions`]; the STARTTLS handshake itself is the client's
+//! (`nbd.rs`, spec step 4). `nbd+ssh` and `nbds+ssh` are `-ENOTSUP`,
+//! userinfo and the PSK parameters (`tls-psk-file`, `tls-username`) are
+//! `-ENOTSUP` (rustls has no external-PSK client). Every other failure is
+//! `-EINVAL`.
 //!
 //! The export name is the path without its leading `/`, percent-decoded
 //! (an invalid escape or a non-UTF-8 result is `-EINVAL`); an empty path or
@@ -257,8 +257,18 @@ impl Params {
                         _ => return Err(EINVAL),
                     }
                 }
-                "tls-certificates" => params.certificates = Some(value),
-                "tls-hostname" => params.hostname = Some(value),
+                "tls-certificates" => {
+                    if value.is_empty() {
+                        return Err(EINVAL);
+                    }
+                    params.certificates = Some(value);
+                }
+                "tls-hostname" => {
+                    if value.is_empty() {
+                        return Err(EINVAL);
+                    }
+                    params.hostname = Some(value);
+                }
                 "tls-psk-file" | "tls-username" => return Err(ENOTSUP),
                 _ => {}
             }
@@ -435,6 +445,9 @@ mod tests {
         );
         // An unknown value is refused.
         assert_eq!(parse("nbds://h/e?tls-verify-peer=maybe"), Err(EINVAL));
+        // An empty certificate directory or host name is no name at all.
+        assert_eq!(parse("nbds://h/e?tls-certificates="), Err(EINVAL));
+        assert_eq!(parse("nbds://h/e?tls-hostname="), Err(EINVAL));
         // TLS parameters on a plain scheme are parsed and ignored.
         let uri = parse("nbd://h/e?tls-verify-peer=false").expect("plain uri");
         assert!(uri.tls().is_none());

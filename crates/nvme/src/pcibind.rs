@@ -23,7 +23,7 @@
 //! Not detected: a process that opened a namespace without `O_EXCL` and without any lock (e.g. `dd`). Such users have
 //! no claim the kernel or other tools could honour either.
 use std::fs::File;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +32,12 @@ const NVME_CLASS: &str = "0x010802";
 
 /// The userspace drivers the SPDK tier binds (adr 0034).
 pub const DRIVERS: [&str; 2] = ["vfio-pci", "uio_pci_generic"];
+
+/// Target drivers [`rebind`] accepts. The userspace pair plus the kernel `nvme` driver: the sed-opal hand-off
+/// (doc/spec/sed-opal.md c.6) temporarily rebinds a `spdk:` controller to `nvme` so the Opal ioctls reach its char node,
+/// then back to the tier driver. `nvme` is a target only; a controller already on a userspace driver still takes the
+/// SPDK claim before it is unbound.
+const TARGET_DRIVERS: [&str; 3] = ["vfio-pci", "uio_pci_generic", "nvme"];
 
 /// Roots of the host views the admission reads (fixtures in tests).
 #[derive(Clone, Debug)]
@@ -304,63 +310,9 @@ fn claim(roots: &Roots, b: &Blk) -> Result<File, Error> {
             b.devnum
         )));
     }
-    flock_exclusive(&f, &node)?;
-    // SAFETY: flock is plain old data; all-zero is a valid value.
-    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
-    fl.l_type = libc::F_WRLCK as libc::c_short;
-    fl.l_whence = libc::SEEK_SET as libc::c_short;
-    // SAFETY: f owns an open descriptor; fl is a valid flock record the kernel fills in.
-    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_OFD_GETLK, &mut fl) } != 0 {
-        return Err(refused(format!(
-            "{}: record-lock probe: {}",
-            node.display(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    if fl.l_type != libc::F_UNLCK as libc::c_short {
-        return Err(refused(format!(
-            "{} holds a record lock of another process{} (a running OSD?): stop it first",
-            node.display(),
-            if fl.l_pid > 0 {
-                format!(" (pid {})", fl.l_pid)
-            } else {
-                String::new()
-            }
-        )));
-    }
+    // the flock and the record-lock probe: the one admission the kernel-tier OSD open takes as well (crate::devclaim)
+    crate::devclaim::admit(f.as_fd(), &node, crate::devclaim::FLOCK_WAIT).map_err(refused)?;
     Ok(f)
-}
-
-/// How long [`flock_exclusive`] waits for a shared lock to go away. udev takes `LOCK_SH` on a whole disk while it
-/// processes an event of it (systemd's block-device locking protocol: a writer takes `LOCK_EX`, blocking), so a
-/// freshly written or attached disk is briefly locked; an owner's lock is held for its whole life.
-const FLOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// `LOCK_EX` on the claimed node, waiting up to [`FLOCK_WAIT`] for transient holders (udev event processing).
-fn flock_exclusive(f: &File, node: &Path) -> Result<(), Error> {
-    let start = std::time::Instant::now();
-    loop {
-        // SAFETY: f owns an open descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(());
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return Err(refused(format!("{}: flock: {e}", node.display())));
-        }
-        if start.elapsed() >= FLOCK_WAIT {
-            eprintln!(
-                "WARNING TIMEOUT flock {} exceeded {:.3}s (another process keeps the block-device lock)",
-                node.display(),
-                FLOCK_WAIT.as_secs_f64()
-            );
-            return Err(refused(format!(
-                "{} is locked (flock) by another process (a running OSD?): stop it first",
-                node.display()
-            )));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
 }
 
 fn write_attr(p: &Path, v: &str) -> Result<(), Error> {
@@ -379,14 +331,15 @@ fn current_driver(pdir: &Path) -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned())
 }
 
-/// Admit and rebind the NVMe function `pci` to `driver` (one of [`DRIVERS`]); `dry` = admission only (claims are taken
+/// Admit and rebind the NVMe function `pci` to `driver` (one of the target drivers: `vfio-pci`/`uio_pci_generic`/`nvme`);
+/// `dry` = admission only (claims are taken
 /// and released, nothing is written). Already on `driver` = no change.
 pub fn rebind(roots: &Roots, pci: &str, driver: &str, dry: bool) -> Result<Report, Error> {
     let pci = crate::pciallow::canonical_bdf(pci).map_err(refused)?;
-    if !DRIVERS.contains(&driver) {
+    if !TARGET_DRIVERS.contains(&driver) {
         return Err(refused(format!(
             "driver {driver:?}: must be one of {}",
-            DRIVERS.join(", ")
+            TARGET_DRIVERS.join(", ")
         )));
     }
     let pdir = roots.sysfs.join("bus/pci/devices").join(&pci);
@@ -453,6 +406,7 @@ pub fn rebind(roots: &Roots, pci: &str, driver: &str, dry: bool) -> Result<Repor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd as _;
 
     /// Fixture host: PCI function 0000:03:00.0 on `nvme`, controller nvme0 with namespace `ns` (a path node on
     /// multipath hosts), head nvme0n1 (259:0) with partition nvme0n1p1 (259:1).
@@ -634,8 +588,8 @@ mod tests {
     #[test]
     fn already_bound_is_a_no_op() {
         let fx = Fx::new("already", "nvme0n1");
-        let r = rebind(&fx.roots, "0000:03:00.0", "nvme", true);
-        assert!(r.is_err(), "nvme is not a userspace driver");
+        let r = rebind(&fx.roots, "0000:03:00.0", "e1000", true);
+        assert!(r.is_err(), "e1000 is not an admitted target driver");
         std::fs::remove_file(fx.pdir().join("driver")).unwrap();
         std::fs::create_dir_all(fx.roots.sysfs.join("bus/pci/drivers/vfio-pci")).unwrap();
         std::os::unix::fs::symlink(
@@ -648,10 +602,10 @@ mod tests {
     }
 
     /// Real kernel claims on a loop device this test creates (root, Linux; never a real disk). Run by
-    /// lab/deploy/tests/croit-flashstore-nvme-admission.sh on a lab VM: `cargo test -p nvme --features kernel
+    /// services/osd/deploy/tests/croit-flashstore-nvme-admission.sh on a Linux test host: `cargo test -p nvme --features kernel
     /// pcibind -- --ignored`.
     #[test]
-    #[ignore = "root + loop devices: lab/deploy/tests/croit-flashstore-nvme-admission.sh"]
+    #[ignore = "T3: root + loop devices: services/osd/deploy/tests/croit-flashstore-nvme-admission.sh"]
     fn loop_device_claims() {
         use std::process::Command;
         let sh = |c: &str| {

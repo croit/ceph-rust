@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Sans-IO migration terminal-state planner (ADR 0705).
@@ -89,6 +89,16 @@ pub struct ImageRef {
 }
 
 impl ImageRef {
+    /// A format-2 reference to an already resolved image ID. Pool and
+    /// namespace are not part of the header address; the caller's contexts
+    /// already select them.
+    pub fn by_id(id: &[u8]) -> Self {
+        Self {
+            id: id.to_vec(),
+            ..Self::default()
+        }
+    }
+
     /// True for a format-1 image.
     pub fn is_v1(&self) -> bool {
         self.format == ImageFormat::V1
@@ -364,6 +374,50 @@ pub enum Terminal {
     Abort,
 }
 
+/// The operator's choice in [`plan_recover`] (spec R9a, OQ 177).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// Keep the destination and finish the commit: delete the source by ID,
+    /// then remove its MIGRATION trash entry.
+    KeepDestination,
+    /// Keep the source and finish the abort: delete the destination by ID,
+    /// restore the source name, drop the source migration record.
+    KeepSource,
+}
+
+/// Which durable shape of the R9 state a terminal observation shows
+/// (spec R9a). The report names the shape; the operator picks the action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryState {
+    /// AC1: source SRC record ABORTING with a record-less destination. A
+    /// K1-committed migration and an interrupted prepare look identical.
+    Ambiguous,
+    /// AC2: the source header is gone; a commit's K3 ran and only K4 is left.
+    CommitInProgress,
+}
+
+/// The R9 state shape of `observed` (spec R9a), or `None` when the state is
+/// not recoverable (a live migration, an ordinary image, an import pair).
+pub fn recovery_state(observed: &Observation) -> Option<RecoveryState> {
+    if observed.import_only() {
+        return None;
+    }
+    if !observed.source.header_present {
+        let parked = observed
+            .trash
+            .as_ref()
+            .is_some_and(|trash| trash.id == observed.source.image.id);
+        return (parked
+            && observed.source.record.is_none()
+            && observed.destination.record.is_none())
+        .then_some(RecoveryState::CommitInProgress);
+    }
+    let stuck = observed.source.record.as_ref().is_some_and(|record| {
+        record.header_type == HEADER_TYPE_SRC && record.state == STATE_ABORTING
+    }) && observed.destination.record.is_none();
+    stuck.then_some(RecoveryState::Ambiguous)
+}
+
 /// One executable stage. The variant order is the execution order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
@@ -436,6 +490,39 @@ pub enum SourceDataEffect {
 }
 
 impl Stage {
+    /// The spec's stage identifier (`"K4"`, `"B10"`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Q1 => "Q1",
+            Self::Q2 => "Q2",
+            Self::Q3 => "Q3",
+            Self::Q4 => "Q4",
+            Self::Q5 => "Q5",
+            Self::Q6 => "Q6",
+            Self::Q7 => "Q7",
+            Self::Q8 => "Q8",
+            Self::Q9 => "Q9",
+            Self::K1 => "K1",
+            Self::D6 => "D6",
+            Self::K2 => "K2",
+            Self::K3 => "K3",
+            Self::K4 => "K4",
+            Self::K5 => "K5",
+            Self::B4 => "B4",
+            Self::B5 => "B5",
+            Self::B6 => "B6",
+            Self::B7 => "B7",
+            Self::B8 => "B8",
+            Self::B9 => "B9",
+            Self::B10 => "B10",
+            Self::B11 => "B11",
+            Self::B12 => "B12",
+            Self::B13 => "B13",
+            Self::D8RemoveIdentity => "D8-identity",
+            Self::D8RemoveDestination => "D8-destination",
+        }
+    }
+
     /// Effect on the source image data (invariant I1).
     pub fn source_data_effect(self) -> SourceDataEffect {
         match self {
@@ -445,35 +532,11 @@ impl Stage {
         }
     }
 
-    /// The stage deletes the destination image or its identity (I3).
-    pub fn deletes_destination(self) -> bool {
-        matches!(
-            self,
-            Self::B9 | Self::D8RemoveDestination | Self::D8RemoveIdentity
-        )
-    }
-
     /// The stage belongs to the commit flow.
     pub fn is_commit(self) -> bool {
         matches!(
             self,
             Self::K1 | Self::D6 | Self::K2 | Self::K3 | Self::K4 | Self::K5
-        )
-    }
-
-    /// The stage belongs to the prepare flow.
-    pub fn is_prepare(self) -> bool {
-        matches!(
-            self,
-            Self::Q1
-                | Self::Q2
-                | Self::Q3
-                | Self::Q4
-                | Self::Q5
-                | Self::Q6
-                | Self::Q7
-                | Self::Q8
-                | Self::Q9
         )
     }
 }
@@ -741,9 +804,16 @@ fn plan_abort(observed: &Observation) -> Result<Plan, i32> {
 /// D8: the destination is record-less and the source is still PREPARING, so
 /// execute/commit never ran. Remove the destination identity, then restore the
 /// source.
+///
+/// The destination's full removal needs its snapshots gone first (Q5 copies
+/// them; the removal lifecycle answers `-ENOTEMPTY` while any remain), so B7
+/// runs before the removal, exactly the order the full abort uses.
 fn plan_d8(observed: &Observation) -> Result<Plan, i32> {
     let mut stages = Vec::new();
     if observed.destination.header_present {
+        if observed.destination.snapshots.has_any() {
+            stages.push(Stage::B7);
+        }
         stages.push(Stage::D8RemoveDestination);
     } else if observed.destination.identity_present {
         stages.push(Stage::D8RemoveIdentity);
@@ -1015,7 +1085,13 @@ fn plan_import_abort(observed: &Observation) -> Result<Plan, i32> {
 fn plan_import_prepare_compensation(observed: &Observation) -> Result<Plan, i32> {
     let Some(destination) = &observed.destination.record else {
         if observed.destination.header_present {
-            return Ok(Plan::new(vec![Stage::D8RemoveDestination]));
+            // The staged snapshot metadata must go before the image itself.
+            let mut stages = Vec::new();
+            if observed.destination.snapshots.has_any() {
+                stages.push(Stage::B7);
+            }
+            stages.push(Stage::D8RemoveDestination);
+            return Ok(Plan::new(stages));
         }
         if observed.destination.identity_present {
             return Ok(Plan::new(vec![Stage::D8RemoveIdentity]));
@@ -1026,6 +1102,119 @@ fn plan_import_prepare_compensation(observed: &Observation) -> Result<Plan, i32>
         return Err(EINVAL);
     }
     plan_import_abort(observed)
+}
+
+/// The operator recovery of the R9 state (spec R9a, OQ 177): finish the
+/// commit for the destination, or finish the abort for the source.
+///
+/// Only stock's durable state is used, so a re-run of the same command
+/// resumes wherever a crash left it. `KeepDestination` runs the D7 commit
+/// list without K1 (K1 already ran: that is why the destination has no
+/// record); `KeepSource` runs the abort's B6-B13 without the revert. Every
+/// other observation is refused with the errno and no write.
+pub fn plan_recover(observed: &Observation, recovery: Recovery) -> Result<Plan, i32> {
+    // An import-only pair has no source side and never enters the R9 state.
+    if observed.import_only() {
+        return Err(EINVAL);
+    }
+    pair_valid(observed)?;
+    // AC2: a commit's K3 removed the source header; its MIGRATION entry is
+    // the only trace and K4 retires it.
+    if !observed.source.header_present {
+        let Some(trash) = &observed.trash else {
+            return Err(ENOENT);
+        };
+        if trash.source != TRASH_SOURCE_MIGRATION || trash.id != observed.source.image.id {
+            return Err(EINVAL);
+        }
+        if observed.source.record.is_some() {
+            return Err(EINVAL);
+        }
+        return match recovery {
+            Recovery::KeepDestination => Ok(Plan::new(vec![Stage::K4])),
+            // K3 deleted the source: there is no source left to keep.
+            Recovery::KeepSource => Err(ENOENT),
+        };
+    }
+    let Some(source) = &observed.source.record else {
+        // An ordinary name (or an interrupted Q2, which the abort restores).
+        return Err(EINVAL);
+    };
+    if source.header_type != HEADER_TYPE_SRC {
+        return Err(EINVAL);
+    }
+    if source.state != STATE_ABORTING {
+        // A live migration (or the D7 post-K1 commit) has its own terminal
+        // call; the recovery command never drives one.
+        return Err(EINVAL);
+    }
+    if observed.destination.record.is_some() {
+        // A destination record still exists: the normal abort resumes.
+        return Err(EINVAL);
+    }
+    if !same_peer(
+        source.pool_id,
+        &source.pool_namespace,
+        &source.image_name,
+        &source.image_id,
+        &observed.destination.image,
+    ) {
+        return Err(ESTALE);
+    }
+    // The R9 state is a Q2-unlinked source: while it is parked, its MIGRATION
+    // entry must be its own. A missing entry is the B10 resume of an
+    // interrupted `KeepSource` run (the name is restored); any other missing
+    // entry leaves K4 nothing to retire.
+    let parked = match &observed.trash {
+        Some(trash) => {
+            if trash.source != TRASH_SOURCE_MIGRATION || trash.id != observed.source.image.id {
+                return Err(ESTALE);
+            }
+            true
+        }
+        None => false,
+    };
+    match recovery {
+        Recovery::KeepDestination => {
+            if !parked {
+                // K3 runs from the MIGRATION entry; without it the source is
+                // not the parked copy this flag removes.
+                return Err(ESTALE);
+            }
+            if !observed.destination.header_present {
+                // Deleting the source would leave nothing behind.
+                return Err(ENOENT);
+            }
+            // The commit list of D7 (K1 already ran), in the same order.
+            let mut stages = Vec::new();
+            if destination_mirror_restore_after_k1(observed, source)? {
+                stages.push(Stage::D6);
+            }
+            push_source_snapshot_stage(&mut stages, observed)?;
+            stages.push(Stage::K3);
+            if !observed.source.image.is_v1() {
+                stages.push(Stage::K4);
+            }
+            Ok(Plan::new(stages))
+        }
+        Recovery::KeepSource => {
+            let mut stages = plan_full_abort(observed)?.stages().to_vec();
+            // B13 before B12: the source record is the command's latch, so the
+            // mirror policy must be restored while a re-run can still resume.
+            if let Some(restore_record) = stages.iter().position(|stage| *stage == Stage::B12)
+                && let Some(restore_mirror) = stages.iter().position(|stage| *stage == Stage::B13)
+            {
+                let stage = stages.remove(restore_mirror);
+                let position = if restore_mirror < restore_record {
+                    restore_record - 1
+                } else {
+                    restore_record
+                };
+                stages.insert(position, stage);
+            }
+            Ok(Plan::new(stages))
+        }
+    }
 }
 
 fn destination_exists(observed: &Observation) -> bool {
@@ -1331,6 +1520,46 @@ mod tests {
         assert_eq!(
             plan(Terminal::PrepareCompensation, &observed),
             Ok(stages(&[
+                Stage::D8RemoveDestination,
+                Stage::B10,
+                Stage::B12
+            ]))
+        );
+    }
+
+    #[test]
+    fn prepare_q5_destination_snapshots_are_removed_before_the_d8_removal() {
+        // Q5 copied the destination's snapshot structure: the full removal
+        // answers -ENOTEMPTY while any snapshot remains, so B7 runs first.
+        let mut observed = with_source_record(base(), STATE_PREPARING);
+        observed.trash = Some(trash());
+        observed.source.name_mapping = NameMapping::Absent;
+        observed.destination.header_present = true;
+        observed.destination.identity_present = true;
+        observed.destination.name_mapping = NameMapping::SelfId;
+        observed.destination.snapshots = SnapshotSet::UserOnly;
+        assert_eq!(
+            plan(Terminal::PrepareCompensation, &observed),
+            Ok(stages(&[
+                Stage::B7,
+                Stage::D8RemoveDestination,
+                Stage::B10,
+                Stage::B12
+            ]))
+        );
+    }
+
+    #[test]
+    fn abort_d8_removes_destination_snapshots_first() {
+        let mut observed = with_source_record(base(), STATE_PREPARING);
+        observed.destination.header_present = true;
+        observed.destination.identity_present = true;
+        observed.destination.snapshots = SnapshotSet::UserOnly;
+        observed.trash = Some(trash());
+        assert_eq!(
+            plan(Terminal::Abort, &observed),
+            Ok(stages(&[
+                Stage::B7,
                 Stage::D8RemoveDestination,
                 Stage::B10,
                 Stage::B12
@@ -2872,6 +3101,178 @@ mod tests {
                     "{name}: post-K1 commit contains an abort stage"
                 );
             }
+        }
+    }
+
+    // ---- R9a operator recovery (OQ 177): accepted states and refusals
+
+    /// The R9 state: the source sits in MIGRATION trash with its SRC record
+    /// ABORTING and the destination carries no record.
+    fn r9(header: bool) -> Observation {
+        let mut observed = base();
+        observed.invocation = Invocation::SourceName;
+        observed.source.name_mapping = NameMapping::Absent;
+        observed.source.identity_present = false;
+        observed.source.record = Some(src_record(STATE_ABORTING));
+        observed.trash = Some(trash());
+        observed.destination.header_present = header;
+        observed.destination.identity_present = header;
+        observed.destination.name_mapping = if header {
+            NameMapping::SelfId
+        } else {
+            NameMapping::Absent
+        };
+        observed
+    }
+
+    #[test]
+    fn recover_keep_destination_finishes_the_commit_after_k1() {
+        let mut observed = r9(true);
+        observed.source.snapshots = SnapshotSet::UserOnly;
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepDestination),
+            Ok(stages(&[Stage::K2, Stage::K3, Stage::K4]))
+        );
+        // Without source snapshots K2 has nothing to remove.
+        let mut observed = r9(true);
+        observed.source.snapshots = SnapshotSet::None;
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepDestination),
+            Ok(stages(&[Stage::K3, Stage::K4]))
+        );
+        // A non-USER source snapshot is stock's K2 refusal.
+        let mut observed = r9(true);
+        observed.source.snapshots = SnapshotSet::ContainsNonUser;
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepDestination),
+            Err(EBUSY)
+        );
+        // Nowhere to put the copy: -ENOENT, never a source-only delete.
+        assert_eq!(
+            plan_recover(&r9(false), Recovery::KeepDestination),
+            Err(ENOENT)
+        );
+    }
+
+    #[test]
+    fn recover_keep_source_finishes_the_abort_without_the_revert() {
+        let mut observed = r9(true);
+        observed.destination.snapshots = SnapshotSet::UserOnly;
+        observed.group = GroupState::Destination;
+        observed.remembered_group = Some(GroupRef {
+            pool_id: 7,
+            group_id: b"g".to_vec(),
+        });
+        observed.source.record.as_mut().unwrap().mirroring = true;
+        // No B4 and no B5: the destination has no record to update or revert.
+        // B13 precedes B12 so the record stays the command's latch.
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepSource),
+            Ok(stages(&[
+                Stage::B7,
+                Stage::B8,
+                Stage::B9,
+                Stage::B10,
+                Stage::B11,
+                Stage::B13,
+                Stage::B12,
+            ]))
+        );
+    }
+
+    #[test]
+    fn recover_keep_source_without_a_destination_only_restores_the_source() {
+        // A crash after B9 leaves no destination; the same command resumes.
+        let mut observed = r9(false);
+        observed.destination.identity_present = false;
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepSource),
+            Ok(stages(&[Stage::B10, Stage::B12]))
+        );
+    }
+
+    #[test]
+    fn recover_ac2_retires_the_stale_entry_only_for_the_destination() {
+        let mut observed = base();
+        observed.source.header_present = false;
+        observed.source.record = None;
+        observed.source.identity_present = true;
+        observed.source.name_mapping = NameMapping::Absent;
+        observed.trash = Some(trash());
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepDestination),
+            Ok(stages(&[Stage::K4]))
+        );
+        assert_eq!(plan_recover(&observed, Recovery::KeepSource), Err(ENOENT));
+        assert_eq!(
+            recovery_state(&observed),
+            Some(RecoveryState::CommitInProgress)
+        );
+    }
+
+    #[test]
+    fn recover_refuses_every_state_that_is_not_the_r9_pair() {
+        // A live migration keeps its own terminal calls.
+        for state in [
+            STATE_PREPARING,
+            STATE_PREPARED,
+            STATE_EXECUTING,
+            STATE_EXECUTED,
+        ] {
+            let mut observed = r9(true);
+            observed.source.record = Some(src_record(state));
+            assert_eq!(
+                plan_recover(&observed, Recovery::KeepDestination),
+                Err(EINVAL),
+                "state {state}"
+            );
+            assert_eq!(
+                plan_recover(&observed, Recovery::KeepSource),
+                Err(EINVAL),
+                "state {state}"
+            );
+        }
+        // A destination record means the normal abort still resumes.
+        let mut observed = r9(true);
+        observed.destination.record = Some(dst_record(STATE_ABORTING));
+        assert_eq!(plan_recover(&observed, Recovery::KeepSource), Err(EINVAL));
+        // A header without any record is an ordinary image.
+        let mut observed = base();
+        observed.trash = Some(trash());
+        assert_eq!(plan_recover(&observed, Recovery::KeepSource), Err(EINVAL));
+        // A source record that names another destination is stale.
+        let mut observed = r9(true);
+        observed.destination.image.id = b"other".to_vec();
+        assert_eq!(plan_recover(&observed, Recovery::KeepSource), Err(ESTALE));
+        // A source parked in no trash entry whose name is also lost cannot be
+        // restored; the post-B10 resume carries no entry but the restored name.
+        let mut observed = r9(true);
+        observed.trash = None;
+        assert_eq!(plan_recover(&observed, Recovery::KeepSource), Err(ENOENT));
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepDestination),
+            Err(ESTALE)
+        );
+        let mut observed = r9(true);
+        observed.trash = None;
+        observed.source.name_mapping = NameMapping::SelfId;
+        assert_eq!(
+            plan_recover(&observed, Recovery::KeepSource),
+            Ok(stages(&[Stage::B9, Stage::B12]))
+        );
+        // A record type that is not SRC.
+        let mut observed = r9(true);
+        observed.source.record = Some(dst_record(STATE_ABORTING));
+        assert_eq!(plan_recover(&observed, Recovery::KeepSource), Err(EINVAL));
+        // An import-only pair never enters R9.
+        let mut observed = r9(true);
+        observed.import = true;
+        assert_eq!(plan_recover(&observed, Recovery::KeepSource), Err(EINVAL));
+        // The recovery never runs for a state the report calls not-stuck.
+        for observed in [base(), r9(true), r9(false)] {
+            let recovered = plan_recover(&observed, Recovery::KeepDestination).is_ok()
+                || plan_recover(&observed, Recovery::KeepSource).is_ok();
+            assert_eq!(recovered, recovery_state(&observed).is_some());
         }
     }
 

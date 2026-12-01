@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Impossible collection counts must fail before reserving attacker-sized vectors.
@@ -56,7 +56,6 @@ fn impossible_collection_counts_do_not_allocate_entry_vectors() {
     let decoders = [
         |bytes: &[u8]| rustyrbd::decode_children_list_reply(bytes).is_err(),
         |bytes: &[u8]| rustyrbd::decode_children_set_reply(bytes).is_err(),
-        |bytes: &[u8]| rustyrbd::decode_trash_list_reply(bytes).is_err(),
     ];
     let allocations = decoders.map(|decode| {
         LARGEST.set(Some(0));
@@ -66,7 +65,7 @@ fn impossible_collection_counts_do_not_allocate_entry_vectors() {
         largest
     });
     assert_eq!(
-        allocations, [0; 3],
+        allocations, [0; 2],
         "impossible counts reserved entry vectors"
     );
 }

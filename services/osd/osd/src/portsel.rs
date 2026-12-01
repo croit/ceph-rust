@@ -9,6 +9,13 @@
 //! `cluster_addr` ([`PortSelect::with_addr_ports`]) is bound exactly for that listener (a taken one is retried the
 //! same way); the heartbeat listeners always search. `--port-base N` / `flashstore_port_base` is an explicit override:
 //! exactly `N..N+3`, no search, no retry.
+//!
+//! Every listener port is also claimed ([`claim`]): the knet listeners bind with `SO_REUSEPORT`, so the probe bind alone
+//! cannot stop two OSDs started at the same moment from choosing, and then both binding, the same ports (the second
+//! would silently join the first's reuse-port group and split its connections). The claim is an abstract Unix socket
+//! named after the address and port; the kernel grants one holder per name and network namespace and drops it on
+//! process exit. The search skips claimed ports; the listener bind takes the claim first and fails with `AddrInUse`
+//! (a lost race, searched again; an explicit port is a start error) when somebody else holds it.
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
@@ -104,11 +111,65 @@ impl PortSelect {
     }
 }
 
+/// Holder of the claim on one listener address and port ([`claim`]); released on drop or process exit.
+#[derive(Debug)]
+pub struct PortClaim {
+    #[cfg(target_os = "linux")]
+    _fd: std::os::fd::OwnedFd,
+}
+
+/// Claim `a` for this process: bind the abstract Unix socket `\0croit-flashstore-port-<ip>:<port>` (one holder per
+/// name and network namespace, dropped by the kernel when the holder dies; no file, no listen). `AddrInUse` = another
+/// process (or claim) holds the address and port. Port 0 (kernel-chosen) cannot collide and needs no claim.
+#[cfg(target_os = "linux")]
+pub fn claim(a: SocketAddr) -> io::Result<PortClaim> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: socket(2); the fd is owned right away.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh valid fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: all-zero is a valid sockaddr_un.
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let name = format!("\0croit-flashstore-port-{a}");
+    for (d, s) in sa.sun_path.iter_mut().zip(name.bytes()) {
+        *d = s as libc::c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + name.len();
+    // SAFETY: sa is a valid sockaddr_un and len covers its used prefix.
+    let r = unsafe {
+        libc::bind(
+            std::os::fd::AsRawFd::as_raw_fd(&fd),
+            (&raw const sa).cast(),
+            len as libc::socklen_t,
+        )
+    };
+    if r < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("{a}: port claimed by another process: {e}"),
+        ));
+    }
+    Ok(PortClaim { _fd: fd })
+}
+
+/// Non-Linux builds (dev only) have no abstract sockets; the production OSD is Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn claim(_a: SocketAddr) -> io::Result<PortClaim> {
+    Ok(PortClaim {})
+}
+
 /// Is `a` not taken by another socket? A plain bind without `SO_REUSEPORT`: any listener on the address, also one that
 /// joined a reuse-port group, makes it fail with `AddrInUse`. Any other bind error (not a local address, no permission)
 /// is no reason to skip the port: the real bind reports it.
+/// A port another process has claimed ([`claim`]) but not bound yet is taken as well.
 fn free(a: SocketAddr) -> bool {
     !matches!(TcpListener::bind(a), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        && !matches!(claim(a), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
 }
 
 /// Ports for the four listener kinds, pairwise distinct: the address ports as given (the bind tells whether they are
@@ -245,6 +306,21 @@ mod tests {
         // leak: test-only, four tiny vectors per process
         let v: &'static [Vec<SocketAddr>; 4] = Box::leak(Box::new(one_set()));
         std::array::from_fn(|i| v[i].as_slice())
+    }
+
+    /// A claim is exclusive while held and free again after the drop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claim_is_exclusive_until_dropped() {
+        let _g = serial();
+        let a = SocketAddr::from((LO, window(1)));
+        let c = claim(a).unwrap();
+        assert_eq!(claim(a).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert!(claim(SocketAddr::from((LO, a.port() + 1))).is_ok());
+        assert!(!free(a), "a claimed port is not free for the search");
+        drop(c);
+        assert!(claim(a).is_ok());
+        assert!(free(a));
     }
 
     #[test]

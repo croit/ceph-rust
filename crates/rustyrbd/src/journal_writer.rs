@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Local librbd journal writer (journaling step S4).
@@ -10,14 +10,19 @@
 //! - [`JournalWriter::append`] assigns consecutive entry TIDs of the current
 //!   tag, appends the records one class append per splay object (splays in
 //!   ascending TID-of-first-record order) and hands back a [`Ticket`] only
-//!   after every append returned durably. A record that would pass the
-//!   object's soft maximum, or a class `-EOVERFLOW`, rolls the shared active
-//!   set forward (`set_active_set`, `-ESTALE` = moved by someone else) and
-//!   retries that splay batch in the new set.
+//!   after every append returned durably. Every event is one record; a
+//!   compare-and-write is never split, so its record may exceed
+//!   `rbd_journal_max_payload_bytes` and a compare-and-write that does not fit
+//!   one journal object is refused with `-EINVAL`. A record that would pass
+//!   the object's soft maximum, or a class `-EOVERFLOW`, rolls the shared
+//!   active set forward (`set_active_set`, `-ESTALE` = moved by someone else)
+//!   and retries that splay batch in the new set.
 //! - [`JournalWriter::complete`] records the data result. Commit positions
 //!   advance only over completed tickets in TID order; a data error (other
-//!   than a compare-and-write's `-EILSEQ`) sets `commit_blocked` and stops
-//!   all further advancement until the next recovery.
+//!   than a compare-and-write's `-EILSEQ`) freezes them in front of the
+//!   failed request until the next recovery, while that request and
+//!   everything after it retire their bookkeeping (their entries stay
+//!   uncommitted and replay).
 //! - Positions are persisted (`client_commit`) at most every
 //!   `commit_age` by the injected [`JournalClock`] after a completion, or on
 //!   an explicit [`JournalWriter::persist`] barrier; unchanged positions are
@@ -30,6 +35,7 @@
 //! `-EBLOCKLISTED`. The writer starts no thread and no timer; it is driven
 //! serially by its owner.
 
+use denc::types::Time;
 use rustyrados::diag;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,14 +70,23 @@ const LOCAL_CLIENT_ID: &[u8] = b"";
 /// an in-flight entry of a later writer that reused its TID range.
 static NEXT_WRITER_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// `1 << order - 33` (spec J9): the largest encoded event entry one record
+/// can hold in an empty journal object, whatever
+/// `rbd_journal_max_payload_bytes` says. A record that fits this bound never
+/// needs an oversized-record path.
+fn max_object_event_size(geometry: &JournalGeometry) -> u64 {
+    (1u64 << geometry.order) - JOURNAL_ENTRY_FIXED_SIZE
+}
+
 /// Time source of the writer, injected so tests never read a wall clock.
 pub trait JournalClock {
     /// Monotonic time since an arbitrary fixed origin; drives the commit
     /// cadence.
     fn monotonic(&self) -> Duration;
-    /// Wall-clock event timestamp `(seconds, nanoseconds)` recorded in each
-    /// EventEntry's metadata frame.
-    fn timestamp(&self) -> (u32, u32);
+    /// Wall-clock event timestamp recorded in each EventEntry's metadata frame.
+    /// The frame carries unsigned 32-bit `utime_t` seconds (spec
+    /// `ffi-journal-io` J2); the writer saturates it at the encode point.
+    fn timestamp(&self) -> Time;
 }
 
 /// Writer configuration from the effective image config.
@@ -125,7 +140,11 @@ struct InFlight {
     first_tid: u64,
     /// Where each entry landed, in TID order.
     positions: Vec<JournalObjectPosition>,
+    /// The request's data result is final (`complete` recorded it).
     done: bool,
+    /// The data result was a failure: the entries stay uncommitted and the
+    /// commit position freezes in front of them.
+    failed: bool,
 }
 
 /// The journal writer of one owner generation.
@@ -137,6 +156,10 @@ pub struct JournalWriter<C> {
     generation: u64,
     tag_tid: u64,
     max_append_size: u64,
+    /// `1 << order - 33`: the largest encoded event entry one record can
+    /// hold in an empty journal object. A compare-and-write is one record,
+    /// so this is its bound (not `max_append_size`).
+    max_object_event_size: u64,
     minimum_set: u64,
     cursor: JournalAppendCursor,
     /// Per splay the last completed entry (in-memory commit position).
@@ -176,9 +199,8 @@ impl<C: JournalClock> JournalWriter<C> {
         {
             return Err(EINVAL);
         }
-        let object_size = 1u64 << geometry.order;
-        let max_append_size =
-            (object_size - JOURNAL_ENTRY_FIXED_SIZE).min(config.max_payload_bytes);
+        let max_object_event_size = max_object_event_size(geometry);
+        let max_append_size = max_object_event_size.min(config.max_payload_bytes);
         if max_append_size <= AIO_WRITE_EVENT_FIXED_SIZE {
             return Err(EINVAL);
         }
@@ -201,6 +223,7 @@ impl<C: JournalClock> JournalWriter<C> {
             generation: NEXT_WRITER_GENERATION.fetch_add(1, Ordering::Relaxed),
             tag_tid,
             max_append_size,
+            max_object_event_size,
             minimum_set: geometry.minimum_set,
             cursor,
             positions,
@@ -214,7 +237,9 @@ impl<C: JournalClock> JournalWriter<C> {
     }
 
     /// `min(1 << order - 33, rbd_journal_max_payload_bytes)` (spec J2): the
-    /// largest encoded event entry one record may hold.
+    /// largest encoded event entry one record may hold, and therefore the
+    /// chunk size of a plain write. A compare-and-write is never split and is
+    /// bounded by the journal object instead.
     pub fn max_append_size(&self) -> u64 {
         self.max_append_size
     }
@@ -222,15 +247,6 @@ impl<C: JournalClock> JournalWriter<C> {
     /// Data bytes per Write event chunk (spec DATA ordering step 2).
     pub fn write_chunk_len(&self) -> u64 {
         self.max_append_size - AIO_WRITE_EVENT_FIXED_SIZE
-    }
-
-    /// Compare (and replacement) bytes per compare-and-write event chunk
-    /// (spec DATA ordering step 2): half the remaining entry, so one chunk
-    /// with both buffers fits one record.
-    pub fn compare_and_write_chunk_len(&self) -> u64 {
-        self.max_append_size
-            .saturating_sub(AIO_COMPARE_AND_WRITE_EVENT_FIXED_SIZE)
-            / 2
     }
 
     /// The writer state.
@@ -281,15 +297,16 @@ impl<C: JournalClock> JournalWriter<C> {
     /// Append the events of one request and return its ticket once every
     /// record is durable.
     ///
-    /// A compare-and-write event is split into consecutive sub-range events
-    /// of at most [`Self::compare_and_write_chunk_len`] compare (and
-    /// replacement) bytes, one record per sub-range; a small one stays one
-    /// event. An empty request, an event whose encoded entry exceeds
-    /// [`Self::max_append_size`], an inconsistent compare-and-write (compare,
-    /// replacement and length differ), or TID exhaustion is `-EINVAL` with no
-    /// state change. A backend error (other than a handled `-EOVERFLOW`)
-    /// fails the writer; records already appended stay unacknowledged and
-    /// are resolved by recovery.
+    /// Every event is one record. A compare-and-write is never split: its
+    /// whole compare and replacement payload goes into one record even when
+    /// that record exceeds [`Self::max_append_size`] (the payload bound splits
+    /// plain writes only), and a compare-and-write that does not fit one
+    /// journal object is `-EINVAL` before anything is appended. An empty
+    /// request, an event whose encoded entry exceeds [`Self::max_append_size`],
+    /// an inconsistent compare-and-write (compare, replacement and length
+    /// differ), or TID exhaustion is `-EINVAL` with no state change. A backend
+    /// error (other than a handled `-EOVERFLOW`) fails the writer; records
+    /// already appended stay unacknowledged and are resolved by recovery.
     pub fn append(
         &mut self,
         backend: &impl JournalBackend,
@@ -299,60 +316,32 @@ impl<C: JournalClock> JournalWriter<C> {
         if events.is_empty() {
             return Err(EINVAL);
         }
-        let (seconds, nanoseconds) = self.clock.timestamp();
+        // The frame's utime_t is the wire boundary: saturate once, here.
+        let stamp = self.clock.timestamp().to_wire();
+        let (seconds, nanoseconds) = (stamp.sec, stamp.nsec);
         let first_tid = self.cursor.next_tid();
         let mut records = Vec::with_capacity(events.len());
         let mut entry = Vec::new();
         let mut count = 0u64;
         for event in events {
-            if let JournalEvent::CompareAndWrite {
-                offset,
+            let limit = if let JournalEvent::CompareAndWrite {
                 length,
                 compare,
                 replacement,
+                ..
             } = *event
             {
                 let total = compare.len();
                 if replacement.len() != total || length != total as u64 {
                     return Err(EINVAL);
                 }
-                let chunk =
-                    usize::try_from(self.compare_and_write_chunk_len()).unwrap_or(usize::MAX);
-                if total != 0 && chunk == 0 {
-                    return Err(EINVAL);
-                }
-                let mut start = 0usize;
-                loop {
-                    let end = total.min(start.saturating_add(chunk.max(1)));
-                    let part = JournalEvent::CompareAndWrite {
-                        offset: offset
-                            .checked_add(u64::try_from(start).map_err(|_| EINVAL)?)
-                            .ok_or(EINVAL)?,
-                        length: (end - start) as u64,
-                        compare: &compare[start..end],
-                        replacement: &replacement[start..end],
-                    };
-                    encode_journal_event_entry(&part, seconds, nanoseconds, &mut entry)
-                        .map_err(|_| EINVAL)?;
-                    if entry.len() as u64 > self.max_append_size {
-                        return Err(EINVAL);
-                    }
-                    let tid = first_tid.checked_add(count).ok_or(EINVAL)?;
-                    let mut record = Vec::new();
-                    encode_journal_record(tid, self.tag_tid, &entry, &mut record)
-                        .map_err(|_| EINVAL)?;
-                    records.push(record);
-                    count += 1;
-                    start = end;
-                    if start >= total {
-                        break;
-                    }
-                }
-                continue;
-            }
+                self.max_object_event_size
+            } else {
+                self.max_append_size
+            };
             encode_journal_event_entry(event, seconds, nanoseconds, &mut entry)
                 .map_err(|_| EINVAL)?;
-            if entry.len() as u64 > self.max_append_size {
+            if entry.len() as u64 > limit {
                 return Err(EINVAL);
             }
             let tid = first_tid.checked_add(count).ok_or(EINVAL)?;
@@ -370,6 +359,7 @@ impl<C: JournalClock> JournalWriter<C> {
             first_tid,
             positions,
             done: false,
+            failed: false,
         });
         Ok(Ticket {
             generation: self.generation,
@@ -386,11 +376,12 @@ impl<C: JournalClock> JournalWriter<C> {
     /// `commit_age` elapsed and the positions changed.
     ///
     /// `0`, or `-EILSEQ` for a compare-and-write request, completes the
-    /// entries; any other result leaves them uncommitted and blocks commit
-    /// advancement. An `Err` is the journal's failure (writer `Failed`, or
-    /// `-EINVAL` for a stale or foreign ticket: another writer generation,
-    /// or an entry count that does not identify the in-flight entry); it
-    /// never changes the data result the caller returns.
+    /// entries; any other result leaves them uncommitted, freezes the commit
+    /// positions in front of them and retires their bookkeeping. An `Err` is
+    /// the journal's failure (writer `Failed`, or `-EINVAL` for a stale or
+    /// foreign ticket: another writer generation, or an entry count that does
+    /// not identify the in-flight entry); it never changes the data result the
+    /// caller returns.
     pub fn complete(
         &mut self,
         backend: &impl JournalBackend,
@@ -406,11 +397,10 @@ impl<C: JournalClock> JournalWriter<C> {
         {
             return Err(EINVAL);
         }
-        if result == 0 || (result == EILSEQ && ticket.compare_and_write) {
-            self.in_flight[index].done = true;
-        } else {
-            self.commit_blocked = true;
-        }
+        let accepted = result == 0 || (result == EILSEQ && ticket.compare_and_write);
+        let entry = &mut self.in_flight[index];
+        entry.done = true;
+        entry.failed = !accepted;
         self.advance();
         self.ready()?;
         let elapsed = self.clock.monotonic().saturating_sub(self.last_persist);
@@ -505,15 +495,26 @@ impl<C: JournalClock> JournalWriter<C> {
         }
     }
 
-    /// Advance the in-memory positions over the completed TID prefix.
+    /// Advance the in-memory positions over the completed TID prefix and
+    /// retire the bookkeeping of every request whose data result is final.
+    ///
+    /// A failed request freezes the durable commit boundary in front of its
+    /// entries: the positions before it still advance, then the failed
+    /// request and everything after it retire without advancing, so later
+    /// appends and completions keep no bookkeeping while their entries stay
+    /// uncommitted for the next recovery.
     fn advance(&mut self) {
-        if self.commit_blocked {
-            return;
-        }
         while self.in_flight.front().is_some_and(|entry| entry.done) {
             let Some(entry) = self.in_flight.pop_front() else {
                 break;
             };
+            if self.commit_blocked {
+                continue;
+            }
+            if entry.failed {
+                self.commit_blocked = true;
+                continue;
+            }
             for position in entry.positions {
                 let splay = self.cursor.splay(position.entry_tid);
                 debug_assert!(self.positions[splay].is_none_or(

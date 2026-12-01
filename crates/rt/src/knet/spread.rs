@@ -22,15 +22,46 @@
 //! connection at a time as before (`Conn::sending` stays set while the job is out), so the byte stream keeps its order.
 //! The load counts are shared atomics: a submitter counts its job on the chosen core at once, the executing core
 //! uncounts it when done.
+//!
+//! A job is not a connection's for good: its submitter withdraws it at teardown as long as the helper has not started
+//! it (one CAS on the job slot state, `QUEUED` -> `WITHDRAWN`), so tearing a connection down never waits for a helper
+//! core. The withdrawn job is dropped by the helper and comes back through the done ring only for the submitter's slot
+//! bookkeeping.
 use super::{DirectRx, SendState};
 use crate::spsc::{Consumer, Producer, channel};
 use crate::wake::Wake;
 use std::os::fd::RawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// Jobs one submitter may have out per helper (= ring capacity).
 const CAP: usize = 16;
+
+/// Job slot state: its submitter may withdraw a job until the helper takes it (one CAS on either side decides).
+const QUEUED: u8 = 0;
+const TAKEN: u8 = 1;
+const WITHDRAWN: u8 = 2;
+
+/// Send jobs use the job slots above the receive ones of the same state array.
+const SEND: u8 = CAP as u8;
+
+/// Every job slot of one helper free.
+const FREE: u32 = (1 << CAP) - 1;
+
+/// A job out on helper `helper` in job slot `idx`: its submitter can still withdraw it until the helper takes it.
+#[derive(Clone, Copy)]
+pub(super) struct Handoff {
+    pub helper: usize,
+    pub idx: u8,
+}
+
+/// Where a send job went: this core's own run slot, or a helper's ring.
+pub(super) enum Sent {
+    /// Parked on this core's own ring at run slot `i` (nothing of another core is in the way).
+    Here(u32),
+    /// Out on a helper, withdrawable until the helper starts it.
+    Away(Handoff),
+}
 
 /// The rest of one data segment, received by a helper core.
 pub(super) struct RecvJob {
@@ -42,6 +73,8 @@ pub(super) struct RecvJob {
     pub fd: RawFd,
     /// The lent segment buffer, its block crcs and the bytes still to come.
     pub dx: DirectRx,
+    /// Job slot on the helper (set by [`KSpread::submit`]).
+    pub idx: u8,
     /// Bytes received by the helper.
     pub got: usize,
     /// Final failing receive result (0 = EOF, < 0 = -errno), `None` = the segment is complete.
@@ -63,6 +96,8 @@ pub(super) struct SendJob {
     pub fd: RawFd,
     /// The connection's send state: its runs are what is left to send (stable heap memory for the kernel).
     pub st: Box<SendState>,
+    /// Job slot on the helper (set by [`KSpread::submit_send`]; unused for a job this core runs itself).
+    pub idx: u8,
     /// Bytes sent by the executing core.
     pub sent: usize,
     /// Final failing send result (-errno), `None` = everything went out.
@@ -100,6 +135,11 @@ pub struct KSpread {
     srun_free: Vec<u32>,
     /// Own jobs this core executed itself, back for their connection.
     sdone_self: Vec<SendJob>,
+    /// Job slot states of the whole mesh, shared by both ends of every pair: `from * n + to` -> job slots.
+    st: Arc<Vec<[AtomicU8; 2 * CAP]>>,
+    /// Job slots free on each helper (bit per slot): receive jobs, and send jobs.
+    rfree: Vec<u32>,
+    sfree: Vec<u32>,
 }
 
 impl std::fmt::Debug for KSpread {
@@ -114,6 +154,11 @@ impl std::fmt::Debug for KSpread {
 /// Build the mesh for the `n` network cores of one OSD (`wakes[i]` = core i's wake handle, if the cores sleep).
 pub fn mesh(n: usize, wakes: Option<Arc<[Arc<Wake>]>>) -> Vec<KSpread> {
     let sload: Arc<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    let st: Arc<Vec<[AtomicU8; 2 * CAP]>> = Arc::new(
+        (0..n * n)
+            .map(|_| [const { AtomicU8::new(QUEUED) }; 2 * CAP])
+            .collect(),
+    );
     let mut v: Vec<KSpread> = (0..n)
         .map(|id| KSpread {
             id,
@@ -136,6 +181,9 @@ pub fn mesh(n: usize, wakes: Option<Arc<[Arc<Wake>]>>) -> Vec<KSpread> {
             srun: Vec::new(),
             srun_free: Vec::new(),
             sdone_self: Vec::new(),
+            st: st.clone(),
+            rfree: vec![FREE; n],
+            sfree: vec![FREE; n],
         })
         .collect();
     for i in 0..n {
@@ -171,33 +219,93 @@ impl KSpread {
         }
     }
 
+    /// Job slot state of a job core `from` sent to helper `to`.
+    fn slot(&self, from: usize, to: usize, idx: u8) -> &AtomicU8 {
+        &self.st[from * self.jobs_tx.len() + to][idx as usize]
+    }
+
+    /// Take the lowest free job slot of `free` (bit per slot): the caller checked that one is free.
+    fn take_slot(free: &mut u32) -> u8 {
+        debug_assert_ne!(*free, 0, "a free job slot");
+        let i = free.trailing_zeros() as u8;
+        *free &= !(1 << i);
+        i
+    }
+
+    /// The helper takes the job in slot `idx` (`QUEUED` -> `TAKEN`): false = its submitter withdrew it first.
+    fn take(&self, from: usize, idx: u8) -> bool {
+        self.slot(from, self.id, idx)
+            .compare_exchange(QUEUED, TAKEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The submitter withdraws a job the helper has not started (`QUEUED` -> `WITHDRAWN`): the job never runs, so
+    /// nothing of that connection waits on the helper any more. True = withdrawn; the job then comes back through the
+    /// done ring for its slot's bookkeeping only.
+    pub(super) fn withdraw(&self, a: Handoff, send: bool) -> bool {
+        if self
+            .slot(self.id, a.helper, a.idx)
+            .compare_exchange(QUEUED, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        if send {
+            // a send job counts as running on the core it was handed to and it never ran there: uncount it here
+            self.sload[a.helper].fetch_sub(1, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Hand `j` to the next helper with room (round robin); gives it back when every helper is full.
     /// The refused job comes back by value: a move of the inline segment state, no allocation.
     #[expect(clippy::result_large_err)]
-    pub(super) fn submit(&mut self, mut j: RecvJob) -> Result<(), RecvJob> {
+    pub(super) fn submit(&mut self, mut j: RecvJob) -> Result<Handoff, RecvJob> {
         let n = self.jobs_tx.len();
         for _ in 0..n {
             self.next = (self.next + 1) % n;
             let h = self.next;
-            if self.out[h] < CAP
-                && let Some(p) = self.jobs_tx[h].as_mut()
-            {
-                match p.push(j) {
+            if self.out[h] < CAP && self.jobs_tx[h].is_some() {
+                let idx = Self::take_slot(&mut self.rfree[h]);
+                j.idx = idx;
+                self.slot(self.id, h, idx).store(QUEUED, Ordering::Relaxed);
+                let pushed = self.jobs_tx[h].as_mut().expect("job ring").push(j);
+                match pushed {
                     Ok(()) => {
                         self.out[h] += 1;
                         self.poke(h);
-                        return Ok(());
+                        return Ok(Handoff { helper: h, idx });
                     }
-                    Err(back) => j = back,
+                    Err(back) => {
+                        j = back;
+                        self.rfree[h] |= 1 << idx;
+                    }
                 }
             }
         }
         Err(j)
     }
 
-    /// Next job another core sent here (helper side).
+    /// Next job another core sent here (helper side). A job its submitter withdrew before this core started it is
+    /// never executed: it goes straight back for the submitter's slot bookkeeping.
     pub(super) fn take_job(&mut self) -> Option<RecvJob> {
-        self.jobs_rx.iter_mut().flatten().find_map(Consumer::pop)
+        for from in 0..self.jobs_rx.len() {
+            while let Some(j) = self.jobs_rx[from].as_mut().and_then(Consumer::pop) {
+                if self.take(from, j.idx) {
+                    return Some(j);
+                }
+                if self.done_tx[from]
+                    .as_mut()
+                    .expect("done ring")
+                    .push(j)
+                    .is_err()
+                {
+                    unreachable!("knet spread done ring full");
+                }
+                self.poke(from);
+            }
+        }
+        None
     }
 
     /// Park a job whose receive goes into this core's ring; returns its run slot.
@@ -233,14 +341,19 @@ impl KSpread {
         self.poke(from);
     }
 
-    /// Next own job that came back (submitter side).
+    /// Next own job that came back (submitter side). A job withdrawn at teardown is dropped here: its connection is
+    /// gone, only its job slot is freed.
     pub(super) fn take_done(&mut self) -> Option<RecvJob> {
         for h in 0..self.done_rx.len() {
             if self.out[h] == 0 {
                 continue;
             }
-            if let Some(j) = self.done_rx[h].as_mut().and_then(Consumer::pop) {
+            while let Some(j) = self.done_rx[h].as_mut().and_then(Consumer::pop) {
                 self.out[h] -= 1;
+                self.rfree[h] |= 1 << j.idx;
+                if self.slot(self.id, h, j.idx).load(Ordering::Acquire) == WITHDRAWN {
+                    continue;
+                }
                 return Some(j);
             }
         }
@@ -290,32 +403,55 @@ impl KSpread {
         Some(h)
     }
 
-    /// Hand a send job to the core with the fewest send jobs. `Ok(Some)` = it runs on this core (`park_send` it),
-    /// `Ok(None)` = out on another core, `Err` = no core with room (the caller sends it the classic way).
-    pub(super) fn submit_send(&mut self, j: SendJob) -> Result<Option<SendJob>, SendJob> {
+    /// Hand a send job to the core with the fewest send jobs. `Here` = it runs on this core (parked here),
+    /// `Away` = out on another core, `Err` = no core with room (the caller sends it the classic way).
+    pub(super) fn submit_send(&mut self, mut j: SendJob) -> Result<Sent, SendJob> {
         let Some(h) = self.pick_sender() else {
             return Err(j);
         };
         if h == self.id {
-            return Ok(Some(j));
+            let i = self.park_send(j);
+            return Ok(Sent::Here(i));
         }
-        match self.sjobs_tx[h].as_mut().expect("send job ring").push(j) {
+        let idx = SEND + Self::take_slot(&mut self.sfree[h]);
+        j.idx = idx;
+        self.slot(self.id, h, idx).store(QUEUED, Ordering::Relaxed);
+        let pushed = self.sjobs_tx[h].as_mut().expect("send job ring").push(j);
+        match pushed {
             Ok(()) => {
                 self.sout[h] += 1;
                 self.poke(h);
-                Ok(None)
+                Ok(Sent::Away(Handoff { helper: h, idx }))
             }
             Err(j) => {
                 // never full: at most CAP own jobs out towards h
                 self.sload[h].fetch_sub(1, Ordering::Relaxed);
+                self.sfree[h] |= 1 << (idx - SEND);
                 Err(j)
             }
         }
     }
 
-    /// Next send job another core sent here.
+    /// Next send job another core sent here. A job its submitter withdrew before this core started it is never
+    /// executed: it goes straight back for the submitter's slot bookkeeping.
     pub(super) fn take_send(&mut self) -> Option<SendJob> {
-        self.sjobs_rx.iter_mut().flatten().find_map(Consumer::pop)
+        for from in 0..self.sjobs_rx.len() {
+            while let Some(j) = self.sjobs_rx[from].as_mut().and_then(Consumer::pop) {
+                if self.take(from, j.idx) {
+                    return Some(j);
+                }
+                if self.sdone_tx[from]
+                    .as_mut()
+                    .expect("send done ring")
+                    .push(j)
+                    .is_err()
+                {
+                    unreachable!("knet send-spread done ring full");
+                }
+                self.poke(from);
+            }
+        }
+        None
     }
 
     /// Park a send job whose send goes into this core's ring; returns its run slot.
@@ -355,7 +491,8 @@ impl KSpread {
         self.poke(from);
     }
 
-    /// Next own send job that came back (submitter side).
+    /// Next own send job that came back (submitter side). A job withdrawn at teardown is dropped here: its connection
+    /// is gone, only its job slot is freed.
     pub(super) fn take_send_done(&mut self) -> Option<SendJob> {
         if let Some(j) = self.sdone_self.pop() {
             return Some(j);
@@ -364,8 +501,12 @@ impl KSpread {
             if self.sout[h] == 0 {
                 continue;
             }
-            if let Some(j) = self.sdone_rx[h].as_mut().and_then(Consumer::pop) {
+            while let Some(j) = self.sdone_rx[h].as_mut().and_then(Consumer::pop) {
                 self.sout[h] -= 1;
+                self.sfree[h] |= 1 << (j.idx - SEND);
+                if self.slot(self.id, h, j.idx).load(Ordering::Acquire) == WITHDRAWN {
+                    continue;
+                }
                 return Some(j);
             }
         }

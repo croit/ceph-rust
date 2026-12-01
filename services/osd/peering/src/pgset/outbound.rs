@@ -29,6 +29,8 @@ pub fn target_spg(b: &Body) -> Option<SpgT> {
             ReplMsg::ScrubReserve(m) => m.pgid,
             ReplMsg::RepScrub(m) => m.pgid,
             ReplMsg::RepScrubMap(m) => m.pgid,
+            ReplMsg::DedupEcFp(m) => m.pgid,
+            ReplMsg::DedupMismatch(m) => m.pgid,
             ReplMsg::Scrub2(_) | ReplMsg::ForceRecovery(_) => return None,
         },
         Body::Ec(e) => e.spgid(),
@@ -114,6 +116,8 @@ pub(super) fn ec_primary_may_send(b: &Body) -> bool {
                 | ReplMsg::RepOpReply(_)
                 | ReplMsg::UpdateLogMissingReply(_)
                 | ReplMsg::Pct(_)
+                // sent by the data shards to the primary only (doc/spec/dedup-collection.md 12.4)
+                | ReplMsg::DedupEcFp(_)
         ),
         Body::Ec(e) => matches!(e, ecwire::EcMsg::Write(_) | ecwire::EcMsg::Read(_)),
     }
@@ -141,6 +145,9 @@ pub(super) fn ec_shard_may_send(b: &Body, primary: bool) -> bool {
             | ReplMsg::UpdateLogMissingReply(_)
             | ReplMsg::ScrubReserve(_)
             | ReplMsg::RepScrubMap(_)
+            // the data shards' source fingerprints of a scrub chunk (12.4); the receiver and feature rules are in
+            // `spg_violation`
+            | ReplMsg::DedupEcFp(_)
             | ReplMsg::BackfillReserve(_)
             | ReplMsg::RecoveryReserve(_)
             | ReplMsg::RecoveryDeleteReply(_) => true,
@@ -168,6 +175,7 @@ pub(super) fn claimed_from(b: &Body) -> Option<ShardId> {
             ReplMsg::PushReply(m) => Some(m.from.shard),
             ReplMsg::Pull(m) => Some(m.from.shard),
             ReplMsg::Scan(m) => Some(m.from.shard),
+            ReplMsg::DedupEcFp(m) => Some(m.from_shard),
             _ => None,
         },
         Body::Ec(e) => match e {
@@ -195,6 +203,28 @@ pub(super) fn spg_violation(
     b: &Body,
 ) -> Option<&'static str> {
     for spg in body_spgs(b) {
+        if let Body::Repl(ReplMsg::DedupMismatch(msg)) = b {
+            let mapping = map.pg_mapping(spg.pgid);
+            let mask = messages::FEATUREMASK_OSD_DEDUP_LINK;
+            if map.pool(spg.pgid.pool).is_none_or(|p| p.is_erasure)
+                || !serves(spg.pgid.pool)
+                || spg.shard != ShardId::NO_SHARD
+                || msg.from.shard != ShardId::NO_SHARD
+                || msg.from.osd != me
+                || !mapping.acting.contains(&me)
+                || me == to
+                || mapping.acting_primary != to
+                || !mapping
+                    .acting
+                    .iter()
+                    .filter(|o| **o >= 0 && **o != pgwire::NONE_OSD)
+                    .all(|o| map.osd_features(*o) & mask == mask)
+            {
+                return Some(
+                    "outbound dedup mismatch requires a replicated member and feature-enabled acting set",
+                );
+            }
+        }
         let Some(pool) = map.pool(spg.pgid.pool) else {
             // unknown pool: replicated rule (shard must be NO_SHARD)
             if spg.shard != ShardId::NO_SHARD {
@@ -235,6 +265,17 @@ pub(super) fn spg_violation(
                 ));
             if !to_stray && m.acting.get(i) != Some(&to) && m.up.get(i) != Some(&to) {
                 return Some("outbound spg shard is not the receiver's shard");
+            }
+            // source fingerprints: only to the acting primary, and only to an OSD that advertises the link feature (classic
+            // and fork OSDs never do: the message is unknown to them)
+            if let Body::Repl(ReplMsg::DedupEcFp(_)) = b {
+                let mask = messages::FEATUREMASK_OSD_DEDUP_LINK;
+                if m.acting_primary != to || m.acting.get(i) != Some(&to) {
+                    return Some("outbound ec fingerprints not for the acting primary");
+                }
+                if map.osd_features(to) & mask != mask {
+                    return Some("outbound ec fingerprints to an OSD without the link feature");
+                }
             }
             if let Body::Peering(p) = b {
                 // classic EC peers assert on the sender's own shard: `pg_notify_t(from == info.pgid.shard)`, and key
@@ -288,7 +329,7 @@ pub(super) fn spg_violation(
         if spg.shard != ShardId::NO_SHARD {
             return Some("outbound spg with shard in replicated pool");
         }
-        if matches!(b, Body::Ec(_)) {
+        if matches!(b, Body::Ec(_) | Body::Repl(ReplMsg::DedupEcFp(_))) {
             return Some("outbound EC message for a replicated pool");
         }
         if let Body::Peering(p) = b {
@@ -669,5 +710,141 @@ mod tests {
         assert!(v(&ec_read_reply(7, 0)).is_some());
         // not declined and not served: passive
         assert!(spg_violation(&*m, &no, &no, false, me, primary, &notify(incomplete)).is_some());
+    }
+
+    /// MOSDDedupEcFp (doc/spec/dedup-collection.md 12.4): an EC shard to the acting primary's position only, never in a
+    /// replicated, passive or declined pool, never to a receiver without the link feature.
+    #[test]
+    fn outbound_ec_fingerprints() {
+        let mask = messages::FEATUREMASK_OSD_DEDUP_LINK;
+        let build = |features: [u64; 3]| {
+            let mut sm = SynthMap::new(3)
+                .with_osd(0, 1)
+                .with_osd(1, 1)
+                .with_osd(2, 1)
+                .with_pool(1, 3, 2, 8)
+                .with_pool(7, 3, 2, 8);
+            sm.pools.get_mut(&7).unwrap().is_erasure = true;
+            for (o, f) in features.into_iter().enumerate() {
+                sm.features.insert(o as i32, f);
+            }
+            sm.into_handle()
+        };
+        let pg = PgT::new(7, 1);
+        let fp = |pool: u64, to_shard: i8, from_shard: i8| {
+            Body::Repl(ReplMsg::DedupEcFp(replwire::MOSDDedupEcFp {
+                map_epoch: 3,
+                pgid: SpgT {
+                    pgid: PgT::new(pool, 1),
+                    shard: ShardId(to_shard),
+                },
+                from_shard: ShardId(from_shard),
+                ..Default::default()
+            }))
+        };
+        let m = build([mask; 3]);
+        let mp = m.pg_mapping(pg);
+        let pos = |o: i32| mp.acting.iter().position(|x| *x == o).unwrap() as i8;
+        let primary = mp.acting_primary;
+        let (me, other) = {
+            let mut r = mp.acting.iter().copied().filter(|o| *o != primary);
+            (r.next().unwrap(), r.next().unwrap())
+        };
+        let yes = |p: u64| p == 7;
+        let v = |b: &Body, serves: bool, to: i32, me: i32, m: &crate::map::MapHandle| {
+            let s = |p: u64| serves && yes(p);
+            spg_violation(&**m, &s, &|_: u64| false, true, me, to, b)
+        };
+        // a data shard to the primary's position, from its own shard: fine
+        assert!(v(&fp(7, pos(primary), pos(me)), true, primary, me, &m).is_none());
+        // to a non-primary position, wrong receiver, a shard this OSD does not hold
+        assert!(v(&fp(7, pos(other), pos(me)), true, other, me, &m).is_some());
+        assert!(v(&fp(7, pos(primary), pos(me)), true, other, me, &m).is_some());
+        assert!(v(&fp(7, pos(primary), pos(other)), true, primary, me, &m).is_some());
+        // replicated pool (also with NO_SHARD), passive (not served) and declined pools
+        assert!(v(&fp(1, -1, -1), true, primary, me, &m).is_some());
+        assert!(v(&fp(7, pos(primary), pos(me)), false, primary, me, &m).is_some());
+        let declined = spg_violation(
+            &*m,
+            &|_: u64| false,
+            &yes,
+            true,
+            me,
+            primary,
+            &fp(7, pos(primary), pos(me)),
+        );
+        assert!(declined.is_some());
+        // a receiver without the feature mask (classic and fork OSDs): refused
+        for bits in [0, 1 << 55, 1 << 57, mask & !(1 << 55)] {
+            let mut f = [mask; 3];
+            f[primary as usize] = bits;
+            let m = build(f);
+            assert!(
+                v(&fp(7, pos(primary), pos(me)), true, primary, me, &m).is_some(),
+                "receiver features {bits:#x}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod mismatch_tests {
+    use super::*;
+    use crate::synth::SynthMap;
+    use denc::types::PgShard;
+
+    #[test]
+    fn outbound_replicated_dedup_mismatches() {
+        let pgid = PgT::new(1, 0);
+        for case in 0..8 {
+            let mut map = SynthMap::new(5).with_pool(1, 3, 2, 1);
+            for osd in 0..3 {
+                map = map.with_osd(osd, 1);
+                map.features.insert(
+                    osd,
+                    if case == 1 && osd == 2 {
+                        0
+                    } else {
+                        messages::FEATUREMASK_OSD_DEDUP_LINK
+                    },
+                );
+            }
+            map.up_override.insert(pgid, vec![0, 1, 2]);
+            map.pools.get_mut(&1).unwrap().is_erasure = case == 2;
+            let map = map.into_handle();
+            let b = Body::Repl(ReplMsg::DedupMismatch(replwire::MOSDDedupMismatch {
+                pgid: SpgT {
+                    pgid,
+                    shard: if case == 3 {
+                        ShardId(0)
+                    } else {
+                        ShardId::NO_SHARD
+                    },
+                },
+                from: PgShard {
+                    osd: if case == 4 { 2 } else { 1 },
+                    shard: if case == 7 {
+                        ShardId(0)
+                    } else {
+                        ShardId::NO_SHARD
+                    },
+                },
+                ..Default::default()
+            }));
+            assert_eq!(
+                spg_violation(
+                    &*map,
+                    &|_| case != 5,
+                    &|_| false,
+                    true,
+                    1,
+                    if case == 6 { 2 } else { 0 },
+                    &b
+                )
+                .is_none(),
+                case == 0,
+                "case {case}"
+            );
+        }
     }
 }

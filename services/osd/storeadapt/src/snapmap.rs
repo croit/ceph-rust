@@ -137,6 +137,7 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         let (kv, _) = match r {
             Ok(x) => x,
             Err(ObjError::NoEnt | ObjError::NoColl) => return Ok((Vec::new(), None)),
+            Err(ObjError::WouldBlock) => return Err(StoreReadError::Later),
             Err(e) => {
                 self.note_damage(format!("pg {spg}: snap mapper scan: {e}"));
                 return Err(StoreReadError::Io);
@@ -156,7 +157,8 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
 
     /// Up to `max` clones mapped to `snap`. `Ok(empty)` = the index has no clone of `snap` (an absent mapper object
     /// counts as empty); an unreadable store or an undecodable entry is `Err` (never "empty": the caller would
-    /// record the snap as purged while clones still exist).
+    /// record the snap as purged while clones still exist). A form R read (adr 0756 step 9): a store load it needs
+    /// answers [`StoreReadError::Later`] (never a damage note), and the trim round runs it again after the store wake.
     pub fn map_next(
         &self,
         spg: SpgT,
@@ -176,6 +178,7 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
             let (kv, more) = match r {
                 Ok(x) => x,
                 Err(ObjError::NoEnt | ObjError::NoColl) => return Ok(out),
+                Err(ObjError::WouldBlock) => return Err(StoreReadError::Later),
                 Err(e) => {
                     self.note_damage(format!("pg {spg}: snap mapper read (snap {snap}): {e}"));
                     return Err(StoreReadError::Io);
@@ -203,13 +206,37 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         }
     }
 
-    /// Snaps mapped to `clone`.
-    pub fn map_snaps(&self, spg: SpgT, clone: &Hobject) -> Option<Vec<u64>> {
-        self.map_get(spg, &snaps::rev_key(clone))
-            .ok()
-            .flatten()
-            .and_then(|v| snaps::dec_rev_val(&v))
-            .map(|(_, s)| s)
+    /// The smallest snap `>= snap` with a clone in this PG (spec snaptrim 7.3, adr 0037 am. 3): one ordered-prefix
+    /// seek of the forward index (its keys are ordered by snap id), not a scan. `None` = no mapped snap at or above
+    /// `snap`. An unreadable store or an entry that does not decode is `Err`, never `None`: the caller purges every
+    /// snap below the answer. A form R read (adr 0756 step 9): a store load it needs answers [`StoreReadError::Later`].
+    pub fn map_seek_snap(&self, spg: SpgT, snap: u64) -> Result<Option<u64>, StoreReadError> {
+        let from = snaps::fwd_prefix(snap);
+        let r = self
+            .st
+            .borrow_mut()
+            .omap_iter(&pg_coll(spg), &mapper_obj(spg), &from, 1);
+        let (kv, _) = match r {
+            Ok(x) => x,
+            Err(ObjError::NoEnt | ObjError::NoColl) => return Ok(None),
+            Err(ObjError::WouldBlock) => return Err(StoreReadError::Later),
+            Err(e) => {
+                self.note_damage(format!("pg {spg}: snap mapper seek: {e}"));
+                return Err(StoreReadError::Io);
+            }
+        };
+        let Some((k, v)) = kv.first() else {
+            return Ok(None);
+        };
+        if k.first() != Some(&snaps::K_FWD) {
+            // past the forward range: no mapped snap at or above `snap`
+            return Ok(None);
+        }
+        if snaps::key_hash(k).is_none() || snaps::dec_fwd_val(v).is_none() {
+            self.note_damage(format!("pg {spg}: snap mapper seek entry undecodable"));
+            return Err(StoreReadError::Corrupt);
+        }
+        Ok(Some(snaps::fwd_snap(k)))
     }
 
     /// Read the reverse entry without treating a failed or malformed read as an absent mapping.
@@ -218,10 +245,16 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         spg: SpgT,
         clone: &Hobject,
     ) -> Result<Option<Vec<u64>>, StoreReadError> {
-        let value = self.map_get(spg, &snaps::rev_key(clone)).map_err(|e| {
-            self.note_damage(format!("pg {spg}: snap mapper reverse read: {e}"));
-            StoreReadError::Io
-        })?;
+        let value = self
+            .map_get(spg, &snaps::rev_key(clone))
+            .map_err(|e| match e {
+                // a form R read: a store load is a wait, never a damage note (adr 0756 step 9)
+                ObjError::WouldBlock => StoreReadError::Later,
+                e => {
+                    self.note_damage(format!("pg {spg}: snap mapper reverse read: {e}"));
+                    StoreReadError::Io
+                }
+            })?;
         value
             .map(|v| {
                 snaps::dec_rev_val(&v)
@@ -262,13 +295,14 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         }
     }
 
-    /// Mapper check of the clones in `[start, end)` (read-only).
+    /// Mapper check of the clones in `[start, end)` (read-only). A form R read (adr 0756 step 9): a store load it needs
+    /// refuses the run ([`StoreReadError::Later`], nothing derived: no repair op, no "unreadable" finding).
     pub fn map_check(
         &self,
         spg: SpgT,
         start: &Hobject,
         end: &Hobject,
-    ) -> (Vec<MapOp>, Vec<String>) {
+    ) -> Result<(Vec<MapOp>, Vec<String>), StoreReadError> {
         let c = pg_coll(spg);
         let end_g = (!end.max).then(|| gh(spg, end));
         let mut clones = Vec::new();
@@ -278,6 +312,7 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
             let r = self.st.borrow_mut().list(&c, &cur, end_g.as_ref(), 64);
             let (objs, next) = match r {
                 Ok(x) => x,
+                Err(ObjError::WouldBlock) => return Err(StoreReadError::Later),
                 Err(e) => {
                     failed = Some(e.to_string());
                     break;
@@ -286,9 +321,13 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
             for o in objs {
                 if !o.is_pgmeta() && o.generation == Ghobject::NO_GEN && snaps::is_clone(&o.hobj) {
                     // an unreadable mapper entry is not "missing": skip it (no repair write from a read error)
-                    let Ok(v) = self.map_get(spg, &snaps::rev_key(&o.hobj)) else {
-                        unreadable += 1;
-                        continue;
+                    let v = match self.map_get(spg, &snaps::rev_key(&o.hobj)) {
+                        Ok(v) => v,
+                        Err(ObjError::WouldBlock) => return Err(StoreReadError::Later),
+                        Err(_) => {
+                            unreadable += 1;
+                            continue;
+                        }
                     };
                     let have = v.and_then(|v| snaps::dec_rev_val(&v)).map(|(_, s)| s);
                     clones.push((o.hobj, have));
@@ -313,22 +352,23 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         if unreadable > 0 {
             msgs.push(format!("{rd}{unreadable} mapper entries unreadable"));
         }
-        (ops, msgs)
+        Ok((ops, msgs))
     }
 
     /// Whole-mapper walk of a deep scrub's first chunk: reports the keys that name no clone hash
     /// ([`snaps::key_hash`] `None`; split leaves them in place). A key naming no clone belongs to no chunk, so only
-    /// this walk finds it; shallow scrubs never read the whole mapper.
-    pub fn map_key_scan(&self, spg: SpgT) -> Vec<String> {
+    /// this walk finds it; shallow scrubs never read the whole mapper. A form R read like [`StoreAdapter::map_check`].
+    pub fn map_key_scan(&self, spg: SpgT) -> Result<Vec<String>, StoreReadError> {
         match self.map_bad_keys(spg) {
-            Ok(Some((n, k))) => vec![format!(
+            Ok(Some((n, k))) => Ok(vec![format!(
                 "snap mapper: {n} unparseable keys, left in place (first {k:02x?})"
-            )],
-            Ok(None) => Vec::new(),
-            Err(e) => vec![format!(
+            )]),
+            Ok(None) => Ok(Vec::new()),
+            Err(ObjError::WouldBlock) => Err(StoreReadError::Later),
+            Err(e) => Ok(vec![format!(
                 "{}scanning the mapper keys failed: {e}",
                 peering::store::SNAPMAP_READ_ERR
-            )],
+            )]),
         }
     }
 
@@ -366,83 +406,115 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
 }
 
 const MOVE_BATCH: usize = 256;
+/// The key ranges of the mapper: reverse index, forward index.
+const RANGES: [(&[u8], &[u8]); 2] = [
+    (snaps::REV_FIRST, snaps::REV_END),
+    (snaps::FWD_FIRST, snaps::FWD_END),
+];
+
+/// Position of a walk over the mapper of a PG (`map_step`): key range (`RANGES`) and the next key in it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MapAt {
+    range: usize,
+    pos: Option<Vec<u8>>,
+}
+
+/// One batch of `map_step`: the txn (`None` = nothing picked), the position after it (`None` = the walk is done) and
+/// the keys naming no clone that stay in `from` (count, first key).
+pub(crate) struct MapBatch {
+    pub t: Option<OTxn<'static>>,
+    pub next: Option<MapAt>,
+    pub kept: Option<(u64, Vec<u8>)>,
+}
 
 impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
-    /// Carry the mapper entries of `from` whose clone hash satisfies `pick` over to `to` (idempotent puts), and/or
-    /// drop them from `from` (`delete`). Used by split, merge and the deferred cleanup after a cross-shard split; every
-    /// step is safe to repeat after a crash. Entries are placed by the hash in their key and copied byte for byte,
-    /// values are never decoded: a damaged entry stays with its clone, where reads and `map_check` report it.
-    /// `pick` gets the clone hash of a key, `None` for a key that names none (damaged): split and its cleanup leave
-    /// such a key in `from` (the count and first such key are returned for the caller to note once; a deep scrub's
-    /// `map_key_scan` reports it), merge carries it like any other.
-    /// A damaged key never fails the move: the redo after a restart would meet it again and never finish.
-    pub(crate) fn map_move(
+    /// One batch of carrying the mapper entries of `from` whose clone hash satisfies `pick` over to `to` (idempotent
+    /// puts), and/or dropping them from `from` (`delete`; with a `to`, both on one shard: one txn). Used by split,
+    /// merge and the cleanup after a cross-shard split, one queued txn per batch (adr 0756 step 4); every batch is safe
+    /// to repeat after a crash. Entries are placed by the hash in their key and copied byte for byte, values are never
+    /// decoded: a damaged entry stays with its clone, where reads and `map_check` report it. `pick` gets the clone hash
+    /// of a key, `None` for a key that names none (damaged): split and its cleanup leave such a key in `from` (the
+    /// caller notes the count and first such key once; a deep scrub's `map_key_scan` reports it), merge carries it like
+    /// any other. A damaged key never fails the move: the redo after a restart would meet it again and never finish.
+    pub(crate) fn map_step(
         &self,
         from: SpgT,
         to: Option<SpgT>,
         pick: &dyn Fn(Option<u32>) -> bool,
         delete: bool,
-    ) -> Result<Option<(u64, Vec<u8>)>, ObjError> {
+        at: &MapAt,
+    ) -> Result<MapBatch, ObjError> {
         let (fc, fo) = (pg_coll(from), mapper_obj(from));
+        let (first, end) = RANGES[at.range];
+        let pos = at.pos.as_deref().unwrap_or(first);
+        let (kv, more) = match self.st.borrow_mut().omap_iter(&fc, &fo, pos, MOVE_BATCH) {
+            Ok(r) => r,
+            Err(ObjError::NoEnt | ObjError::NoColl) => {
+                return Ok(MapBatch {
+                    t: None,
+                    next: None,
+                    kept: None,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let next = match (more, kv.last()) {
+            (true, Some((k, _))) if k.as_slice() < end => Some(MapAt {
+                range: at.range,
+                pos: Some(key_after(k.clone())),
+            }),
+            _ if at.range + 1 < RANGES.len() => Some(MapAt {
+                range: at.range + 1,
+                pos: None,
+            }),
+            _ => None,
+        };
         let mut kept: Option<(u64, Vec<u8>)> = None;
-        for (first, end) in [
-            (snaps::REV_FIRST, snaps::REV_END),
-            (snaps::FWD_FIRST, snaps::FWD_END),
-        ] {
-            let mut pos = first.to_vec();
-            loop {
-                let (kv, more) = match self.st.borrow_mut().omap_iter(&fc, &fo, &pos, MOVE_BATCH) {
-                    Ok(r) => r,
-                    Err(ObjError::NoEnt | ObjError::NoColl) => return Ok(kept),
-                    Err(e) => return Err(e),
-                };
-                let next = match (more, kv.last()) {
-                    (true, Some((k, _))) if k.as_slice() < end => Some(key_after(k.clone())),
-                    _ => None,
-                };
-                let mut picked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                for (k, v) in kv {
-                    if k.as_slice() >= end {
-                        break;
-                    }
-                    let h = snaps::key_hash(&k);
-                    if pick(h) {
-                        picked.push((k, v));
-                    } else if h.is_none() {
-                        kept.get_or_insert_with(|| (0, k.clone())).0 += 1;
-                    }
-                }
-                if !picked.is_empty() {
-                    if let Some(to) = to {
-                        let mut t = OTxn::new();
-                        t.sys = true;
-                        t.push(TOp::OmapSetKeys {
-                            cid: pg_coll(to),
-                            oid: mapper_obj(to),
-                            pairs: picked
-                                .iter()
-                                .map(|(k, v)| (TxnBytes::Borrowed(k), TxnBytes::Borrowed(v)))
-                                .collect(),
-                        });
-                        self.commit(&t)?;
-                    }
-                    if delete {
-                        let mut t = OTxn::new();
-                        t.sys = true;
-                        t.push(TOp::OmapRmKeys {
-                            cid: fc,
-                            oid: fo.clone(),
-                            keys: picked.iter().map(|(k, _)| TxnBytes::Borrowed(k)).collect(),
-                        });
-                        self.commit(&t)?;
-                    }
-                }
-                match next {
-                    Some(n) => pos = n,
-                    None => break,
-                }
+        let mut picked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (k, v) in kv {
+            if k.as_slice() >= end {
+                break;
+            }
+            let h = snaps::key_hash(&k);
+            if pick(h) {
+                picked.push((k, v));
+            } else if h.is_none() {
+                kept.get_or_insert_with(|| (0, k.clone())).0 += 1;
             }
         }
-        Ok(kept)
+        if picked.is_empty() {
+            return Ok(MapBatch {
+                t: None,
+                next,
+                kept,
+            });
+        }
+        let mut t = OTxn::internal();
+        t.sys = true;
+        if delete {
+            t.push(TOp::OmapRmKeys {
+                cid: fc,
+                oid: fo.clone(),
+                keys: picked
+                    .iter()
+                    .map(|(k, _)| TxnBytes::Owned(k.clone()))
+                    .collect(),
+            });
+        }
+        if let Some(to) = to {
+            t.push(TOp::OmapSetKeys {
+                cid: pg_coll(to),
+                oid: mapper_obj(to),
+                pairs: picked
+                    .into_iter()
+                    .map(|(k, v)| (TxnBytes::Owned(k), TxnBytes::Owned(v)))
+                    .collect(),
+            });
+        }
+        Ok(MapBatch {
+            t: Some(t),
+            next,
+            kept,
+        })
     }
 }

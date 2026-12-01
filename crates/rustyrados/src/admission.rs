@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -52,6 +52,7 @@ pub(crate) fn logical_operation_bytes(
         | op::COPY_FROM
         | op::COPY_FROM2
         | op::SET_REDIRECT
+        | op::DEDUP
         | op::WATCH => {
             u64::try_from(operation.indata_len()).map_err(|_| crate::AdmissionError::NoCredit)
         }

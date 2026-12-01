@@ -15,7 +15,11 @@ workspace = true
 
 [dependencies]
 crc = { path = "../crc" }
+denc = { version = "0.0.0", path = "../denc" }
+cephconf = { version = "0.0.0", path = "../cephconf" }
+deadline = { version = "0.0.0", path = "../deadline" }
 bytes = "1.12.1"
+serde_json = "1.0.154"
 libc = { version = "0.2.190", optional = true }
 dpdk-link = { path = "../dpdk-link", features = ["spdk"], optional = true }
 uring-access = { path = "../uring-access", optional = true }
@@ -26,6 +30,8 @@ io-uring = { version = "0.7.15", optional = true }
 [dev-dependencies]
 # errno names of the errno -> store-error mapping tests (the crate itself takes `libc` only with a backend feature)
 libc = "0.2.190"
+# examples/kdev_probe.rs reports its latencies with the shared percentile
+outfmt = { path = "../outfmt" }
 
 [build-dependencies]
 cc = "1.6.0"
@@ -34,11 +40,11 @@ cc = "1.6.0"
 # DEV/LAB ONLY backends (`FileDev`: pread/pwrite + fdatasync). OFF in production builds (adr 0024-zero-cost-lab-backends).
 lab = ["dep:libc"]
 # Write-view guard (nvme::viewguard: process-wide registry lock + crc32c per write view, guarding allocator). Debug builds have it
-# anyway; never part of `lab`, so lab perf runs stay clean. Enabled by lab/build-host-build.sh prodlab (correctness runs only).
+# anyway; never part of `lab`, so lab perf runs stay clean. Enabled by internal/build-host-build.sh prodlab (correctness runs only).
 viewguard = []
 # Kernel admin passthrough (read-only Identify) for hwcheck; no other lab code.
 kprobe = ["dep:libc"]
-# SPDK NVMe driver (needs spdk_nvme + spdk_env_dpdk via pkg-config, Linux only; see lab/devcontainer).
+# SPDK NVMe driver (needs spdk_nvme + spdk_env_dpdk via pkg-config, Linux only; see internal/devcontainer).
 spdk = ["dep:libc", "dep:dpdk-link"]
 # `kernel:` devices (adr 0169): namespace on the kernel nvme driver, io_uring (O_DIRECT or NVMe passthrough). Linux; a
 # stub elsewhere. Production backend of the kernel tier, selected at runtime (`--store-backend`).
@@ -49,6 +55,10 @@ spdk-mp = ["spdk"]
 
 [[example]]
 name = "spdk_probe"
+required-features = ["spdk"]
+
+[[example]]
+name = "spdk_io_timeout"
 required-features = ["spdk"]
 
 [[example]]

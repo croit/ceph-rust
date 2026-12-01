@@ -122,10 +122,17 @@ impl PgMissing {
             it.have = have;
         }
     }
-    /// got(oid, v): the object is now present at `v` (>= need, or a delete item).
+    /// The object is now present at `v` and satisfies a missing item with `need <= v`.
     pub fn got(&mut self, oid: &Hobject, v: Eversion) -> bool {
+        self.complete(oid, v, false)
+    }
+    /// The object was removed. A removal satisfies a pending delete regardless of its version.
+    pub fn got_delete(&mut self, oid: &Hobject, v: Eversion) -> bool {
+        self.complete(oid, v, true)
+    }
+    fn complete(&mut self, oid: &Hobject, v: Eversion, is_delete: bool) -> bool {
         match self.missing.get(oid) {
-            Some(it) if it.need <= v || it.is_delete() => {
+            Some(it) if it.need <= v || (is_delete && it.is_delete()) => {
                 self.missing.remove(oid);
                 true
             }

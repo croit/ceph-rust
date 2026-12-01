@@ -12,7 +12,7 @@ use denc::types::{Eversion, Ghobject, Hobject, PgShard, PgT, ShardId, SnapId, Sp
 use ec::moddesc::ModDescBuilder;
 use ecwire::*;
 use peering::synth::SynthMap;
-use peering::{Action, Body, Config, Inbound, MemStore, PgSet, PgStoreOps};
+use peering::{Action, Body, Config, Inbound, MemStore, PgSet};
 use pgwire::{
     LogEntry, LogOp, MOSDPGLog, ObjectModDesc, PastIntervals, PeeringMsg, PgHistory, PgInfo, PgLog,
     ShardIdSet,
@@ -120,6 +120,8 @@ impl H {
             shard: me_shard as i8,
             clock,
         };
+        // an EC shard read outside a refusable run would wait for the device in the daemon (adr 0756 step 8)
+        h.store.nb_strict.set(true);
         let a = h.set.handle_map(h.now, opt_map(5, me_shard), &h.store);
         h.run(a);
         h
@@ -235,12 +237,12 @@ impl H {
                 tid,
                 reqid: Default::default(),
                 soid: entries.first().map(|e| e.soid.clone()).unwrap_or_default(),
-                stats: Default::default(),
+                stats: default_stats(),
                 txn_middle: Bytes::new(),
                 txn_data: Bytes::from(txn),
                 at_version: at,
                 trim_to,
-                log_entries: entries,
+                logbl: denc::to_vec(&entries[..]).expect("entries").into(),
                 temp_added: Default::default(),
                 temp_removed: Default::default(),
                 updated_hit_set_history: None,
@@ -740,6 +742,60 @@ fn random_delays_never_allow_reads_after_the_primary_promise() {
             h.now = now;
             if h.direct(&o, &[rd(4096, 16)], false).is_ok() {
                 assert!(now < deadline, "offset={offset} delay={delay}");
+            }
+        }
+    }
+}
+
+/// A direct read whose shard bytes (or object state) need a store load is one refused form R run (adr 0756 step 8):
+/// `EAGAIN` (the client redrives it through the primary), never a blocking read and never a partial answer; once
+/// resident the same read is served.
+#[test]
+fn a_direct_read_that_needs_a_load_is_refused_not_blocked() {
+    let mut h = H::new(1, true);
+    let o = h.setup();
+    h.store.ec_waits.set(1);
+    assert_eq!(h.direct(&o, &[rd(4096 + 8, 16)], false).unwrap_err(), 11);
+    assert_eq!(h.store.ec_waits.get(), 0, "the refused read ran once");
+    let r = h.direct(&o, &[rd(4096 + 8, 16)], false).expect("served");
+    assert_eq!(r.data, vec![vec![b'A'; 16]]);
+}
+
+/// A dedup link on our shard (`dedup_link`, adr 0777-ec-dedup-source-linking): the shard's bytes are not the object's,
+/// the read is redriven through the primary. The same txn with another attr is served.
+#[test]
+fn a_linked_object_is_refused() {
+    for (name, linked) in [(b"_u".as_slice(), false), (b"dedup_link".as_slice(), true)] {
+        let mut h = H::new(1, true);
+        let o = h.setup();
+        let e3 = entry(
+            &o,
+            ev(3),
+            ev(2),
+            &ALL,
+            md(|b| {
+                b.set_attrs(&[(name.to_vec(), None)]);
+            }),
+        );
+        let ob = leak(oi(&o, ev(3), SIZE));
+        let t = h.txn(|t, c, h| {
+            let live = t.obj(&h.gh(&o, LIVE));
+            t.push(
+                c,
+                TxnOp::SetAttrs {
+                    oid: live,
+                    attrs: vec![(b"_".as_slice(), ob), (name, b"L".as_slice())],
+                },
+            );
+        });
+        h.write(vec![e3], t, ev(2), Eversion::default(), false);
+        h.write(vec![], h.empty_txn(), ev(3), Eversion::default(), false);
+        h.take();
+        for versions in [false, true] {
+            let r = h.direct(&o, &[rd(4096, 16)], versions);
+            assert_eq!(r.is_err(), linked, "{}", String::from_utf8_lossy(name));
+            if linked {
+                assert_eq!(r.unwrap_err(), 11);
             }
         }
     }

@@ -234,6 +234,8 @@ fn merge_16_to_8_sequence() {
     assert_eq!(s.pool_pg_num(POOL), 8);
     s.assert_persisted_consistent();
     s.assert_no_roundtrip_mismatch();
+    // merge sources are absorbed, never removed as of a deleted pool (no dedup link released)
+    assert!(s.remove_ops.iter().all(|(_, _, gone)| !gone));
     // exactly one ready report per merge
     let ready: Vec<_> = s.merge_report_log.iter().filter(|(_, r)| r.ready).collect();
     assert!(ready.len() >= 8, "{} reports", ready.len());

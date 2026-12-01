@@ -73,7 +73,11 @@ fn reserves(s: &Sim, from: i32) -> Vec<MOSDScrubReserve> {
 }
 
 fn setup(seed: u64) -> (Sim, SpgT, i32, i32) {
-    let mut s = cluster(seed, &[0, 1, 2], 1, 3, 2, 1);
+    setup_cfg(seed, |_| {})
+}
+
+fn setup_cfg(seed: u64, f: impl Fn(&mut peering::Config)) -> (Sim, SpgT, i32, i32) {
+    let mut s = cluster_cfg(seed, &[0, 1, 2], 1, 3, 2, 1, f);
     let pg = spg(1, 0);
     let t: Vec<u64> = ["a", "b", "c"]
         .iter()
@@ -342,6 +346,58 @@ fn reservations_limit_release() {
     assert_eq!(r.last().unwrap().nonce, 13);
 }
 
+/// `osd_scrub_disable_reservation_queuing` (spec scrub.md 4.1, 11): with the option set the replica answers a
+/// reservation request at once - REJECT while its slot is taken - instead of queueing the request whose primary asked
+/// to wait; the runtime change back restores queuing for the next request.
+#[test]
+fn reservation_queuing_can_be_disabled() {
+    let mut s = cluster_cfg(78, &[0, 1, 2], 1, 3, 2, 2, |c| {
+        c.max_scrubs = 1;
+        c.scrub.disable_reservation_queuing = true;
+    });
+    let (p1, p2) = (spg(1, 0), spg(1, 1));
+    let (a, b) = (s.primary_of(p1.pgid), s.primary_of(p2.pgid));
+    let rep = (0..3).find(|o| *o != a && *o != b).unwrap();
+    let e = s.epoch();
+    s.capture = true;
+    s.inject(
+        a,
+        rep,
+        reserve(p1, e, MOSDScrubReserve::REQUEST, a, 1, true),
+    );
+    s.run_for(50 * MS);
+    assert_eq!(reserves(&s, rep).len(), 1, "p1 holds the only slot");
+    s.inject(
+        b,
+        rep,
+        reserve(p2, e, MOSDScrubReserve::REQUEST, b, 2, true),
+    );
+    s.run_for(50 * MS);
+    let r = reserves(&s, rep);
+    assert_eq!(r.len(), 2, "the option answers instead of queueing");
+    assert_eq!((r[1].ty, r[1].nonce), (MOSDScrubReserve::REJECT, 2));
+    assert!(!s.pg(rep, p2).unwrap().scrub_reserved());
+    // the runtime change back to queuing: the next request waits for the slot
+    let n = s.nodes.get_mut(&rep).unwrap();
+    n.set.scrub_cfg_mut().disable_reservation_queuing = false;
+    n.set.push_cfg_to_pgs();
+    s.inject(
+        b,
+        rep,
+        reserve(p2, e, MOSDScrubReserve::REQUEST, b, 3, true),
+    );
+    s.run_for(50 * MS);
+    assert_eq!(
+        reserves(&s, rep).len(),
+        2,
+        "queuing again: no answer while the slot is taken"
+    );
+    assert!(
+        s.pg(rep, p2).unwrap().scrub_reserved(),
+        "pending, not rejected"
+    );
+}
+
 /// A raised `osd_max_scrubs` answers the queued requests in the budget owner. The timer-only pass applies that answer,
 /// so it must collect the PGs that got it: else the replica's GRANT waits for the next full 1 s sweep.
 #[test]
@@ -488,4 +544,104 @@ fn large_omap_thresholds_follow_config() {
             );
         }
     }
+}
+
+/// Member keys whose chunk map of an aborted session the primary still owes (the drain set).
+fn scrub_drain(s: &Sim, prim: i32, pg: SpgT) -> Vec<i32> {
+    s.pg(prim, pg).unwrap().scrub_drain_peers()
+}
+
+/// 3 OSDs, one PG, three objects; the operator scrub takes the forced path (no replica reservations), so its chunk
+/// requests go out at once and a replica that cannot answer holds the chunk open.
+fn forced_setup(seed: u64) -> (Sim, SpgT, i32, i32) {
+    setup_cfg(seed, |c| c.scrub.operator_limits = false)
+}
+
+/// PEER-8: a chunk aborted with a peer's map outstanding blocks new scrubs only while that map is owed. A peer the
+/// next map marks down can never answer it: its drain entry goes and the queued scrub runs.
+#[test]
+fn down_replica_frees_the_aborted_chunk_drain() {
+    let (mut s, pg, prim, rep) = forced_setup(77);
+    // the replica cannot answer the chunk request at all
+    s.unreachable.insert(rep);
+    s.call(prim, |set, now, st| {
+        set.request_scrub(now, pg, false, false, st)
+    });
+    s.run_until(5_000 * MS, "chunk sent", |s| {
+        s.pg(prim, pg).unwrap().scrub_range().is_some()
+    });
+    // the reachable replica answers its chunk map, the unreachable one never does
+    s.run_for(200 * MS);
+    s.call(prim, |set, now, st| set.scrub_abort(now, pg, st).1);
+    assert_eq!(
+        scrub_drain(&s, prim, pg),
+        vec![rep],
+        "the aborted chunk's map is owed by the peer that cannot answer"
+    );
+    // the owed map blocks the queued scrub
+    s.call(prim, |set, now, st| {
+        set.request_scrub(now, pg, false, false, st)
+    });
+    s.run_for(2_000 * MS);
+    assert!(!s.pg(prim, pg).unwrap().scrub_running());
+    // it goes down: the owed map can never arrive, its drain entry goes with the map
+    s.mark_down(rep);
+    s.run_until(30_000 * MS, "drain cleared by the down peer", |s| {
+        scrub_drain(s, prim, pg).is_empty()
+    });
+    s.run_until(30_000 * MS, "active without the peer", |s| {
+        s.pg(prim, pg).unwrap().is_active()
+    });
+    // the queued scrub runs once the PG can scrub again (the peer is back, the map is unchanged for it)
+    s.unreachable.remove(&rep);
+    s.mark_up(rep);
+    s.run_until(60_000 * MS, "scrub after the drained peer left", |s| {
+        s.pg(prim, pg).unwrap().scrub_counts().0 >= 1
+    });
+    assert!(scrub_drain(&s, prim, pg).is_empty());
+}
+
+/// PEER-8: a member that stays up keeps its drain entry, and the next scrub waits, until it answers the owed map.
+#[test]
+fn up_replica_keeps_its_drain_entry_until_it_answers() {
+    let (mut s, pg, prim, rep) = forced_setup(78);
+    s.unreachable.insert(rep);
+    s.call(prim, |set, now, st| {
+        set.request_scrub(now, pg, false, false, st)
+    });
+    s.run_until(5_000 * MS, "chunk sent", |s| {
+        s.pg(prim, pg).unwrap().scrub_range().is_some()
+    });
+    // the reachable replica answers its chunk map, the unreachable one never does
+    s.run_for(200 * MS);
+    s.call(prim, |set, now, st| set.scrub_abort(now, pg, st).1);
+    assert_eq!(scrub_drain(&s, prim, pg), vec![rep]);
+    // maps keep flowing, the peer stays up and in the acting set: the entry is owed, the queued scrub waits
+    s.call(prim, |set, now, st| {
+        set.request_scrub(now, pg, false, false, st)
+    });
+    s.run_for(5_000 * MS);
+    assert_eq!(scrub_drain(&s, prim, pg), vec![rep]);
+    assert!(!s.pg(prim, pg).unwrap().scrub_running());
+    // the owed map arrives: the entry goes and the scrub runs
+    s.unreachable.remove(&rep);
+    let epoch = s.pg(prim, pg).unwrap().last_peering_reset();
+    s.inject(
+        rep,
+        prim,
+        Body::Repl(ReplMsg::RepScrubMap(MOSDRepScrubMap {
+            pgid: pg,
+            map_epoch: epoch,
+            from: PgShard {
+                osd: rep,
+                shard: ShardId::NO_SHARD,
+            },
+            preempted: false,
+            map: Default::default(),
+        })),
+    );
+    s.run_until(60_000 * MS, "scrub after the owed map", |s| {
+        s.pg(prim, pg).unwrap().scrub_counts().0 >= 1
+    });
+    assert!(scrub_drain(&s, prim, pg).is_empty());
 }

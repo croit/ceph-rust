@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -83,6 +83,16 @@ pub enum OptVal {
 /// pool_opts_t, ENV(2,1): ascending key order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PoolOpts(pub BTreeMap<i32, OptVal>);
+
+impl PoolOpts {
+    /// The int value of option `key` (`None`: unset or not an int).
+    pub fn int(&self, key: i32) -> Option<i64> {
+        match self.0.get(&key) {
+            Some(OptVal::Int(v)) => Some(*v),
+            _ => None,
+        }
+    }
+}
 
 impl Encode for PoolOpts {
     fn encode<B: BufMut>(&self, e: &mut Encoder<B>) -> Result<()> {
@@ -633,5 +643,37 @@ mod tests {
         let b = p.encode_to_vec().unwrap();
         let q: PgPool = denc::from_slice(&b).unwrap();
         assert_eq!(p, q);
+    }
+
+    /// Pool options 26/27 (rdma_delivery_lease/drain) are doubles like any other pool option: the OSDMap keeps them
+    /// byte-exact, and a cluster that sets them must round-trip their values unchanged (spec
+    /// ceph-oob-rdma-delivery.md 3.1).
+    #[test]
+    fn delivery_lease_and_drain_doubles_roundtrip_byte_exact() {
+        let mut opts = PoolOpts::default();
+        opts.0.insert(26, OptVal::Double(5.0));
+        opts.0.insert(27, OptVal::Double(3.0));
+        // ENV(2,1) body: u32 count, then (i32 key, i32 type 2, f64 value) per option.
+        let mut want = vec![2u8, 1];
+        want.extend(36u32.to_le_bytes());
+        want.extend(2u32.to_le_bytes());
+        want.extend(26i32.to_le_bytes());
+        want.extend(2i32.to_le_bytes());
+        want.extend(5.0f64.to_le_bytes());
+        want.extend(27i32.to_le_bytes());
+        want.extend(2i32.to_le_bytes());
+        want.extend(3.0f64.to_le_bytes());
+        assert_eq!(opts.encode_to_vec().unwrap(), want);
+        let got: PoolOpts = denc::from_slice(&want).unwrap();
+        assert_eq!(got, opts);
+        assert_eq!(got.0[&26], OptVal::Double(5.0));
+        assert_eq!(got.0[&27], OptVal::Double(3.0));
+        assert_eq!(got.encode_to_vec().unwrap(), want);
+        // A clamped value survives as well (0.1 / 0.5 are the minimums).
+        let mut min = PoolOpts::default();
+        min.0.insert(26, OptVal::Double(0.1));
+        min.0.insert(27, OptVal::Double(0.5));
+        let b = min.encode_to_vec().unwrap();
+        assert_eq!(denc::from_slice::<PoolOpts>(&b).unwrap(), min);
     }
 }

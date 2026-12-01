@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Real control-thread pool and Upgrader exchange, then an actual READ or
@@ -56,7 +56,7 @@ fn poll(core: &mut Core) {
 }
 
 #[test]
-#[ignore = "needs owned software RDMA device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs owned software RDMA device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_upgrade_real_control_and_peer_wire_caps_enable_only_mutual_reads() {
     let ip: std::net::IpAddr = std::env::var("FLASHSTORE_TEST_RDMA_ADDR")
         .unwrap()
@@ -130,10 +130,11 @@ fn rxe_read_upgrade_real_control_and_peer_wire_caps_enable_only_mutual_reads() {
         source
             .attach(accepted.qp, &accepted.peer, accepted.permit)
             .unwrap();
-        let prepared = PreparedReadSource::register(&dev, Bytes::from(vec![0x5a; 4096])).unwrap();
-        let range = prepared.range();
+        let backing = HostDestination::register(&dev, vec![0x5a; 4096]).unwrap();
+        let range = backing.range();
+        let window = UnboundWindow::allocate(backing).unwrap();
         if reader_on && source_on {
-            let local = source.bind_shared_read_source(qs, prepared, range).unwrap();
+            let local = source.bind_read_source(qs, window, range).unwrap();
             let start = Instant::now();
             while local.state() == WindowState::Binding {
                 before(start, "upgrade source BIND");
@@ -150,18 +151,19 @@ fn rxe_read_upgrade_real_control_and_peer_wire_caps_enable_only_mutual_reads() {
                 )
                 .unwrap();
             let descriptor = published.descriptor();
-            let target = PreparedReadBuffer::prepare(&dev, 4096).unwrap();
+            let target =
+                ReadTarget::prepare(HostDestination::register(&dev, vec![0; 4096]).unwrap());
             // SAFETY: exact live grant on this fixture's authenticated upgrade
             // pair; all accepted READs retire before peer admission closes.
             let grant = unsafe { descriptor.remote_source().unwrap() };
-            let pending = reader.read_buffer(qr, target, grant).unwrap();
+            let handle = reader.read(qr, target, grant).unwrap();
             let start = Instant::now();
-            while pending.state() == ReadState::Pending {
+            while handle.state() == ReadState::Pending {
                 before(start, "upgraded READ");
                 poll(&mut reader);
             }
-            let shared = pending.try_finish().unwrap();
-            assert!(shared.bytes().iter().all(|b| *b == 0x5a));
+            let destination = handle.into_target().unwrap().into_destination();
+            assert!(destination.buffer().iter().all(|b| *b == 0x5a));
             // SAFETY: every accepted READ completed; no further admission.
             assert!(unsafe {
                 published.confirm_peer_retired_unchecked(descriptor.attempt, descriptor.rkey)
@@ -172,13 +174,15 @@ fn rxe_read_upgrade_real_control_and_peer_wire_caps_enable_only_mutual_reads() {
                 before(start, "upgraded source LOCAL_INV");
                 poll(&mut source);
             }
-            published.try_recover().unwrap().into_bytes().unwrap();
+            published
+                .into_unbound()
+                .unwrap()
+                .into_destination()
+                .unwrap();
         } else {
-            let rejected = source
-                .bind_shared_read_source(qs, prepared, range)
-                .unwrap_err();
+            let rejected = source.bind_read_source(qs, window, range).unwrap_err();
             assert_eq!(rejected.error.kind(), io::ErrorKind::Unsupported);
-            rejected.source.into_bytes().unwrap();
+            rejected.window.into_destination().unwrap();
         }
         // Pooled INIT QPs must leave their SRQ/CQ before those core owners drop.
         drop((reader_up, source_up, reader_control, source_control));

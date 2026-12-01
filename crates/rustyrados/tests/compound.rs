@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 use bytes::Bytes;
-use denc::types::{PgT, UTime};
+use denc::types::{PgT, Time, UTime};
 use opwire::{MOSDOpReply, OsdOp, flag, op, opflag};
 use rustyrados::*;
 
@@ -48,8 +48,8 @@ fn ordered_payloads_context_and_descriptors_are_captured_and_owned() {
         Access::ReadWrite,
     );
     r.context.snap_sequence = 10;
-    r.context.snapshots = vec![9, 4];
-    r.context.mtime = UTime::new(123, 4);
+    r.context.snapshots = vec![9, 4].into();
+    r.context.mtime = Time::new(123, 4);
     let mut q = ObjectQueue::new(1, 4096, 19).unwrap();
     let t = q.submit_compound(r).unwrap();
     let d = q.dispatch(t, route()).unwrap();
@@ -58,7 +58,7 @@ fn ordered_payloads_context_and_descriptors_are_captured_and_owned() {
         vec![op::WRITEFULL, op::SETXATTR, op::STAT]
     );
     assert_eq!(d.message.ops[0].indata.as_ptr(), ptr);
-    assert_eq!(d.message.snaps, vec![9, 4]);
+    assert_eq!(d.message.snaps.as_ref(), &[9, 4][..]);
     assert_eq!(d.message.snap_seq, 10);
     assert_eq!(d.message.mtime, UTime::new(123, 4));
     assert_eq!(d.message.oloc.nspace, vec![255, 0]);
@@ -120,7 +120,7 @@ fn access_extent_class_input_and_snapshot_validation_are_local() {
         AdmissionError::InvalidExtent
     );
     let mut r = request(vec![OsdOp::stat()], Access::Read);
-    r.context.snapshots = vec![3];
+    r.context.snapshots = vec![3].into();
     r.context.snap_sequence = 3;
     assert_eq!(
         q.submit_compound(r).unwrap_err().reason,
@@ -134,7 +134,7 @@ fn access_extent_class_input_and_snapshot_validation_are_local() {
     );
     let mut r = request(vec![OsdOp::writefull(vec![])], Access::Write);
     r.context.snap_sequence = 3;
-    r.context.snapshots = vec![3, 3];
+    r.context.snapshots = vec![3, 3].into();
     assert_eq!(
         q.submit_compound(r).unwrap_err().reason,
         AdmissionError::InvalidSnapshot
@@ -185,7 +185,9 @@ fn positive_results_failok_and_negative_prefix_outputs_are_not_flattened() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(matches!(q.fence_status(f), Ok(FenceStatus::Ready(Err(_)))));
+    // The FAILOK operation failed without failing the request (result 42):
+    // the write is certain, so the fence does not report it.
+    assert_eq!(q.fence_status(f), Ok(FenceStatus::Ready(Ok(()))));
     q.retire_fence(f).unwrap();
     let t = q
         .submit_compound(request(
@@ -338,8 +340,8 @@ fn opted_in_compound_retry_preserves_snapshot_mtime_order_and_payloads() {
         Access::ReadWrite,
     );
     r.context.snap_sequence = 10;
-    r.context.snapshots = vec![9, 4];
-    r.context.mtime = UTime::new(100, 4);
+    r.context.snapshots = vec![9, 4].into();
+    r.context.mtime = Time::new(100, 4);
     let t = q.submit_compound(r).unwrap();
     q.set_deadline_us(t, 100, 100).unwrap();
     let a = q.dispatch(t, route()).unwrap();
@@ -370,7 +372,7 @@ fn reserved_selectors_cannot_enter_a_captured_write_snapshot_context() {
             let mut r = request(vec![OsdOp::writefull(vec![1])], Access::Write);
             r.context.snap_sequence = selector;
             if with_list {
-                r.context.snapshots = vec![selector];
+                r.context.snapshots = vec![selector].into();
             }
             assert_eq!(
                 q.submit_compound(r).unwrap_err().reason,
@@ -380,7 +382,7 @@ fn reserved_selectors_cannot_enter_a_captured_write_snapshot_context() {
     }
     let mut r = request(vec![OsdOp::writefull(vec![1])], Access::Write);
     r.context.snap_sequence = opwire::NOSNAP - 1;
-    r.context.snapshots = vec![opwire::NOSNAP - 1];
+    r.context.snapshots = vec![opwire::NOSNAP - 1].into();
     assert!(q.submit_compound(r).is_ok());
 }
 
@@ -1017,8 +1019,8 @@ fn cache_pin_controls_are_payload_free_captured_writes_and_never_reads() {
         let mut r = request(vec![OsdOp::new(code)], Access::Write);
         r.target.locator = b"cache-route".to_vec();
         r.context.snap_sequence = 12;
-        r.context.snapshots = vec![12, 9];
-        r.context.mtime = UTime::new(8, 4);
+        r.context.snapshots = vec![12, 9].into();
+        r.context.mtime = Time::new(8, 4);
         r.context.full_policy = FullPolicy::Try;
         let token = q.submit_compound(r).unwrap();
         let d = q.dispatch(token, route()).unwrap();
@@ -1027,7 +1029,7 @@ fn cache_pin_controls_are_payload_free_captured_writes_and_never_reads() {
         assert_eq!(d.message.ops[0].flags, 0);
         assert!(d.message.ops[0].indata.is_empty());
         assert_eq!(d.message.snap_seq, 12);
-        assert_eq!(d.message.snaps, vec![12, 9]);
+        assert_eq!(d.message.snaps.as_ref(), &[12, 9][..]);
         assert_eq!(d.message.mtime, UTime::new(8, 4));
         assert_eq!(d.message.oloc.nspace, vec![255, 0]);
         assert_eq!(d.message.oloc.key, b"cache-route");

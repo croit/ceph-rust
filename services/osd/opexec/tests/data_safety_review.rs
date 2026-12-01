@@ -7,6 +7,7 @@ mod common;
 use common::*;
 use denc::types::{Hobject, SnapId};
 use opwire::{MOSDOp, MOSDOpReply, OsdOp, consts::csum, consts::op as code, errno};
+use peering::snaps::iv_from_pairs;
 use replwire::{ObjectInfo, SnapSet};
 
 fn mk(oid: &str, ops: Vec<OsdOp>) -> MOSDOp {
@@ -15,7 +16,7 @@ fn mk(oid: &str, ops: Vec<OsdOp>) -> MOSDOp {
 
 fn with_snapc(mut op: MOSDOp, seq: u64, snaps: &[u64]) -> MOSDOp {
     op.snap_seq = seq;
-    op.snaps = snaps.to_vec();
+    op.snaps = snaps.into();
     op
 }
 
@@ -157,7 +158,7 @@ fn snap_trim_waits_for_writes_in_flight_after_a_failed_write() {
         -errno::EIO
     );
     // snap 5 removed: the trimmer runs while W2 is still in flight
-    pg.removed = vec![(5, 1)];
+    pg.removed = iv_from_pairs(&[(5, 1)]);
     pg.trim = Some((5, vec![clone.clone()]));
     eng.trim_kick(&mut pg);
     assert_eq!(
@@ -200,7 +201,7 @@ fn failed_snap_trim_step_drops_its_projected_head_state() {
     assert_eq!(go(&mut pg, &mut eng, 2, w).result, 0);
     let clone = obj("f", SnapId(5));
     pg.hold = true;
-    pg.removed = vec![(5, 1)];
+    pg.removed = iv_from_pairs(&[(5, 1)]);
     pg.trim = Some((5, vec![clone.clone()]));
     eng.trim_kick(&mut pg);
     let step = pg.held_tids();
@@ -537,7 +538,7 @@ fn malformed_clone_overlap_is_reported_before_mutation() {
                 pg.foreign();
             };
             set_snapset(&mut pg, &ss);
-            assert!(opexec::exec::load_state(&pg, pg.spg, &h).is_ok());
+            assert!(opexec::exec::load_state(&pg.store, pg.spg, &h).is_ok());
             ss.clone_overlap.insert(SnapId(5), overlap);
             set_snapset(&mut pg, &ss);
             let txns = pg.txns.len();
@@ -556,4 +557,35 @@ fn malformed_clone_overlap_is_reported_before_mutation() {
             assert_eq!(state(&pg, "overlap").1, ss);
         }
     }
+}
+
+/// rev5 OPEX-3: type and init value are checked after the past-end success (spec client-ops checksum row): a request
+/// past the object end succeeds whatever type or init it carries; inside the object both are still EINVAL.
+#[test]
+fn checksum_checks_type_and_init_after_the_object_end() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    let w = mk("k", vec![OsdOp::write(0, b"abcdefghijklmnop".to_vec())]);
+    assert_eq!(go(&mut pg, &mut eng, 1, w).result, 0);
+    let bad_type = |off| {
+        let mut o = checksum(off, 4, 0);
+        let mut c = o.checksum();
+        c.ty = 0xff;
+        o.set_checksum(c);
+        o
+    };
+    let short_init = |off| {
+        let mut o = checksum(off, 4, 0);
+        o.indata = Vec::new().into();
+        o
+    };
+    let past = go(&mut pg, &mut eng, 2, mk("k", vec![bad_type(100)]));
+    assert_eq!(past.result, 0, "past the end: unknown type succeeds");
+    assert!(past.ops[0].outdata.is_empty());
+    let past = go(&mut pg, &mut eng, 3, mk("k", vec![short_init(100)]));
+    assert_eq!(past.result, 0, "past the end: short init succeeds");
+    let r = go(&mut pg, &mut eng, 4, mk("k", vec![bad_type(0)]));
+    assert_eq!(r.result, -errno::EINVAL, "inside the object: unknown type");
+    let r = go(&mut pg, &mut eng, 5, mk("k", vec![short_init(0)]));
+    assert_eq!(r.result, -errno::EINVAL, "inside the object: short init");
 }

@@ -113,7 +113,7 @@ fn legacy_watch_on_an_already_closed_connection_expires() {
 /// `next_deadline` is read after every op of a PG: it must not scan every watcher of the PG. Run with
 /// `cargo test --release -p opexec --test watch_state -- --ignored --nocapture`.
 #[test]
-#[ignore = "benchmark"]
+#[ignore = "T4: benchmark"]
 fn next_deadline_cost_with_many_watchers() {
     let mut w = Watches::default();
     let mut out = Vec::new();
@@ -142,7 +142,7 @@ fn next_deadline_cost_with_many_watchers() {
 /// (`Engine::conn_closed` per engine). 100000 watchers over 100 PGs, one watcher per connection.
 /// `cargo test --release -p opexec --test watch_state -- --ignored --nocapture`.
 #[test]
-#[ignore = "benchmark"]
+#[ignore = "T4: benchmark"]
 fn conn_closed_cost_with_many_watchers() {
     let mut pgs: Vec<Watches> = (0..100).map(|_| Watches::default()).collect();
     let mut out = Vec::new();

@@ -19,7 +19,8 @@
 use crate::alloc::CHUNK_BYTES;
 use crate::dev::{BlockDev, Clock};
 use crate::layout::{
-    MetaGeom, RootSlot, ShardDir, Superblock, read_meta_image_checked, read_root, read_super,
+    MetaGeom, RootSlot, ShardDir, Superblock, read_dirs, read_meta_image_checked, read_root,
+    read_super_only,
 };
 use crate::page::{self, LEAF};
 use crate::sio::Sio;
@@ -79,9 +80,40 @@ pub fn fsck<D: BlockDev, C: Clock>(
     clk: &mut C,
     refs: Option<RefFn>,
 ) -> Result<Vec<FsckReport>, String> {
-    let (sb, dirs) = read_super(dev, clk).map_err(|e| format!("superblock: {e}"))?;
+    let sb = read_super_only(dev, clk).map_err(|e| format!("superblock: {e}"))?;
+    fsck_with_super(dev, clk, &sb, refs)
+}
+
+/// Check the checkpointed state of an encrypted store, without replay or writes.
+pub fn fsck_encrypted<D: BlockDev, C: Clock>(
+    mut dev: D,
+    clk: &mut C,
+    root: &crate::encrypt::RootSecret,
+    refs: Option<RefFn>,
+) -> Result<Vec<FsckReport>, String> {
+    let sb = read_super_only(&mut dev, clk).map_err(|e| format!("superblock: {e}"))?;
+    let key = crate::encrypt::mount_key(&sb, Some(root))
+        .map_err(|e| e.to_string())?
+        .expect("a supplied root secret either verifies or fails");
+    let cipher = crate::encrypt::queue_cipher(&key).map_err(|e| e.to_string())?;
+    fsck_with_super(
+        &mut crate::dev::EncryptedDev::new(dev, cipher),
+        clk,
+        &sb,
+        refs,
+    )
+}
+
+/// Check using a validated superblock and a queue for the store's data blocks.
+pub(crate) fn fsck_with_super<D: BlockDev, C: Clock>(
+    dev: &mut D,
+    clk: &mut C,
+    sb: &Superblock,
+    refs: Option<RefFn>,
+) -> Result<Vec<FsckReport>, String> {
+    let dirs = read_dirs(dev, clk, sb).map_err(|e| format!("superblock: {e}"))?;
     dirs.iter()
-        .map(|d| fsck_shard(dev, clk, &sb, d, refs))
+        .map(|d| fsck_shard(dev, clk, sb, d, refs))
         .collect()
 }
 
@@ -111,9 +143,19 @@ pub fn repair_plan<D: BlockDev, C: Clock>(
     clk: &mut C,
     refs: RefFn,
 ) -> Result<Vec<RepairPlan>, String> {
-    let (sb, dirs) = read_super(dev, clk).map_err(|e| e.to_string())?;
+    let sb = read_super_only(dev, clk).map_err(|e| e.to_string())?;
+    repair_plan_with_super(dev, clk, &sb, refs)
+}
+
+pub(crate) fn repair_plan_with_super<D: BlockDev, C: Clock>(
+    dev: &mut D,
+    clk: &mut C,
+    sb: &Superblock,
+    refs: RefFn,
+) -> Result<Vec<RepairPlan>, String> {
+    let dirs = read_dirs(dev, clk, sb).map_err(|e| e.to_string())?;
     dirs.iter()
-        .map(|dir| repair_plan_shard(dev, clk, &sb, dir, refs))
+        .map(|dir| repair_plan_shard(dev, clk, sb, dir, refs))
         .collect()
 }
 
@@ -220,6 +262,9 @@ fn walk_shard<D: BlockDev, C: Clock>(
     let mut extents = Refs::default();
     let mut owners = Vec::new();
     let mut lsm_runs: Vec<Vec<u8>> = Vec::new();
+    let mut pile_runs: Vec<Vec<u8>> = Vec::new();
+    // the whole omap pile manifest (adr 0815): checked as the mount reads it
+    let mut pile_recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     if let Some((addr, crc, height)) = root.tree_ref().map_err(|m| e(m.into()))? {
         let mut front = vec![Item {
             addr,
@@ -337,6 +382,9 @@ fn walk_shard<D: BlockDev, C: Clock>(
                                 .or_default();
                             t.1 += 1;
                             rep.kv_bytes += (key.len() + v.len()) as u64;
+                            if key.first() == Some(&crate::pile::T_PILE) {
+                                pile_recs.push((key.clone(), v.to_vec()));
+                            }
                             if let Some(r) = refs {
                                 let first = extents.ext.len();
                                 r(&key, v, &mut extents);
@@ -352,6 +400,24 @@ fn walk_shard<D: BlockDev, C: Clock>(
                                         )));
                                     }
                                     lsm_runs.push(v.to_vec());
+                                }
+                                // omap pile records (adr 0815) exist only on a store with the pile tier: one elsewhere
+                                // is damage, and its run would own blocks the allocator does not expect
+                                if key.first() == Some(&crate::pile::T_PILE)
+                                    && sb.features & crate::layout::FEAT_OMAP_PILE == 0
+                                {
+                                    return Err(e(format!(
+                                        "omap pile record {key:02x?} on a store without the omap_pile feature"
+                                    )));
+                                }
+                                // omap pile runs (adr 0815): blocks listed in the run metadata, as for LSM runs
+                                if key.starts_with(&crate::pile::PILE_RUN_PREFIX) {
+                                    if key.len() != 10 {
+                                        return Err(e(format!(
+                                            "malformed omap pile run key {key:02x?}"
+                                        )));
+                                    }
+                                    pile_runs.push(v.to_vec());
                                 }
                             }
                         }
@@ -463,6 +529,23 @@ fn walk_shard<D: BlockDev, C: Clock>(
         let m = crate::olsm::manifest::RunDesc::decode(&v)
             .and_then(|d| d.load(&mut crate::shard::SioRead(&mut io)))
             .map_err(|x| e(format!("omap LSM run: {x}")))?;
+        extents.ext.extend(m.extents());
+    }
+    // a manifest the mount would refuse (malformed record, object record of an unknown run) fails here too
+    if sb.features & crate::layout::FEAT_OMAP_PILE != 0 {
+        crate::pile::check_manifest(pile_recs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())))
+            .map_err(e)?;
+    }
+    for v in pile_runs {
+        let d = crate::pile::Desc::decode(&v)
+            .ok_or_else(|| e("omap pile run: malformed manifest record".into()))?;
+        let m = crate::olsm::run::load_meta(
+            &mut crate::shard::SioRead(&mut io),
+            d.meta_blk,
+            d.meta_nblk,
+            d.meta_crc,
+        )
+        .map_err(|x| e(format!("omap pile run: {x}")))?;
         extents.ext.extend(m.extents());
     }
     if refs.is_some() {

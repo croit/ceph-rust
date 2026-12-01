@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -25,6 +25,8 @@ pub use admission::{ByteAdmission, ByteAdmissionError};
 pub use map_admission::*;
 mod backoff;
 mod bootstrap;
+mod cluster_handle;
+pub use cluster_handle::*;
 mod cluster_view;
 pub use cluster_view::*;
 mod dedup;
@@ -52,8 +54,6 @@ pub use watch::*;
 pub type FrozenPayload = bytes::Bytes;
 mod watch_lifecycle;
 pub use watch_lifecycle::*;
-mod linger;
-pub use linger::*;
 mod snapshot;
 pub use snapshot::*;
 mod named_snapshots;

@@ -14,16 +14,19 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+asok = { path = "../../../crates/asok" }
 daemon-io = { path = "../../../crates/daemon-io" }
 deadline = { path = "../../../crates/deadline" }
 ingress = { path = "../../../crates/ingress" }
 wprof = { path = "../wprof" }
 denc = { path = "../../../crates/denc" }
+ioerr = { path = "../../../crates/ioerr" }
 rdma = { path = "../../../crates/rdma" }
 messages = { path = "../../../crates/messages" }
 osdmap = { path = "../../../crates/osdmap" }
 monc = { path = "../../../crates/monc" }
 msgr2 = { path = "../../../crates/msgr2" }
+outfmt = { path = "../../../crates/outfmt" }
 cephx = { path = "../../../crates/cephx" }
 osddir = { path = "../osddir" }
 serde_json = "1.0.151"
@@ -43,12 +46,23 @@ bytes = "1.12.1"
 libc = "0.2.191"
 serde = "1.0.229"
 zeroize = "1.9.1"
+base64 = "0.23.1"
+xts = { version = "0.0.0", path = "../../../crates/xts" }
+sha2 = "0.11.1"
 
 [features]
 rocksdb = ["store/rocksdb"]
 splinterdb = ["store/splinterdb", "storeadapt/splinterdb"]
 # TEST ONLY (adr 0024): `rdma fault` tell command (forced QP error) for the RDMA fault campaign. Off in production.
 rdma-fault = ["rdma/fault-inject"]
+# TEST ONLY (adr 0024, adr 0787-lab-object-blocks): `object_blocks` tell command (a local object copy's device extents and
+# LBAs, so lab scripts inject NVMe media errors on exactly those blocks). Off in production; pulls the store's extent
+# listing, which no production build compiles.
+lab-object-blocks = [
+  "store/lab-object-blocks",
+  "storeadapt/lab-object-blocks",
+  "peering/lab-object-blocks",
+]
 # TEST ONLY: CPU probes use bare System instead of the allocation-counting test allocator.
 perf4-plain-allocator = []
 # TEST ONLY: count allocation bytes for the EC key overlay probe (run separately from CPU).
@@ -66,14 +80,13 @@ lab = ["nvme/lab"]
 spdk = ["nvme/spdk"]
 # `kernel:` devices (adr 0169): NVMe namespace on the kernel nvme driver through io_uring.
 kernel-nvme = ["nvme/kernel"]
-# Elastic shard capacity (adr 0021 am. 53): pool transport between cores, config keys, pool-aware statfs. Default off, zero cost.
-elastic = ["store/elastic", "storeadapt/elastic"]
 
 [dependencies.crc]
 path = "../../../crates/crc"
 
 [dev-dependencies]
 crush = { path = "../../../crates/crush" }
+monc = { path = "../../../crates/monc", features = ["test-hooks"] }
 storeadapt = { version = "0.0.0", path = "../../../services/osd/storeadapt", features = ["test-knobs"] }
 msgr2 = { path = "../../../crates/msgr2", features = ["test-hooks"] }
 wprof = { path = "../wprof", features = ["on"] }

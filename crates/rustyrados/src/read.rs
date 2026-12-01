@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -712,8 +712,11 @@ impl ReadDispatch {
             snaps: parent.snaps.clone(),
             retry_attempt: 0,
             features: route.features,
+            // A split child is a READ fragment: the parent's delivery descriptors (if any) are not fanned out here.
+            delivery: Vec::new(),
             refused_data: 0,
             trailing_data_len: 0,
+            priority: 0,
         };
         Ok(Self {
             token: self.token,
@@ -753,12 +756,19 @@ struct Pending {
     #[cfg(feature = "source-pull")]
     source_pull: Option<SourcePullSource>,
     charge: u64,
+    /// Route of the next dispatch: `None` until routed, and again after a redrive.
     route: Option<ReadRoute>,
     attempts: u32,
+    /// The attempt last handed to a driver ([`ReadQueue::dispatch`]): the route it went out on and its
+    /// `retry_attempt`. A reply answers this attempt — a redrive clears `route`, never this — and only a later
+    /// dispatch supersedes it.
+    sent_route: Option<ReadRoute>,
+    sent_attempt: i32,
     full_policy: crate::FullPolicy,
     fail_on_eagain: bool,
     deadline: Option<u64>,
     limit_us: u64,
+    hard_deadline_sent: Option<bool>,
     terminal: bool,
     /// Frame the submitting thread encoded; the first dispatch consumes it and keeps it only on an exact match.
     prepared: Option<PreparedFrame>,
@@ -839,9 +849,10 @@ struct MessageInputs {
     base_flags: u32,
 }
 
-/// The MOSDOp of one attempt of `request`; shared by the owner's dispatch and the caller-side preparation so both
-/// build the same message. `identity` yields the object, namespace and locator bytes.
-fn build_message<B: AsRef<[u8]> + Default>(
+/// The MOSDOp of one attempt of `request` without its op vector and snapshots: the owner clones both into the message
+/// ([`build_message`]), the caller-side frame borrows them from the retained request. `identity` yields the object,
+/// namespace and locator bytes.
+fn build_message_fields<B: AsRef<[u8]> + Default>(
     request: &Request,
     i: &MessageInputs,
     identity: impl Fn(IdentityField) -> B,
@@ -874,14 +885,6 @@ fn build_message<B: AsRef<[u8]> + Default>(
             hash: -1,
         },
         oid: identity(IdentityField::Object),
-        ops: match request {
-            Request::Compound(c) => c.operations.clone(),
-            Request::Control(c) if c.context.control_assert_version != 0 => vec![
-                OsdOp::assert_version(c.context.control_assert_version),
-                c.operation.wire_op(),
-            ],
-            _ => vec![request.wire_op()],
-        },
         features: i.features,
         retry_attempt: i.attempts as i32,
         ..Default::default()
@@ -900,8 +903,35 @@ fn build_message<B: AsRef<[u8]> + Default>(
     if let Some(context) = request.context() {
         message.snapid = context.snapid;
         message.snap_seq = context.snap_sequence;
-        message.snaps = context.snapshots.clone();
-        message.mtime = context.mtime;
+        message.mtime = context.mtime.to_wire();
+    }
+    message
+}
+
+/// The OSD ops `request` sends to its target, in wire order.
+fn request_ops(request: &Request) -> Vec<OsdOp> {
+    match request {
+        Request::Compound(c) => c.operations.clone(),
+        Request::Control(c) if c.context.control_assert_version != 0 => vec![
+            OsdOp::assert_version(c.context.control_assert_version),
+            c.operation.wire_op(),
+        ],
+        _ => vec![request.wire_op()],
+    }
+}
+
+/// The MOSDOp of one attempt of `request`: the fields from [`build_message_fields`] plus the op vector and snapshots
+/// cloned into the message. Shared by the owner's dispatch and the caller-side preparation so both build the same
+/// message. `identity` yields the object, namespace and locator bytes.
+fn build_message<B: AsRef<[u8]> + Default>(
+    request: &Request,
+    i: &MessageInputs,
+    identity: impl Fn(IdentityField) -> B,
+) -> MOSDOpStorage<B> {
+    let mut message = build_message_fields(request, i, identity);
+    message.ops = request_ops(request);
+    if let Some(context) = request.context() {
+        message.snaps = Arc::clone(&context.snapshots);
     }
     if let Request::PgList(r) = request {
         message.ops[0].set_pgls(opwire::Pgls {
@@ -918,6 +948,187 @@ mod request_flag_tests {
     use crate::{Access, CompoundRequest, ListNamespace, PgListRequest, RequestContext};
     use denc::types::Hobject;
 
+    /// A batch submitter asks before it submits: the spent byte target answers
+    /// no (back-pressure it waits out, never a refused submission) and the same
+    /// request fits again once a completion frees the credit. A lone operation
+    /// larger than the whole target is admitted while nothing else is in flight,
+    /// and a retained-policy queue cannot be asked at all.
+    #[test]
+    fn a_spent_application_credit_is_queryable_before_a_batch_is_submitted() {
+        let read = |length| CompoundRequest {
+            target: crate::Target {
+                pool: 7,
+                object: b"credit".to_vec(),
+                namespace: vec![],
+                locator: vec![],
+            },
+            access: crate::Access::Read,
+            context: RequestContext::default(),
+            operations: vec![OsdOp::read(0, length)],
+            max_output_bytes: 0,
+        };
+        let mut queue = crate::ObjectQueue::with_compatible_admission(4, 8, 0, 7, 1).unwrap();
+        assert!(
+            queue.application_admits(8),
+            "the empty queue takes the target"
+        );
+        assert!(
+            queue.application_admits(4096),
+            "a lone operation larger than the whole target is admitted while idle"
+        );
+        let token = queue.submit_compound(read(8)).unwrap();
+        assert!(
+            !queue.application_admits(1),
+            "the spent target refuses more"
+        );
+        assert!(
+            !queue.application_admits(4096),
+            "no second oversize admission while an operation is in flight"
+        );
+        queue.cancel(token).unwrap();
+        // The credit is freed when the driver collects the completion, which is
+        // the same pass that wakes a caller parked on this query.
+        assert_eq!(queue.poll_into(&mut [None]), 1);
+        assert!(
+            queue.application_admits(4096),
+            "the freed credit takes the batch again"
+        );
+        let retained = crate::ObjectQueue::with_retry_limit(4, 8, 7, 1).unwrap();
+        assert!(
+            !retained.application_admits(1),
+            "a retained-policy queue also charges reply capacity, so it cannot be asked"
+        );
+    }
+
+    #[test]
+    fn request_context_mtime_past_2106_encodes_the_saturated_wire_value() {
+        let request = Request::Compound(CompoundRequest {
+            target: crate::Target {
+                pool: 7,
+                object: b"past-2106".to_vec(),
+                namespace: vec![],
+                locator: vec![],
+            },
+            access: Access::Write,
+            context: RequestContext {
+                mtime: denc::types::Time::new(4_294_967_296 + 1, 5),
+                ..Default::default()
+            },
+            operations: vec![OsdOp::writefull(b"x".to_vec())],
+            max_output_bytes: 0,
+        });
+        let message = build_message(
+            &request,
+            &MessageInputs {
+                pgid: SpgT {
+                    pgid: PgT { pool: 7, seed: 0 },
+                    shard: ShardId::NO_SHARD,
+                },
+                hash: 0,
+                epoch: 1,
+                pool: 7,
+                features: 0,
+                incarnation: 1,
+                attempts: 0,
+                direct_read: false,
+                base_flags: 0,
+            },
+            |_| Vec::new(),
+        );
+        assert_eq!(message.mtime, denc::types::UTime::new(u32::MAX, 5));
+    }
+
+    /// The caller's first attempt encodes the retained request's own op vector and snapshots (no clone of either); the
+    /// owner's retry builds a message that owns clones of both. Both must put the very same bytes on the wire.
+    #[test]
+    fn borrowed_first_attempt_encodes_like_the_owned_message() {
+        let first = Bytes::from_static(b"first piece");
+        let second = Bytes::from_static(b"second-piece");
+        let total = (first.len() + second.len()) as u64;
+        let mut write = OsdOp::write_bytes(0, first.clone());
+        write.set_indata_parts([
+            (first, Some(crc::crc32c(!0, b"first piece"))),
+            (second, None),
+        ]);
+        let mut extent = write.extent();
+        extent.length = total;
+        write.set_extent(extent);
+        write.outdata = Bytes::from_static(b"client write buffer");
+        let mut read = OsdOp::read(0, 4096);
+        read.outdata = Bytes::from_static(b"client read buffer");
+        let request = Request::Compound(CompoundRequest {
+            target: Target {
+                pool: 7,
+                object: b"borrowed-encoding".to_vec(),
+                namespace: b"namespace".to_vec(),
+                locator: b"locator".to_vec(),
+            },
+            access: Access::Write,
+            context: RequestContext {
+                snapid: 7,
+                snap_sequence: 9,
+                snapshots: vec![9, 4, 2].into(),
+                mtime: denc::types::Time::new(1_700_000_000, 5),
+                ..Default::default()
+            },
+            operations: vec![write, read],
+            max_output_bytes: 4096,
+        });
+        let inputs = MessageInputs {
+            pgid: SpgT {
+                pgid: PgT { pool: 7, seed: 3 },
+                shard: ShardId::NO_SHARD,
+            },
+            hash: 3,
+            epoch: 42,
+            pool: 7,
+            features: u64::MAX >> 4,
+            incarnation: 11,
+            attempts: 0,
+            direct_read: false,
+            base_flags: flag::WRITE | flag::RWORDERED,
+        };
+        let Request::Compound(compound) = &request else {
+            unreachable!("built above")
+        };
+        let owned = build_message(&request, &inputs, |field| field.bytes(&request));
+        assert_eq!(owned.ops, compound.operations, "the owner clones the ops");
+        assert_eq!(owned.snaps, compound.context.snapshots);
+        let borrowed = build_message_fields(&request, &inputs, |field| field.bytes(&request));
+        assert!(
+            borrowed.ops.is_empty() && borrowed.snaps.is_empty(),
+            "the caller's thread clones neither"
+        );
+        for version in [7, 8, 9] {
+            for features in [0, inputs.features] {
+                let (want, want_crc, want_more) =
+                    owned.encode_parts_version(version, features).unwrap();
+                let (got, got_crc, got_more) = borrowed
+                    .encode_parts_version_borrowed(
+                        &compound.operations,
+                        &compound.context.snapshots,
+                        version,
+                        features,
+                    )
+                    .unwrap();
+                assert_eq!(got, want, "v{version}, features {features:#x}");
+                assert_eq!(got_crc.of(&got.data), want_crc.of(&want.data));
+                assert_eq!(got_more.len(), want_more.len());
+                for ((got_bytes, got_hint), (want_bytes, want_hint)) in
+                    got_more.iter().zip(&want_more)
+                {
+                    assert_eq!(got_bytes, want_bytes);
+                    assert_eq!(got_hint.of(got_bytes), want_hint.of(want_bytes));
+                }
+                // the pieces travel by reference from the retained request
+                assert_eq!(got.data.as_ptr(), compound.operations[0].indata.as_ptr());
+                assert_eq!(
+                    got_more[0].0.as_ptr(),
+                    compound.operations[0].indata_more[0].0.as_ptr()
+                );
+            }
+        }
+    }
     /// A source-pull PUT names a READ-only window: its wire op carries the object
     /// offset only (no inline bytes), its context (mtime, self-managed snap context)
     /// travels like any write, and only a well-formed grant is accepted.
@@ -933,9 +1144,9 @@ mod request_flag_tests {
             },
             access: Access::Write,
             context: RequestContext {
-                mtime: denc::types::UTime::new(1_700_000_000, 5),
+                mtime: denc::types::Time::new(1_700_000_000, 5),
                 snap_sequence: 9,
-                snapshots: vec![9, 4],
+                snapshots: vec![9, 4].into(),
                 write_op: Some(crate::WriteOpReply::Legacy),
                 ..Default::default()
             },
@@ -982,10 +1193,7 @@ mod request_flag_tests {
             "the descriptor carries the length"
         );
         assert_eq!(message.mtime, denc::types::UTime::new(1_700_000_000, 5));
-        assert_eq!(
-            (message.snap_seq, message.snaps.as_slice()),
-            (9, &[9, 4][..])
-        );
+        assert_eq!((message.snap_seq, message.snaps.as_ref()), (9, &[9, 4][..]));
         assert_eq!(dispatch.source_pull, Some(source));
         // Inline bytes, another op, a malformed grant are refused before admission.
         for (request, wrong) in [
@@ -1227,6 +1435,111 @@ mod request_flag_tests {
         }
     }
 
+    /// A never-dispatched read in the re-arm tests: the same object and length
+    /// for every queue, so only the deadline behaviour differs.
+    fn rearm_read(queue: &mut ReadQueue) -> RequestToken {
+        queue
+            .submit_compound(CompoundRequest {
+                target: Target {
+                    pool: 7,
+                    object: b"rearm".to_vec(),
+                    namespace: vec![],
+                    locator: vec![],
+                },
+                access: Access::Read,
+                context: RequestContext::default(),
+                operations: vec![OsdOp::read(0, 1)],
+                max_output_bytes: 1,
+            })
+            .unwrap()
+    }
+
+    fn rearm_route() -> ReadRoute {
+        ReadRoute {
+            direct_read: false,
+            base_pool: 7,
+            osd: 0,
+            session: 1,
+            pg: PgT { pool: 7, seed: 3 },
+            hash: 3,
+            epoch: 1,
+            features: 0,
+            generation: 1,
+            pool: crate::PoolRoute::Replicated,
+        }
+    }
+
+    /// Default off: a request that never left the client still completes as the
+    /// librados `rados_osd_op_timeout` answer, a definite unsent deadline.
+    #[test]
+    fn unsent_deadline_completes_when_the_rearm_is_off() {
+        let mut queue = ReadQueue::new(1, 4096, 1).unwrap();
+        let token = rearm_read(&mut queue);
+        queue.set_deadline_us(token, 10, 10).unwrap();
+        assert!(!queue.expire_token_us(token, 9).unwrap());
+        assert!(queue.expire_token_us(token, 10).unwrap());
+        let mut out = [None];
+        assert_eq!(queue.poll_into(&mut out), 1);
+        let done = out[0].take().unwrap();
+        assert_eq!(done.token, token);
+        assert_eq!(
+            done.outcome,
+            ReadOutcome::Deadline {
+                possibly_sent: false
+            }
+        );
+        assert_eq!(queue.outstanding(), 0);
+    }
+
+    /// Re-arm on: the unsent request is not finished, keeps its tid and takes a
+    /// fresh budget from the expiring clock. A dispatched request is not
+    /// re-armed: its expiry still answers possibly sent.
+    #[test]
+    fn unsent_deadline_rearms_but_a_dispatched_deadline_still_finishes() {
+        let mut queue = ReadQueue::new(1, 4096, 1).unwrap();
+        queue.set_rearm_unsent_deadline(true);
+        let token = rearm_read(&mut queue);
+        queue.set_deadline_us(token, 10, 10).unwrap();
+        assert_eq!(queue.expire_us(10, 1), 1);
+        assert!(queue.is_pending(token), "the request was not finished");
+        assert_eq!(queue.deadline_us(token), Some(20));
+        assert_eq!(queue.next_deadline_us(), Some(20));
+        assert_eq!(queue.expire_us(19, 1), 0);
+        assert_eq!(queue.poll_into(&mut [None]), 0);
+        // The same slot and tid now dispatch; its next expiry is possibly sent.
+        queue.dispatch(token, rearm_route()).unwrap();
+        assert_eq!(queue.expire_us(20, 1), 1);
+        let mut out = [None];
+        assert_eq!(queue.poll_into(&mut out), 1);
+        let done = out[0].take().unwrap();
+        assert_eq!(done.token, token, "the tid survived the re-arm");
+        assert_eq!(
+            done.outcome,
+            ReadOutcome::Deadline {
+                possibly_sent: true
+            }
+        );
+    }
+
+    #[test]
+    fn hard_deadline_expires_at_equality_through_the_token_path() {
+        let mut queue = ReadQueue::new(1, 4096, 1).unwrap();
+        queue.set_rearm_unsent_deadline(true);
+        let token = rearm_read(&mut queue);
+        queue.set_hard_deadline_us(token, 10, 10).unwrap();
+        assert!(!queue.expire_token_us(token, 9).unwrap());
+        assert!(queue.expire_token_us(token, 10).unwrap());
+        let mut out = [None];
+        assert_eq!(queue.poll_into(&mut out), 1);
+        assert_eq!(
+            out[0].take().unwrap().outcome,
+            ReadOutcome::Deadline {
+                possibly_sent: false
+            }
+        );
+        assert_eq!(queue.outstanding(), 0);
+    }
+
     fn submit_one(queue: &mut ReadQueue) -> u64 {
         queue
             .submit_compound(CompoundRequest {
@@ -1420,6 +1733,10 @@ pub struct ReadQueue {
     seq_stride: u64,
     retry_limit: u32,
     mutation_retries: bool,
+    /// An unsent request that reaches its deadline takes a fresh budget instead
+    /// of completing: it keeps its slot, tid and queue position (opt-in, the
+    /// MDS store; off keeps the librados `rados_osd_op_timeout` answer).
+    rearm_unsent_deadline: bool,
     application_admission: crate::ByteAdmission,
     application_count_target: u64,
     accounting: RequestAccounting,
@@ -1525,6 +1842,7 @@ impl ReadQueue {
             seq_stride: 1,
             retry_limit: total_attempts,
             mutation_retries: false,
+            rearm_unsent_deadline: false,
             application_admission,
             application_count_target: 0,
             accounting,
@@ -1670,6 +1988,14 @@ impl ReadQueue {
         Ok(())
     }
 
+    /// Static construction-time policy (the MDS store): a request that reaches
+    /// its deadline before it was ever dispatched is re-armed at the live clock
+    /// with the same budget instead of completing as an unsent deadline, so it
+    /// keeps its slot, tid and order while the OSD session is down.
+    pub fn set_rearm_unsent_deadline(&mut self, rearm: bool) {
+        self.rearm_unsent_deadline = rearm;
+    }
+
     /// Fullness override is immutable after the first conservative dispatch.
     pub fn set_full_policy(
         &mut self,
@@ -1738,6 +2064,27 @@ impl ReadQueue {
         absolute_us: u64,
         limit_us: u64,
     ) -> Result<(), DriverError> {
+        self.enroll_deadline(token, absolute_us, limit_us, false)
+    }
+
+    /// Arm a deadline that cannot be rearmed. The driver records each accepted send
+    /// with [`Self::mark_hard_deadline_sent`].
+    pub fn set_hard_deadline_us(
+        &mut self,
+        token: RequestToken,
+        absolute_us: u64,
+        limit_us: u64,
+    ) -> Result<(), DriverError> {
+        self.enroll_deadline(token, absolute_us, limit_us, true)
+    }
+
+    fn enroll_deadline(
+        &mut self,
+        token: RequestToken,
+        absolute_us: u64,
+        limit_us: u64,
+        hard: bool,
+    ) -> Result<(), DriverError> {
         crate::time::validate_deadline(absolute_us).map_err(|_| DriverError::Overflow)?;
         let p = self.pending(token)?;
         if p.attempts != 0 {
@@ -1750,10 +2097,20 @@ impl ReadQueue {
         // retry/primary-fallback contract and cannot be enrolled twice.
         p.deadline = Some(absolute_us);
         p.limit_us = limit_us;
+        p.hard_deadline_sent = hard.then_some(false);
         self.deadlines
             .set(token.slot, crate::time::timer(absolute_us));
         Ok(())
     }
+    /// Record that the transport accepted an attempt of a hard-deadline request.
+    pub fn mark_hard_deadline_sent(&mut self, token: RequestToken) -> Result<(), DriverError> {
+        let p = self.pending(token)?;
+        if let Some(sent) = &mut p.hard_deadline_sent {
+            *sent = true;
+        }
+        Ok(())
+    }
+
     pub fn next_deadline_us(&self) -> Option<u64> {
         self.deadlines.first().map(|(time, _)| time)
     }
@@ -1765,20 +2122,48 @@ impl ReadQueue {
             .and_then(|p| p.deadline)
     }
     pub fn expire_token_us(&mut self, token: RequestToken, now: u64) -> Result<bool, DriverError> {
+        let rearm_unsent = self.rearm_unsent_deadline;
         let p = self.pending(token)?;
         if p.deadline.is_none_or(|at| !crate::time::is_due(at, now)) {
             return Ok(false);
         }
-        let possibly_sent = p.attempts > 0;
-        diag::diag!(
-            "WARNING TIMEOUT object request exceeded {}s (tid={} attempts={})",
-            crate::time::budget_seconds(p.limit_us),
-            token.tid(),
-            p.attempts
-        );
+        if rearm_unsent && p.hard_deadline_sent.is_none() && p.attempts == 0 {
+            let limit_us = p.limit_us;
+            if let Ok(at) = crate::time::add_us(now, limit_us) {
+                p.deadline = Some(at);
+                diag::diag!(
+                    "WARNING TIMEOUT object request exceeded {}s (unsent, requeued, tid={} attempts=0)",
+                    crate::time::budget_seconds(limit_us),
+                    token.tid()
+                );
+                self.deadlines.set(token.slot, crate::time::timer(at));
+                return Ok(false);
+            }
+        }
+        let possibly_sent = p.hard_deadline_sent.unwrap_or(p.attempts > 0);
+        if p.hard_deadline_sent.is_some() {
+            let target = p.request.target();
+            diag::diag!(
+                "WARNING TIMEOUT object request exceeded {}s (pool={} object={:?} tid={} possibly_sent={})",
+                crate::time::budget_seconds(p.limit_us),
+                target.pool,
+                String::from_utf8_lossy(&target.object),
+                token.tid(),
+                possibly_sent
+            );
+        } else {
+            diag::diag!(
+                "WARNING TIMEOUT object request exceeded {}s (tid={} attempts={})",
+                crate::time::budget_seconds(p.limit_us),
+                token.tid(),
+                p.attempts
+            );
+        }
         self.finish(token, ReadOutcome::Deadline { possibly_sent })?;
         Ok(true)
     }
+    /// Counts every expiry it handled, including an unsent request it re-armed
+    /// instead of finishing (`rearm_unsent_deadline`), so the walk stays bounded.
     pub fn expire_us(&mut self, now: u64, budget: usize) -> usize {
         let mut count = 0;
         while count < budget {
@@ -1788,19 +2173,12 @@ impl ReadQueue {
             if at > now {
                 break;
             }
-            self.deadlines.set(slot, None);
             let Some(p) = self.slots[slot].as_ref().filter(|p| !p.terminal) else {
+                self.deadlines.set(slot, None);
                 continue;
             };
             let token = p.token;
-            let possibly_sent = p.attempts > 0;
-            diag::diag!(
-                "WARNING TIMEOUT object request exceeded {}s (tid={} attempts={})",
-                crate::time::budget_seconds(p.limit_us),
-                token.tid(),
-                p.attempts
-            );
-            self.finish(token, ReadOutcome::Deadline { possibly_sent })
+            self.expire_token_us(token, now)
                 .expect("live indexed request");
             count += 1;
         }
@@ -1960,12 +2338,14 @@ impl ReadQueue {
         }
         let wire_tid = self.next_tid_for(token.slot);
         let pending = self.pending(token)?;
-        let route = pending.route.ok_or(DriverError::NotDispatched)?;
+        // The attempt the redirect answers is the one that went out on a session; a redrive has already cleared
+        // `route` (the next dispatch) by the time its answer arrives.
+        let sent = pending.sent_route.ok_or(DriverError::NotDispatched)?;
         if pending.attempts >= i32::MAX as u32 {
             return Err(DriverError::RetryExhausted);
         }
         pending.redirect_flags |= flag::REDIRECTED | flag::IGNORE_CACHE | flag::IGNORE_OVERLAY;
-        pending.fallback_primary |= at_primary || route.direct_read;
+        pending.fallback_primary |= at_primary || sent.direct_read;
         pending.renew_wire_tid = false;
         pending.wire_tid = wire_tid;
         pending.route = None;
@@ -2066,6 +2446,16 @@ impl ReadQueue {
         }
     }
 
+    /// OSD op codes of `token`'s request in wire order: the ops its target executes (admin-socket observability).
+    pub fn op_codes(&self, token: RequestToken) -> Option<Vec<u16>> {
+        let pending = self.slots.get(token.slot)?.as_ref()?;
+        (pending.token == token && !pending.terminal).then(|| {
+            request_ops(pending.request.as_ref().request())
+                .into_iter()
+                .map(|op| op.op)
+                .collect()
+        })
+    }
     pub fn target(&self, token: RequestToken) -> Option<&Target> {
         self.slots
             .get(token.slot)
@@ -2080,6 +2470,14 @@ impl ReadQueue {
             .and_then(Option::as_ref)
             .filter(|p| p.token == token && !p.terminal)
             .map(|p| p.wire_tid)
+    }
+    /// Attempts dispatched for `token` (0 before the first send, 1 after it, one more per resend).
+    pub fn attempts(&self, token: RequestToken) -> Option<u32> {
+        self.slots
+            .get(token.slot)
+            .and_then(Option::as_ref)
+            .filter(|p| p.token == token && !p.terminal)
+            .map(|p| p.attempts)
     }
     pub fn snapshot(&self, token: RequestToken) -> Option<u64> {
         self.slots
@@ -2157,7 +2555,10 @@ impl ReadQueue {
                 return Err(DriverError::DeadlineRequired);
             }
         }
-        if p.route.is_none() {
+        // The attempt this redrive invalidates is the one that went out on a session. A redrive that already cleared
+        // `route` (the map forced it) still has that attempt, so its answer's recovery resubmits it instead of being
+        // rejected as unsent.
+        if p.sent_route.is_none() {
             return Err(DriverError::NotDispatched);
         }
         if p.attempts >= limit {
@@ -2166,7 +2567,7 @@ impl ReadQueue {
         if p.renew_wire_tid && exhausted {
             return Err(DriverError::IdentityExhausted);
         }
-        if p.route.is_some_and(|route| route.direct_read) {
+        if p.sent_route.is_some_and(|route| route.direct_read) {
             p.fallback_primary = true;
         }
         p.route = None;
@@ -2468,6 +2869,55 @@ impl ReadQueue {
             }
         })
     }
+    /// Whether the ordinary (non-control) request domain would admit a request
+    /// whose logical operation bytes are `logical` now, without a request to hand
+    /// it. A caller that submits a batch asks first, so a spent byte target is
+    /// back-pressure it waits out (the next reply frees the credit) instead of a
+    /// refused submission.
+    ///
+    /// Exact for the logical policy
+    /// ([`ReadQueue::with_compatible_admission`]), which charges exactly those
+    /// bytes; a retained-policy queue ([`ReadQueue::with_retry_limit`]) also
+    /// charges declared reply capacity per request, which this rule cannot name,
+    /// so it answers `false` there.
+    pub fn application_admits(&self, logical: u64) -> bool {
+        if !matches!(self.accounting, RequestAccounting::Logical) {
+            return false;
+        }
+        self.ordinary_reason(Ok(logical)).is_none()
+    }
+
+    /// Why the ordinary (non-control) domain cannot take a request charged
+    /// `charge`: the identical credit rule [`Self::admit`] applies - the tid and
+    /// slot tables, the optional count target and the byte policy this queue was
+    /// built with.
+    fn ordinary_reason(&self, charge: Result<u64, AdmissionError>) -> Option<AdmissionError> {
+        let used_slots = self.outstanding() - self.control_outstanding;
+        let used_bytes = self.charged - self.control_charged;
+        if self.tid_exhausted() {
+            return Some(AdmissionError::IdentityExhausted);
+        }
+        if used_slots >= self.slots.len() - self.control_slots
+            || (self.application_count_target != 0
+                && used_slots as u64 >= self.application_count_target)
+        {
+            return Some(AdmissionError::NoCredit);
+        }
+        match charge {
+            Err(error) => Some(error),
+            Ok(charge)
+                if self
+                    .application_admission
+                    .admit(used_bytes, used_slots, charge)
+                    .is_err()
+                    || self.charged.checked_add(charge).is_none() =>
+            {
+                Some(AdmissionError::NoCredit)
+            }
+            Ok(_) => None,
+        }
+    }
+
     #[expect(
         clippy::result_large_err,
         reason = "Rejected requests return caller-owned input without allocation"
@@ -2509,47 +2959,38 @@ impl ReadQueue {
         } else {
             None
         };
-        let (used_slots, slot_limit, used_bytes, policy) = if reserved_control {
-            (
-                self.control_outstanding,
-                self.control_slots,
-                self.control_charged,
-                if self.elastic_controls {
-                    crate::ByteAdmission::compatible(0)
-                } else {
-                    crate::ByteAdmission::strict(self.control_byte_limit)
-                },
-            )
-        } else {
-            (
-                self.outstanding() - self.control_outstanding,
-                self.slots.len() - self.control_slots,
-                self.charged - self.control_charged,
-                self.application_admission,
-            )
-        };
-        let reason = reason.or_else(|| {
-            if self.tid_exhausted() {
-                Some(AdmissionError::IdentityExhausted)
-            } else if used_slots >= slot_limit
-                || (!reserved_control
-                    && self.application_count_target != 0
-                    && used_slots as u64 >= self.application_count_target)
-            {
-                Some(AdmissionError::NoCredit)
+        let (used_slots, slot_limit, used_bytes, policy) = (
+            self.control_outstanding,
+            self.control_slots,
+            self.control_charged,
+            if self.elastic_controls {
+                crate::ByteAdmission::compatible(0)
             } else {
-                match &charge {
-                    Err(error) => Some(*error),
-                    Ok(charge)
-                        if policy.admit(used_bytes, used_slots, *charge).is_err()
-                            || self.charged.checked_add(*charge).is_none() =>
-                    {
-                        Some(AdmissionError::NoCredit)
+                crate::ByteAdmission::strict(self.control_byte_limit)
+            },
+        );
+        let reason = if reserved_control {
+            reason.or_else(|| {
+                if self.tid_exhausted() {
+                    Some(AdmissionError::IdentityExhausted)
+                } else if used_slots >= slot_limit {
+                    Some(AdmissionError::NoCredit)
+                } else {
+                    match &charge {
+                        Err(error) => Some(*error),
+                        Ok(charge)
+                            if policy.admit(used_bytes, used_slots, *charge).is_err()
+                                || self.charged.checked_add(*charge).is_none() =>
+                        {
+                            Some(AdmissionError::NoCredit)
+                        }
+                        Ok(_) => None,
                     }
-                    Ok(_) => None,
                 }
-            }
-        });
+            })
+        } else {
+            reason.or_else(|| self.ordinary_reason(charge))
+        };
         if let Some(reason) = reason {
             return Err((reason, request));
         }
@@ -2594,10 +3035,13 @@ impl ReadQueue {
             charge,
             route: None,
             attempts: 0,
+            sent_route: None,
+            sent_attempt: -1,
             full_policy,
             fail_on_eagain: false,
             deadline: None,
             limit_us: 0,
+            hard_deadline_sent: None,
             terminal: false,
             prepared: None,
         });
@@ -2649,11 +3093,11 @@ impl ReadQueue {
                 _ => {}
             }
         }
+        let base_flags = p.request_flags();
         if route.direct_read
             && (!matches!(route.pool, PoolRoute::Erasure(_))
                 || p.request.is_write()
-                || p.request_flags()
-                    & (flag::READ | flag::WRITE | flag::BALANCE_READS | flag::RWORDERED)
+                || base_flags & (flag::READ | flag::WRITE | flag::BALANCE_READS | flag::RWORDERED)
                     != (flag::READ | flag::BALANCE_READS)
                 || matches!(p.request.as_ref().request(), Request::Compound(compound) if !compound.operations.iter().any(|operation| matches!(operation.op, op::READ | op::SPARSE_READ)))
                 || p.request.context().is_some_and(|context| {
@@ -2683,7 +3127,7 @@ impl ReadQueue {
             incarnation,
             attempts: p.attempts,
             direct_read: route.direct_read,
-            base_flags: p.request_flags(),
+            base_flags,
         };
         // A frame the submitting thread built for exactly this first attempt is trusted: the owner placed nothing and
         // builds no message (the dispatch defers it). Anything else (newer map, other session target or features,
@@ -2706,6 +3150,10 @@ impl ReadQueue {
         };
         p.route = Some(route);
         p.attempts += 1;
+        // The attempt the driver owns from here: a redrive clears `route` and leaves this, so the reply that answers
+        // this attempt is still matched, and only the next dispatch supersedes it.
+        p.sent_route = Some(route);
+        p.sent_attempt = i32::try_from(p.attempts - 1).map_err(|_| DriverError::Overflow)?;
         Ok(ReadDispatch {
             token,
             route,
@@ -2719,6 +3167,17 @@ impl ReadQueue {
             #[cfg(feature = "source-pull")]
             source_pull: p.source_pull,
         })
+    }
+
+    /// Whether a reply for `retry_attempt` answers an attempt older than the one last sent: a duplicate of an attempt
+    /// the client redrove since. `false` when nothing was sent or when the reply claims the sent attempt or a newer
+    /// one, which no tracked attempt can have produced.
+    pub fn reply_is_superseded(&self, token: RequestToken, retry_attempt: i32) -> bool {
+        self.slots
+            .get(token.slot)
+            .and_then(Option::as_ref)
+            .filter(|p| p.token == token && !p.terminal)
+            .is_some_and(|p| p.sent_route.is_some() && retry_attempt < p.sent_attempt)
     }
 
     /// Consume a current dispatch rejected before messenger acceptance. Never use
@@ -2928,11 +3387,11 @@ impl ReadQueue {
         let limit = self.retry_limit;
         let mutation_retries = self.mutation_retries;
         let p = self.pending(token)?;
-        let route = p.route.ok_or(DriverError::Stale)?;
-        if route.osd != osd
-            || route.session != session
-            || reply.retry_attempt != (p.attempts - 1) as i32
-        {
+        // A reply answers the attempt that went out on a session, never the next one a redrive prepares: `retry`
+        // clears `route` and keeps the sent attempt, so the answer to the attempt still on the wire matches even
+        // though nothing was redispatched yet.
+        let route = p.sent_route.ok_or(DriverError::Stale)?;
+        if route.osd != osd || route.session != session || reply.retry_attempt != p.sent_attempt {
             return Err(DriverError::Stale);
         }
         // Redirects carry no ordinary per-operation result vector. Authenticate the
@@ -3171,7 +3630,13 @@ impl ReadQueue {
                 ReadOutcome::RemoteCompound {
                     result, operations, ..
                 } => {
-                    let failed = operations.iter().find(|o| o.rval < 0).map(|o| o.rval);
+                    // An operation flagged FAILOK may fail without failing the
+                    // request (the OSD answers the request with success): it is
+                    // no uncertain write.
+                    let failed = operations
+                        .iter()
+                        .find(|o| o.rval < 0 && !o.failok())
+                        .map(|o| o.rval);
                     if *result < 0 || failed.is_some() {
                         Some(WriteFailure::Remote {
                             result: *result,
@@ -3226,7 +3691,7 @@ impl ReadQueue {
     /// Stops local interest; never claims remote rollback. Late events become stale.
     pub fn cancel(&mut self, token: RequestToken) -> Result<(), DriverError> {
         let p = self.pending(token)?;
-        let sent = p.attempts > 0;
+        let sent = p.hard_deadline_sent.unwrap_or(p.attempts > 0);
         self.finish(
             token,
             if sent {

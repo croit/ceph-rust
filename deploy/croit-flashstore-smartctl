@@ -1,5 +1,5 @@
-## allow croit-flashstore-osd (runs as user ceph) to collect device health metrics, like the ceph packages' ceph-smartctl
-## (own file name: both packages can be installed side by side without a file conflict)
+## allow croit-flashstore-osd (runs as user ceph) to collect device health metrics (owner of this file: croit-flashstore-osd,
+## so both packages can be installed side by side). No argument patterns: the root helper validates mode, vendor and
+## device itself, which sudo and sudo-rs (Ubuntu 26.04, rejects wildcards inside an argument) both accept.
 
-ceph ALL=NOPASSWD: /usr/sbin/smartctl -x --json=o /dev/*
-ceph ALL=NOPASSWD: /usr/sbin/nvme * smart-log-add --json /dev/*
+ceph ALL=(root) NOPASSWD: /usr/libexec/croit-flashstore-osd/croit-flashstore-health

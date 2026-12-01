@@ -157,7 +157,7 @@ fn run() -> Result<(), String> {
             })
             .map_err(|e| format!("append admit: {e:?}"))?;
         client
-            .set_deadline_us(token, client.monotonic_us() + 10_000_000)
+            .set_deadline_us(token, client.monotonic_us() + 10_000_000, 10_000_000)
             .map_err(|e| format!("append deadline: {e:?}"))?;
         let first = client
             .dispatch(token, route)

@@ -15,6 +15,8 @@
 #[cfg(feature = "spdk")]
 extern crate dpdk_link as _;
 
+/// Volatile-write-cache policy of the kernel tier (durable acks, adr 0008).
+pub mod cache;
 pub mod health;
 
 #[cfg(any(feature = "spdk", test))]
@@ -55,6 +57,11 @@ pub mod kdev;
 /// Exclusive admission + driver rebind of one NVMe PCI function to a userspace driver (prep, `nvme-rebind`). Linux only.
 #[cfg(all(feature = "kernel", target_os = "linux"))]
 pub mod pcibind;
+
+/// The one exclusive admission of a namespace block node (flock + record-lock probe), shared by the kernel-tier open and
+/// the rebind path. Linux only.
+#[cfg(all(feature = "kernel", target_os = "linux"))]
+pub mod devclaim;
 
 /// Write-view guard: in debug and `viewguard` builds the memory under live zero-copy write views, checked on every free
 /// by a guarding allocator; a no-op otherwise.
@@ -97,12 +104,24 @@ pub struct Geometry {
     pub lba_size: u32,
     /// Namespace capacity in LBAs.
     pub lba_count: u64,
+    /// Preferred write granularity, i.e. the indirection unit of the namespace, in bytes: the larger of NVMe Identify
+    /// Namespace NPWG (preferred write granularity) and NPWA (preferred write alignment), both 0's based logical-block
+    /// counts, while the NSFEAT OPTPERF field (bits 5:4) is `01b` or `10b` (the fields are defined then). `0` = the
+    /// namespace reports none (any other encoding, or no Identify: see `kdev::Ident::iu_bytes`): a consumer then treats
+    /// it as [`lba_size`](Self::lba_size). Enterprise QLC drives report one indirection unit here (typically 16 KiB).
+    pub iu_bytes: u32,
+    /// Namespace Optimal Write Size (NOWS) in bytes, same 0's-based / OPTPERF rule as [`iu_bytes`](Self::iu_bytes).
+    /// `0` = not reported.
+    pub nows_bytes: u32,
     /// Atomic write unit power-fail in LBAs (>= 1). Writes of <= this many LBAs are never torn.
     pub awupf_lbas: u32,
     /// Atomic write unit normal in LBAs (>= awupf_lbas).
     pub awun_lbas: u32,
     /// Volatile write cache present. PLP devices: false (write completion == durable).
     pub vwc: bool,
+    /// The volatile-cache state is attested by the device (Identify, or the backend's own contract), not read from an
+    /// unproven sysfs attribute: a store that records PLP refuses to run on an unattested device (adr 0008).
+    pub cache_attested: bool,
     /// Largest single IO in LBAs accepted by submit_*.
     pub max_xfer_lbas: u32,
     /// Deallocate (DSM) supported.
@@ -128,25 +147,62 @@ pub enum Op {
     WriteZeroes,
 }
 
+impl Op {
+    /// Lower-case name of the command for log lines (`WARNING SLOW IO <op> ...`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::Write => "write",
+            Op::Read => "read",
+            Op::Deallocate => "deallocate",
+            Op::WriteZeroes => "write_zeroes",
+        }
+    }
+
+    /// Numeric code of the command for machine-readable output (`perf dump` `slow_io_last_op`).
+    pub fn code(self) -> u64 {
+        match self {
+            Op::Write => 0,
+            Op::Read => 1,
+            Op::Deallocate => 2,
+            Op::WriteZeroes => 3,
+        }
+    }
+}
+
 /// Completion-time failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoError {
-    /// Unrecovered media error.
+    /// A media / data-integrity failure a retry cannot cure: an unrecovered read (sct 2, sc 0x81), a guard / application
+    /// / reference tag mismatch (0x82..=0x84), an end-to-end storage tag check error (0x88) or a deallocated or unwritten
+    /// logical block (0x87). Also every kernel errno the kernel reports as a medium error (`ENODATA`, `EILSEQ`), which
+    /// carries no NVMe status.
     Media,
+    /// The device refused the command's access (sct 2, sc 0x86 Access Denied: a locked range, e.g. an Opal range that
+    /// was not unlocked, or a namespace the host may not write). The data is not damaged; the access/key is wrong.
+    AccessDenied,
     /// Command aborted / queue torn down.
     Aborted,
-    /// Other NVMe status (raw sct<<8 | sc).
+    /// Other NVMe status (raw sct<<8 | sc), including sct 2 statuses that are a device fault rather than damaged data
+    /// (e.g. sc 0x80 write fault).
     Status(u16),
     /// Kernel errno of a completion (direct mode, or a failed passthrough submit): not an NVMe status.
     Errno(i32),
 }
 
 /// NVMe completion status (`sct << 8 | sc`; higher bits are carried through into [`IoError::Status`]) -> store error.
-/// sct 2 = media and data integrity; generic sc 7 (abort requested) and 8 (aborted, SQ deleted) = [`IoError::Aborted`].
+/// sct 2 = media and data integrity: only the statuses that name unreadable or invalid stored data are
+/// [`IoError::Media`] (the tag mismatch group 0x82..=0x84, the end-to-end storage tag check 0x88); Access Denied is
+/// [`IoError::AccessDenied`] (a lock/key problem), everything else — a write fault, a miscompare, an internal path
+/// error — is a device fault and stays [`IoError::Status`]. sct 0 generic sc 7 (abort requested) and 8 (aborted, SQ
+/// deleted) = [`IoError::Aborted`].
 pub fn nvme_status_err(raw: u16) -> IoError {
     let (sct, sc) = ((raw >> 8) & 7, raw & 0xff);
     if sct == 2 {
-        IoError::Media
+        match sc {
+            0x81..=0x84 | 0x87..=0x88 => IoError::Media,
+            0x86 => IoError::AccessDenied,
+            _ => IoError::Status(raw),
+        }
     } else if sct == 0 && (sc == 7 || sc == 8) {
         IoError::Aborted
     } else {
@@ -234,6 +290,8 @@ pub(crate) fn log_first_failure(
 pub enum SubmitError {
     /// Queue depth exhausted; retry after `poll`.
     QueueFull,
+    /// The command needs a staging buffer. The allocator can supply a release epoch to wait on.
+    NoIoBuffer(Option<u64>),
     /// LBA range beyond capacity.
     OutOfRange,
     /// Zero length, buffer length != nlba * lba_size, or > max_xfer_lbas.
@@ -302,8 +360,30 @@ pub type Submit<B> = Result<(), Rejected<B>>;
 pub struct Completion<B> {
     pub tag: u64,
     pub op: Op,
+    /// First LBA of the command (deallocate: first LBA of its first range): names a slow command in a log line.
+    pub lba: u64,
     pub result: Result<(), IoError>,
     pub buf: Option<B>,
+    /// Observed submit-to-reap latency, ns, including time before the reactor reaps the CQE. This alone cannot prove
+    /// device slowness. Both endpoints use the backend's clock; 0 = unmeasured.
+    pub latency_ns: u64,
+    /// Proven lower bound of device latency: previous CQ check minus actual submission, saturating at zero.
+    /// Only this bound may trigger a slow-device warning. 0 = no evidence (including unmeasured backends).
+    pub device_latency_ns: u64,
+}
+
+/// Latency evidence on one backend clock. `submitted` is stamped at the end of the submit call (an upper bound
+/// on handoff); `previous` is stamped before the previous CQ check (a lower bound on the last known absence).
+/// Never charge the interval between the last CQ check and this reap to the device.
+#[inline]
+pub fn completion_latencies(submitted: u64, previous: u64, observed: u64) -> (u64, u64) {
+    if submitted == 0 {
+        return (0, 0);
+    }
+    (
+        previous.saturating_sub(submitted),
+        observed.saturating_sub(submitted),
+    )
 }
 
 /// Shape checks of an [`IoBuf::copy_from_slice_crc32c`]: the buffer and the source have one length, a whole number of blocks.
@@ -344,6 +424,14 @@ pub trait IoBuf {
     }
     fn as_slice(&self) -> &[u8];
     fn as_mut_slice(&mut self) -> &mut [u8];
+    /// Is this buffer a write view of shared, immutable memory ([`BlockDev::view_buf`], adr 0061 am. 4)?
+    ///
+    /// A transform that changes bytes must not run in place on a shared payload; a backend whose view buffer
+    /// copies the bytes (the lab backends) reports `false`, and every owned buffer reports `false`. Used by the
+    /// at-rest encryption decorator to decide between in-place encryption and a staged copy (adr 0763 point 2).
+    fn is_shared(&self) -> bool {
+        false
+    }
     /// Completely overwrite the buffer without exposing its previous contents.
     fn copy_from_slice(&mut self, src: &[u8]) {
         assert_eq!(self.len(), src.len());
@@ -434,10 +522,75 @@ impl IoBuf for Vec<u8> {
     }
 }
 
+/// Oldest command still in flight on a device queue ([`BlockDev::oldest_in_flight`]): the diagnostic of a device that
+/// stopped completing commands. The age is a duration on the device's own monotonic clock, so a caller may compare it
+/// with its own stall bound; the issue stamp names the command for a caller that tracks it across checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OldestIo {
+    /// Index of the device queue the command is in flight on (0 for a backend that keeps one queue per handle and has
+    /// no queue index of its own, the SPDK backend).
+    pub queue: u32,
+    /// The command's operation.
+    pub op: Op,
+    /// First LBA of the command.
+    pub lba: u64,
+    /// Proven age through the latest CQ check: `check_time - issued` on the device clock, ns.
+    pub age_ns: u64,
+    /// Issue stamp of the command on the device clock (the value `age_ns` was taken from). It identifies the command
+    /// across checks. This is an upper bound on actual handoff, never a stale pre-submit pass stamp; queued but
+    /// unsubmitted commands are excluded. Thus `age_ns` is a conservative device-latency lower bound.
+    pub issued_ns: u64,
+}
+
+/// Oldest command of the queue `queue` among the stamps `(issued_ns, op, lba)` of every command it holds in flight:
+/// `now` (ns) is on the same monotonic clock as the stamps. A stamp of 0 is a command queued but not issued yet (its
+/// submit or doorbell is still ahead) and is skipped. The age saturates at 0 (a clock that stepped back reports
+/// nothing stalled).
+pub fn oldest_in_flight(
+    queue: u32,
+    now: u64,
+    stamps: impl Iterator<Item = (u64, Op, u64)>,
+) -> Option<OldestIo> {
+    let mut oldest: Option<(u64, Op, u64)> = None;
+    for s in stamps {
+        if s.0 != 0 && oldest.is_none_or(|o| s.0 < o.0) {
+            oldest = Some(s);
+        }
+    }
+    oldest.map(|(issued, op, lba)| OldestIo {
+        queue,
+        op,
+        lba,
+        age_ns: now.saturating_sub(issued),
+        issued_ns: issued,
+    })
+}
+
 /// Per-core queue handle to an NVMe namespace.
 pub trait BlockDev {
     /// `Send + 'static`: a completed read buffer may leave the core as shared reply data ([`IoBuf::into_shared`]).
     type Buf: IoBuf + Send + 'static;
+
+    /// Name of the device in diagnostics (`WARNING SLOW IO ... (dev <name>)`): the block node's name for the kernel
+    /// tier, `spdk` for the SPDK tier, the file name for a lab file device. `-` = the backend names no device.
+    fn name(&self) -> &str {
+        "-"
+    }
+
+    /// The device this handle reaches, as a key of the store's superblock read-modify-write lock: every handle of one
+    /// device (the per-core queues, decorators) returns the same value, handles of two devices in one process should
+    /// differ. `0` = no identity, the process-wide domain: a daemon claims its device exclusively, so per process is
+    /// per device there; a simulator with many disks in one process names each disk. Decorators must forward it.
+    fn rmw_domain(&self) -> u64 {
+        0
+    }
+
+    /// The caller's clock for this pass, refreshed after idle waits and before submission. Virtual backends use
+    /// this to advance their submission clock without a per-command clock read. Real backends use their own clock
+    /// at batch handoff and CQ checks; caller/driver/store clock origins need not agree. Decorators must forward it.
+    fn note_pass(&mut self, now: Nanos) {
+        let _ = now;
+    }
 
     fn geometry(&self) -> Geometry;
     /// Zeroed buffer of `len` bytes suitable for IO on this device.
@@ -461,6 +614,20 @@ pub trait BlockDev {
     fn try_alloc_io_uninit(&mut self, len: usize) -> Option<Self::Buf> {
         Some(self.alloc_buf_uninit(len))
     }
+    /// Allocate staging memory, returning the release epoch sampled before the last attempt on refusal.
+    /// A refusal without an epoch can be retried on the next poll.
+    fn try_alloc_staging(&mut self, len: usize) -> Result<Self::Buf, Option<u64>> {
+        self.try_alloc_io_uninit(len).ok_or(None)
+    }
+    /// The allocator recycles returned IO buffers. Staging callers can drop their buffers on completion.
+    fn recycles_io_bufs(&self) -> bool {
+        false
+    }
+    /// Buffer release generation for backpressure on a bounded IO allocator. A change means memory became
+    /// reusable locally or was freed to the heap.
+    fn io_buf_release_epoch(&self) -> Option<u64> {
+        None
+    }
     /// Give buffer memory this core keeps for reuse back to a bounded DMA budget when another core ran short (and take
     /// over buffers other cores returned). Called by the store on every core at each sweep; cheap when idle.
     fn release_pooled(&mut self) {}
@@ -475,9 +642,14 @@ pub trait BlockDev {
     fn alloc_buf_ram_uninit(&mut self, len: usize) -> Self::Buf {
         self.alloc_buf_uninit(len)
     }
-    /// Hand memory back that [`BlockDev::alloc_buf_ram_uninit`] buffers no longer use (the data cache evicted): a device that
-    /// keeps registered cache memory unregisters and unmaps its unused chunks. Cheap when there is nothing to hand back.
-    fn trim_ram(&mut self) {}
+    /// Hand memory back that [`BlockDev::alloc_buf_ram_uninit`] buffers no longer use: a device that keeps registered
+    /// cache memory unregisters and unmaps its unused chunks, and above `budget` — the bytes of cache memory the
+    /// consumer (a store shard) may hold now — demotes partially-used chunks back to the kernel (adr 0633 am. 7).
+    /// The consumer passes its current caps, so a shrunken one takes effect at this call; cheap (a few field updates)
+    /// when nothing is to hand back.
+    fn trim_ram(&mut self, consumer: u32, budget: u64) {
+        let _ = (consumer, budget);
+    }
     /// A write buffer that views `data` in place (zero copy, adr 0061 am. 4) when the device can DMA straight from that
     /// memory; `None` = the caller copies into [`BlockDev::alloc_buf_uninit`]. The buffer keeps `data` alive (immutable
     /// `Bytes`: nobody can change it) until it comes back in a completion; it is never written by the CPU.
@@ -489,6 +661,18 @@ pub trait BlockDev {
     fn queue_space(&self) -> usize;
     /// Total submission slots of this queue (a txn needing more can never be admitted).
     fn queue_depth(&self) -> usize;
+    /// Device commands of THIS queue in flight. Exact for queues whose free slots are their own (every backend but the
+    /// kernel tier, whose `queue_space` also accounts for the SQEs its sibling queues hold on the shared thread ring).
+    fn in_flight(&self) -> usize {
+        self.queue_depth().saturating_sub(self.queue_space())
+    }
+    /// Oldest command this queue holds in flight, if it keeps a per-command issue time: `None` when nothing is in
+    /// flight or the backend keeps no such time (lab backends). Cheap (one pass over the queue's pending slots), for a
+    /// device-stall diagnostic only: a healthy device completes its oldest command quickly, a stalled one keeps it and
+    /// its age grows. Default `None`.
+    fn oldest_in_flight(&self) -> Option<OldestIo> {
+        None
+    }
 
     /// Write `buf` (length = nlba * lba_size) at `lba`.
     fn submit_write(&mut self, lba: u64, buf: Self::Buf, tag: u64) -> Submit<Self::Buf>;
@@ -513,6 +697,15 @@ pub trait BlockDev {
     /// own policy. Default `None`.
     fn wait_hint(&mut self) -> Option<std::time::Duration> {
         None
+    }
+    /// Block until at least one completion of this queue may be ready, or `max` elapsed (never longer): for a caller
+    /// that has nothing else to do than wait for its own completions (setup-time drains such as
+    /// [`BlockDev::deallocate_all`]), so the wait costs the core nothing instead of spinning through `poll`. It only
+    /// bounds the waiting, not the device: `max` is not a command timeout, the caller keeps its own progress bound.
+    /// Completions stay for the next [`BlockDev::poll`]. Default: no-op, which keeps a polled device (SPDK queues are
+    /// polled by design) on its current polling policy.
+    fn wait_completion(&mut self, max: std::time::Duration) {
+        let _ = max;
     }
     /// Runtime deallocate shape of this queue (adr 0642): what one [`BlockDev::submit_deallocate`] may carry.
     /// [`DeallocLimits::NONE`] = no runtime deallocate (the default; setup-time [`BlockDev::deallocate_all`] is separate).
@@ -549,6 +742,113 @@ pub trait BlockDev {
     }
 }
 
+/// A borrowed queue handle is a queue handle: a decorator that takes the device by value (the store's
+/// `EncryptedDev`, a test wrapper) applies to a `&mut D` without moving the caller's device. Every call forwards to
+/// `D`, so a backend's own overrides (kernel deallocate, SPDK buffer pools) stay in effect.
+impl<D: BlockDev> BlockDev for &mut D {
+    type Buf = D::Buf;
+
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+    fn rmw_domain(&self) -> u64 {
+        (**self).rmw_domain()
+    }
+    fn note_pass(&mut self, now: Nanos) {
+        (**self).note_pass(now);
+    }
+    fn geometry(&self) -> Geometry {
+        (**self).geometry()
+    }
+    fn alloc_buf(&mut self, len: usize) -> Self::Buf {
+        (**self).alloc_buf(len)
+    }
+    fn alloc_buf_uninit(&mut self, len: usize) -> Self::Buf {
+        (**self).alloc_buf_uninit(len)
+    }
+    fn try_alloc_buf_uninit(&mut self, len: usize) -> Option<Self::Buf> {
+        (**self).try_alloc_buf_uninit(len)
+    }
+    fn try_alloc_io_uninit(&mut self, len: usize) -> Option<Self::Buf> {
+        (**self).try_alloc_io_uninit(len)
+    }
+    fn try_alloc_staging(&mut self, len: usize) -> Result<Self::Buf, Option<u64>> {
+        (**self).try_alloc_staging(len)
+    }
+    fn recycles_io_bufs(&self) -> bool {
+        (**self).recycles_io_bufs()
+    }
+    fn io_buf_release_epoch(&self) -> Option<u64> {
+        (**self).io_buf_release_epoch()
+    }
+    fn release_pooled(&mut self) {
+        (**self).release_pooled()
+    }
+    fn ram_reads(&self) -> bool {
+        (**self).ram_reads()
+    }
+    fn alloc_buf_ram_uninit(&mut self, len: usize) -> Self::Buf {
+        (**self).alloc_buf_ram_uninit(len)
+    }
+    fn trim_ram(&mut self, consumer: u32, budget: u64) {
+        (**self).trim_ram(consumer, budget)
+    }
+    fn view_buf(&mut self, data: &bytes::Bytes) -> Option<Self::Buf> {
+        (**self).view_buf(data)
+    }
+    fn queue_space(&self) -> usize {
+        (**self).queue_space()
+    }
+    fn queue_depth(&self) -> usize {
+        (**self).queue_depth()
+    }
+    fn in_flight(&self) -> usize {
+        (**self).in_flight()
+    }
+    fn oldest_in_flight(&self) -> Option<OldestIo> {
+        (**self).oldest_in_flight()
+    }
+    fn submit_write(&mut self, lba: u64, buf: Self::Buf, tag: u64) -> Submit<Self::Buf> {
+        (**self).submit_write(lba, buf, tag)
+    }
+    fn submit_read(&mut self, lba: u64, buf: Self::Buf, tag: u64) -> Submit<Self::Buf> {
+        (**self).submit_read(lba, buf, tag)
+    }
+    fn submits_at_flush(&self) -> bool {
+        (**self).submits_at_flush()
+    }
+    fn issue(&mut self) {
+        (**self).issue()
+    }
+    fn wait_hint(&mut self) -> Option<std::time::Duration> {
+        (**self).wait_hint()
+    }
+    fn wait_completion(&mut self, max: std::time::Duration) {
+        (**self).wait_completion(max)
+    }
+    fn dealloc_limits(&self) -> DeallocLimits {
+        (**self).dealloc_limits()
+    }
+    fn submit_deallocate(&mut self, ranges: &[(u64, u32)], tag: u64) -> Submit<Self::Buf> {
+        (**self).submit_deallocate(ranges, tag)
+    }
+    fn deallocate_all(&mut self) -> Result<u64, String> {
+        (**self).deallocate_all()
+    }
+    fn submit_write_zeroes(&mut self, lba: u64, nlba: u32, tag: u64) -> Submit<Self::Buf> {
+        (**self).submit_write_zeroes(lba, nlba, tag)
+    }
+    fn poll(&mut self, now: Nanos, out: &mut Vec<Completion<Self::Buf>>) -> usize {
+        (**self).poll(now, out)
+    }
+    fn next_deadline(&self) -> Option<Nanos> {
+        (**self).next_deadline()
+    }
+    fn is_dead(&self) -> bool {
+        (**self).is_dead()
+    }
+}
+
 /// Bound of a queue teardown's drain (`Drop` of a device queue). The owner drained its IO before, so this only matters on
 /// a hung device. It equals the Linux NVMe driver's default command timeout (`nvme_core.io_timeout`), by which a healthy
 /// controller has completed or aborted every command. A command still in flight after it has its buffer leaked (never
@@ -570,9 +870,15 @@ pub(crate) fn drain_or_leak<Q>(
     while inflight(q) > 0 {
         if t0.elapsed() >= TEARDOWN_WAIT {
             eprintln!(
-                "WARNING TIMEOUT nvme queue teardown exceeded {:.3}s ({} commands in flight: their buffers are leaked)",
-                TEARDOWN_WAIT.as_secs_f64(),
-                inflight(q)
+                "{}",
+                deadline::timeout_line(
+                    "nvme queue teardown",
+                    TEARDOWN_WAIT,
+                    &format!(
+                        "{} commands in flight: their buffers are leaked",
+                        inflight(q)
+                    )
+                )
             );
             leak(q);
             return false;
@@ -763,10 +1069,26 @@ pub fn dsm_deallocate_all<D: BlockDev + ?Sized>(dev: &mut D) -> Result<u64, Stri
 /// driver's command timeout, which bounds a command that hangs it.
 const DEALLOCATE_ALL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// [`dsm_deallocate_all`] with an explicit drain bound (unit tests use a short one).
+/// [`dsm_deallocate_all`] with an explicit drain bound (unit tests use a short one). The progress clock of that bound
+/// is the wall clock here; a test that needs an exact timeline injects its own through [`dsm_deallocate_all_clocked`].
 fn dsm_deallocate_all_within<D: BlockDev + ?Sized>(
     dev: &mut D,
     wait: std::time::Duration,
+) -> Result<u64, String> {
+    let started = std::time::Instant::now();
+    dsm_deallocate_all_clocked(dev, wait, || started.elapsed())
+}
+
+/// [`dsm_deallocate_all_within`] with the progress clock injected: `since` is the time since the drain started, read
+/// once per loop step — the live path passes the wall clock ([`dsm_deallocate_all_within`]); the bounds test injects
+/// a fake one that steps a fixed slice per read, because its timeline ("longer than the bound in total, never the
+/// bound without a completion") is exact only on a clock the machine's load cannot stretch: the loop used to read the
+/// wall clock while the test's device paced itself on real sleeps, and a sleep stretched past the bound by the
+/// parallel test load failed a drain the device was making progress on (the test passed alone).
+fn dsm_deallocate_all_clocked<D: BlockDev + ?Sized>(
+    dev: &mut D,
+    wait: std::time::Duration,
+    mut since: impl FnMut() -> std::time::Duration,
 ) -> Result<u64, String> {
     let g = dev.geometry();
     if !g.dealloc {
@@ -778,7 +1100,7 @@ fn dsm_deallocate_all_within<D: BlockDev + ?Sized>(
     // a simulated device completes at its own clock: poll at its next deadline so the queue progresses
     let mut now = 0;
     // the bound is on progress, not on the whole drain: a large namespace may take longer than `wait` in total
-    let mut last = std::time::Instant::now();
+    let mut last = since();
     while chunks.peek().is_some() || inflight > 0 {
         while let Some(&(lba, nlba)) = chunks.peek() {
             if dev.queue_space() == 0 {
@@ -794,18 +1116,28 @@ fn dsm_deallocate_all_within<D: BlockDev + ?Sized>(
         }
         out.clear();
         dev.poll(now, &mut out);
+        // one clock read per loop step: the time of this poll, for the progress reset, the bound and the wait's
+        // budget alike
+        let t = since();
         if !out.is_empty() {
-            last = std::time::Instant::now();
-        } else if last.elapsed() >= wait {
+            last = t;
+        } else if t.saturating_sub(last) >= wait {
             eprintln!(
-                "WARNING TIMEOUT deallocate-all exceeded {}s without a completion ({inflight} deallocate commands in \
-                 flight, device stopped completing)",
-                wait.as_secs_f64()
+                "{}",
+                deadline::timeout_line(
+                    "deallocate-all",
+                    wait,
+                    &format!("{inflight} deallocate commands in flight, device stopped completing")
+                )
             );
             return Err(format!(
                 "deallocate-all did not complete: no completion within {}s, {inflight} commands in flight",
                 wait.as_secs_f64()
             ));
+        } else {
+            // nothing completed this pass: give the core to the device instead of polling again at once, bounded by
+            // what is left of the same progress budget (so the bound above still fires at the same point)
+            dev.wait_completion(wait.saturating_sub(t.saturating_sub(last)));
         }
         for c in out.drain(..) {
             inflight -= 1;
@@ -834,9 +1166,12 @@ mod tests {
         Geometry {
             lba_size: 4096,
             lba_count: 1,
+            iu_bytes: 0,
+            nows_bytes: 0,
             awupf_lbas: 1,
             awun_lbas: 1,
             vwc,
+            cache_attested: true,
             max_xfer_lbas: 1,
             dealloc: true,
             write_zeroes: true,
@@ -851,6 +1186,40 @@ mod tests {
             0,
             "PLP device: no flag, no cost"
         );
+    }
+
+    #[test]
+    fn the_oldest_in_flight_command_reports_its_age() {
+        // NVME-5: the age is `now - issued` on the device's clock, and the queue's oldest issued command wins.
+        let stamps = [
+            (0u64, Op::Read, 7u64),
+            (900, Op::Write, 4096),
+            (300, Op::Read, 8),
+        ];
+        let o = oldest_in_flight(2, 1_000, stamps.into_iter()).unwrap();
+        assert_eq!(
+            (o.queue, o.op, o.lba, o.age_ns, o.issued_ns),
+            (2, Op::Read, 8, 700, 300)
+        );
+        // a command queued but not issued yet (stamp 0) is skipped, and an empty queue reports nothing
+        assert_eq!(oldest_in_flight(0, 5, [(0, Op::Read, 1)].into_iter()), None);
+        assert_eq!(oldest_in_flight(0, 5, std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_device_without_issue_times_reports_no_oldest_command() {
+        let dev = ClockDev {
+            geo: geo(false),
+            inflight: Vec::new(),
+            now: 0,
+            completes: true,
+            chunk: None,
+            poll_sleep: std::time::Duration::ZERO,
+            polls: 0,
+            blocks: false,
+            waits: 0,
+        };
+        assert_eq!(dev.oldest_in_flight(), None);
     }
 
     #[test]
@@ -899,6 +1268,21 @@ mod tests {
     #[test]
     fn status_decode_is_one_policy() {
         assert_eq!(nvme_status_err(0x0281), IoError::Media);
+        // the whole sct 2 group that names unreadable / unusable stored data is media damage
+        for sc in 0x82..=0x84 {
+            assert_eq!(nvme_status_err(0x0200 | sc), IoError::Media, "sc {sc:#x}");
+        }
+        assert_eq!(nvme_status_err(0x0287), IoError::Media, "deallocated block");
+        assert_eq!(
+            nvme_status_err(0x0288),
+            IoError::Media,
+            "end-to-end storage tag check"
+        );
+        // a locked range / access refusal is not damaged data: a key/access problem, classified apart at the boot
+        assert_eq!(nvme_status_err(0x0286), IoError::AccessDenied);
+        // write fault and every other sct 2 status are a device fault, not damage (restart, never a permanent stop)
+        assert_eq!(nvme_status_err(0x0280), IoError::Status(0x0280));
+        assert_eq!(nvme_status_err(0x0285), IoError::Status(0x0285));
         assert_eq!(nvme_status_err(0x0007), IoError::Aborted);
         assert_eq!(
             nvme_status_err(0x0008),
@@ -953,6 +1337,11 @@ mod tests {
         /// Wall time each poll takes; non-zero = a slow but healthy device whose every other poll finds nothing.
         poll_sleep: std::time::Duration,
         polls: u32,
+        /// Completions become available only through `wait_completion` (`poll` alone never reaches a deadline: a device
+        /// with no virtual clock of its own).
+        blocks: bool,
+        /// `wait_completion` calls.
+        waits: u32,
     }
 
     impl BlockDev for ClockDev {
@@ -1011,8 +1400,11 @@ mod tests {
                     out.push(Completion {
                         tag,
                         op: Op::Deallocate,
+                        lba: 0,
                         result: Ok(()),
                         buf: None,
+                        latency_ns: 0,
+                        device_latency_ns: 0,
                     });
                     false
                 } else {
@@ -1022,7 +1414,19 @@ mod tests {
             out.len() - n0
         }
         fn next_deadline(&self) -> Option<Nanos> {
+            if self.blocks {
+                return None; // no clock of its own: only the wait lets this device complete
+            }
             self.inflight.iter().map(|&(_, d)| d).min()
+        }
+        fn wait_completion(&mut self, _max: std::time::Duration) {
+            self.waits += 1;
+            if self.blocks
+                && let Some(d) = self.inflight.iter().map(|&(_, d)| d).min()
+            {
+                // the blocking wait is what lets the device reach its next completion
+                self.now = self.now.max(d);
+            }
         }
     }
 
@@ -1049,6 +1453,8 @@ mod tests {
             chunk: None,
             poll_sleep: std::time::Duration::ZERO,
             polls: 0,
+            blocks: false,
+            waits: 0,
         };
         d.geo.lba_count = 4096;
         let n = within(std::time::Duration::from_secs(10), move || {
@@ -1067,6 +1473,8 @@ mod tests {
             chunk: None,
             poll_sleep: std::time::Duration::ZERO,
             polls: 0,
+            blocks: false,
+            waits: 0,
         };
         d.geo.lba_count = 4096;
         let e = within(std::time::Duration::from_secs(10), move || {
@@ -1087,11 +1495,51 @@ mod tests {
             chunk: Some(512),
             poll_sleep: std::time::Duration::from_millis(20),
             polls: 0,
+            blocks: false,
+            waits: 0,
         };
         d.geo.lba_count = 4096;
+        // the bound's clock is the injected one: one read per loop step, 40 ms per read (the two 20 ms polls between
+        // two completions), so the drain spans 640 ms of it (16 reads: the initial one and one per step) — longer
+        // than the 50 ms bound — while the gap the bound checks is one 40 ms step since the last completion, never
+        // 50 ms. The sleeps only make the slow device real in wall time; the wall clock the live path reads would
+        // stretch them under the parallel test load past the bound and fail a drain that keeps completing — the
+        // injected clock cannot be stretched.
+        let mut t = std::time::Duration::ZERO;
         let n = within(std::time::Duration::from_secs(10), move || {
-            dsm_deallocate_all_within(&mut d, std::time::Duration::from_millis(50))
+            dsm_deallocate_all_clocked(&mut d, std::time::Duration::from_millis(50), || {
+                t += std::time::Duration::from_millis(40);
+                t
+            })
         });
         assert_eq!(n, Ok(4096));
+    }
+
+    #[test]
+    fn deallocate_all_waits_for_a_completion_instead_of_polling_again() {
+        // NVME-6: a device whose completions only arrive while the caller blocks (`wait_completion`) must not be polled
+        // in a spin. Every command costs one poll that finds nothing (the wait that follows takes the core off the CPU)
+        // and one poll that takes the completion, so the poll count stays at two per command; without the wait the loop
+        // polls the same device until the 2 s bound and returns the timeout error.
+        let mut d = ClockDev {
+            geo: geo(true),
+            inflight: Vec::new(),
+            now: 0,
+            completes: true,
+            chunk: Some(512), // 4096 LBAs = 8 commands
+            poll_sleep: std::time::Duration::ZERO,
+            polls: 0,
+            blocks: true,
+            waits: 0,
+        };
+        d.geo.lba_count = 4096;
+        let (n, polls, waits, inflight) = within(std::time::Duration::from_secs(10), move || {
+            let n = dsm_deallocate_all_within(&mut d, std::time::Duration::from_secs(2));
+            (n, d.polls, d.waits, d.inflight.len())
+        });
+        assert_eq!(n, Ok(4096));
+        assert_eq!(inflight, 0, "every completion consumed");
+        assert!(waits > 0, "the loop waited for a completion");
+        assert!(polls <= 16, "two polls per command at most, got {polls}");
     }
 }

@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Host io_uring access policy: why `io_uring_setup` is refused and the exact host fix (adr 0053 am. 11, adr 0169 am. 6).
 //!
-//! The OSD never changes host sysctls (CLAUDE.md "Runs optimally out of the box"): a refused ring is one loud line naming the
+//! The OSD never changes host sysctls (project rule "Runs optimally out of the box"): a refused ring is one loud line naming the
 //! cause and the command that fixes it; `croit-flashstore-tool host-tune` applies it on request (hwcheck `os.io_uring`).
 //!
 //! Policy of the kernel (`kernel.io_uring_disabled`, upstream 6.6, backported e.g. to RHEL 9 where the default is 2):
@@ -13,6 +13,11 @@
 //! unknown, never as allowing io_uring.
 //!
 //! Pure file parsing below a root directory (`/` live, a fake tree in tests): no io_uring or sysctl calls.
+//!
+//! [`cq`] is the tier's other failure mode: a ring whose completion the kernel had to drop fails its core instead of
+//! stalling silently. It reads only a counter the ring owner passes in, and no ring.
+pub mod cq;
+
 use std::path::Path;
 
 /// User the OSD runs as (unit `croit-flashstore-osd@.service` `User=`/`Group=`, adr 0056).

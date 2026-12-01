@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 croit GmbH
+# SPDX-FileContributor: Martin Verges, croit GmbH
+[package]
+name = "xts"
+version.workspace = true
+edition.workspace = true
+license = "MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The XTS implementation: never our own cipher code (adr 0003, project rules).
+aws-lc-sys = "0.45.0"
+# HKDF-SHA256 key derivation (adr 0763 point 10): AWS-LC's safe wrapper, same aws-lc-sys build.
+aws-lc-rs = "1.18.1"
+# Wipes the raw key copy that keys a context when every pool slot is busy.
+zeroize = "1.9.1"
+# AES-128-XTS reference (and the equal-halves AES-256 case AWS-LC's XTS cipher refuses): RustCrypto
+# AES with the XTS mode over it. Never our own cipher code (adr 0003, project rules).
+aes = { version = "0.9.3", features = ["zeroize"] }
+xts-mode = "0.6.0"
+
+[dev-dependencies]
+# Independent HKDF-SHA256 (RFC 5869) reference for the derivation vectors: HMAC + SHA-256.
+hmac = "0.13.0"
+rand = "0.10.3"
+sha2 = "0.11.1"

@@ -92,6 +92,7 @@ fn cfg() -> StoreCfg {
             cache_pages: 2048,
             ..StoreCfg::default().shard
         },
+        ..StoreCfg::default()
     }
 }
 
@@ -111,10 +112,15 @@ fn fixture() -> (
     let g = PgGen::new(pg, 1);
     let h = Hobject::new(b"idx", SnapId::NOSNAP, 0x77, 1, b"");
     for (n, from) in (0..nkeys()).step_by(500).enumerate() {
-        ad.try_submit(pg, &set_keys(&g, &h, n as u64 + 1, from, from + 500))
-            .unwrap();
+        ad.try_submit(
+            &store::Mounting::for_tests(),
+            pg,
+            &set_keys(&g, &h, n as u64 + 1, from, from + 500),
+        )
+        .unwrap();
     }
-    ad.with_store(|st| st.checkpoint()).unwrap();
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()))
+        .unwrap();
     let img = disk.image();
     (img, sim, pg, h, g)
 }

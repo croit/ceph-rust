@@ -36,18 +36,22 @@
 mod bench;
 pub mod bloom;
 pub mod cache;
+pub(crate) mod consolidation;
 pub mod job;
-#[cfg(any(test, feature = "lab"))]
+#[cfg(any(test, feature = "lab", feature = "test-knobs"))]
 pub mod labdev;
 pub mod manifest;
+pub mod manual;
 pub mod mem;
 pub mod read;
 pub mod remote;
 pub mod run;
+pub mod sketch;
 #[cfg(test)]
 mod tests;
 pub mod wire;
 
+use crate::obj::keys::OmapId;
 use bytes::Bytes;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -70,28 +74,37 @@ pub const FAN: usize = 8;
 /// Bloom filter bits per key (adr 0610).
 pub const BLOOM_BITS_PER_KEY: usize = 12;
 
+/// Extents are internal block addresses and lengths, not attacker-chosen hash keys.
+/// Use the same fast randomized hasher throughout merge input supply.
+pub type ExtMap<V> = std::collections::HashMap<(u64, u32), V, foldhash::fast::RandomState>;
+pub type ExtSet = std::collections::HashSet<(u64, u32), foldhash::fast::RandomState>;
+
 /// Value of an entry: `Some` = put, `None` = point tombstone.
 pub type Val = Option<Bytes>;
 
 /// Compare keyspace positions `(id, key)`.
 #[inline]
-pub fn cmp_gk(a_id: u64, a_key: &[u8], b_id: u64, b_key: &[u8]) -> Ordering {
-    a_id.cmp(&b_id).then_with(|| a_key.cmp(b_key))
+pub fn cmp_gk(a_id: OmapId, a_key: &[u8], b_id: OmapId, b_key: &[u8]) -> Ordering {
+    if a_id == b_id {
+        a_key.cmp(b_key)
+    } else {
+        a_id.cmp(&b_id)
+    }
 }
 
 /// A keyspace position `(object id, key)`; ordered by id, then key bytes. [`Gk::MIN`] is the start of the keyspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Gk {
-    pub id: u64,
+    pub id: OmapId,
     pub key: Bytes,
 }
 
 impl Gk {
     pub const MIN: Gk = Gk {
-        id: 0,
+        id: OmapId::MIN,
         key: Bytes::new(),
     };
-    pub fn new(id: u64, key: &[u8]) -> Gk {
+    pub fn new(id: OmapId, key: &[u8]) -> Gk {
         Gk {
             id,
             key: Bytes::copy_from_slice(key),
@@ -99,7 +112,7 @@ impl Gk {
     }
     /// Order of this position against `(id, key)`.
     #[inline]
-    pub fn cmp_at(&self, id: u64, key: &[u8]) -> Ordering {
+    pub fn cmp_at(&self, id: OmapId, key: &[u8]) -> Ordering {
         cmp_gk(self.id, &self.key, id, key)
     }
 }
@@ -117,7 +130,7 @@ impl Ord for Gk {
 
 /// `(id, key)` lies before the exclusive upper bound `hi` (`None` = end of the keyspace).
 #[inline]
-pub fn below(hi: Option<&Gk>, id: u64, key: &[u8]) -> bool {
+pub fn below(hi: Option<&Gk>, id: OmapId, key: &[u8]) -> bool {
     hi.is_none_or(|h| h.cmp_at(id, key) == Ordering::Greater)
 }
 
@@ -134,7 +147,7 @@ pub struct Place {
 /// A range tombstone `[first, end)` inside one object; `end = None` = to the object's last key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RangeT {
-    pub id: u64,
+    pub id: OmapId,
     pub first: Bytes,
     pub end: Option<Bytes>,
 }
@@ -142,11 +155,11 @@ pub struct RangeT {
 impl RangeT {
     /// Covers key `key` of object `id`.
     #[inline]
-    pub fn covers(&self, id: u64, key: &[u8]) -> bool {
+    pub fn covers(&self, id: OmapId, key: &[u8]) -> bool {
         id == self.id && key >= &self.first[..] && self.end.as_ref().is_none_or(|e| key < &e[..])
     }
     /// Covers every key in `[lo, hi]` (both inclusive, same object).
-    pub fn covers_span(&self, id: u64, lo: &[u8], hi: &[u8]) -> bool {
+    pub fn covers_span(&self, id: OmapId, lo: &[u8], hi: &[u8]) -> bool {
         self.covers(id, lo) && self.covers(id, hi)
     }
     /// The part of this range inside the keyspace interval `[lo, hi)` (`hi = None`: unbounded), if any.
@@ -174,7 +187,7 @@ impl RangeT {
         })
     }
     /// Intersects the inclusive span `[(lo_id, lo), (hi_id, hi)]`.
-    pub fn touches(&self, lo_id: u64, lo: &[u8], hi_id: u64, hi: &[u8]) -> bool {
+    pub fn touches(&self, lo_id: OmapId, lo: &[u8], hi_id: OmapId, hi: &[u8]) -> bool {
         // The range starts at or before the span's end and ends after the span's start.
         let starts_before_hi = cmp_gk(self.id, &self.first, hi_id, hi) != Ordering::Greater;
         let ends_after_lo = match self.id.cmp(&lo_id) {
@@ -189,6 +202,11 @@ impl RangeT {
 /// Insert `r` into a sorted list of disjoint ranges, coalescing every range it overlaps or touches (valid because
 /// a source's entries are newer than its own ranges, see the module invariant).
 pub fn ranges_add(list: &mut Vec<RangeT>, r: RangeT) {
+    ranges_add_delta(list, r);
+}
+
+/// Key bytes removed and added by the coalescing splice; visits only replaced ranges.
+fn ranges_add_delta(list: &mut Vec<RangeT>, r: RangeT) -> (usize, usize) {
     // First range of the same object that ends at or after r.first (could overlap / touch).
     let lo = list.partition_point(|x| {
         x.id < r.id || (x.id == r.id && x.end.as_ref().is_some_and(|e| e[..] < r.first[..]))
@@ -196,12 +214,14 @@ pub fn ranges_add(list: &mut Vec<RangeT>, r: RangeT) {
     let mut first = r.first;
     let mut end = r.end;
     let mut hi = lo;
+    let mut removed = 0;
     while hi < list.len() {
         let x = &list[hi];
         let starts_inside = x.id == r.id && end.as_ref().is_none_or(|e| x.first[..] <= e[..]);
         if !starts_inside {
             break;
         }
+        removed += x.first.len() + x.end.as_ref().map_or(0, Bytes::len);
         if x.first[..] < first[..] {
             first = x.first.clone();
         }
@@ -211,6 +231,7 @@ pub fn ranges_add(list: &mut Vec<RangeT>, r: RangeT) {
         };
         hi += 1;
     }
+    let added = first.len() + end.as_ref().map_or(0, Bytes::len);
     list.splice(
         lo..hi,
         std::iter::once(RangeT {
@@ -219,10 +240,11 @@ pub fn ranges_add(list: &mut Vec<RangeT>, r: RangeT) {
             end,
         }),
     );
+    (removed, added)
 }
 
 /// The range of a sorted disjoint list covering `(id, key)`, if any.
-pub fn ranges_find<'a>(list: &'a [RangeT], id: u64, key: &[u8]) -> Option<&'a RangeT> {
+pub fn ranges_find<'a>(list: &'a [RangeT], id: OmapId, key: &[u8]) -> Option<&'a RangeT> {
     let i = list.partition_point(|x| cmp_gk(x.id, &x.first, id, key) != Ordering::Greater);
     let x = list.get(i.checked_sub(1)?)?;
     x.covers(id, key).then_some(x)
@@ -241,14 +263,14 @@ impl RangeWalk {
     const STEPS: usize = 8;
 
     /// Positioned at the first range of `list` ending after `(id, key)`.
-    pub fn new(list: &[RangeT], id: u64, key: &[u8]) -> RangeWalk {
+    pub fn new(list: &[RangeT], id: OmapId, key: &[u8]) -> RangeWalk {
         RangeWalk {
             i: ranges_from(list, id, key),
         }
     }
 
     /// The range of `list` covering `(id, key)`. Keys must not decrease between calls on the same list.
-    pub fn find<'a>(&mut self, list: &'a [RangeT], id: u64, key: &[u8]) -> Option<&'a RangeT> {
+    pub fn find<'a>(&mut self, list: &'a [RangeT], id: OmapId, key: &[u8]) -> Option<&'a RangeT> {
         let ended = |x: &RangeT| match x.id.cmp(&id) {
             Ordering::Less => true,
             Ordering::Greater => false,
@@ -271,7 +293,7 @@ impl RangeWalk {
 }
 
 /// Index of the first range of a sorted disjoint list ending after `(id, key)` (range ends ascend).
-fn ranges_from(list: &[RangeT], id: u64, key: &[u8]) -> usize {
+fn ranges_from(list: &[RangeT], id: OmapId, key: &[u8]) -> usize {
     list.partition_point(|x| match x.id.cmp(&id) {
         Ordering::Less => true,
         Ordering::Greater => false,
@@ -280,7 +302,7 @@ fn ranges_from(list: &[RangeT], id: u64, key: &[u8]) -> usize {
 }
 
 /// Some range of a sorted disjoint list intersects the inclusive span `[(lo_id, lo), (hi_id, hi)]`.
-pub fn ranges_touch(list: &[RangeT], lo_id: u64, lo: &[u8], hi_id: u64, hi: &[u8]) -> bool {
+pub fn ranges_touch(list: &[RangeT], lo_id: OmapId, lo: &[u8], hi_id: OmapId, hi: &[u8]) -> bool {
     list.get(ranges_from(list, lo_id, lo))
         .is_some_and(|x| x.touches(lo_id, lo, hi_id, hi))
 }
@@ -289,6 +311,10 @@ pub fn ranges_touch(list: &[RangeT], lo_id: u64, lo: &[u8], hi_id: u64, hi: &[u8
 /// values need the full comparison.
 #[inline]
 fn key_prefix(key: &[u8]) -> u64 {
+    // A fixed-width load avoids a variable-length memcpy on every run probe.
+    if let Some(prefix) = key.first_chunk::<8>() {
+        return u64::from_be_bytes(*prefix);
+    }
     let mut p = [0u8; 8];
     let n = key.len().min(8);
     p[..n].copy_from_slice(&key[..n]);
@@ -336,7 +362,7 @@ impl Olsm {
     pub fn get(
         &self,
         rd: &mut impl ChunkRead,
-        id: u64,
+        id: OmapId,
         key: &[u8],
     ) -> Result<Option<Bytes>, StoreError> {
         read::get(&self.sources(), rd, id, key)
@@ -348,7 +374,7 @@ impl Olsm {
     pub fn list(
         &self,
         rd: &mut impl ChunkRead,
-        id: u64,
+        id: OmapId,
         after: Option<&[u8]>,
         prefix: &[u8],
         max: usize,

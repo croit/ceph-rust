@@ -7,17 +7,48 @@
 //! `free`, `upgrade` (adr 0611). Device: `--dev SPEC`, `--id N [--cluster C]` or `--data-path DIR` (the OSD data dir). OFFLINE like
 //! `objectstore`: exit 3 while the OSD runs / holds the device. Exit: 0 ok, 1 error / inconsistencies, 2 usage, 3 refused.
 //! Identity / device info: `inspect` (lifecycle.rs). No BlueStore label emulation (review 2026-10-12-not-a-clone).
-use crate::objectstore::{osd_running, resolve_dev, validate_device};
+use crate::objectstore::{Resolved, Selection, osd_running, resolve_dev, validate_device};
 use crate::{flag, usage_err};
 use nvme::any::{AnyCtrl, DevSpec};
+use osd::nvmestore;
 use outfmt::Format;
 use serde_json::json;
 use store::BLK;
 use store::dev::MonoClock;
 
-fn fail(m: &str) -> i32 {
+/// A store command failed after argument parsing: a caller of a JSON format gets the command's own failure document on
+/// stdout (its success layout plus `ok:false` and `error`, never an empty stream), a human always the stderr line, and
+/// the command's unchanged exit code. `doc` is that layout; `terminal` names the closing record of a record stream
+/// (`jsonl`), whose value is always `result` (`event` for `upgrade`, `type` for `wal-inspect`), so the last line of a
+/// refused stream is the same record kind a successful one ends with.
+pub(crate) fn fail_doc(
+    f: Format,
+    m: &str,
+    code: i32,
+    mut doc: serde_json::Value,
+    terminal: Option<&str>,
+) -> i32 {
+    doc["ok"] = json!(false);
+    doc["error"] = json!(m);
+    if f.is_json() {
+        if f == Format::Jsonl
+            && let Some(k) = terminal
+        {
+            doc[k] = json!("result");
+        }
+        println!("{}", f.doc(&doc));
+    }
     eprintln!("croit-flashstore-tool: {m}");
-    1
+    code
+}
+
+/// The target a command names, for the failure document of a `device()` prologue that failed before it resolved the
+/// spec (`--dev` spec, OSD dir, or the OSD the id selects).
+pub(crate) fn device_label(a: &[String]) -> String {
+    crate::arg(a, "--dev")
+        .or_else(|| crate::arg(a, "--data-path"))
+        .or_else(|| crate::arg(a, "--id").map(|id| format!("osd.{id}")))
+        .unwrap_or_default()
 }
 
 /// `--accept-wal-loss`: adr 0021 am. 9, DATA LOSS override.
@@ -27,46 +58,67 @@ fn accept_wal_loss(a: &[String]) {
     }
 }
 
-/// Resolve the device spec, refuse while the OSD runs.
-fn target(a: &[String]) -> Result<(String, Option<osddir::OsdDir>), i32> {
-    let (spec, who) = resolve_dev(a).map_err(|e| {
-        if e.starts_with("refused:") {
-            eprintln!("croit-flashstore-tool: {e}");
-            3
-        } else {
-            usage_err(&e)
-        }
+/// The OSD the command names: the device spec, the OSD dir, the data dir path the store's build record lives in
+/// (adr 0788) and how the store was selected.
+struct Target {
+    spec: String,
+    dir: Option<osddir::OsdDir>,
+    path: Option<std::path::PathBuf>,
+    selection: Selection,
+}
+
+/// Resolve the device spec, refuse while the OSD runs. An error carries the message and the exit code (2 usage,
+/// 3 refused); the caller prints it with [`fail_doc`].
+fn target(a: &[String]) -> Result<Target, (String, i32)> {
+    let Resolved {
+        spec,
+        dir: who,
+        path,
+        selection,
+    } = resolve_dev(a).map_err(|e| {
+        let code = if e.starts_with("refused:") { 3 } else { 2 };
+        (e, code)
     })?;
     if let Some((d, asok)) = &who
         && osd_running(asok)
     {
         let id = d.whoami;
-        eprintln!(
-            "croit-flashstore-tool: osd.{id} is running (admin socket {asok} answers): stop it first (systemctl stop croit-flashstore-osd@{id})"
-        );
-        return Err(3);
+        return Err((
+            format!(
+                "osd.{id} is running (admin socket {asok} answers): stop it first (systemctl stop croit-flashstore-osd@{id})"
+            ),
+            3,
+        ));
     }
-    Ok((spec, who.map(|(d, _)| d)))
-}
-
-/// Open the device alone (SPDK env, exclusive file lock / PCI claim).
-fn open(spec: &str) -> Result<AnyCtrl, i32> {
-    let d = DevSpec::parse(spec).map_err(|e| usage_err(&e))?;
-    crate::devopen::open(&d, false, crate::devopen::MOUNT_HUGEPAGES_MB).map_err(|e| {
-        eprintln!("croit-flashstore-tool: {spec}: {e}");
-        crate::devopen::exit_code(&e)
+    Ok(Target {
+        spec,
+        dir: who.map(|(d, _)| d),
+        path,
+        selection,
     })
 }
 
-/// `target` + `open` (and `validate_device`), the common prologue of the offline store commands.
-pub(crate) fn device(a: &[String]) -> Result<(String, AnyCtrl), i32> {
-    let (spec, expected) = target(a)?;
-    let c = open(&spec)?;
-    validate_device(&c, expected.as_ref()).map_err(|e| {
-        eprintln!("croit-flashstore-tool: {e}");
-        3
-    })?;
-    Ok((spec, c))
+/// Open the device alone (SPDK env, exclusive file lock / PCI claim).
+fn open(spec: &str) -> Result<AnyCtrl, (String, i32)> {
+    let d = DevSpec::parse(spec).map_err(|e| (e, 2))?;
+    crate::devopen::open(&d, false, crate::devopen::MOUNT_HUGEPAGES_MB)
+        .map_err(|e| (format!("{spec}: {e}"), e.exit_code()))
+}
+
+/// `target` + `open` (and `validate_device`), the common prologue of the offline store commands: a store the command
+/// names through its OSD data dir must be one this build wrote (`enforce_build`, adr 0788); a bare `--dev` carries no
+/// record to compare.
+pub(crate) fn device(a: &[String]) -> Result<(String, AnyCtrl), (String, i32)> {
+    let (target, ctrl) = open_target(a)?;
+    Ok((target.spec, ctrl))
+}
+
+fn open_target(a: &[String]) -> Result<(Target, AnyCtrl), (String, i32)> {
+    let t = target(a)?;
+    let c = open(&t.spec)?;
+    validate_device(&c, t.dir.as_ref(), t.selection)?;
+    crate::devopen::enforce_build(t.path.as_deref(), a)?;
+    Ok((t, c))
 }
 
 // ------------------------------------------------------------------------------------------ fsck / repair
@@ -92,13 +144,19 @@ fn problem_lines(errs: &[String]) -> Vec<String> {
 fn check_store<D: store::dev::BlockDev>(
     ctrl: &AnyCtrl,
     st: &mut store::obj::Store<D, MonoClock>,
+    key: Option<&store::encrypt::RootSecret>,
     deep: bool,
-) -> Result<usize, i32> {
+) -> Result<usize, String> {
     let mut errs: Vec<String> = Vec::new();
     {
-        let mut d = ctrl.open_queue().map_err(|e| fail(&e))?;
+        let mut d = ctrl.open_queue().map_err(|e| e.to_string())?;
         let mut clk = MonoClock::default();
-        if let Err(e) = store::fsck::fsck(&mut d, &mut clk, Some(&store::obj::onode::fsck_refs)) {
+        let refs: store::fsck::RefFn<'_> = &store::obj::onode::fsck_refs;
+        let result = match key {
+            Some(key) => store::fsck::fsck_encrypted(d, &mut clk, key, Some(refs)),
+            None => store::fsck::fsck(&mut d, &mut clk, Some(refs)),
+        };
+        if let Err(e) = result {
             errs.push(format!("checkpointed state: {e}"));
         }
     }
@@ -112,9 +170,8 @@ fn check_store<D: store::dev::BlockDev>(
     Ok(errs.len())
 }
 
-/// `wal_tail_dropped`: WAL tails the mount's replay dropped as torn (data failed validation, no later witness of an
-/// ack). Informational like BlueStore's point-in-time WAL recovery, never an error (adr 0021 S2 am. 84): JSON field
-/// `wal_tail_dropped` (objects `shard`, `first_lsn`, `last_lsn`, `txns`, `block`, `reason`), plain info lines.
+/// `wal_tail_dropped` reports device read errors that cut replay without an acknowledgement witness (ADR 0828).
+/// The rows are informational for this command.
 fn verdict(what: &str, n: usize, stats: &[store::wal::ReplayStats], f: Format) -> i32 {
     let dropped = || stats.iter().filter_map(|s| s.tail_dropped.as_ref());
     if f.is_json() {
@@ -149,22 +206,39 @@ pub fn fsck(a: &[String], f: Format) -> i32 {
     if f.is_json() && flag(a, "--md5") {
         return usage_err("--md5 prints plain lines: use --format plain");
     }
-    let (_, ctrl) = match device(a) {
-        Ok(x) => x,
-        Err(c) => return c,
+    let run = || {
+        let (t, ctrl) = open_target(a)?;
+        let sb = crate::devopen::read_sb_head(&ctrl)
+            .map_err(|e| (format!("mount (read-only): {e}"), 1))?;
+        let key = crate::devopen::offline_store_key(a, &sb, t.path.as_deref().zip(t.dir.as_ref()))?;
+        match key {
+            Some(key) => fsck_mounted(
+                a,
+                &ctrl,
+                nvmestore::mount_dev_read_only_encrypted(&ctrl, key.clone(), false),
+                Some(&key),
+            ),
+            None => fsck_mounted(a, &ctrl, nvmestore::mount_dev_read_only(&ctrl), None),
+        }
     };
-    let (mut st, stats) = match osd::nvmestore::mount_dev_read_only(&ctrl) {
-        Ok(s) => s,
-        Err(e) => return fail(&format!("mount (read-only): {e}")),
-    };
-    let n = match check_store(&ctrl, &mut st, flag(a, "--deep")) {
-        Ok(n) => n,
-        Err(c) => return c,
-    };
+    match run() {
+        Ok((n, stats)) => verdict("fsck", n, &stats, f),
+        Err((m, c)) => fail_doc(f, &m, c, json!({"command": "fsck", "errors": 1}), None),
+    }
+}
+
+fn fsck_mounted<D: store::dev::BlockDev>(
+    a: &[String],
+    ctrl: &AnyCtrl,
+    mounted: Result<Mounted<D>, String>,
+    key: Option<&store::encrypt::RootSecret>,
+) -> Result<(usize, Vec<store::wal::ReplayStats>), (String, i32)> {
+    let (mut st, stats) = mounted.map_err(|e| (format!("mount (read-only): {e}"), 1))?;
+    let n = check_store(ctrl, &mut st, key, flag(a, "--deep")).map_err(|e| (e, 1))?;
     if flag(a, "--md5") {
         md5_listing(st);
     }
-    verdict("fsck", n, &stats, f)
+    Ok((n, stats))
 }
 
 #[cfg(feature = "lab")]
@@ -174,13 +248,20 @@ fn md5_listing<D: store::dev::BlockDev>(st: store::obj::Store<D, MonoClock>) {
     for s in &ad.list_pgs() {
         for (h, o) in ad.objects(*s) {
             println!(
-                "{} {} {:x}",
+                "{} {} {}",
                 s.pgid,
                 String::from_utf8_lossy(&h.oid),
-                md5::compute(&o.data)
+                md5_hex(&o.data)
             );
         }
     }
+}
+
+/// The lowercase hex MD5 of one object's bytes: the RFC 1321 output form, 32 digits.
+#[cfg(feature = "lab")]
+fn md5_hex(data: &[u8]) -> String {
+    use md5::Digest;
+    hashsum::hex(&md5::Md5::digest(data))
 }
 #[cfg(not(feature = "lab"))]
 fn md5_listing<D: store::dev::BlockDev>(_st: store::obj::Store<D, MonoClock>) {
@@ -196,17 +277,14 @@ fn md5_listing<D: store::dev::BlockDev>(_st: store::obj::Store<D, MonoClock>) {
 /// written).
 pub fn repair(a: &[String], f: Format) -> i32 {
     accept_wal_loss(a);
-    let (_, ctrl) = match device(a) {
+    let (t, ctrl) = match open_target(a) {
         Ok(x) => x,
-        Err(c) => return c,
+        Err((m, c)) => return fail_doc(f, &m, c, json!({"command": "repair", "errors": 1}), None),
     };
-    // Prove recovery/repair safe on an overlay before mount can checkpoint on real media.
-    let run = || -> Result<_, String> {
+    let run = || -> Result<_, (String, i32)> {
         // an external omap engine (RocksDB) is never opened by repair: refused from the superblock alone
-        let mut d = ctrl.open_queue()?;
-        let (sb, _) = store::layout::read_super(&mut d, &mut MonoClock::default())
-            .map_err(|e| format!("superblock: {e}"))?;
-        drop(d);
+        let sb =
+            crate::devopen::read_sb_head(&ctrl).map_err(|e| (format!("superblock: {e}"), 1))?;
         if let Some(m) = store::obj::refuse_engine(sb.features) {
             let report = store::obj::RepairReport {
                 refused: true,
@@ -215,34 +293,33 @@ pub fn repair(a: &[String], f: Format) -> i32 {
             };
             return Ok((report, Vec::new()));
         }
-        let (mut preview, preview_stats) = osd::nvmestore::mount_dev_repair_preview(&ctrl)?;
-        let mut report = preview
-            .repair(flag(a, "--deep"))
-            .map_err(|e| e.to_string())?;
-        drop(preview);
-        if !report.after.is_empty() {
-            report.actions.clear(); // overlay actions never reached the device
-            return Ok((report, preview_stats));
+        let key = crate::devopen::offline_store_key(a, &sb, t.path.as_deref().zip(t.dir.as_ref()))?;
+        let deep = flag(a, "--deep");
+        match key {
+            Some(key) => {
+                let preview = nvmestore::mount_dev_read_only_encrypted(&ctrl, key.clone(), true);
+                repair_mounted(deep, preview, || {
+                    nvmestore::mount_dev_repair_encrypted(&ctrl, key)
+                })
+            }
+            None => repair_mounted(deep, nvmestore::mount_dev_repair_preview(&ctrl), || {
+                nvmestore::mount_dev_repair(&ctrl)
+            }),
         }
-        let (mut st, stats) = osd::nvmestore::mount_dev_repair(&ctrl)?;
-        let report = st.repair(flag(a, "--deep")).map_err(|e| e.to_string())?;
-        Ok((report, stats))
+        .map_err(|e| (e, 1))
     };
     let (r, stats) = match run() {
         Ok(s) => s,
-        Err(e) => {
+        Err((e, code)) => {
             let error = format!("repair: {e}");
-            if f.is_json() {
-                println!(
-                    "{}",
-                    f.doc(&json!({"command": "repair", "ok": false,
-                    "errors": 1, "refused": false, "before": [], "after": [error],
-                    "actions": [], "wal_tail_dropped": []}))
-                );
-            } else {
-                eprintln!("{error}");
-            }
-            return 1;
+            return fail_doc(
+                f,
+                &error,
+                code,
+                json!({"command": "repair", "errors": 1, "refused": code == 3, "before": [],
+                    "after": [&error], "actions": [], "wal_tail_dropped": []}),
+                None,
+            );
         }
     };
     let tails: Vec<_> = stats
@@ -289,6 +366,30 @@ pub fn repair(a: &[String], f: Format) -> i32 {
     }
 }
 
+type Mounted<D> = (
+    store::obj::Store<D, MonoClock>,
+    Vec<store::wal::ReplayStats>,
+);
+
+fn repair_mounted<P: store::dev::BlockDev, D: store::dev::BlockDev>(
+    deep: bool,
+    preview: Result<Mounted<P>, String>,
+    writable: impl FnOnce() -> Result<Mounted<D>, String>,
+) -> Result<(store::obj::RepairReport, Vec<store::wal::ReplayStats>), String> {
+    // Prove recovery/repair safe on an overlay before mount can checkpoint on real media.
+    let mount = store::Mounting::new();
+    let (mut preview, preview_stats) = preview?;
+    let mut report = preview.repair(&mount, deep).map_err(|e| e.to_string())?;
+    drop(preview);
+    if report.refused || !report.after.is_empty() {
+        report.actions.clear(); // overlay actions never reached the device
+        return Ok((report, preview_stats));
+    }
+    let (mut st, stats) = writable()?;
+    let report = st.repair(&mount, deep).map_err(|e| e.to_string())?;
+    Ok((report, stats))
+}
+
 // ------------------------------------------------------------------------- sizes / expand / free space
 
 fn gib(b: u64) -> String {
@@ -299,17 +400,25 @@ fn gib(b: u64) -> String {
 pub fn sizes(a: &[String], f: Format) -> i32 {
     let (spec, ctrl) = match device(a) {
         Ok(x) => x,
-        Err(c) => return c,
+        Err((m, c)) => return fail_doc(f, &m, c, json!({"command": "sizes", "errors": 1}), None),
     };
     let mut d = match ctrl.open_queue() {
         Ok(d) => d,
-        Err(e) => return fail(&e),
+        Err(e) => return fail_doc(f, &e, 1, json!({"command": "sizes", "errors": 1}), None),
     };
     let s = match store::layout::sizes(&mut d, &mut MonoClock::default()) {
         Ok(s) => s,
-        Err(e) => return fail(&format!("no croit-flashstore-osd store on the device: {e}")),
+        Err(e) => {
+            return fail_doc(
+                f,
+                &format!("no croit-flashstore-osd store on the device: {e}"),
+                1,
+                json!({"command": "sizes", "errors": 1}),
+                None,
+            );
+        }
     };
-    let v = json!({"dev": spec, "device_size": s.device_bytes, "store_size": s.store_bytes,
+    let v = json!({"dev": spec, "ok": true, "device_size": s.device_bytes, "store_size": s.store_bytes,
         "managed_size": s.managed_bytes, "data_capacity": s.data_bytes, "shards": s.shards,
         "expansions": s.expansions, "expandable": s.expandable_per_shard * u64::from(s.shards)});
     if f.is_json() {
@@ -341,22 +450,30 @@ pub fn sizes(a: &[String], f: Format) -> i32 {
 pub fn expand(a: &[String], f: Format) -> i32 {
     let (spec, ctrl) = match device(a) {
         Ok(x) => x,
-        Err(c) => return c,
+        Err((m, c)) => return fail_doc(f, &m, c, json!({"command": "expand", "errors": 1}), None),
     };
     let mut d = match ctrl.open_queue() {
         Ok(d) => d,
-        Err(e) => return fail(&e),
+        Err(e) => return fail_doc(f, &e, 1, json!({"command": "expand", "errors": 1}), None),
     };
     let r = match store::layout::expand(&mut d, &mut MonoClock::default()) {
         Ok(r) => r,
-        Err(e) => return fail(&format!("expand: {e}")),
+        Err(e) => {
+            return fail_doc(
+                f,
+                &format!("expand: {e}"),
+                1,
+                json!({"command": "expand", "errors": 1}),
+                None,
+            );
+        }
     };
     let v = match &r {
         Some(r) => {
-            json!({"dev": spec, "expanded": true, "old_size": r.old_bytes, "new_size": r.new_bytes,
-            "per_shard": r.per_shard_bytes, "expansions": r.generations})
+            json!({"dev": spec, "ok": true, "expanded": true, "old_size": r.old_bytes,
+            "new_size": r.new_bytes, "per_shard": r.per_shard_bytes, "expansions": r.generations})
         }
-        None => json!({"dev": spec, "expanded": false}),
+        None => json!({"dev": spec, "ok": true, "expanded": false}),
     };
     if f.is_json() {
         println!("{}", f.doc(&v));
@@ -381,11 +498,19 @@ pub fn expand(a: &[String], f: Format) -> i32 {
 pub fn free(a: &[String], f: Format) -> i32 {
     let (spec, ctrl) = match device(a) {
         Ok(x) => x,
-        Err(c) => return c,
+        Err((m, c)) => return fail_doc(f, &m, c, json!({"command": "free", "errors": 1}), None),
     };
     let st = match osd::nvmestore::mount_dev_read_only(&ctrl) {
         Ok(s) => s.0,
-        Err(e) => return fail(&format!("mount (read-only): {e}")),
+        Err(e) => {
+            return fail_doc(
+                f,
+                &format!("mount (read-only): {e}"),
+                1,
+                json!({"command": "free", "errors": 1}),
+                None,
+            );
+        }
     };
     let ext = st.free_extents();
     let b = BLK as u64;
@@ -395,7 +520,7 @@ pub fn free(a: &[String], f: Format) -> i32 {
         store::report::fragmentation_score(&ext),
         store::report::fragmentation_rating(&ext),
     );
-    let mut v = json!({"dev": spec, "free_bytes": bytes, "extents": ext.len(), "largest_extent": largest,
+    let mut v = json!({"dev": spec, "ok": true, "free_bytes": bytes, "extents": ext.len(), "largest_extent": largest,
         "fragmentation_score": score, "fragmentation_rating": rating});
     if flag(a, "--extents") {
         v["extent_list"] = ext.iter().map(|e| json!([e.0 * b, e.1 * b])).collect();
@@ -458,11 +583,19 @@ pub fn upgrade(a: &[String], f: Format) -> i32 {
     };
     let (spec, ctrl) = match device(a) {
         Ok(x) => x,
-        Err(c) => return c,
+        Err((m, c)) => {
+            return fail_doc(
+                f,
+                &m,
+                c,
+                json!({"dev": device_label(a), "events": []}),
+                Some("event"),
+            );
+        }
     };
     // No in-place foreign-engine conversion or offline upgrade implementation.
     if let Err(e) = osd::nvmestore::refuse_splinter_read_only(&ctrl) {
-        return fail(&e);
+        return fail_doc(f, &e, 1, json!({"dev": &spec, "events": []}), Some("event"));
     }
     let mut events = Vec::new();
     let mut ev = |e: &store::upgrade::Event| {
@@ -473,49 +606,41 @@ pub fn upgrade(a: &[String], f: Format) -> i32 {
             _ => events.push(v),
         }
     };
-    let r = osd::nvmestore::upgrade_dev(&ctrl, opts, &mut ev);
-    let (code, v) = match &r {
-        Ok(rep) => (
-            0,
-            json!({"dev": spec, "ok": true, "steps": rep.steps, "resumed": rep.resumed,
-                "dry_run": rep.dry_run, "features": rep.features}),
-        ),
+    let rep = match osd::nvmestore::upgrade_dev(&ctrl, opts, &mut ev) {
+        Ok(rep) => rep,
         Err(e) => {
             let code = match e {
                 store::upgrade::UpgradeError::Space { .. } => 5,
                 _ => 1,
             };
-            eprintln!("croit-flashstore-tool: upgrade {spec}: {e}");
-            (
+            return fail_doc(
+                f,
+                &format!("upgrade {spec}: {e}"),
                 code,
-                json!({"dev": spec, "ok": false, "error": e.to_string()}),
-            )
+                json!({"dev": &spec, "events": events}),
+                Some("event"),
+            );
         }
     };
-    match (f, &r) {
-        (Format::Jsonl, _) => {
-            let mut v = v;
+    let mut v = json!({"dev": &spec, "ok": true, "steps": &rep.steps, "resumed": rep.resumed,
+        "dry_run": rep.dry_run, "features": &rep.features});
+    match f {
+        Format::Jsonl => {
             v["event"] = json!("result");
             println!("{}", f.doc(&v));
         }
-        (Format::Plain, Ok(rep)) if rep.steps.is_empty() => {
-            println!("upgrade: {spec} is up to date")
-        }
-        (Format::Plain, Ok(rep)) if rep.dry_run => {
-            println!(
-                "upgrade: {spec}: would run {:?} (dry run, nothing changed)",
-                rep.steps
-            )
-        }
-        (Format::Plain, Ok(rep)) => println!("upgrade: {spec}: done {:?}", rep.steps),
-        (Format::Plain, Err(_)) => {}
+        Format::Plain if rep.steps.is_empty() => println!("upgrade: {spec} is up to date"),
+        Format::Plain if rep.dry_run => println!(
+            "upgrade: {spec}: would run {:?} (dry run, nothing changed)",
+            rep.steps
+        ),
+        Format::Plain => println!("upgrade: {spec}: done {:?}", rep.steps),
         _ => {
-            let mut v = v;
             v["events"] = json!(events);
             println!("{}", f.doc(&v));
         }
     }
-    code
+    0
 }
 
 fn plain_event(e: &store::upgrade::Event) -> String {
@@ -549,6 +674,183 @@ fn plain_event(e: &store::upgrade::Event) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "lab", feature = "mon-std"))]
+    #[test]
+    fn encrypted_offline_repair_root_usage_counter() {
+        use base64::Engine as _;
+        use denc::types::{CollT, Ghobject, Hobject, PgT, ShardId, SnapId, SpgT, Uuid};
+
+        let root =
+            std::env::temp_dir().join(format!("flashstore-repair-xts-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dev = root.join("dev.img");
+        let bytes = 64 << 20;
+        std::fs::File::create(&dev).unwrap().set_len(bytes).unwrap();
+        let spec = format!("file:{}", dev.display());
+        let dir = root.join("ceph-5");
+        let uuid = Uuid([7; 16]);
+        let cluster = Uuid([9; 16]);
+        osddir::OsdDir {
+            whoami: 5,
+            osd_uuid: uuid.to_string(),
+            cluster_fsid: cluster.to_string(),
+            dev: spec.clone(),
+            crush_device_class: "nvme".into(),
+            keyring: osddir::keyring_text(5, ""),
+        }
+        .write(&dir)
+        .unwrap();
+        osddir::write_build(&dir, store::layout::BUILD_ID).unwrap();
+        let conf = root.join("ceph.conf");
+        std::fs::write(&conf, "[global]\n").unwrap();
+
+        let raw = vec![0x5a; 128];
+        let secret =
+            crate::lockbox::Secret::new(base64::engine::general_purpose::STANDARD.encode(&raw));
+        let key = store::encrypt::RootSecret::new(raw);
+        let escrow =
+            crate::sed_key::Escrow::new(5, &uuid.to_string(), &cluster.to_string(), None, secret)
+                .unwrap();
+        let escrow_path = root.join("key.json");
+        crate::sed_key::write_escrow_file(&escrow_path, &escrow.to_json().unwrap()).unwrap();
+        let args = vec![
+            "--data-path".into(),
+            dir.display().to_string(),
+            "--conf".into(),
+            conf.display().to_string(),
+            "--escrow".into(),
+            escrow_path.display().to_string(),
+            "--deep".into(),
+        ];
+        let pg = CollT::Pg(SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId::NO_SHARD,
+        });
+        let oid = Ghobject::new(
+            Hobject::new(b"repair-a", SnapId::NOSNAP, 0, 1, b""),
+            Ghobject::NO_GEN,
+            ShardId::NO_SHARD,
+        );
+        let data = vec![0x31; 4 * BLK];
+        let p = store::layout::MkfsParams {
+            shards: 2,
+            wal_blocks: 1024,
+            align_blocks: 1,
+            meta_pct: 4,
+            osd_fsid: uuid.0,
+            cluster_fsid: cluster.0,
+            osd_id: 5,
+            allow_volatile_cache: true,
+            root_secret: Some(key.clone()),
+            ..Default::default()
+        };
+        let ctrl = open(&spec).unwrap();
+        nvmestore::mkfs_dev(&ctrl, &p).unwrap();
+        let (mut st, _) = nvmestore::mount_dev_encrypted(&ctrl, key.clone()).unwrap();
+        let mount = store::Mounting::for_tests();
+        // one shard per transaction: the meta collection and the PG may live on different shards
+        let mut meta = store::obj::OTxn::new();
+        meta.mkcoll(CollT::Meta);
+        st.commit(&mount, &meta).unwrap();
+        let mut txn = store::obj::OTxn::new();
+        txn.mkcoll(pg).write(pg, &oid, 0, &data);
+        st.commit(&mount, &txn).unwrap();
+        st.checkpoint(&mount).unwrap();
+        drop(st);
+
+        let sb = crate::devopen::read_sb_head(&ctrl).unwrap();
+        let derived = store::encrypt::mount_key(&sb, Some(&key)).unwrap().unwrap();
+        let mut d = store::dev::EncryptedDev::new(
+            ctrl.open_queue().unwrap(),
+            store::encrypt::queue_cipher(&derived).unwrap(),
+        );
+        let mut clk = MonoClock::default();
+        let dirs = store::layout::read_dirs(&mut d, &mut clk, &sb).unwrap();
+        let mut slot = store::layout::read_root(&mut d, &mut clk, &dirs[0]).unwrap();
+        slot.used_blocks += 10;
+        slot.meta_pages_used += 10;
+        let mut io = store::sio::Sio::new(&mut d, &mut clk);
+        for b in [dirs[0].root_a, dirs[0].root_b] {
+            io.write_one(b, &slot.encode()).unwrap();
+        }
+        drop(d);
+        let before = std::fs::read(&dev).unwrap();
+        let (mut preview, _) =
+            nvmestore::mount_dev_read_only_encrypted(&ctrl, key.clone(), true).unwrap();
+        let report = preview.repair(&mount, true).unwrap();
+        assert!(!report.refused && report.after.is_empty(), "{report:?}");
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|s| s.contains("root usage counter")),
+            "{report:?}"
+        );
+        drop(preview);
+        drop(ctrl);
+        assert!(
+            std::fs::read(&dev).unwrap() == before,
+            "preview wrote to the device"
+        );
+        assert_eq!(
+            fsck(&args, Format::Plain),
+            1,
+            "fsck missed the damaged root"
+        );
+        assert!(
+            std::fs::read(&dev).unwrap() == before,
+            "fsck wrote to the device"
+        );
+
+        assert_eq!(repair(&args, Format::Plain), 0);
+        assert_eq!(fsck(&args, Format::Plain), 0);
+        let ctrl = open(&spec).unwrap();
+        let (mut st, _) = nvmestore::mount_dev_encrypted(&ctrl, key).unwrap();
+        assert_eq!(st.read(&pg, &oid, 0, data.len() as u64).unwrap(), data);
+        drop(st);
+        drop(ctrl);
+
+        let mut degraded_args = args;
+        degraded_args.pop(); // --deep is a top-level fsck/repair option
+        degraded_args.extend(["--op", "list", "--skip-shard", "1"].map(str::to_owned));
+        let repaired = std::fs::read(&dev).unwrap();
+        assert_eq!(crate::objectstore::run(&degraded_args), 0);
+        assert!(
+            std::fs::read(&dev).unwrap() == repaired,
+            "degraded mount wrote to the device"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `fsck --md5` prints the RFC 1321 digest as 32 lowercase hex digits, exactly as the
+    /// `md5::compute` one-shot API it replaced did (`{:x}` of the 16 digest bytes).
+    #[cfg(feature = "lab")]
+    #[test]
+    fn md5_listing_prints_rfc_1321_lowercase_hex() {
+        for (data, digest) in [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                "d174ab98d277d9f5a5611c2c9f419d9f",
+            ),
+            (
+                "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+        ] {
+            let text = md5_hex(data.as_bytes());
+            assert_eq!(text, digest, "{data:?}");
+            assert_eq!(text.len(), 32);
+        }
+    }
 
     /// Every problem is counted by the verdict, so a truncated listing says how many lines it dropped.
     #[test]

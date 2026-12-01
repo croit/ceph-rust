@@ -7,14 +7,24 @@
 //! `might_have_unfound` for their log + missing set (classic `discover_all_missing`), keeps what they hold like a member's
 //! (`peer_info` / `peer_missing`), activates a stray that holds something recovery needs (MOSDPGInfo2: a classic EC
 //! stray serves sub-reads only when peered) and offers it as a source: replicated pulls ([`Pg::holders`]), EC sub-reads
-//! of the stray's shard ([`Pg::ec_stray_src`]).
+//! of the stray's shard ([`Pg::ec_sources`]).
 
+use crate::ecprim::source_version;
 use crate::pg::Pg;
 use crate::plog::MissingSet;
 use denc::types::{Eversion, Hobject, PgShard, SpgT};
 use pgwire::state as pgs;
 use pgwire::{MOSDPGInfo2, MOSDPGLog, PgQuery, QueryType};
+use replwire::ObjectInfo;
 use std::collections::BTreeMap;
+
+/// Version evidence used to screen an EC stray before reading it.
+pub(crate) enum SourceGeneration<'a> {
+    /// A decode has already bound to this primary object_info.
+    Bound(&'a ObjectInfo),
+    /// Recovery still needs attributes. Use the missing need and any retained log evidence.
+    Discover(Eversion),
+}
 
 impl Pg {
     /// Is `p` an acting member (EC: at its own position; classic `actingset` holds pg_shards, so another instance on a
@@ -105,7 +115,14 @@ impl Pg {
             return;
         }
         let needed = self.needs_recovery_map();
-        if !needed.iter().any(|(o, need)| self.stray_has(p, o, *need)) {
+        if !needed.iter().any(|(o, need)| {
+            if self.pool.is_erasure {
+                self.ec_stray_need(o, *need, p.shard.0 as u32)
+                    .is_some_and(|v| self.stray_has(p, o, v))
+            } else {
+                self.stray_has(p, o, *need)
+            }
+        }) {
             return;
         }
         let mut info = pi.clone();
@@ -183,44 +200,81 @@ impl Pg {
         v
     }
 
-    /// `need` of `oid` if a member (or we) misses it.
-    fn need_of(&self, oid: &Hobject) -> Option<Eversion> {
-        let mut need: Option<Eversion> = None;
-        let mut take = |m: Option<&MissingSet>| {
-            if let Some(i) = m.and_then(|m| m.get(oid))
-                && !i.is_delete()
-            {
-                need = Some(need.map_or(i.need, |n| n.max(i.need)));
-            }
-        };
-        take(Some(&self.missing));
-        for p in &self.prim.acting_recovery_backfill {
-            if *p != self.me && !self.prim.backfill_targets.contains(p) {
-                take(self.prim.peer_missing.get(p));
-            }
+    /// Generation floor for an EC stray while recovery has no bound object_info. The retained
+    /// log supersedes an older or unknown target need. For a nonprimary shard, only writes to
+    /// its own position advance its version, and its last write may already be trimmed.
+    pub(crate) fn ec_stray_need(
+        &self,
+        soid: &Hobject,
+        need: Eversion,
+        shard: u32,
+    ) -> Option<Eversion> {
+        let entry = self.log.entry_for(soid);
+        if entry.is_some_and(|e| e.is_delete()) {
+            return None;
         }
-        need
+        if self.ec_opt()
+            && self
+                .pool
+                .ec
+                .as_ref()
+                .is_some_and(|e| e.is_nonprimary(shard))
+        {
+            if entry.is_none_or(|e| crate::ecopt::writes_shard(e, shard)) {
+                return Some(entry.map_or(Eversion::default(), |e| e.version));
+            }
+            return Some(
+                self.log
+                    .log
+                    .log
+                    .iter()
+                    .rev()
+                    .filter(|e| e.soid == *soid && !e.is_error())
+                    .take_while(|e| !e.is_delete())
+                    .find(|e| crate::ecopt::writes_shard(e, shard))
+                    .map_or(Eversion::default(), |e| e.version),
+            );
+        }
+        Some(entry.map_or(need, |e| need.max(e.version)))
     }
 
-    /// EC (spec 6): shard -> OSD of activated strays that hold `soid` at the version recovery needs, for shards the members
-    /// (`avail`) do not serve. Empty when no member misses the object.
-    pub(crate) fn ec_stray_src(&self, soid: &Hobject, avail: &[u32]) -> BTreeMap<u32, i32> {
+    /// Combine current members with stray candidates for positions the members do not serve.
+    pub(crate) fn ec_sources(
+        &mut self,
+        soid: &Hobject,
+        generation: SourceGeneration<'_>,
+    ) -> (Vec<u32>, BTreeMap<u32, i32>) {
+        let mut avail = self.ec_avail(soid);
         let mut src = BTreeMap::new();
-        if self.prim.stray_src.is_empty() {
-            return src;
-        }
-        let Some(need) = self.need_of(soid) else {
-            return src;
-        };
+        let optimized = self.ec_opt();
         for p in &self.prim.stray_src {
-            let sh = p.shard.0;
-            if sh < 0 || avail.contains(&(sh as u32)) || src.contains_key(&(sh as u32)) {
+            let sh = p.shard.0 as u32;
+            if p.shard.0 < 0 || avail.contains(&sh) || !self.is_stray_shard(*p) {
                 continue;
             }
-            if self.is_stray_shard(*p) && self.stray_has(*p, soid, need) {
-                src.insert(sh as u32, p.osd);
+            let version = match generation {
+                SourceGeneration::Bound(oi) => Some(source_version(oi, sh, optimized)),
+                SourceGeneration::Discover(need) => self.ec_stray_need(soid, need, sh),
+            };
+            let Some(v) = version else {
+                continue;
+            };
+            if self.stray_has(*p, soid, v) {
+                src.entry(sh).or_insert(p.osd);
+            } else if matches!(generation, SourceGeneration::Bound(_))
+                && self.stray_has(*p, soid, Eversion::default())
+            {
+                // The PG head cannot cover this shard's bound version. Retain that fact even if
+                // no data sub-read can be planned, so unfound accounting drops this location too.
+                self.prim
+                    .peer_missing
+                    .get_mut(p)
+                    .expect("known stray missing set")
+                    .add(soid.clone(), v, Eversion::default(), false);
             }
         }
-        src
+        avail.extend(src.keys().copied());
+        avail.sort_unstable();
+        (avail, src)
     }
 }

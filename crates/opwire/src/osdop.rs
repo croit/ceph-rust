@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -149,6 +149,14 @@ impl OsdOp {
             op,
             ..Default::default()
         }
+    }
+    /// Op `op` with the encoded `input` as its indata.
+    pub fn with_input<T: denc::Encode>(op: u16, input: &T) -> denc::Result<Self> {
+        Ok(OsdOp {
+            op,
+            indata: denc::to_vec(input)?.into(),
+            ..Default::default()
+        })
     }
     accessors!(
         extent / set_extent: Extent,
@@ -706,32 +714,27 @@ pub(crate) fn get_ops(
         });
     }
     let mut ops = Vec::with_capacity(n.min(1024));
-    let mut lens = Vec::with_capacity(n.min(1024));
+    let mut off = 0usize;
     for _ in 0..n {
-        let (o, l) = OsdOp::parse_header(d.take(OP_LEN)?)?;
-        ops.push(o);
-        lens.push(l as usize);
-    }
-    let total: usize = lens
-        .iter()
-        .try_fold(0usize, |a, l| a.checked_add(*l))
-        .ok_or(Error::TooLong)?;
-    if total > data.len() {
-        return Err(Error::BadLength {
-            len: total as u64,
-            remaining: data.len(),
-        });
-    }
-    let mut off = 0;
-    for (o, l) in ops.iter_mut().zip(lens) {
-        let s = data.slice(off..off + l);
-        off += l;
+        let (mut o, l) = OsdOp::parse_header(d.take(OP_LEN)?)?;
+        // running offset: overflow and a slice beyond the data segment are malformed (nothing is sliced past `data`)
+        let end = off.checked_add(l as usize).ok_or(Error::TooLong)?;
+        if end > data.len() {
+            return Err(Error::BadLength {
+                len: end as u64,
+                remaining: data.len(),
+            });
+        }
+        let s = data.slice(off..end);
+        off = end;
         if reply {
             o.outdata = s;
         } else {
             o.indata = s;
         }
+        ops.push(o);
     }
+    let total = off;
     Ok((ops, total))
 }
 
@@ -759,6 +762,29 @@ mod tests {
             assert_eq!(encoded.data.as_ptr(), pointer);
             assert_eq!(encoded.data.as_ref(), b"payload");
         }
+    }
+
+    #[test]
+    fn get_ops_slices_each_payload_in_one_pass_and_rejects_overruns() {
+        let data = Bytes::from_static(b"aaaabbbcc");
+        let mut front = Vec::new();
+        for l in [4u32, 0, 3] {
+            front.extend_from_slice(&OsdOp::new(code::WRITE).header_bytes(l));
+        }
+        let (ops, used) = get_ops(&mut Decoder::new(&front), 3, &data, false).unwrap();
+        assert_eq!(used, 7);
+        assert_eq!(&ops[0].indata[..], b"aaaa");
+        assert_eq!(ops[0].indata.as_ptr(), data.as_ptr());
+        assert!(ops[1].indata.is_empty());
+        assert_eq!(&ops[2].indata[..], b"bbb");
+        let (ops, _) = get_ops(&mut Decoder::new(&front), 3, &data, true).unwrap();
+        assert_eq!(&ops[2].outdata[..], b"bbb");
+        // declared payloads beyond the data segment are malformed
+        let short = data.slice(..6);
+        assert!(matches!(
+            get_ops(&mut Decoder::new(&front), 3, &short, false),
+            Err(Error::BadLength { .. })
+        ));
     }
 
     fn piece(n: usize, s: u8) -> (Bytes, Option<u32>) {

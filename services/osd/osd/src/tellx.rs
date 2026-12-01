@@ -8,12 +8,18 @@
 //! cannot apply (heap profiler, BlueFS, RocksDB). Output shapes follow classic; where the numbers do not exist here
 //! they are zero and the command says so in `note`.
 use crate::backend::Backend;
+use crate::loglevel::{Subsys, dout};
+use crate::meta::MetaWrite;
 use crate::osd::Osd;
-use crate::tell::{EINVAL, EIO, ENOENT, Out, ReplyTo, Res};
+use crate::tell::{DedupClearWait, DedupScanWait, EINVAL, EIO, ENOENT, Out, ReplyTo, Res};
+use crate::util::{hex_upper, unhex, wall_ns};
 use denc::types::{SpgT, UTime};
+use outfmt::Format;
 use peering::PgStoreOps as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 pub(crate) const EBUSY: i32 = -16;
 pub(crate) const EINTR: i32 = -4;
@@ -111,7 +117,7 @@ impl<B: Backend> Osd<B> {
 }
 
 /// Ceph's `byte_u_t` text of a size (`64 MiB`): the largest binary unit, whole units.
-fn byte_text(n: u64) -> String {
+pub(crate) fn byte_text(n: u64) -> String {
     const UNITS: [(&str, u64); 5] = [
         ("TiB", 1 << 40),
         ("GiB", 1 << 30),
@@ -135,17 +141,21 @@ pub(crate) struct Bench {
     t0: std::time::Instant,
     done: u64,
     i: u64,
-    buf: Vec<u8>,
 }
 
 /// Commands whose parts run on every core.
 pub(crate) fn is_scattered(prefix: &str, v: &Value) -> bool {
     (cfg!(feature = "rdma-fault")
         && matches!(prefix, "rdma fault qp-err" | "rdma fault write-qp-err"))
+        || (cfg!(feature = "lab-object-blocks") && prefix == "object_blocks")
         || matches!(
             prefix,
-            "dump_blocked_ops_count"
+            "wal tail loss status"
+                | "wal tail loss acknowledge"
+                | "dump_blocked_ops_count"
                 | "dump_watchers"
+                | "dump_peer_links"
+                | "dump_ec_subwrite_latency"
                 | "dump_op_pq_state"
                 | "dump_pgstate_history"
                 | "dump_pg_recovery_stats"
@@ -167,9 +177,12 @@ pub(crate) fn is_scattered(prefix: &str, v: &Value) -> bool {
                 | "bluestore allocator fragmentation"
                 | "store free"
                 | "store census"
+                | "olsm inventory"
+                | "olsm inventory detail"
                 | "bluestore dedup stats"
                 | "bluestore dedup clear"
                 | "bluestore dedup list"
+                | "set_recovery_delay"
         )
         || pg_sub(v).is_some_and(|c| c != "query")
 }
@@ -630,6 +643,32 @@ fn arr_of(v: &Value, key: &str) -> Vec<Value> {
 impl<B: Backend> Osd<B> {
     // ------------------------------------------------------------------ per-core parts
 
+    /// Ownership snapshot shared by this core's listing parts for one pool/map epoch.
+    /// Independent of local PG activation and EC shard id.
+    pub(crate) fn dedup_primary_pgs(&mut self, pool: i64) -> Arc<[bool]> {
+        let Some(map) = self.map.as_deref() else {
+            self.dedup_primary_memo = None;
+            return Arc::default();
+        };
+        if let Some((cached_pool, epoch, primary_pgs)) = &self.dedup_primary_memo
+            && *cached_pool == pool
+            && *epoch == map.epoch
+        {
+            return Arc::clone(primary_pgs);
+        }
+        let primary_pgs: Arc<[bool]> = map.pool(pool).map_or_else(Arc::default, |p| {
+            (0..p.pg_num)
+                .map(|seed| {
+                    map.pg_to_up_acting(denc::types::PgT::new(pool as u64, seed))
+                        .acting_primary
+                        == self.id.whoami
+                })
+                .collect()
+        });
+        self.dedup_primary_memo = Some((pool, map.epoch, Arc::clone(&primary_pgs)));
+        primary_pgs
+    }
+
     /// The part of a scattered command of this module that runs on this core.
     pub(crate) fn query_local_ext(&mut self, prefix: &str, v: &Value) -> Option<(i32, Value)> {
         let now = self.now.as_nanos() as u64;
@@ -651,13 +690,44 @@ impl<B: Backend> Osd<B> {
                 }
                 (0, Value::Array(w))
             }
+            "dump_peer_links" => (0, self.peer_links_part()),
+            "dump_ec_subwrite_latency" => {
+                // this core's part: `peers` = per peer OSD `{peer, count, sum_ns, max_ns, buckets}`, `buckets[i]` =
+                // round trips in `[2^(i-2), 2^(i-1))` us (i = 1 below 1 us, i = 31 open-ended); `shard` = core,
+                // `peers_overflow` = round trips of peers without a slot, `pending` = sub-writes still unanswered,
+                // `pending_full` / `no_start` = round trips lost to a full table / a reply whose send was already
+                // dropped (an ended interval) or never recorded.
+                // The merged answer sums the peers and the counters over the cores.
+                let p = &self.perf.ec_sw_peers;
+                let peers: Vec<Value> = p
+                    .iter()
+                    .map(|s| {
+                        json!({"peer": s.peer, "count": s.count, "sum_ns": s.sum_ns,
+                            "max_ns": s.max_ns, "buckets": s.buckets})
+                    })
+                    .collect();
+                (
+                    0,
+                    json!({"shard": self.core_id(), "peers": peers,
+                        "peers_overflow": p.overflow,
+                        "pending": self.perf.ec_sw_pend.pending(),
+                        "pending_full": self.perf.op.ec_sw_pending_full,
+                        "no_start": self.perf.op.ec_sw_no_start}),
+                )
+            }
             "dump_op_pq_state" => {
                 let live = self.tracker.len();
+                // classic's `queue_sizes`: `scheduler` = items queued, `high_priority_queue` = distinct priority levels
+                // pending in the strict queue. Our units wait in the per-PG wait list (client ops at a client limit);
+                // work at or above the cut-off is admitted at once and never queues, so that level count is 0.
+                let waiting = self.pg.set.qos_waiting() as u64 + self.qos_held_len() as u64;
                 (
                     0,
                     json!({"shard": self.core_id(), "ops_in_flight": live,
                         "ops_parked": self.pg_parked_len(), "pgs": self.pg.set.pgs().count(),
-                        "pgs_with_parked_ops": self.pg.eng_parked.len()}),
+                        "pgs_with_parked_ops": self.pg.eng_parked.len(),
+                        "queue_sizes": {"high_priority_queue": 0, "scheduler": waiting},
+                        "qos": self.qos_state()}),
                 )
             }
             "dump_pgstate_history" => {
@@ -711,6 +781,8 @@ impl<B: Backend> Osd<B> {
                 }
                 None => (EINVAL, json!("scrub_purged_snaps: no command to answer")),
             },
+            #[cfg(feature = "lab-object-blocks")]
+            "object_blocks" => self.object_blocks_local(v),
             "dump_recovery_reservations" => {
                 let peering::Reservations { local, remote, .. } = self.pg.set.reservations();
                 let (lgranted, lqueued) = (local.granted, local.queued);
@@ -724,6 +796,17 @@ impl<B: Backend> Osd<B> {
                     .map(|(p, s, b)| item(s, *p, kind(*b)))
                     .collect();
                 let (ops, quota) = self.pg.set.rec_ops();
+                dout!(
+                    self,
+                    Subsys::Reserver,
+                    10,
+                    "reserver: local {} held {} queued, remote {} held {} queued, {} ops in flight",
+                    lgranted.len(),
+                    lqueued.len(),
+                    granted.len(),
+                    queued.len(),
+                    ops
+                );
                 (
                     0,
                     json!({
@@ -753,14 +836,19 @@ impl<B: Backend> Osd<B> {
                         json!("Error dumping pool statfs: no poolid provided"),
                     ));
                 };
-                let (mut pgs, mut objects, mut bytes) = (0u64, 0u64, 0u64);
-                for (s, _) in self.pg.set.pgs().filter(|(s, _)| s.pgid.pool == pool) {
-                    let (o, b) = self.pg.store.object_stats(*s);
+                let (mut pgs, mut objects, mut bytes, mut data) = (0u64, 0u64, 0i64, 0i64);
+                for (s, p) in self.pg.set.pgs().filter(|(s, _)| s.pgid.pool == pool) {
                     pgs += 1;
+                    let (o, b) = self.pg.store.object_stats(*s);
                     objects += o;
-                    bytes += b;
+                    data += b as i64;
+                    // logical user data of the pool's PGs (head sizes + clone unique bytes, spec replication.md 5.4)
+                    bytes += p.info().stats.stats.sum.num_bytes.max(0);
                 }
-                (0, json!({"pgs": pgs, "objects": objects, "bytes": bytes}))
+                (
+                    0,
+                    json!({"pgs": pgs, "objects": objects, "bytes": bytes, "data": data}),
+                )
             }
             "dump_mempools" => {
                 let log: usize = self.pg.set.pgs().map(|(_, p)| p.log().len()).sum();
@@ -791,7 +879,8 @@ impl<B: Backend> Osd<B> {
                         "parked_bytes": self.pg.parked_bytes, "pools": pools,
                         "held": held, "held_bytes": held_bytes,
                         "ingress": self.cl.ingress.pool_stats().iter().map(|p|
-                            json!({"used": p.used, "limit": p.limit, "stalls": p.stalls, "waiters": p.waiters, "waits": p.waits})).collect::<Vec<_>>()}),
+                            json!({"used": p.used, "limit": p.limit, "stalls": p.stalls, "waiters": p.waiters, "waits": p.waits,
+                                "head_wait": p.head_wait.map(|h| json!({"since_ns": h.since_ns, "core": h.core}))})).collect::<Vec<_>>()}),
                 )
             }
             "flush_journal" => {
@@ -824,6 +913,14 @@ impl<B: Backend> Osd<B> {
                     0,
                     json!({"pending_write_qp_err":pending,"triggered_write_qp_err":triggered,"failed_write_qp_err":failed}),
                 )
+            }
+            "olsm inventory" | "olsm inventory detail" => {
+                let shards: Value =
+                    serde_json::from_str(&self.pg.store.olsm_inventory(
+                        v["prefix"] == "olsm inventory detail" || v["detail"] == true,
+                    ))
+                    .expect("store inventory JSON");
+                (0, json!({"shards": shards}))
             }
             "store census" => {
                 let req = v.get("request").is_some_and(|x| {
@@ -917,7 +1014,10 @@ impl<B: Backend> Osd<B> {
         })
     }
 
-    /// This core's part of `bluestore dedup stats|clear|list` (adr 0593-dedup-deep-scrub-reformat), merged by `dedup_merge`.
+    /// This core's part of `bluestore dedup stats|clear|list` (adr 0593-dedup-deep-scrub-reformat), merged by
+    /// `dedup_merge`. Stats and clear never wait for the index (adr 0756 step 10): the scan answers `PENDING` and its
+    /// steps run on the driver after store progress, the clear queues its del-range txns and answers `DEFERRED` on their
+    /// durable ack.
     fn dedup_local(&mut self, prefix: &str, v: &Value) -> (i32, Value) {
         let pool = int_arg(v, "pool").unwrap_or(-1);
         if pool < 0 {
@@ -925,16 +1025,45 @@ impl<B: Backend> Osd<B> {
         }
         match prefix {
             "bluestore dedup stats" => {
-                let (b, n) = self.pg.store.dedup_stats(pool).unwrap_or((0, 0));
-                (0, json!({"bytes": b, "entries": n}))
+                dout!(
+                    self,
+                    Subsys::CephDedup,
+                    10,
+                    "dedup: stats scan of pool {pool}"
+                );
+                let mut scan = peering::store::DedupStats::default();
+                match self.pg.store.dedup_stats_step(pool, &mut scan) {
+                    Ok(true) => (0, self.dedup_stats_part(&scan)),
+                    Ok(false) | Err(peering::store::StoreReadError::Later) => {
+                        let Some(q) = self.cmds.cur_query else {
+                            self.pg.store.dedup_stats_end(&mut scan);
+                            return (EINVAL, json!("bluestore dedup stats: no command to answer"));
+                        };
+                        self.cmds.dedup_scans.push(DedupScanWait {
+                            pool,
+                            scan,
+                            q,
+                            waits: None,
+                        });
+                        (crate::tell::PENDING, Value::Null)
+                    }
+                    Err(e) => (EIO, json!(format!("Execution error: dedup index: {e:?}"))),
+                }
             }
-            "bluestore dedup clear" => match self.pg.store.dedup_clear(pool) {
-                Some(Err(e)) => (EIO, json!(format!("Execution error:{e}"))),
-                _ => (0, Value::Null),
+            "bluestore dedup clear" => match self.pg.store.dedup_clear_start(pool) {
+                None => (0, Value::Null),
+                Some(id) => match self.cmds.cur_query {
+                    Some(q) => {
+                        self.cmds.dedup_clears.push(DedupClearWait { id, q });
+                        (crate::tell::DEFERRED, Value::Null)
+                    }
+                    None => (EINVAL, json!("bluestore dedup clear: no command to answer")),
+                },
             },
             _ => match dedup_list_req(v) {
                 Err((r, m)) => (r, json!(m)),
-                Ok(req) => {
+                Ok(mut req) => {
+                    req.primary_pgs = self.dedup_primary_pgs(req.pool);
                     let p = match self.pg.store.dedup_list(&req) {
                         None => peering::store::DedupListPart {
                             completed: true,
@@ -947,13 +1076,13 @@ impl<B: Backend> Osd<B> {
                         .entries
                         .iter()
                         .map(|e| {
-                            json!({"key": hex_up(&e.key), "digest": hex_up(&e.digest), "ts": e.ts_ns,
-                                "hash_key": e.hash_key})
+                            json!({"key": hex_upper(&e.key), "digest": hex_upper(&e.digest), "digest_alg": e.digest_alg,
+                                "ts": e.ts_ns, "hash_key": e.hash_key, "onode_id": e.onode_id, "incarnation": e.incarnation})
                         })
                         .collect();
                     (
                         0,
-                        json!({"entries": e, "examined": hex_up(&p.examined), "completed": p.completed}),
+                        json!({"entries": e, "examined": hex_upper(&p.examined), "completed": p.completed}),
                     )
                 }
             },
@@ -1089,10 +1218,12 @@ impl<B: Backend> Osd<B> {
             "scrubdebug" => {
                 let op = v.get("opcode").and_then(Value::as_str).unwrap_or("");
                 if op == "status" {
+                    let drain = p.scrub_drain_peers();
+                    let count = drain.len();
                     (
                         0,
                         json!({"pgid": pgid, "scrubbing": p.scrub_running(),
-                            "debug_hooks": false}),
+                            "debug_hooks": false, "drain": drain, "drain_count": count}),
                     )
                 } else {
                     (
@@ -1117,6 +1248,8 @@ impl<B: Backend> Osd<B> {
         let arrays =
             |key: &str| -> Vec<Value> { parts.iter().flat_map(|(_, p)| arr_of(p, key)).collect() };
         Some(match prefix {
+            #[cfg(feature = "lab-object-blocks")]
+            "object_blocks" => self.object_blocks_reply(v, &parts),
             "dump_blocked_ops_count" => {
                 let n: u64 = parts.iter().filter_map(|(_, p)| p.as_u64()).sum();
                 Self::ok(
@@ -1137,9 +1270,77 @@ impl<B: Backend> Osd<B> {
                 });
                 Self::ok(Value::Array(w))
             }
+            "dump_ec_subwrite_latency" => {
+                let f = match Self::cmd_format(v, "dump_ec_subwrite_latency", false) {
+                    Ok(f) => f,
+                    Err(r) => return Some(r),
+                };
+                // per peer OSD summed over the cores: count, summed / longest round trip (ns), log2 us buckets
+                let mut peers: BTreeMap<i32, (u64, u64, u64, Vec<u64>)> = BTreeMap::new();
+                for s in arrays("peers") {
+                    let peer = s["peer"].as_i64().unwrap_or(-1).clamp(0, i32::MAX as i64) as i32;
+                    let e = peers.entry(peer).or_insert((0, 0, 0, Vec::new()));
+                    e.0 += s["count"].as_u64().unwrap_or(0);
+                    e.1 += s["sum_ns"].as_u64().unwrap_or(0);
+                    e.2 = e.2.max(s["max_ns"].as_u64().unwrap_or(0));
+                    let buckets = s["buckets"].as_array().map_or(0, Vec::len);
+                    if e.3.len() < buckets {
+                        e.3.resize(buckets, 0);
+                    }
+                    for (d, b) in
+                        e.3.iter_mut()
+                            .zip(s["buckets"].as_array().into_iter().flatten())
+                    {
+                        *d += b.as_u64().unwrap_or(0);
+                    }
+                }
+                let rows: Vec<Value> = peers
+                    .iter()
+                    .map(|(peer, (count, sum, max, buckets))| {
+                        json!({"peer": peer, "count": count, "sum_ns": sum, "max_ns": max,
+                            "buckets": buckets})
+                    })
+                    .collect();
+                let (round_trips, total, longest) =
+                    peers.values().fold((0u64, 0u64, 0u64), |(c, s, m), e| {
+                        (c + e.0, s + e.1, m.max(e.2))
+                    });
+                let doc = json!({
+                    "cores": self.cores(),
+                    "peers": rows,
+                    "round_trips": round_trips,
+                    "sum_ns": total,
+                    "max_ns": longest,
+                    "peers_overflow": sum(&parts, "peers_overflow"),
+                    "pending": sum(&parts, "pending"),
+                    "pending_full": sum(&parts, "pending_full"),
+                    "no_start": sum(&parts, "no_start"),
+                });
+                if f == Format::Plain {
+                    (
+                        0,
+                        String::new(),
+                        Self::ec_sw_plain(&doc).into_bytes().into(),
+                    )
+                } else {
+                    Self::ok(doc)
+                }
+            }
             "dump_op_pq_state" => {
                 let mut s: Vec<Value> = parts.into_iter().map(|(_, p)| p).collect();
                 s.sort_by_key(|x| x["shard"].as_u64());
+                if let Some(q) = s.first() {
+                    dout!(
+                        self,
+                        Subsys::Mclock,
+                        10,
+                        "mclock: {} cut-off {}, {} units waiting ({} cores)",
+                        q["scheduler"].as_str().unwrap_or("?"),
+                        q["cut_off"],
+                        q["waiting"],
+                        s.len()
+                    );
+                }
                 Self::ok(json!({"shards": s}))
             }
             "dump_pg_recovery_stats" => {
@@ -1173,6 +1374,8 @@ impl<B: Backend> Osd<B> {
                 ))
             }
             "reset_pg_recovery_stats" => (0, String::new(), Out::default()),
+            // every core deferred its own PGs (`query_local`); the merged answer is the plain success
+            "set_recovery_delay" => (0, String::new(), Out::default()),
             "scrub_purged_snaps" => self.purged_snaps_scrub_done(sum(&parts, "strays"), &parts),
             "dump_pgstate_history" => {
                 let mut pgs: Vec<Value> = parts
@@ -1248,9 +1451,10 @@ impl<B: Backend> Osd<B> {
                     ));
                 }
                 let bytes = sum(&parts, "bytes");
+                let data = sum(&parts, "data");
                 Self::ok(
                     json!({"poolid": pool, "total": 0, "available": 0, "internally_reserved": 0,
-                    "allocated": bytes, "data_stored": bytes, "data_compressed": 0,
+                    "allocated": data, "data_stored": bytes, "data_compressed": 0,
                     "data_compressed_allocated": 0, "data_compressed_original": 0,
                     "omap_allocated": 0, "internal_metadata": 0,
                     "note": "per-pool object bytes; OMAP allocation unavailable, ceph df uses primary PG last-deep-scrub totals"}),
@@ -1304,10 +1508,29 @@ impl<B: Backend> Osd<B> {
                 )
             }
             "flush_journal" => Self::ok(json!({})),
+            "olsm inventory" | "olsm inventory detail" => {
+                let f = match Self::cmd_format(v, "olsm inventory", false) {
+                    Ok(f) => f,
+                    Err(r) => return Some(r),
+                };
+                let doc = json!({"shards": parts.into_iter()
+                .flat_map(|(_, mut p)| p["shards"].take().as_array_mut().map(std::mem::take).unwrap_or_default()).collect::<Vec<_>>(),
+                "snapshot": "per owning core; resident metadata only; cores sampled independently"});
+                if f == Format::Plain {
+                    (
+                        0,
+                        String::new(),
+                        Self::olsm_inventory_plain(&doc).into_bytes().into(),
+                    )
+                } else {
+                    Self::ok(doc)
+                }
+            }
             "store census" => {
                 // per-core parts carry the same keys: sums (census_seq = sum of the shards' sweep numbers)
                 Self::ok(Value::Object(sum_parts(&parts)))
             }
+            "dump_peer_links" => self.peer_links_reply(v, &parts),
             "rdma status" => self.rdma_reply(v, &parts),
             #[cfg(feature = "rdma-fault")]
             "rdma fault qp-err" => Self::ok(
@@ -1424,8 +1647,8 @@ impl<B: Backend> Osd<B> {
     pub(crate) fn run_ext(&mut self, prefix: &str, v: &Value) -> Option<Res> {
         let arg = |k: &str| v.get(k).and_then(Value::as_str).map(ToOwned::to_owned);
         Some(match prefix {
-            "compact" => Self::ok(json!({"elapsed_time": 0.0,
-                "note": "croit-flashstore-osd has no LSM tree: nothing to compact (no-op)"})),
+            "compact" => self.manual_compact_start(v),
+            "compact status" => self.manual_compact_status(v),
             "heap" => (EOPNOTSUPP, NO_TCMALLOC.into(), Out::default()),
             // no RocksDB under croit-flashstore-osd: the shape of a classic store without kv statistics
             "dump_objectstore_kv_stats" => (
@@ -1468,28 +1691,27 @@ impl<B: Backend> Osd<B> {
                 self.clog(prio, &msg);
                 (0, String::new(), Out::default())
             }
-            "trim stale osdmaps" => match self.trim_maps_inner(true) {
-                Ok(o) => Self::ok(json!({"oldest_stored_map": o.unwrap_or(0)})),
-                Err(e) => (
-                    EINVAL,
-                    format!(" Error trimming stale osdmaps: {e}"),
-                    Out::default(),
-                ),
-            },
             "dump_osd_pg_stats" => Self::ok(self.osd_pg_stats_json()),
             "bdev expand" | "bluestore bluefs-bdev-expand" => {
                 (EOPNOTSUPP, NO_ONLINE_EXPAND.into(), Out::default())
             }
-            "debug kick_recovery_wq" | "set_recovery_delay" => {
-                let d = v
-                    .get("delay")
-                    .or_else(|| v.get("utime"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
+            "debug kick_recovery_wq" => {
+                // classic sets osd_recovery_delay_start here as well; croit-flashstore-osd keeps the classic no-op
+                // answer and `set_recovery_delay` owns the deferral
+                let d = v.get("delay").and_then(Value::as_i64).unwrap_or(0);
                 if d == 0 {
-                    (0, "croit-flashstore-osd never delays recovery (osd_recovery_delay_start has no effect): nothing to kick".into(), Out::default())
+                    (
+                        0,
+                        "nothing to kick: recovery starts as soon as a PG is active (use set_recovery_delay to defer it)"
+                            .into(),
+                        Out::default(),
+                    )
                 } else {
-                    (EOPNOTSUPP, "croit-flashstore-osd has no recovery start delay (recovery starts as soon as a PG is active); throttle with osd_max_backfills / osd_recovery_max_active, or set the norecover flag".into(), Out::default())
+                    (
+                        EOPNOTSUPP,
+                        "debug kick_recovery_wq takes no delay here: use set_recovery_delay".into(),
+                        Out::default(),
+                    )
                 }
             }
             "clear_shards_repaired" => {
@@ -1499,17 +1721,6 @@ impl<B: Backend> Osd<B> {
                 self.perf.repaired_cleared = total.saturating_sub(keep);
                 (0, String::new(), Out::default())
             }
-            "reset_purged_snaps_last" => {
-                self.sb.purged_snaps_last = 0;
-                match self.store.as_mut().map_or(Ok(()), |s| {
-                    use crate::meta::MetaStore as _;
-                    s.store_superblock(&self.sb)
-                }) {
-                    Ok(()) => (0, "purged_snaps_last reset to 0; the OSD re-fetches purged snaps from the mon at its next start".into(), Out::default()),
-                    Err(e) => (-5, format!("Error writing superblock: {e}"), Out::default()),
-                }
-            }
-            "rotate-stored-key" => self.rotate_stored_key(),
             "rotate-key" => self.rotate_live_key(),
             "wipe-rotating-secrets" => {
                 self.mc.wipe_secrets_and_tickets();
@@ -1521,8 +1732,18 @@ impl<B: Backend> Osd<B> {
     }
 
     /// Driver hook: one step of this core's purged-snaps walk (one PG, at most `osd_scrub_chunk_max` mapper entries);
-    /// the finished walk answers the scattered commands waiting for it. True while it goes on.
+    /// the finished walk answers the scattered commands waiting for it. True while it goes on; false while its refused
+    /// mapper scan waits for the store (the driver steps again once the store progressed).
     pub(crate) fn poll_purged_scan(&mut self) -> bool {
+        // a refused mapper scan waits for the store page loads it submitted: step again only after the store moved
+        if self
+            .pg
+            .set
+            .purged_snaps_wait()
+            .is_some_and(|p| p == self.pg.store.progress())
+        {
+            return false;
+        }
         let now = self.pg_mono();
         let (done, acts) = self.pg.set.purged_snaps_step(now, &self.pg.store);
         self.pg_exec(acts);
@@ -1548,6 +1769,93 @@ impl<B: Backend> Osd<B> {
         false
     }
 
+    /// Driver hook: queued dedup operator work of this core (adr 0756 step 10). A clear whose last del-range txn became
+    /// durable answers its command; a stats scan takes its next step after the store progressed (one batch per pass), so
+    /// no core ever waits for a cold index. True while something ran.
+    pub(crate) fn poll_dedup_ops(&mut self) -> bool {
+        let mut did = false;
+        while let Some((id, r)) = self.pg.store.dedup_clear_poll() {
+            if let Some(i) = self.cmds.dedup_clears.iter().position(|c| c.id == id) {
+                let c = self.cmds.dedup_clears.remove(i);
+                did = true;
+                match r {
+                    Ok(()) => self.cmd_done(c.q, 0, String::new()),
+                    Err(e) => self.cmd_done(c.q, EIO, format!("Execution error:{e}")),
+                }
+            }
+        }
+        if !self.cmds.dedup_scans.is_empty() {
+            let progress = self.pg.store.progress();
+            let mut i = 0;
+            while i < self.cmds.dedup_scans.len() {
+                if self.cmds.dedup_scans[i].waits == Some(progress) {
+                    i += 1;
+                    continue;
+                }
+                let mut w = self.cmds.dedup_scans.remove(i);
+                match self.pg.store.dedup_stats_step(w.pool, &mut w.scan) {
+                    Ok(true) => {
+                        did = true;
+                        self.pg.store.dedup_stats_end(&mut w.scan);
+                        let part = self.dedup_stats_part(&w.scan);
+                        self.dedup_part(w.q, 0, part);
+                    }
+                    Ok(false) => {
+                        // the step read its batch: the next one runs at the next pass
+                        did = true;
+                        w.waits = None;
+                        self.cmds.dedup_scans.insert(i, w);
+                        i += 1;
+                    }
+                    Err(peering::store::StoreReadError::Later) => {
+                        w.waits = Some(progress);
+                        self.cmds.dedup_scans.insert(i, w);
+                        i += 1;
+                    }
+                    Err(_) => {
+                        did = true;
+                        self.pg.store.dedup_stats_end(&mut w.scan);
+                        self.dedup_part(w.q, EIO, json!("Execution error: dedup index unreadable"));
+                    }
+                }
+            }
+        }
+        did
+    }
+
+    /// This core's part of `bluestore dedup stats` from its finished scan: the pool's records, the OSD-wide UNREF queue
+    /// records (doc/spec/dedup-linking.md 8) and the collection skips since mount.
+    fn dedup_stats_part(&self, scan: &peering::store::DedupStats) -> Value {
+        let s = self.pg.store.dedup_skipped();
+        let w = s.wrec;
+        json!({"bytes": scan.bytes, "entries": scan.entries, "unref_queue": scan.unref, "zero_skipped": s.zero,
+            "small_skipped": s.small, "large_skipped": s.large, "current_skipped": s.current, "ec_hashed": s.ec_hashed,
+            "ec_recorded": s.ec_recorded, "ec_incomplete": s.ec_incomplete,
+            "ec_version_mismatch": s.ec_version_mismatch, "ecfp_dropped": s.ecfp_dropped,
+            "write_records": {"offered": w.offered, "queued": w.queued, "copied_bytes": w.copied_bytes, "recorded": w.recorded,
+            "dropped_budget_full": w.dropped_budget_full, "dropped_too_large": w.dropped_too_large, "dropped_busy": w.dropped_busy, "dropped_queue": w.dropped_queue,
+            "dropped_stale": w.dropped_stale, "dropped_retry_exhausted": w.dropped_retry_exhausted, "dropped_error": w.dropped_error, "dropped_evicted": w.dropped_evicted, "dropped_not_primary": w.dropped_primary, "dropped_zero": w.dropped_zero,
+            "dropped_off": w.dropped_off,
+            "unhashed_bytes": w.unhashed_bytes, "hashed_bytes": w.hashed_bytes, "hash_ns": w.hash_ns, "queue_depth": w.depth,
+            "budget": w.budget, "budget_used": w.budget_used, "budget_peak": w.budget_peak}})
+    }
+
+    /// Deliver one core's part of a scattered command that answered [`crate::tell::PENDING`].
+    fn dedup_part(&mut self, q: (usize, u64), r: i32, out: Value) {
+        if q.0 == self.core_id() {
+            self.on_query_reply(q.0, q.1, r, out);
+        } else {
+            self.xsend(
+                q.0,
+                crate::xcore::XMsg::QueryReply {
+                    id: q.1,
+                    r,
+                    out: Box::new(out),
+                },
+            );
+        }
+    }
+
     /// Merge of `scrub_purged_snaps`: cluster log lines like classic, stamp the superblock.
     fn purged_snaps_scrub_done(&mut self, strays: u64, parts: &[(i32, Value)]) -> Res {
         if strays > 0 {
@@ -1564,14 +1872,51 @@ impl<B: Backend> Osd<B> {
                 "purged_snaps scrub: a snap mapper could not be read (see the PG notes), its PG was not fully checked",
             );
         }
-        self.sb.last_purged_snaps_scrub = self.wall();
-        match self.store.as_mut().map_or(Ok(()), |s| {
-            use crate::meta::MetaStore as _;
-            s.store_superblock(&self.sb)
-        }) {
-            Ok(()) => (0, String::new(), Out::default()),
-            Err(e) => (-5, format!("Error writing superblock: {e}"), Out::default()),
-        }
+        // bookkeeping (when the next automatic run is due): answered now, the stamp is durable after the writes before it
+        let stamp = self.wall().to_wire();
+        let edit: crate::metaq::SbEdit =
+            std::rc::Rc::new(move |sb: &mut messages::OsdSuperblock| {
+                sb.last_purged_snaps_scrub = stamp;
+            });
+        let sb = self.sb_with(&edit);
+        self.meta_write(
+            "store superblock",
+            MetaWrite::Superblock(sb),
+            Some(edit),
+            |_| {},
+        );
+        (0, String::new(), Out::default())
+    }
+
+    /// `trim stale osdmaps`: answered once the trim is durable.
+    pub(crate) fn trim_stale_osdmaps(&mut self, to: &ReplyTo) -> Option<Res> {
+        let to = to.clone();
+        let r = self.trim_maps_inner(true, move |o, oldest| {
+            o.finish_cmd(
+                to,
+                Self::ok(json!({"oldest_stored_map": oldest.unwrap_or(0)})),
+            );
+        });
+        r.err().map(|e| {
+            (
+                EINVAL,
+                format!(" Error trimming stale osdmaps: {e}"),
+                Out::default(),
+            )
+        })
+    }
+
+    /// `reset_purged_snaps_last`: answered once the superblock is durable.
+    pub(crate) fn reset_purged_snaps_last(&mut self, to: &ReplyTo) -> Option<Res> {
+        let edit: crate::metaq::SbEdit =
+            std::rc::Rc::new(|sb: &mut messages::OsdSuperblock| sb.purged_snaps_last = 0);
+        let sb = self.sb_with(&edit);
+        let to = to.clone();
+        self.meta_write("store superblock", MetaWrite::Superblock(sb), Some(edit), move |o| {
+            let text = "purged_snaps_last reset to 0; the OSD re-fetches purged snaps from the mon at its next start";
+            o.finish_cmd(to, (0, text.into(), Out::default()));
+        });
+        None
     }
 
     /// Control core, every tick while active: the purged-snaps scrub runs on its own once
@@ -1588,7 +1933,7 @@ impl<B: Backend> Osd<B> {
             return;
         }
         // stamped now (the merge stamps again): the next tick must not start a second run while the cores scan
-        self.sb.last_purged_snaps_scrub = self.wall();
+        self.sb.last_purged_snaps_scrub = self.wall().to_wire();
         let _ = self.scatter(&json!({"prefix": "scrub_purged_snaps"}), &ReplyTo::Internal);
     }
 
@@ -1605,44 +1950,8 @@ impl<B: Backend> Osd<B> {
                 Out::default(),
             ));
         }
-        let max_bs = self.conf.u64("osd_bench_max_block_size", 64 << 20);
-        if bsize as u64 > max_bs {
-            return Some((
-                EINVAL,
-                format!(
-                    "block 'size' values are capped at {}. If you wish to use a higher value, please adjust 'osd_bench_max_block_size'",
-                    byte_text(max_bs)
-                ),
-                Out::default(),
-            ));
-        }
-        // `osd_bench_duration` never caps the run: it scales the largest `count` the command accepts
-        let duration = self.conf.u64("osd_bench_duration", 30);
-        let (max_count, assumption, option) = if bsize < 1 << 20 {
-            let iops = self.conf.u64("osd_bench_small_size_max_iops", 100);
-            (
-                (bsize as u64).saturating_mul(duration).saturating_mul(iops),
-                format!("assuming {iops} IOPS"),
-                "osd_bench_small_size_max_iops",
-            )
-        } else {
-            let throughput = self
-                .conf
-                .u64("osd_bench_large_size_max_throughput", 100 << 20);
-            (
-                throughput.saturating_mul(duration),
-                format!("assuming {}/s", byte_text(throughput)),
-                "osd_bench_large_size_max_throughput",
-            )
-        };
-        if count as u64 > max_count {
-            return Some((
-                EINVAL,
-                format!(
-                    "'count' values greater than {max_count} for a block size of {bsize}, {assumption}, for {duration} seconds, can cause ill effects on osd.  Please adjust '{option}' with a higher value if you wish to use a higher 'count'."
-                ),
-                Out::default(),
-            ));
+        if let Some(e) = self.bench_limits_err(count as u64, bsize as u64) {
+            return Some((EINVAL, e, Out::default()));
         }
         // after the size/count checks: an oversized `size` still fails first
         if osize > 0 && bsize > osize {
@@ -1671,76 +1980,86 @@ impl<B: Backend> Osd<B> {
             t0: std::time::Instant::now(),
             done: 0,
             i: 0,
-            buf: vec![0xA5u8; bsize as usize],
         });
+        self.bench_step();
         None
     }
 
-    /// Driver hook: one durable write of the running bench (so the control core serves everything else between the
-    /// writes, a block is the longest stall); answers when all `count` bytes are written or a write failed.
-    pub(crate) fn poll_bench(&mut self) -> bool {
-        let Some(mut b) = self.cmds.bench.take() else {
-            return false;
+    /// The bench prechecks of block size and count (spec osd-lifecycle.md 9.4; the boot capacity bench runs the same,
+    /// spec op-qos.md 3.3 rule 9): the refusal text, `None` = within the limits. `osd_bench_duration` never caps the
+    /// run: it scales the largest `count` accepted.
+    pub(crate) fn bench_limits_err(&self, count: u64, bsize: u64) -> Option<String> {
+        let max_bs = self.conf.u64("osd_bench_max_block_size", 64 << 20);
+        if bsize > max_bs {
+            return Some(format!(
+                "block 'size' values are capped at {}. If you wish to use a higher value, please adjust 'osd_bench_max_block_size'",
+                byte_text(max_bs)
+            ));
+        }
+        let duration = self.conf.u64("osd_bench_duration", 30);
+        let (max_count, assumption, option) = if bsize < 1 << 20 {
+            let iops = self.conf.u64("osd_bench_small_size_max_iops", 100);
+            (
+                bsize.saturating_mul(duration).saturating_mul(iops),
+                format!("assuming {iops} IOPS"),
+                "osd_bench_small_size_max_iops",
+            )
+        } else {
+            let throughput = self
+                .conf
+                .u64("osd_bench_large_size_max_throughput", 100 << 20);
+            (
+                throughput.saturating_mul(duration),
+                format!("assuming {}/s", byte_text(throughput)),
+                "osd_bench_large_size_max_throughput",
+            )
         };
-        let Some(store) = self.store.as_mut() else {
-            let res = (
-                EOPNOTSUPP,
-                "bench runs on the control core only".into(),
-                Out::default(),
-            );
-            self.finish_cmd(b.to, res);
-            return true;
+        (count > max_count).then(|| {
+            format!(
+                "'count' values greater than {max_count} for a block size of {bsize}, {assumption}, for {duration} seconds, can cause ill effects on osd.  Please adjust '{option}' with a higher value if you wish to use a higher 'count'."
+            )
+        })
+    }
+
+    /// Queue the next write of the running bench (a queued meta write: the control core serves everything else between
+    /// the writes, its ack queues the next one); after the last one the cleanup, whose ack answers.
+    fn bench_step(&mut self) {
+        let Some(b) = self.cmds.bench.as_mut() else {
+            return;
         };
-        use crate::meta::MetaStore as _;
-        let mut err = None;
         if b.done < b.count {
             // exactly the requested bytes: the last chunk carries the remainder
             let n = (b.count - b.done).min(b.bsize) as usize;
-            match store.bench_put(b.i % crate::meta::BENCH_SLOTS, &b.buf[..n]) {
-                Ok(()) => {
-                    b.done += n as u64;
-                    b.i += 1;
-                    self.cmds.bench = Some(b);
-                    return true;
-                }
-                Err(e) => err = Some(e.to_string()),
-            }
+            let slot = b.i % crate::meta::BENCH_SLOTS;
+            b.done += n as u64;
+            b.i += 1;
+            let w = MetaWrite::BenchPut(slot, vec![0xA5u8; n]);
+            self.meta_write("bench write", w, None, |o| o.bench_step());
+            return;
         }
-        if let Err(e) = store.bench_cleanup(b.i.min(crate::meta::BENCH_SLOTS)) {
-            self.logl(0, format!("WARNING bench scratch cleanup failed: {e}"));
-        }
-        let el = b.t0.elapsed().as_secs_f64().max(1e-9);
-        let res = match err {
-            // a store write that failed is the device's error, never "unsupported" (that is the no-store case above)
-            Some(e) => (EIO, e, Out::default()),
-            None => {
-                let rate = b.done as f64 / el;
-                // the formatter's top-level section name is not printed in JSON (spec 9.1): the body is the five values
-                Self::ok(json!({
-                    "bytes_written": b.done, "blocksize": b.bsize, "elapsed_sec": el,
-                    "bytes_per_sec": rate, "iops": rate / b.bsize as f64
-                }))
-            }
+        let Some(b) = self.cmds.bench.take() else {
+            return;
         };
-        self.finish_cmd(b.to, res);
-        true
+        let el = b.t0.elapsed().as_secs_f64().max(1e-9);
+        let rate = b.done as f64 / el;
+        // the formatter's top-level section name is not printed in JSON (spec 9.1): the body is the five values
+        let res = Self::ok(json!({
+            "bytes_written": b.done, "blocksize": b.bsize, "elapsed_sec": el,
+            "bytes_per_sec": rate, "iops": rate / b.bsize as f64
+        }));
+        self.meta_write("bench cleanup", MetaWrite::BenchCleanup, None, move |o| {
+            o.finish_cmd(b.to, res)
+        });
     }
 
-    /// Shutdown: a running bench answers now (the loop stops polling it) and its scratch objects go.
+    /// Shutdown: a running bench answers now (the write in flight finishes, no further one is queued) and its scratch
+    /// objects go (after a store failure at the next mount).
     pub(crate) fn bench_abort(&mut self) {
         let Some(b) = self.cmds.bench.take() else {
             return;
         };
-        let cleanup = self
-            .store
-            .as_mut()
-            .map(|s| {
-                use crate::meta::MetaStore as _;
-                s.bench_cleanup(b.i.min(crate::meta::BENCH_SLOTS))
-            })
-            .transpose();
-        if let Err(e) = cleanup {
-            self.logl(0, format!("WARNING bench scratch cleanup failed: {e}"));
+        if self.pg.store.failed().is_none() {
+            self.meta_write("bench cleanup", MetaWrite::BenchCleanup, None, |_| {});
         }
         let res = (
             EINTR,
@@ -1756,21 +2075,21 @@ impl<B: Backend> Osd<B> {
     /// next start, so it is written first: a failure there changes nothing, a device failure afterwards still leaves the
     /// key the mon knows in the copy the restart reads. The running session keeps its key (`rotate-key` swaps the live
     /// one); an explicit `key`/`keyfile`/`keyring` option still wins.
-    pub(crate) fn rotate_stored_key(&mut self) -> Res {
+    pub(crate) fn rotate_stored_key(&mut self, to: &ReplyTo) -> Option<Res> {
         let key = String::from_utf8_lossy(&self.cmds.inbl).trim().to_owned();
         if key.is_empty() {
-            return (
+            return Some((
                 EINVAL,
                 "no key supplied: use `ceph tell osd.N rotate-stored-key -i KEYFILE`".into(),
                 Out::default(),
-            );
+            ));
         }
         if cephx::CryptoKey::from_base64(&key).is_err() {
-            return (
+            return Some((
                 EINVAL,
                 "the key must be a base64 cephx secret".into(),
                 Out::default(),
-            );
+            ));
         }
         let dir = crate::keysrc::expand_osd_data(
             self.conf.get("osd_data").unwrap_or_default(),
@@ -1781,24 +2100,24 @@ impl<B: Backend> Osd<B> {
         if kr.is_file() {
             let text = osddir::keyring_text(i64::from(self.id.whoami), &key);
             if let Err(e) = osddir::write_atomic_mode(&kr, text.as_bytes(), 0o600) {
-                return (-5, format!("writing {}: {e}", kr.display()), Out::default());
+                return Some((-5, format!("writing {}: {e}", kr.display()), Out::default()));
             }
         }
         let mut id = self.id.clone();
         id.key = key;
-        if let Some(s) = self.store.as_mut() {
-            use crate::meta::MetaStore as _;
-            if let Err(e) = s.store_identity(&id) {
-                return (-5, format!("writing the stored key: {e}"), Out::default());
-            }
-        }
-        // last: the running identity only changes once both stored copies are written
-        self.id = id;
-        (
-            0,
-            "stored key rotated (takes effect at the next start)".into(),
-            Out::default(),
-        )
+        let to = to.clone();
+        self.meta_write(
+            "store identity",
+            MetaWrite::Identity(id.clone()),
+            None,
+            move |o| {
+                // last: the running identity only changes once both stored copies are durable
+                o.id = id;
+                let text = "stored key rotated (takes effect at the next start)";
+                o.finish_cmd(to, (0, text.into(), Out::default()));
+            },
+        );
+        None
     }
 
     /// `rotate-key` (`ceph tell osd.N rotate-key -i KEYFILE`): the mon client's cephx key is replaced in memory at once
@@ -1891,32 +2210,8 @@ fn float_arg(v: &Value, k: &str) -> Option<f64> {
     }
 }
 
-fn hex_up(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02X}")).collect()
-}
-
-/// Hex text -> bytes. Pairs are cut on the byte grid (a non-ASCII byte is never valid hex and rejects the whole string;
-/// slicing the `str` would panic on a multi-byte character).
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    s.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
-}
-
-fn wall_ns() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64)
-}
-
 /// `bluestore dedup list` arguments (dedup-collection.md 7): the request, or the error to answer.
-fn dedup_list_req(v: &Value) -> Result<peering::store::DedupListReq, (i32, String)> {
+pub(crate) fn dedup_list_req(v: &Value) -> Result<peering::store::DedupListReq, (i32, String)> {
     let pool = int_arg(v, "pool").unwrap_or(-1);
     if pool < 0 {
         return Err((EINVAL, format!("Invalid pool id:{pool}")));
@@ -1945,6 +2240,7 @@ fn dedup_list_req(v: &Value) -> Result<peering::store::DedupListReq, (i32, Strin
     };
     Ok(peering::store::DedupListReq {
         pool,
+        primary_pgs: Arc::default(),
         shard: shard as u32,
         shard_bits: bits as u32,
         after,
@@ -1952,6 +2248,7 @@ fn dedup_list_req(v: &Value) -> Result<peering::store::DedupListReq, (i32, Strin
         retrieve_after_ns: ago("newer_than"),
         remove_before_ns: ago("prune_older_than"),
         max_duration_s: float_arg(v, "max_duration").unwrap_or(1.0).max(0.0),
+        max_examined: v.get("max_examined").and_then(Value::as_u64).unwrap_or(0) as usize,
     })
 }
 
@@ -1967,7 +2264,18 @@ fn dedup_merge(prefix: &str, v: &Value, parts: Vec<(i32, Value)>) -> Res {
     let pool = int_arg(v, "pool").unwrap_or(0);
     match prefix {
         "bluestore dedup stats" => ok_json(json!({"deduplication stats": {
-            "pool": pool, "bytes": sum(&parts, "bytes"), "entries": sum(&parts, "entries")}})),
+            "pool": pool, "bytes": sum(&parts, "bytes"), "entries": sum(&parts, "entries"),
+            "unref_queue": sum(&parts, "unref_queue"),
+            "zero_skipped": sum(&parts, "zero_skipped"),
+            "small_skipped": sum(&parts, "small_skipped"),
+            "large_skipped": sum(&parts, "large_skipped"),
+            "current_skipped": sum(&parts, "current_skipped"),
+            "ec_hashed": sum(&parts, "ec_hashed"),
+            "ec_recorded": sum(&parts, "ec_recorded"),
+            "ec_incomplete": sum(&parts, "ec_incomplete"),
+            "ec_version_mismatch": sum(&parts, "ec_version_mismatch"),
+            "ecfp_dropped": sum(&parts, "ecfp_dropped"),
+            "write_records": sum_parts(&parts.iter().map(|(r, p)| (*r, p["write_records"].clone())).collect::<Vec<_>>())}})),
         "bluestore dedup clear" => (0, String::new(), Out::default()),
         _ => {
             let Ok(req) = dedup_list_req(v) else {
@@ -1984,7 +2292,10 @@ fn dedup_merge(prefix: &str, v: &Value, parts: Vec<(i32, Value)>) -> Res {
                             Some(peering::store::DedupEntry {
                                 key: unhex(e["key"].as_str()?)?,
                                 digest: unhex(e["digest"].as_str()?)?,
+                                digest_alg: e["digest_alg"].as_u64()? as u8,
                                 ts_ns: e["ts"].as_u64()?,
+                                onode_id: e["onode_id"].as_u64()?,
+                                incarnation: e["incarnation"].as_u64()?,
                                 hash_key: e["hash_key"].as_u64()? as u32,
                             })
                         })
@@ -1998,15 +2309,176 @@ fn dedup_merge(prefix: &str, v: &Value, parts: Vec<(i32, Value)>) -> Res {
             let list: Vec<Value> = entries
                 .iter()
                 .map(|e| {
-                    json!({"digest": hex_up(&e.digest), "hash": e.hash_key.reverse_bits(), "timestamp": e.ts_ns,
-                        "age": now.saturating_sub(e.ts_ns) as f64 / 1e9})
+                    json!({"digest": hex_upper(&e.digest), "digest_alg": e.digest_alg, "hash": e.hash_key.reverse_bits(),
+                        "timestamp": e.ts_ns, "onode_id": e.onode_id, "incarnation": e.incarnation, "age": now.saturating_sub(e.ts_ns) as f64 / 1e9})
                 })
                 .collect();
             ok_json(
                 json!({"deduplication list": {"pool": pool, "shard": req.shard, "shard_bits": req.shard_bits,
-                "completed": completed, "next": hex_up(&next), "entries": list}}),
+                "completed": completed, "next": hex_upper(&next), "entries": list}}),
             )
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- peer links
+
+impl<B: Backend> Osd<B> {
+    /// `dump_peer_links`, this core's part: one row per peer OSD the core holds a cluster link to or owes a replica
+    /// reply. Collected on the admin path only (walks the existing link queues and repop credits), never on the data
+    /// path.
+    ///
+    /// Row fields (the merged answer keeps them, summed over the cores):
+    /// - `peer`: peer OSD id.
+    /// - `unsent_bytes`: output queued on this core's cluster links to that peer and not yet written to the socket
+    ///   (msgr2 frame wire bytes, payload ropes included).
+    /// - `repop_inflight`: replica requests sent to that peer and not answered yet (repop credits charged at send,
+    ///   released by the reply with the same tid).
+    /// - `repop_oldest_ms`: age in ms of the oldest of them since it was sent; 0 = none out.
+    pub(crate) fn peer_links_part(&self) -> Value {
+        // peer -> (unsent bytes, repops in flight, when the oldest sent repop was charged)
+        let mut m: BTreeMap<i32, (usize, usize, Option<Duration>)> = BTreeMap::new();
+        for (id, l) in self.links.iter() {
+            let Some(peer) = self.cluster_peer_osd(*id) else {
+                continue;
+            };
+            m.entry(peer).or_default().0 += l.conn.unwritten_bytes();
+        }
+        for (peer, (n, at)) in self.pg.flow.out_by_peer() {
+            let e = m.entry(peer).or_default();
+            e.1 += n;
+            e.2 = Some(e.2.map_or(at, |oldest| oldest.min(at)));
+        }
+        Value::Array(
+            m.into_iter()
+                .map(|(peer, (bytes, inflight, oldest))| {
+                    json!({
+                        "peer": peer,
+                        "unsent_bytes": bytes,
+                        "repop_inflight": inflight,
+                        "repop_oldest_ms": oldest
+                            .map_or(0, |at| self.now.saturating_sub(at).as_millis() as u64),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// The `--format` of a command that renders `plain` itself: absent = the indented JSON document, `plain`, `json` and
+    /// `json-pretty` as given. An unknown spelling is refused with [`EINVAL`]; `allow_jsonl` commands also take `jsonl`,
+    /// the others refuse it (`cmd` names the command). `dump_peer_links` has always had exactly these messages.
+    pub(crate) fn cmd_format(v: &Value, cmd: &str, allow_jsonl: bool) -> Result<Format, Res> {
+        let f = match v.get("format").and_then(Value::as_str) {
+            None => Format::JsonPretty,
+            Some(s) => match Format::parse(s) {
+                Some(f) => f,
+                None => {
+                    let formats = if allow_jsonl {
+                        "format: plain|json|json-pretty|jsonl"
+                    } else {
+                        "format: plain|json|json-pretty"
+                    };
+                    return Err((EINVAL, formats.into(), Out::default()));
+                }
+            },
+        };
+        if f == Format::Jsonl && !allow_jsonl {
+            return Err((
+                EINVAL,
+                format!("{cmd}: format plain|json|json-pretty"),
+                Out::default(),
+            ));
+        }
+        Ok(f)
+    }
+
+    /// `dump_ec_subwrite_latency` in plain: one line per peer (`peer count sum_ns max_ns`), then the core and gate
+    /// counters as `key value` lines.
+    fn ec_sw_plain(d: &Value) -> String {
+        let mut s = String::from("peer count sum_ns max_ns\n");
+        for p in d["peers"].as_array().into_iter().flatten() {
+            s.push_str(&format!(
+                "{} {} {} {}\n",
+                p["peer"].as_i64().unwrap_or(-1),
+                p["count"].as_u64().unwrap_or(0),
+                p["sum_ns"].as_u64().unwrap_or(0),
+                p["max_ns"].as_u64().unwrap_or(0)
+            ));
+        }
+        for k in [
+            "cores",
+            "round_trips",
+            "sum_ns",
+            "max_ns",
+            "peers_overflow",
+            "pending",
+            "pending_full",
+            "no_start",
+        ] {
+            s.push_str(&format!("{k} {}\n", d[k].as_u64().unwrap_or(0)));
+        }
+        s
+    }
+
+    /// `olsm inventory` in plain: one line per shard's resident totals.
+    fn olsm_inventory_plain(d: &Value) -> String {
+        let mut s = String::from(
+            "shard runs point_tombstones range_tombstones payload_bytes garbage_bytes_estimate\n",
+        );
+        for sh in d["shards"].as_array().into_iter().flatten() {
+            let t = &sh["totals"];
+            s.push_str(&format!(
+                "{} {} {} {} {} {}\n",
+                sh["shard"].as_u64().unwrap_or(0),
+                t["runs"].as_u64().unwrap_or(0),
+                t["point_tombstones"].as_u64().unwrap_or(0),
+                t["range_tombstones"].as_u64().unwrap_or(0),
+                t["payload_bytes"].as_u64().unwrap_or(0),
+                sh["garbage_bytes_estimate"].as_u64().unwrap_or(0)
+            ));
+        }
+        s
+    }
+
+    /// `dump_peer_links`, the answer from every core's part: bytes and in-flight repops summed per peer, the oldest age
+    /// as the maximum; `plain` = one line per peer, else the JSON document (compact for `json`, indented for
+    /// `json-pretty`).
+    pub(crate) fn peer_links_reply(&self, v: &Value, parts: &[(i32, Value)]) -> Res {
+        let f = match Self::cmd_format(v, "dump_peer_links", false) {
+            Ok(f) => f,
+            Err(r) => return r,
+        };
+        let mut by: BTreeMap<i64, (u64, u64, u64)> = BTreeMap::new();
+        for (_, p) in parts {
+            for r in p.as_array().into_iter().flatten() {
+                let Some(peer) = r["peer"].as_i64() else {
+                    continue;
+                };
+                let e = by.entry(peer).or_default();
+                e.0 += r["unsent_bytes"].as_u64().unwrap_or(0);
+                e.1 += r["repop_inflight"].as_u64().unwrap_or(0);
+                e.2 = e.2.max(r["repop_oldest_ms"].as_u64().unwrap_or(0));
+            }
+        }
+        if f == Format::Plain {
+            let mut s = String::from("peer unsent_bytes repop_inflight repop_oldest_ms\n");
+            for (peer, (bytes, inflight, age)) in by {
+                s.push_str(&format!("{peer} {bytes} {inflight} {age}\n"));
+            }
+            return (0, String::new(), s.into_bytes().into());
+        }
+        Self::ok(json!({
+            "peers": by
+                .into_iter()
+                .map(|(peer, (bytes, inflight, age))| json!({
+                    "peer": peer,
+                    "unsent_bytes": bytes,
+                    "repop_inflight": inflight,
+                    "repop_oldest_ms": age,
+                }))
+                .collect::<Vec<Value>>(),
+            "cores": self.cores(),
+        }))
     }
 }
 

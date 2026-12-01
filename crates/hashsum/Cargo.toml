@@ -9,7 +9,7 @@ version.workspace = true
 edition.workspace = true
 license = "LGPL-3.0-only"
 publish.workspace = true
-description = "Fast content hashes for verification (BLAKE3, XXH3-128): streaming, multithreaded (lab/tools only)"
+description = "Fast content hashes for verification (BLAKE3, XXH3-128): streaming, multithreaded (internal/tools only)"
 
 [lints]
 workspace = true

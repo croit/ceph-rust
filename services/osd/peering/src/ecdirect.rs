@@ -7,9 +7,12 @@
 //! file, by a nonprimary shard or by the primary acting as shard. Every doubt is `Err(EAGAIN)`: the client then
 //! redrives the op through the primary, which is always correct (only slower).
 use crate::pg::{PSt, Pg, St};
-use crate::store::PgStoreOps;
+use crate::store::{PgStoreOps, run_reads};
 use crate::types::*;
 use denc::types::{Eversion, Hobject, ShardId, SnapId};
+
+/// Redrive through the primary.
+const EAGAIN: i32 = 11;
 
 /// Client read extent of a direct read (`op.extent`).
 #[derive(Debug, Clone, Copy)]
@@ -69,8 +72,11 @@ impl Pg {
     ///
     /// Refused (never stale, never partial): not a served optimized EC PG; primary not readable / replica without a
     /// fresh lease from the primary; interval not active; object missing, beyond `last_backfill`, newer than the
-    /// committed point of the log, or with a write in flight; whiteout / non-head; a parity shard; shard bytes not
-    /// resident (the warming is started) or shorter than the object says (a hole: the primary zero-fills).
+    /// committed point of the log, or with a write in flight; whiteout / non-head; a parity shard; a dedup link
+    /// (`dedup_link` on our shard); shard bytes not resident (the warming is started) or shorter than the object says
+    /// (a hole: the primary zero-fills).
+    /// The store reads are one form R run (adr 0756 step 8): a read that needs a store load refuses it, the loads are
+    /// submitted and the client redrives the read through the primary.
     pub fn ec_direct_read(
         &self,
         now: Mono,
@@ -79,7 +85,20 @@ impl Pg {
         want_versions: bool,
         store: &impl PgStoreOps,
     ) -> Result<DirectRead, i32> {
-        const EAGAIN: i32 = 11;
+        run_reads(store, 0, false, || {
+            self.ec_direct_serve(now, soid, reads, want_versions, store)
+        })
+        .unwrap_or(Err(EAGAIN))
+    }
+
+    fn ec_direct_serve(
+        &self,
+        now: Mono,
+        soid: &Hobject,
+        reads: &[DirectExtent],
+        want_versions: bool,
+        store: &impl PgStoreOps,
+    ) -> Result<DirectRead, i32> {
         let ctx = self.ec_ctx().filter(|c| c.opt).ok_or(EAGAIN)?;
         let ec = self.pool.ec.as_ref().ok_or(EAGAIN)?;
         let served = if self.is_primary() {
@@ -110,10 +129,11 @@ impl Pg {
             return Err(EAGAIN); // parity shard
         }
         let attrs = store.ec_getattrs(self.spg, soid).map_err(|_| EAGAIN)?;
-        let oi = attrs
-            .get(b"_".as_slice())
-            .and_then(|b| denc::from_slice::<replwire::ObjectInfo>(b).ok())
-            .ok_or(EAGAIN)?;
+        // a dedup link: the shard's bytes are not the object's (the master holds them, adr 0777-ec-dedup-source-linking)
+        if attrs.contains_key(denc::dedup::LINK_ATTR) {
+            return Err(EAGAIN);
+        }
+        let oi = crate::ecopt::attrs_oi(&attrs).ok_or(EAGAIN)?;
         if oi.is_whiteout() {
             return Err(EAGAIN);
         }

@@ -122,7 +122,7 @@ fn apply_shard(st: &mut Store, bytes: &[u8]) {
                         src.data.get(*src_off as usize + i).copied().unwrap_or(0);
                 }
             }
-            TxnOp::CollMoveRename { oid, dest_oid, .. } => {
+            TxnOp::CollMoveRename { oid, dest_oid, .. } | TxnOp::TryRename { oid, dest_oid } => {
                 let o = st.remove(&key(*oid)).expect("rename of absent");
                 st.insert(key(*dest_oid), o);
             }
@@ -169,11 +169,24 @@ fn rollback(
             }
             ModOp::SetAttrs(a) => {
                 let o = st.get_mut(&(soid.clone(), LIVE)).unwrap();
+                // NP: `_` and `dedup_link`, a link value only where the restored object has bytes (spec 6.2)
+                let old_size = a
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == b"_")
+                    .and_then(|(_, v)| v.as_ref())
+                    .map(|v| denc::from_slice::<ObjectInfo>(v).unwrap().size);
                 for (k, v) in a {
-                    if np && k.as_slice() != b"_" {
+                    let link = k.as_slice() == denc::dedup::LINK_ATTR;
+                    if np && k.as_slice() != b"_" && !link {
+                        continue;
+                    }
+                    if np && link && v.is_some() && g.shard_size(old_size.unwrap(), raw) == 0 {
                         continue;
                     }
                     match v {
+                        Some(v) if np && link => {
+                            o.attrs.insert(k.clone(), v.clone());
+                        }
                         Some(v) if np => {
                             let mut oi: ObjectInfo = denc::from_slice(v).unwrap();
                             if let Some(sv) = oi.shard_versions.get(&ShardId(me as i8)).copied()
@@ -602,17 +615,27 @@ impl Cl {
             }
             assert_eq!(s.pages.len(), gen_.pages.len());
             assert_eq!(s.mds, gen_.mds);
-            // one-form-per-shard output (primary): local = skeleton only, peers = rope only, same content
+            // one-form-per-shard output (primary): local = skeleton only, peers = rope only, same content. Which payloads a
+            // rope shares depends on the column buffers' memory alignment (`replwire::shareable_write`), and each generate
+            // allocates its own: compare the bytes, not the split.
             let loc = self.members[0];
             let l = p.generate_shared(&ob, &BTreeMap::new(), Some(loc)).unwrap();
             for (sh, (a, b)) in l.txns.iter().zip(&s.txns).enumerate() {
                 let (Some(a), Some(b)) = (a, b) else { continue };
                 if sh as u32 == loc {
                     assert!(a.inline.is_empty() && a.zc.is_empty());
-                    assert_eq!((&a.skel, &a.refs), (&b.skel, &b.refs));
+                    assert_eq!(
+                        crate::tests::skel_flat(a),
+                        crate::tests::skel_flat(b),
+                        "shard {sh}"
+                    );
                 } else {
                     assert!(a.skel.is_empty() && a.refs.is_empty());
-                    assert_eq!((&a.inline, &a.zc), (&b.inline, &b.zc));
+                    assert_eq!(
+                        crate::tests::rope_flat(a),
+                        crate::tests::rope_flat(b),
+                        "shard {sh}"
+                    );
                 }
             }
         }
@@ -1890,5 +1913,605 @@ fn truncate_up_needs_no_fill_or_read() {
             Some(want),
             "shard {sh}: fix-up truncate to the formula size"
         );
+    }
+}
+
+/// Source linking on optimized EC (adr 0777-ec-dedup-source-linking 2, 3, 8): every change of `dedup_link` reaches
+/// every shard holding bytes of the object (Z+), never a zero-size shard; rollback restores it there.
+mod link {
+    use super::*;
+    use denc::dedup::LINK_ATTR;
+
+    const LV: &[u8] = b"link-v1";
+    /// k=3, C=4 KiB: one chunk has bytes on raw 0 and the parity shards only (Z+ = {0, 3, 4}); three stripes on all.
+    const SMALL: u64 = 4096;
+    const LARGE: u64 = 3 * 12288;
+    const ZP_SMALL: [u64; 2] = [0b11001, 0];
+
+    #[derive(Default, Debug)]
+    struct Sum {
+        set: Vec<Vec<u8>>,
+        rm: Vec<Vec<u8>>,
+        writes: usize,
+        stash: usize,
+    }
+
+    struct Out {
+        written: ShardIdSet,
+        md: ObjectModDesc,
+        recs: Vec<ModOp>,
+        sums: Vec<Option<Sum>>,
+        pre: Vec<Store>,
+        reads: usize,
+        pdw: usize,
+    }
+
+    struct Pg {
+        b: Arc<Backend>,
+        shards: Vec<Store>,
+        ver: u64,
+    }
+
+    /// Encoded transaction of the entry with this version.
+    type Build<'a> = &'a dyn Fn(u64) -> Vec<u8>;
+
+    fn start<'a>(h: &Hobject) -> (Transaction<'a>, replwire::Cx, replwire::Ox) {
+        let mut t = Transaction::new();
+        let cx = t.coll(&CollT::Pg(denc::types::SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId(0),
+        }));
+        let ox = t.obj(&Ghobject::new(h.clone(), LIVE, ShardId(0)));
+        (t, cx, ox)
+    }
+
+    fn oi(h: &Hobject, v: u64, size: u64, omap: bool) -> Vec<u8> {
+        let mut oi = ObjectInfo::new(h.clone());
+        oi.version = Eversion::new(1, v);
+        oi.prior_version = Eversion::new(1, v - 1);
+        oi.size = size;
+        if omap {
+            oi.flags |= replwire::oi::flag::OMAP;
+        }
+        denc::to_vec(&oi).unwrap()
+    }
+
+    fn sum(bytes: &[u8]) -> Sum {
+        let t = Transaction::decode(&[], bytes, 4096).unwrap();
+        let mut s = Sum::default();
+        for op in &t.ops {
+            match &op.op {
+                TxnOp::SetAttrs { attrs, .. } => {
+                    s.set.extend(attrs.iter().map(|(k, _)| k.to_vec()))
+                }
+                TxnOp::RmAttr { name, .. } => s.rm.push(name.to_vec()),
+                TxnOp::Write { .. } => s.writes += 1,
+                TxnOp::CloneRange2 { .. } => s.stash += 1,
+                _ => {}
+            }
+        }
+        s
+    }
+
+    impl Pg {
+        fn new() -> Pg {
+            let b = be(3, 2, 4096, "isa", "reed_sol_van");
+            Pg {
+                shards: vec![Store::new(); b.n()],
+                b: Arc::new(b),
+                ver: 0,
+            }
+        }
+
+        fn zplus(&self, size: u64, sh: usize) -> bool {
+            ec::geom::opt_shard_size(size, self.b.s, self.b.c, self.b.k as u32, sh as u32) > 0
+        }
+
+        fn old(&self, h: &Hobject, size: u64) -> OldObj {
+            OldObj {
+                exists: true,
+                size,
+                attrs: self.shards[0][&(h.clone(), LIVE)].attrs.clone(),
+            }
+        }
+
+        fn link_on(&self, sh: usize, h: &Hobject) -> bool {
+            self.shards[sh]
+                .get(&(h.clone(), LIVE))
+                .is_some_and(|o| o.attrs.contains_key(LINK_ATTR))
+        }
+
+        /// Plan + generate the transaction `build` makes for the next version on `h`,
+        /// apply it to the shards when `apply`.
+        fn run(
+            &mut self,
+            h: &Hobject,
+            olds: BTreeMap<Hobject, OldObj>,
+            first_write: bool,
+            apply: bool,
+            build: Build<'_>,
+        ) -> Out {
+            self.ver += 1;
+            let txn = build(self.ver);
+            let members: Vec<u32> = (0..self.b.n() as u32).collect();
+            let plan = self
+                .b
+                .plan_write_o(
+                    PgT::new(1, 0),
+                    &txn,
+                    &olds,
+                    &BTreeMap::from([(h.clone(), self.ver)]),
+                    OCtx {
+                        members: &members,
+                        first_write,
+                    },
+                )
+                .unwrap();
+            let reads = plan.reads().len();
+            let pdw = plan
+                .clone()
+                .select_pdw(PdwMode::Always, |_, _| true, |_, _, _| false);
+            let written = plan.written()[h];
+            let md = plan.mod_descs()[h].clone();
+            let g = plan.generate(&BTreeMap::new()).unwrap();
+            let pre = self.shards.clone();
+            let mut sums = Vec::new();
+            for (sh, tx) in g.txns.iter().enumerate() {
+                assert_eq!(tx.is_some(), written_has(&written, sh as u32), "shard {sh}");
+                sums.push(tx.as_deref().map(sum));
+                if apply && let Some(tx) = tx {
+                    apply_shard(&mut self.shards[sh], tx);
+                }
+            }
+            Out {
+                written,
+                recs: parse(&md.bl).unwrap(),
+                md,
+                sums,
+                pre,
+                reads,
+                pdw,
+            }
+        }
+
+        /// Rolling the entry back restores every shard (NP `_` by version, spec 6.2).
+        fn check_rollback(&self, h: &Hobject, out: &Out) {
+            for sh in 0..self.b.n() {
+                let mut st = self.shards[sh].clone();
+                rollback(&self.b, sh as u32, &mut st, h, &out.md, &out.written);
+                let np = is_np(&self.b, sh as u32);
+                assert_eq!(
+                    strip(&st, np),
+                    strip(&out.pre[sh], np),
+                    "rollback on shard {sh}"
+                );
+            }
+        }
+
+        fn create(&mut self, h: &Hobject, size: u64, omap: bool) {
+            let data = bytes(7, size as usize);
+            let hc = h.clone();
+            self.run(h, BTreeMap::new(), true, true, &|v| {
+                let o = oi(&hc, v, size, omap);
+                let (mut t, cx, ox) = start(&hc);
+                t.push(
+                    cx,
+                    TxnOp::Write {
+                        oid: ox,
+                        off: 0,
+                        data: Data::new(&data),
+                    },
+                );
+                t.push(
+                    cx,
+                    TxnOp::SetAttrs {
+                        oid: ox,
+                        attrs: vec![(b"_", &o)],
+                    },
+                );
+                t.encode_v9().unwrap()
+            });
+        }
+
+        /// CONVERT as the op layer emits it on EC: the link attr and the object_info, no data op.
+        fn convert(&mut self, h: &Hobject, size: u64, omap: bool, first_write: bool) -> Out {
+            let hc = h.clone();
+            let olds = BTreeMap::from([(h.clone(), self.old(h, size))]);
+            self.run(h, olds, first_write, true, &|v| {
+                let o = oi(&hc, v, size, omap);
+                let (mut t, cx, ox) = start(&hc);
+                t.push(
+                    cx,
+                    TxnOp::SetAttr {
+                        oid: ox,
+                        name: LINK_ATTR,
+                        value: LV,
+                    },
+                );
+                t.push(
+                    cx,
+                    TxnOp::SetAttrs {
+                        oid: ox,
+                        attrs: vec![(b"_", &o)],
+                    },
+                );
+                t.encode_v9().unwrap()
+            })
+        }
+    }
+
+    fn assert_convert(pg: &Pg, h: &Hobject, size: u64, out: &Out) {
+        assert_eq!((out.reads, out.pdw), (0, 0));
+        let old = out.pre[0][&(h.clone(), LIVE)].attrs[b"_".as_slice()].clone();
+        assert_eq!(
+            out.recs,
+            vec![ModOp::SetAttrs(vec![
+                (b"_".to_vec(), Some(old)),
+                (LINK_ATTR.to_vec(), None)
+            ])]
+        );
+        for sh in 0..pg.b.n() {
+            let zp = pg.zplus(size, sh);
+            assert_eq!(pg.link_on(sh, h), zp, "shard {sh}");
+            if let Some(s) = &out.sums[sh] {
+                assert_eq!((s.writes, s.stash, s.rm.len()), (0, 0, 0), "shard {sh}");
+                assert_eq!(s.set.contains(&LINK_ATTR.to_vec()), zp, "shard {sh}");
+                assert!(s.set.contains(&b"_".to_vec()));
+            }
+        }
+    }
+
+    #[test]
+    fn convert_small_writes_zplus_only() {
+        let mut pg = Pg::new();
+        let h = hobj("s");
+        pg.create(&h, SMALL, false);
+        let out = pg.convert(&h, SMALL, false, false);
+        assert_eq!(out.written.0, ZP_SMALL);
+        assert_convert(&pg, &h, SMALL, &out);
+        // the unwritten zero-size data shards lag: shard_versions names their older version
+        let oi: ObjectInfo =
+            denc::from_slice(&pg.shards[0][&(h.clone(), LIVE)].attrs[b"_".as_slice()]).unwrap();
+        assert_eq!(
+            oi.shard_versions.keys().copied().collect::<Vec<_>>(),
+            vec![ShardId(1), ShardId(2)]
+        );
+        pg.check_rollback(&h, &out);
+    }
+
+    #[test]
+    fn convert_large_writes_every_shard_np_included() {
+        let mut pg = Pg::new();
+        let h = hobj("l");
+        pg.create(&h, LARGE, false);
+        let out = pg.convert(&h, LARGE, false, false);
+        assert!(out.written.is_empty(), "all shards");
+        assert_convert(&pg, &h, LARGE, &out);
+        pg.check_rollback(&h, &out);
+    }
+
+    /// A forced write (first in the interval) writes every shard; zero-size shards get `_`, never the link.
+    #[test]
+    fn convert_first_write_forces_all_without_link_on_zero_size_shards() {
+        let mut pg = Pg::new();
+        let h = hobj("f");
+        pg.create(&h, SMALL, false);
+        let out = pg.convert(&h, SMALL, false, true);
+        assert!(out.written.is_empty());
+        assert_convert(&pg, &h, SMALL, &out);
+        for sh in [1, 2] {
+            assert_eq!(out.sums[sh].as_ref().unwrap().set, vec![b"_".to_vec()]);
+        }
+        pg.check_rollback(&h, &out);
+    }
+
+    /// An attr-only write on a linked head stays on the primary-capable shards and leaves the link alone.
+    #[test]
+    fn attr_write_on_linked_head_is_pc_only() {
+        let mut pg = Pg::new();
+        let h = hobj("a");
+        pg.create(&h, LARGE, false);
+        pg.convert(&h, LARGE, false, false);
+        let hc = h.clone();
+        let olds = BTreeMap::from([(h.clone(), pg.old(&h, LARGE))]);
+        let out = pg.run(&h, olds, false, true, &|v| {
+            let o = oi(&hc, v, LARGE, false);
+            let (mut t, cx, ox) = start(&hc);
+            t.push(
+                cx,
+                TxnOp::SetAttrs {
+                    oid: ox,
+                    attrs: vec![(b"_", &o), (b"_user", b"x")],
+                },
+            );
+            t.encode_v9().unwrap()
+        });
+        assert_eq!(out.written.0, [0b11001, 0]);
+        assert!((0..5).all(|sh| pg.link_on(sh, &h)));
+    }
+
+    /// LINK_PROMOTE on EC: rmattr + overwrite [0, S) of the same size: no reads, no PDW, written Z+, the old bytes
+    /// stashed, rollback restores bytes and the link.
+    #[test]
+    fn promote_overwrites_without_reads_and_rolls_back_the_link() {
+        for size in [SMALL, LARGE, LARGE - 100] {
+            let mut pg = Pg::new();
+            let h = hobj("p");
+            pg.create(&h, size, false);
+            pg.convert(&h, size, false, false);
+            let data = bytes(9, size as usize);
+            let hc = h.clone();
+            let olds = BTreeMap::from([(h.clone(), pg.old(&h, size))]);
+            let out = pg.run(&h, olds, false, true, &|v| {
+                let o = oi(&hc, v, size, false);
+                let (mut t, cx, ox) = start(&hc);
+                t.push(
+                    cx,
+                    TxnOp::RmAttr {
+                        oid: ox,
+                        name: LINK_ATTR,
+                    },
+                );
+                t.push(
+                    cx,
+                    TxnOp::Write {
+                        oid: ox,
+                        off: 0,
+                        data: Data::new(&data),
+                    },
+                );
+                t.push(
+                    cx,
+                    TxnOp::SetAttrs {
+                        oid: ox,
+                        attrs: vec![(b"_", &o)],
+                    },
+                );
+                t.encode_v9().unwrap()
+            });
+            assert_eq!((out.reads, out.pdw), (0, 0), "size {size}");
+            let zp: Vec<usize> = (0..5).filter(|sh| pg.zplus(size, *sh)).collect();
+            for sh in 0..5 {
+                assert_eq!(
+                    written_has(&out.written, sh as u32),
+                    zp.contains(&sh),
+                    "size {size} shard {sh}"
+                );
+                assert!(!pg.link_on(sh, &h));
+                if let Some(s) = &out.sums[sh] {
+                    assert!(s.stash > 0 && s.writes > 0, "size {size} shard {sh}: {s:?}");
+                    assert_eq!(s.rm, vec![LINK_ATTR.to_vec()]);
+                }
+            }
+            assert!(
+                out.recs
+                    .iter()
+                    .any(|r| matches!(r, ModOp::RollbackExtents { .. }))
+            );
+            assert!(out.recs.iter().any(|r| matches!(r, ModOp::SetAttrs(a)
+                if a.contains(&(LINK_ATTR.to_vec(), Some(LV.to_vec()))))));
+            pg.check_rollback(&h, &out);
+        }
+    }
+
+    /// WRITEFULL replacing a linked head without omap: delete + create, the link stays with the stash (with and
+    /// without the op layer's rmattr).
+    #[test]
+    fn unlinking_writefull_delete_first() {
+        for rm in [true, false] {
+            let mut pg = Pg::new();
+            let h = hobj("w");
+            pg.create(&h, LARGE, false);
+            pg.convert(&h, LARGE, false, false);
+            let data = bytes(3, 8192);
+            let hc = h.clone();
+            let olds = BTreeMap::from([(h.clone(), pg.old(&h, LARGE))]);
+            let out = pg.run(&h, olds, false, true, &|v| {
+                let o = oi(&hc, v, 8192, false);
+                let (mut t, cx, ox) = start(&hc);
+                if rm {
+                    t.push(
+                        cx,
+                        TxnOp::RmAttr {
+                            oid: ox,
+                            name: LINK_ATTR,
+                        },
+                    );
+                }
+                t.push(cx, TxnOp::Truncate { oid: ox, size: 0 });
+                t.push(
+                    cx,
+                    TxnOp::Write {
+                        oid: ox,
+                        off: 0,
+                        data: Data::new(&data),
+                    },
+                );
+                t.push(
+                    cx,
+                    TxnOp::SetAttrs {
+                        oid: ox,
+                        attrs: vec![(b"_", &o)],
+                    },
+                );
+                t.encode_v9().unwrap()
+            });
+            assert!(out.written.is_empty());
+            assert!(out.recs.iter().any(|r| matches!(r, ModOp::Delete { .. })));
+            for sh in 0..5 {
+                assert!(!pg.link_on(sh, &h), "rm {rm} shard {sh}");
+                assert!(
+                    !out.sums[sh]
+                        .as_ref()
+                        .unwrap()
+                        .set
+                        .contains(&LINK_ATTR.to_vec())
+                );
+            }
+            pg.check_rollback(&h, &out);
+        }
+    }
+
+    /// WRITEFULL replacing a linked head with omap: the truncate path, rmattr on every shard that held bytes (the
+    /// nonprimary ones included, though the new size leaves them empty).
+    #[test]
+    fn unlinking_writefull_truncate_with_omap() {
+        let mut pg = Pg::new();
+        let h = hobj("o");
+        pg.create(&h, LARGE, true);
+        pg.convert(&h, LARGE, true, false);
+        let data = bytes(4, SMALL as usize);
+        let hc = h.clone();
+        let olds = BTreeMap::from([(h.clone(), pg.old(&h, LARGE))]);
+        let out = pg.run(&h, olds, false, true, &|v| {
+            let o = oi(&hc, v, SMALL, true);
+            let (mut t, cx, ox) = start(&hc);
+            t.push(
+                cx,
+                TxnOp::RmAttr {
+                    oid: ox,
+                    name: LINK_ATTR,
+                },
+            );
+            t.push(cx, TxnOp::Truncate { oid: ox, size: 0 });
+            t.push(
+                cx,
+                TxnOp::Write {
+                    oid: ox,
+                    off: 0,
+                    data: Data::new(&data),
+                },
+            );
+            t.push(
+                cx,
+                TxnOp::SetAttrs {
+                    oid: ox,
+                    attrs: vec![(b"_", &o)],
+                },
+            );
+            t.encode_v9().unwrap()
+        });
+        assert!(out.written.is_empty());
+        assert!(!out.recs.iter().any(|r| matches!(r, ModOp::Delete { .. })));
+        for sh in 0..5 {
+            assert_eq!(
+                out.sums[sh].as_ref().unwrap().rm,
+                vec![LINK_ATTR.to_vec()],
+                "shard {sh}"
+            );
+            assert!(!pg.link_on(sh, &h));
+        }
+        pg.check_rollback(&h, &out);
+    }
+
+    #[test]
+    fn delete_of_linked_head_writes_all_and_rolls_back() {
+        for size in [SMALL, LARGE] {
+            let mut pg = Pg::new();
+            let h = hobj("d");
+            pg.create(&h, size, false);
+            pg.convert(&h, size, false, false);
+            let olds = BTreeMap::from([(h.clone(), pg.old(&h, size))]);
+            let hc = h.clone();
+            let out = pg.run(&h, olds, false, true, &|_| {
+                let (mut t, cx, ox) = start(&hc);
+                t.push(cx, TxnOp::Remove { oid: ox });
+                t.encode_v9().unwrap()
+            });
+            assert!(out.written.is_empty());
+            assert!(out.recs.iter().any(|r| matches!(r, ModOp::Delete { .. })));
+            assert!((0..5).all(|sh| !pg.shards[sh].contains_key(&(h.clone(), LIVE))));
+            pg.check_rollback(&h, &out);
+            for sh in 0..5 {
+                let mut st = pg.shards[sh].clone();
+                rollback(&pg.b, sh as u32, &mut st, &h, &out.md, &out.written);
+                let has = st[&(h.clone(), LIVE)].attrs.contains_key(LINK_ATTR);
+                assert_eq!(has, pg.zplus(size, sh), "size {size} shard {sh}");
+            }
+        }
+    }
+
+    /// COPY_FROM into a linked head (remove + rename of the copy temp): the old head with its link goes to the stash;
+    /// the temp's attrs replace the cached ones, the link write is still detected from `olds`.
+    #[test]
+    fn copy_from_into_linked_head() {
+        let mut pg = Pg::new();
+        let h = hobj("c");
+        pg.create(&h, LARGE, false);
+        pg.convert(&h, LARGE, false, false);
+        let tmp = Hobject::new(b"tmp_c", SnapId::NOSNAP, 0x1234, Hobject::temp_pool(1), b"");
+        let tmp_oi = oi(&tmp, 1, SMALL, false);
+        let olds = BTreeMap::from([
+            (h.clone(), pg.old(&h, LARGE)),
+            (
+                tmp.clone(),
+                OldObj {
+                    exists: true,
+                    size: SMALL,
+                    attrs: BTreeMap::from([(b"_".to_vec(), tmp_oi)]),
+                },
+            ),
+        ]);
+        let (hc, tc) = (h.clone(), tmp.clone());
+        let out = pg.run(&h, olds, false, false, &|v| {
+            let o = oi(&hc, v, SMALL, false);
+            let (mut t, cx, ox) = start(&hc);
+            let tx = t.obj(&Ghobject::new(tc.clone(), LIVE, ShardId(0)));
+            t.push(cx, TxnOp::Remove { oid: ox });
+            t.push(
+                cx,
+                TxnOp::TryRename {
+                    oid: tx,
+                    dest_oid: ox,
+                },
+            );
+            t.push(
+                cx,
+                TxnOp::SetAttrs {
+                    oid: ox,
+                    attrs: vec![(b"_", &o)],
+                },
+            );
+            t.encode_v9().unwrap()
+        });
+        assert!(out.written.is_empty());
+        assert!(out.recs.iter().any(|r| matches!(r, ModOp::Delete { .. })));
+        for s in out.sums.iter().flatten() {
+            assert!(!s.set.contains(&LINK_ATTR.to_vec()));
+        }
+    }
+
+    /// A link on an empty object has no shard to live on.
+    #[test]
+    fn link_on_empty_object_is_refused() {
+        let pg = Pg::new();
+        let h = hobj("e");
+        let mut t = Transaction::new();
+        let cx = t.coll(&CollT::Pg(denc::types::SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId(0),
+        }));
+        let ox = t.obj(&Ghobject::new(h.clone(), LIVE, ShardId(0)));
+        t.push(cx, TxnOp::Touch { oid: ox });
+        t.push(
+            cx,
+            TxnOp::SetAttr {
+                oid: ox,
+                name: LINK_ATTR,
+                value: LV,
+            },
+        );
+        let members: Vec<u32> = (0..5).collect();
+        let r = pg.b.plan_write_o(
+            PgT::new(1, 0),
+            &t.encode_v9().unwrap(),
+            &BTreeMap::new(),
+            &BTreeMap::from([(h.clone(), 1)]),
+            OCtx {
+                members: &members,
+                first_write: false,
+            },
+        );
+        assert_eq!(r.err(), Some(EINVAL));
     }
 }

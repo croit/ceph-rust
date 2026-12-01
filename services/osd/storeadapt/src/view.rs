@@ -13,7 +13,7 @@ use denc::errno::{EIO, ENOENT};
 use denc::types::{Hobject, SpgT};
 use opexec::{
     ObjView,
-    view::{Kv, VerifiedRead},
+    view::{DataState, DedupRecord, Kv, VerifiedRead},
 };
 use std::collections::BTreeMap;
 use store::dev::{BlockDev, Clock};
@@ -100,6 +100,11 @@ impl<D: BlockDev, C: Clock> ObjView for StoreAdapter<D, C> {
         b: &[u8],
     ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), i32> {
         self.with_store(|st| st.getattr_pair(&pg_coll(spg), &gh(spg, soid), a, b))
+            .map_err(errno)
+    }
+
+    fn ov_state_attrs(&self, spg: SpgT, soid: &Hobject) -> Result<opexec::view::StateAttrs, i32> {
+        self.with_store(|st| st.getattr_pair_link(&pg_coll(spg), &gh(spg, soid), b"_", b"snapset"))
             .map_err(errno)
     }
 
@@ -265,8 +270,49 @@ impl<D: BlockDev, C: Clock> ObjView for StoreAdapter<D, C> {
         }
     }
 
+    fn ov_dedup_record(&self, spg: SpgT, key: &[u8]) -> Result<Option<DedupRecord>, i32> {
+        let Some(parts) = store::obj::dedup::parse_key(key) else {
+            return Ok(None);
+        };
+        let v = self.dedup_record(spg, key).map_err(errno)?;
+        Ok(v.and_then(|v| store::obj::dedup::RecordValue::decode(&v))
+            .map(|r| DedupRecord {
+                state: DataState {
+                    id: parts.id,
+                    dv_gen: r.dv_gen,
+                    dv: r.dv,
+                },
+                incarnation: r.incarnation,
+                version: denc::types::Eversion::new(r.ev.0, r.ev.1),
+                oid: r.oid,
+            }))
+    }
+
+    fn ov_dedup_write_cfg(&self, spg: SpgT) -> Option<opexec::view::DedupWriteCfg> {
+        peering::PgStoreOps::dedup_write_cfg(self, spg)
+    }
+
+    fn ov_dedup_admit(&self, bytes: &[u8]) -> Option<opexec::view::DedupTicket> {
+        peering::PgStoreOps::dedup_admit(self, bytes)
+    }
+
+    fn ov_data_state(&self, spg: SpgT, soid: &Hobject) -> Result<Option<DataState>, i32> {
+        match self.with_store(|st| st.data_version(&pg_coll(spg), &gh(spg, soid))) {
+            Ok(Some(d)) => Ok(d.tracking.then_some(DataState {
+                id: d.id,
+                dv_gen: d.dv_gen,
+                dv: d.dv,
+            })),
+            Ok(None) => Err(ENOENT),
+            Err(e) => Err(errno(e)),
+        }
+    }
+
     fn ov_max_item_key(&self) -> usize {
         self.with_store(|st| st.max_item_key())
+    }
+    fn ov_max_omap_key(&self) -> usize {
+        self.with_store(|st| st.max_omap_key())
     }
 
     fn ov_name_fits(&self, spg: SpgT, soid: &Hobject) -> bool {
@@ -277,11 +323,28 @@ impl<D: BlockDev, C: Clock> ObjView for StoreAdapter<D, C> {
         self.with_store(|st| st.name_is_long(&gh(spg, soid)))
     }
 
-    fn ov_nonblock(&self, on: bool) {
-        self.with_store(|st| st.set_nonblock_reads(on))
+    fn ov_nb_begin(&self) {
+        self.with_store(|st| st.set_nonblock_reads(true))
+    }
+    fn ov_nb_end(&self) {
+        self.with_store(|st| st.set_nonblock_reads(false))
     }
     fn ov_read_session(&self, session: Option<(u64, u64)>, keep: bool) {
         self.with_store(|st| st.read_session(session, keep))
+    }
+    fn ov_read_session_owner(
+        &self,
+        key: (u64, u64),
+    ) -> Option<std::rc::Rc<opexec::view::ReadSessionOwner>> {
+        let releases = self.read_releases.clone();
+        Some(std::rc::Rc::new(opexec::view::ReadSessionOwner::new(
+            move || {
+                releases.borrow_mut().push(key);
+            },
+        )))
+    }
+    fn ov_read_session_release(&self, key: (u64, u64)) {
+        self.with_store(|st| st.read_session_release(key))
     }
     fn ov_list_whole(&self) {
         self.with_store(|st| st.list_whole())
@@ -290,12 +353,13 @@ impl<D: BlockDev, C: Clock> ObjView for StoreAdapter<D, C> {
     fn ov_take_blocked(&self) -> bool {
         self.with_store(|st| st.take_blocked())
     }
-    fn ov_take_local_wait(&self) -> bool {
-        self.with_store(|st| st.take_local_wait())
-    }
 
     fn ov_loads_pending(&self) -> bool {
-        self.with_store(|st| st.loads_pending())
+        self.with_store(|st| st.wake_loads_pending())
+    }
+
+    fn ov_listing_ready(&self, key: (u64, u64)) -> bool {
+        self.with_store(|st| st.listing_ready(key))
     }
 
     fn ov_cause_begin(&self) {

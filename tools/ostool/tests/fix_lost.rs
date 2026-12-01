@@ -32,7 +32,8 @@ fn fix_lost_reports_bad_or_absent_object_info_and_continues() {
         name: b"_".to_vec().into(),
     });
     t.setattr(cid, &lost, b"_", &raw);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     for dry in [true, false] {
         let mut args = vec!["--op", "fix-lost", "--pgid", "1.0"];
         if dry {

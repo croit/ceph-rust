@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! LAB ONLY (feature `heapprof`, adr 0024; build profiles `heapprof` / `heapsys` of lab/build-host-build.sh): heap profile
+//! LAB ONLY (feature `heapprof`, adr 0024; build profiles `heapprof` / `heapsys` of internal/build-host-build.sh): heap profile
 //! of the daemon for the RSS growth hunt (doc/perf/osd-rss-growth-20261029.md).
 //!
 //! [`Prof`] wraps the global allocator (mimalloc with feature `mimalloc`, else the system allocator). It counts the live
@@ -13,7 +13,7 @@
 //! `NV_HEAPPROF_OUT=DIR` starts a thread that appends a snapshot every `NV_HEAPPROF_SECS` (10) s to
 //! `DIR/heapprof.<pid>.jsonl`: one `heap` record (live bytes and blocks, VmRSS / RssAnon / HugetlbPages, load base of
 //! the executable) and one `site` record for each of the `NV_HEAPPROF_TOP` (60) sites with the most live bytes (frames
-//! relative to the load base). `lab/heapprof-report.sh` symbolizes the sites and ranks their growth between snapshots.
+//! relative to the load base). `internal/heapprof-report.sh` symbolizes the sites and ranks their growth between snapshots.
 //! The tables (64 MiB block table, 15 MiB site table, mapped at start, touched as used) are RSS outside `live`.
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::{Cell, UnsafeCell};
@@ -649,7 +649,7 @@ mod tests {
             snap.contains(&format!("\"site\":{},", val >> SIZE_BITS)),
             "{snap}"
         );
-        // the records for lab/heapprof-report.sh (lab/heapprof-selftest.sh symbolizes them against this test binary)
+        // the records for internal/heapprof-report.sh (internal/heapprof-selftest.sh symbolizes them against this test binary)
         print!("{snap}");
         drop(v);
         assert_eq!(remove(TABLE.load(Acquire), h, p), None);

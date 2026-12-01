@@ -129,9 +129,379 @@ pub fn schema(name: &str) -> Option<&'static Schema> {
     table().get(name)
 }
 
-/// The normalized text of `raw` for option `name`, or the reason it is invalid. A name without schema (`flashstore_*`)
-/// keeps `raw` unchanged.
+/// Value grammar of a declared own option (`flashstore_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnKind {
+    /// Plain unsigned decimal (`u64`), no unit letter: the value is a count, KiB or percent, and the consumer reads it
+    /// with a whole-number parse. Ceph's `uint` grammar (one SI unit letter) does not apply.
+    Uint,
+    /// The `size` grammar ([`size`]): a byte count with an optional binary unit.
+    Size,
+}
+
+/// Declared grammar of one own option: how its value is parsed and the range its consumer declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnSchema {
+    pub kind: OwnKind,
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+}
+
+/// Every own option (`flashstore_*`) this daemon declares: the operator surface `docs/reference/configuration.md`
+/// lists. An own option that the consumer only checks its own way (a bool with `on`/`off` spellings, a CPU list, an
+/// enum, a power of two, a piecewise range) has `None` here: its value is stored as given (spec osd-lifecycle.md 2.9).
+/// A `flashstore_*` name outside this table has no consumer at all: it is still stored as given and reported at start
+/// (`WARNING CONFIG <name>=<value> is unknown`, [`crate::optclass`]), never refused.
+const OWN_OPTIONS: &[(&str, Option<OwnSchema>)] = &[
+    // numeric own options whose consumer declares a range (services/osd/croit-flashstore-osd/src/args.rs, kprod.rs,
+    // services/osd/osd/src/{portsel,nvmestore}.rs): the value is refused on the way in instead of at the start
+    (
+        "flashstore_cores",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(1),
+            max: None, // at most the CPUs in the affinity mask: a host value, checked by the placement
+        }),
+    ),
+    (
+        "flashstore_port_base",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(1),
+            max: Some(65532), // portsel: the four listeners take N..N+3
+        }),
+    ),
+    (
+        "flashstore_knet_buf_kb",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(4),
+            max: None,
+        }),
+    ),
+    (
+        "flashstore_knet_peer_cores",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(1),
+            max: Some(1024),
+        }),
+    ),
+    (
+        "flashstore_knet_store_park",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(90),
+        }),
+    ),
+    (
+        "flashstore_knet_store_irq_park",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(100),
+        }),
+    ),
+    (
+        "flashstore_knet_zc_min",
+        Some(OwnSchema {
+            kind: OwnKind::Size,
+            min: Some(0),
+            max: None,
+        }),
+    ),
+    (
+        "flashstore_knet_send_chunk_kb",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: None,
+        }),
+    ),
+    (
+        "flashstore_rdma_memory",
+        Some(OwnSchema {
+            kind: OwnKind::Size,
+            min: Some(1),
+            max: None,
+        }),
+    ),
+    (
+        "flashstore_rdma_max_sessions",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: None,
+        }),
+    ),
+    (
+        "flashstore_omap_delete_range_threshold",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(u64::MAX),
+        }),
+    ),
+    (
+        "flashstore_omap_scan_prefetch_chunks",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(1),
+            max: Some(16),
+        }),
+    ),
+    (
+        "flashstore_omap_scan_prefetch_max_chunks",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(1),
+            max: Some(16),
+        }),
+    ),
+    (
+        "flashstore_store_splinterdb_apply_threads",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(1),
+            max: Some(4),
+        }),
+    ),
+    (
+        // seconds without map-wait progress before the mon is asked for newer epochs again; 0 = off
+        "flashstore_map_reask_s",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: None,
+            max: None,
+        }),
+    ),
+    (
+        // milliseconds a device IO may take before `WARNING SLOW IO`; 0 = off
+        "flashstore_slow_io_ms",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: None,
+            max: None,
+        }),
+    ),
+    // declared, consumer-validated (no range to check on the way in)
+    ("flashstore_accept_wal_loss", None),
+    ("flashstore_dedup_ec_link", None),
+    ("flashstore_dedup_link", None),
+    ("flashstore_dedup_link_max", None),
+    ("flashstore_dedup_list", None),
+    ("flashstore_dedup_list_duty_pct", None),
+    ("flashstore_dedup_list_max_entries", None),
+    ("flashstore_dedup_list_slice_ms", None),
+    ("flashstore_dedup_min_object_size", None),
+    ("flashstore_dedup_tier", None),
+    ("flashstore_dedup_write_records", None),
+    // empty = derived from the data cache (a size or empty: stored as given, the consumer parses it)
+    ("flashstore_dedup_write_records_budget", None),
+    (
+        "flashstore_dedup_write_records_quiet_us",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(100_000),
+        }),
+    ),
+    (
+        "flashstore_dedup_write_records_slice_kib",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(4),
+            max: Some(1024),
+        }),
+    ),
+    ("flashstore_dedup_zero_objects", None),
+    ("flashstore_deep_scrub_reformat", None),
+    ("flashstore_delete_idle_fast", None),
+    ("flashstore_delete_log_s", None),
+    ("flashstore_dev", None),
+    ("flashstore_hostname", None),
+    ("flashstore_huge_dir", None),
+    ("flashstore_hugepages_mb", None),
+    ("flashstore_idle", None),
+    ("flashstore_ip", None),
+    ("flashstore_knet_balance", None),
+    ("flashstore_knet_bufs", None),
+    ("flashstore_knet_peer_steer", None),
+    ("flashstore_knet_wake", None),
+    ("flashstore_knet_zcrx", None),
+    ("flashstore_l3_placement", None),
+    ("flashstore_lcores", None),
+    ("flashstore_map_pending_bytes", None),
+    ("flashstore_mem", None),
+    (
+        // obsolete since adr 0682 (one transport): dropped with a warning, never a start failure
+        "flashstore_net",
+        None,
+    ),
+    ("flashstore_obj_cache", None),
+    ("flashstore_omap_engine", None),
+    ("flashstore_omap_lsm", None),
+    ("flashstore_omap_pile", None),
+    ("flashstore_olsm_debt_stall", None),
+    (
+        "flashstore_olsm_debt_soft",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(u64::MAX),
+        }),
+    ),
+    (
+        "flashstore_olsm_debt_hard",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(u64::MAX),
+        }),
+    ),
+    (
+        "flashstore_olsm_debt_resume",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(u64::MAX),
+        }),
+    ),
+    (
+        "flashstore_olsm_debt_max_delay_ms",
+        Some(OwnSchema {
+            kind: OwnKind::Uint,
+            min: Some(0),
+            max: Some(u64::MAX / 1_000_000),
+        }),
+    ),
+    ("flashstore_omap_scan_prefetch", None),
+    ("flashstore_omap_scan_prefetch_adaptive", None),
+    ("flashstore_olsm_tombstone_cleanup", None),
+    ("flashstore_olsm_read_consolidation", None),
+    ("flashstore_peering_trace_ms", None),
+    ("flashstore_prewrite", None),
+    ("flashstore_rdma", None),
+    ("flashstore_rdma_placement", None),
+    ("flashstore_rdma_source_pull", None),
+    ("flashstore_read_errors_warn_lifetime", None),
+    ("flashstore_repop_credit", None),
+    ("flashstore_report_objectstore", None),
+    ("flashstore_rocksdb_background_jobs", None),
+    ("flashstore_rocksdb_dir", None),
+    ("flashstore_rocksdb_high_threads", None),
+    ("flashstore_rocksdb_l0_slowdown_trigger", None),
+    ("flashstore_rocksdb_l0_stop_trigger", None),
+    ("flashstore_rocksdb_low_threads", None),
+    ("flashstore_rocksdb_profile", None),
+    ("flashstore_rocksdb_wal", None),
+    ("flashstore_rocksdb_worker_cpu", None),
+    ("flashstore_rocksdb_write_buffer_number", None),
+    ("flashstore_scrub_max_inconsistent_reports", None),
+    ("flashstore_scrub_operator_limits", None),
+    ("flashstore_scrub_slice_bytes", None),
+    ("flashstore_sed_opal_enable", None),
+    ("flashstore_sed_unlock_wait", None),
+    ("flashstore_steer", None),
+    ("flashstore_store_backend", None),
+    ("flashstore_store_base_pct", None),
+    ("flashstore_store_ckpt_delta_leaves", None),
+    ("flashstore_store_ckpt_slice", None),
+    ("flashstore_store_compact_helpers", None),
+    ("flashstore_store_defrag_cells", None),
+    ("flashstore_store_keep_windows", None),
+    ("flashstore_store_lend_auto", None),
+    ("flashstore_store_lend_retry_ms", None),
+    ("flashstore_store_lend_wm_pct", None),
+    ("flashstore_store_park_lookahead", None),
+    ("flashstore_store_pf_retain", None),
+    ("flashstore_store_pile_file_slice", None),
+    ("flashstore_store_pile_merge_drop_removals", None),
+    ("flashstore_store_pile_run_min", None),
+    ("flashstore_store_pile_scan_ahead", None),
+    ("flashstore_store_pile_scan_file", None),
+    ("flashstore_store_pile_spill_slice", None),
+    ("flashstore_store_reclaim_hyst_pct", None),
+    ("flashstore_store_reclaim_mbps", None),
+    ("flashstore_store_shards", None),
+    ("flashstore_store_shared_clone", None),
+    ("flashstore_store_small_dense", None),
+    ("flashstore_store_splinterdb_cache_stats", None),
+    ("flashstore_store_splinterdb_checkpoint_log_bytes", None),
+    ("flashstore_store_splinterdb_cleaner_isolation", None),
+    ("flashstore_store_splinterdb_defer_log_writeback", None),
+    ("flashstore_store_splinterdb_dir", None),
+    ("flashstore_store_splinterdb_io", None),
+    ("flashstore_store_splinterdb_memtable_maintenance", None),
+    ("flashstore_store_splinterdb_normal_maintenance", None),
+    ("flashstore_store_splinterdb_pipelined_barrier", None),
+    ("flashstore_store_splinterdb_prefetch_bytes", None),
+    ("flashstore_store_splinterdb_scan_readahead_pages", None),
+    ("flashstore_store_trim", None),
+    ("flashstore_store_val_comp_min", None),
+    ("flashstore_store_val_ext_min", None),
+    ("flashstore_store_wal_coalesce", None),
+    ("flashstore_trace_ring", None),
+    ("flashstore_trace_sample", None),
+    ("flashstore_warn_isa_decode_cache", None),
+    ("flashstore_warn_on_read_errors", None),
+];
+
+/// `name` is a declared own option (`flashstore_*` with a row in [`OWN_OPTIONS`]): some consumer reads it.
+pub fn declared_own(name: &str) -> bool {
+    OWN_OPTIONS.iter().any(|(n, _)| *n == name)
+}
+
+/// Declared grammar and range of the own option `name`, `None` for a name without a row or with a row whose value the
+/// consumer parses itself.
+pub fn own_schema(name: &str) -> Option<&'static OwnSchema> {
+    OWN_OPTIONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .and_then(|(_, s)| s.as_ref())
+}
+
+/// The normalized text of a declared own option's value, or the reason it is invalid: the range is the consumer's
+/// (`OwnSchema`), so a bad value is refused before it reaches the option, like a Ceph option's (spec 2.9).
+fn normalize_own(s: &OwnSchema, raw: &str) -> Result<String, String> {
+    let (text, num) = match s.kind {
+        OwnKind::Uint => {
+            let t = raw.trim();
+            let v: u64 = t
+                .parse()
+                .map_err(|_| format!("expected an unsigned whole number, got '{raw}'"))?;
+            (v.to_string(), v)
+        }
+        OwnKind::Size => {
+            let v = iec(raw.trim())?;
+            (v.to_string(), v)
+        }
+    };
+    if let Some(m) = s.min
+        && num < m
+    {
+        return Err(format!("Value '{text}' is below minimum {m}"));
+    }
+    if let Some(m) = s.max
+        && num > m
+    {
+        return Err(format!("Value '{text}' exceeds maximum {m}"));
+    }
+    Ok(text)
+}
+
+/// The normalized text of `raw` for option `name`, or the reason it is invalid. An own option (`flashstore_*`) is
+/// parsed by its declared grammar when it has one and keeps `raw` unchanged otherwise. The `debug_<subsys>` levels are
+/// generated options the pinned schema does not list: their type is `N` or `N/M` ([`crate::loglevel::Level`]), and a
+/// value that does not parse is refused here like any other.
 pub fn normalize(name: &str, raw: &str) -> Result<String, String> {
+    if crate::loglevel::Subsys::from_config(name).is_some() {
+        return crate::loglevel::Level::parse(raw).map(crate::loglevel::Level::text);
+    }
+    if let Some(s) = own_schema(name) {
+        return normalize_own(s, raw);
+    }
     let Some(s) = schema(name) else {
         return Ok(raw.to_owned());
     };
@@ -330,6 +700,62 @@ fn timespan(s: &str) -> Result<u64, String> {
 mod tests {
     use super::*;
 
+    /// The declared own options are exactly the operator surface `docs/reference/configuration.md` documents (item 8):
+    /// a documented `flashstore_*` row missing here would make an operator's setting "unknown", a row here without a
+    /// documented option would be a surface nobody describes. Both are silent misconfigurations, so this fails.
+    #[test]
+    fn declared_own_options_are_the_documented_operator_surface() {
+        const DOCS: &str = include_str!("../../../../docs/reference/configuration.md");
+        let mut docs: Vec<String> = DOCS
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `flashstore_"))
+            .filter_map(|r| r.split('`').next())
+            .map(|n| format!("flashstore_{n}"))
+            .collect();
+        docs.sort();
+        docs.dedup();
+        let mut ours: Vec<String> = OWN_OPTIONS
+            .iter()
+            .map(|(n, _)| *n)
+            .map(str::to_owned)
+            .collect();
+        ours.sort();
+        ours.dedup();
+        assert_eq!(
+            ours, docs,
+            "declared own options vs docs/reference/configuration.md"
+        );
+        // the docs table is the full list, not an empty parse
+        assert!(ours.len() > 100, "{} own options", ours.len());
+    }
+
+    /// A declared own option's range is the consumer's and is enforced on the way in (spec 2.9): the text names the
+    /// value and the bound, and the plain-decimal grammar of a count/KiB option does not accept Ceph's unit letter.
+    #[test]
+    fn own_option_ranges_come_from_the_consumer() {
+        let e = normalize("flashstore_port_base", "0").unwrap_err();
+        assert!(e.contains("below minimum 1"), "{e}");
+        let e = normalize("flashstore_port_base", "65533").unwrap_err();
+        assert!(e.contains("exceeds maximum 65532"), "{e}");
+        assert_eq!(normalize("flashstore_port_base", " 7000 ").unwrap(), "7000");
+        assert!(
+            normalize("flashstore_knet_buf_kb", "7K").is_err(),
+            "plain number"
+        );
+        assert!(normalize("flashstore_store_splinterdb_apply_threads", "5").is_err());
+        assert_eq!(normalize("flashstore_slow_io_ms", "0").unwrap(), "0");
+        assert!(
+            normalize("flashstore_slow_io_ms", "1s").is_err(),
+            "plain milliseconds"
+        );
+        // an own option without a declared range keeps its text as given
+        assert_eq!(
+            normalize("flashstore_lcores", " 2-5 ").unwrap(),
+            " 2-5 ",
+            "consumer parses it"
+        );
+        assert_eq!(normalize("flashstore_rdma", "on").unwrap(), "on");
+    }
     fn ok(name: &str, raw: &str) -> String {
         normalize(name, raw).unwrap_or_else(|e| panic!("{name}={raw:?}: {e}"))
     }

@@ -16,6 +16,7 @@ mod common;
 use cls::mem::{MemCtx, MemStore};
 use cls::registry;
 use common::{mask_lock, norm_bytes};
+use denc::types::Time;
 use messages::Header2;
 use msgr2::{Banner, Decoder as FrameDecoder};
 use opwire::consts::{op as code, opflag};
@@ -326,7 +327,7 @@ fn replay(prefix: &str) -> (Vec<String>, usize) {
     for ex in scenario(prefix) {
         let m = &ex.req;
         if m.mtime.sec != 0 {
-            store.env.now = m.mtime;
+            store.env.now = Time::from_wire(m.mtime);
         }
         store.env.origin.name = denc::types::EntityName::client(ex.client);
         if !seeded {
@@ -360,7 +361,7 @@ fn replay(prefix: &str) -> (Vec<String>, usize) {
         if !has_call {
             continue;
         }
-        let center = store.env.now.sec;
+        let center = store.env.now.to_wire().sec;
         let want = &ex.rep;
         let calls: Vec<String> = m
             .ops

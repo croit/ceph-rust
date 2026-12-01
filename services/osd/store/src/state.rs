@@ -11,6 +11,7 @@ use crate::alloc::{Alloc, CHUNK_BLOCKS, CHUNK_BYTES};
 use crate::dev::{BlockDev, Clock};
 use crate::error::{Result, StoreError};
 use crate::fx::FxMap;
+use crate::obj::keys::{OmapId, omap_range};
 use crate::runs::{Hit, RunBlob, RunSet, is_tomb, omap_id};
 use crate::sio::Sio;
 use crate::tree::{NO_LEG, PathSet, ScanCursor, ScanStatus, SortedCursor, Tree};
@@ -28,7 +29,7 @@ pub enum Op {
     /// Move the live entries in `[a, b)` of the runs of object `id` with lsn <= `upto` into the tree (newest of those
     /// runs per key); `fin`: the last slice of that merge, those runs leave. A record of merges holds nothing else.
     RunMerge {
-        id: u64,
+        id: OmapId,
         upto: u64,
         a: Vec<u8>,
         b: Vec<u8>,
@@ -37,6 +38,30 @@ pub enum Op {
     /// Omap op of the omap LSM engine (adr 0610, store with `FEAT_OMAP_LSM`): into the shard's memtable, no tree page
     /// touched. Replay inserts it when its lsn is above the manifest's `flushed_lsn`.
     Omap(crate::olsm::wire::OOp),
+    /// Pile tier (adr 0815, store with `FEAT_OMAP_PILE`): the live entries of every run with order lsn <= `upto` were
+    /// written into a pile run (the record's manifest put and data extents); those runs leave the run set and the WAL
+    /// floor. A record of its own (plus the manifest put).
+    PileSpill {
+        upto: u64,
+    },
+    /// Pile tier (adr 0815): merged pile entries of one object's key slice, into the tree as one sorted batch (an empty
+    /// value record removes its key). Never kills run entries: the runs are newer than the pile.
+    PileFile(RunBlob),
+    /// Pile tier with `FEAT_PILE_FILE_REF` (adr 0815 am. 26): a filing slice logged by reference (sources, key bounds,
+    /// range cutoffs, count and crc); applied like `PileFile` from its entries, built by the filing or resolved from the
+    /// pile chunks at replay.
+    PileFileRef(Box<crate::pile::FileRef>),
+}
+
+impl Op {
+    /// The entries of a filing slice (`PileFile`, or a `PileFileRef` built or resolved).
+    pub fn pile_file_blob(&self) -> Option<&RunBlob> {
+        match self {
+            Op::PileFile(b) => Some(b),
+            Op::PileFileRef(f) => f.blob.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// New data blocks written by a txn: `nblk` 4 KiB blocks at engine block address `blk`, with per-block crc32c
@@ -45,8 +70,11 @@ pub enum Op {
 pub struct Extent {
     pub blk: u64,
     pub nblk: u32,
-    pub crcs: Vec<u32>,
+    pub crcs: Crcs,
 }
+
+/// Block crcs of one extent: inline for one or two blocks (the 4K/8K write: no heap allocation, same size as a `Vec`).
+pub type Crcs = smallvec::SmallVec<[u32; 2]>;
 
 /// One committed transaction as stored in the WAL.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -61,8 +89,11 @@ pub struct Record {
 
 impl Record {
     /// The record is applied and encoded: its key and value vectors go back to the thread's pool ([`crate::vpool`]).
-    pub fn recycle(self) {
-        for op in self.ops {
+    /// The emptied `ops` and `frees` vectors are returned (the shard keeps them for the next txn when they are small:
+    /// a 4K write does not allocate them again).
+    pub fn recycle(self) -> (Vec<Op>, Vec<(u64, u32)>) {
+        let mut ops = self.ops;
+        for op in ops.drain(..) {
             match op {
                 Op::Put(k, v) => {
                     crate::vpool::give(k);
@@ -73,9 +104,16 @@ impl Record {
                     crate::vpool::give(a);
                     crate::vpool::give(b);
                 }
-                Op::RunPut(_) | Op::Omap(_) => {}
+                Op::RunPut(_)
+                | Op::Omap(_)
+                | Op::PileSpill { .. }
+                | Op::PileFile(_)
+                | Op::PileFileRef(_) => {}
             }
         }
+        let mut frees = self.frees;
+        frees.clear();
+        (ops, frees)
     }
 }
 
@@ -202,6 +240,9 @@ pub struct State {
     pub vc_min: usize,
     /// Merged run values stored compressed / tried (stats).
     pub run_vcomp: (u64, u64),
+    /// Value-compression dictionaries installed (adr 0021 am. 58): applied `Z` puts (staged ones of abandoned stages and
+    /// dry runs never count), since mount (replay re-applies them).
+    pub dict_installs: u64,
     /// Compression attempts of merged run values, sampled per value class across merge records (live and replay alike: a
     /// record may store either form of a value), and the coding scratch.
     vc: crate::obj::onode::VcAdapt,
@@ -214,12 +255,16 @@ pub struct State {
     pub(crate) splinter_mem: Option<crate::foreign_mem::Buffers>,
     /// Mount replay: omap ops of the replayed records, in lsn order (see [`State::olsm_collect`]).
     pub olsm_replay: Option<Vec<(u64, crate::olsm::wire::OOp)>>,
+    /// The store has the omap pile tier (`FEAT_OMAP_PILE`, adr 0815): pile ops are valid only then.
+    pub pile: bool,
+    /// Filing slices are logged by reference (`FEAT_PILE_FILE_REF`, adr 0815 am. 26): `PileFileRef` is valid only then.
+    pub pile_ref: bool,
 }
 
 /// The merge slice and run set version [`State::mix`] was built for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MixTag {
-    id: u64,
+    id: OmapId,
     upto: u64,
     a: Vec<u8>,
     b: Vec<u8>,
@@ -292,6 +337,24 @@ impl crate::tree::SortedSrc for MixSrc<'_, '_> {
     }
 }
 
+/// The entries of a pile filing slice (adr 0815) in key order, values packed as merged; a removal keeps its empty value.
+struct BlobSrc<'r, 'c> {
+    blob: &'r RunBlob,
+    at: usize,
+    comp: &'r mut MergeComp<'c>,
+}
+
+impl crate::tree::SortedSrc for BlobSrc<'_, '_> {
+    fn key(&self) -> Option<&[u8]> {
+        (self.at < self.blob.len()).then(|| self.blob.key(self.at))
+    }
+    fn take(&mut self, out: &mut crate::page::Ents) {
+        let (k, v) = self.blob.entry(self.at);
+        out.push(k, self.comp.pack(v));
+        self.at += 1;
+    }
+}
+
 /// Key of a tree put or removal: its run entries die (the runs are older, adr 0476), values unread.
 fn tree_key(op: &Op) -> Option<&[u8]> {
     match op {
@@ -333,6 +396,7 @@ impl State {
             pcur: Default::default(),
             vc_min: 0,
             run_vcomp: (0, 0),
+            dict_installs: 0,
             vc: Default::default(),
             vc_buf: Vec::new(),
             olsm: None,
@@ -341,6 +405,8 @@ impl State {
             #[cfg(feature = "splinterdb")]
             splinter_mem: None,
             olsm_replay: None,
+            pile: false,
+            pile_ref: false,
         }
     }
 
@@ -425,7 +491,7 @@ impl State {
                     }
                 }
                 Op::RunMerge { id, a, b, .. } => {
-                    if a >= b || omap_id(a) != Some(*id) {
+                    if a >= b || omap_id(a) != Some(*id) || *b > omap_range(*id).1 {
                         return Err(StoreError::Invalid("bad run merge range"));
                     }
                 }
@@ -439,7 +505,56 @@ impl State {
                         return Err(StoreError::Invalid("malformed omap LSM op"));
                     }
                 }
+                Op::PileSpill { .. } if !self.pile => {
+                    return Err(StoreError::Invalid(
+                        "pile op on a store without the pile tier",
+                    ));
+                }
+                Op::PileSpill { .. } => {}
+                Op::PileFile(_) | Op::PileFileRef(_) if !self.pile => {
+                    return Err(StoreError::Invalid(
+                        "pile op on a store without the pile tier",
+                    ));
+                }
+                Op::PileFileRef(_) if !self.pile_ref => {
+                    return Err(StoreError::Invalid(
+                        "pile filing reference on a store without them",
+                    ));
+                }
+                Op::PileFileRef(f) if f.blob.is_none() => {
+                    return Err(StoreError::Invalid("unresolved pile filing reference"));
+                }
+                // the WAL decoder would refuse it: logged, the record would fail every later mount
+                Op::PileFileRef(f) if !f.replayable(rec.lsn) => {
+                    return Err(StoreError::Invalid(
+                        "pile filing reference the WAL replay would refuse",
+                    ));
+                }
+                Op::PileFile(_) | Op::PileFileRef(_) => {
+                    let r = op.pile_file_blob().expect("entries checked above");
+                    if (0..r.len()).any(|i| {
+                        let (k, v) = r.entry(i);
+                        k.len() > mk || 4 + k.len() + v.len() > me
+                    }) {
+                        return Err(StoreError::Invalid("pile entry too large for a tree page"));
+                    }
+                }
             }
+        }
+        // pile records (adr 0815): a spill or a filing slice is a record of its own; only manifest puts go with it
+        let pile = |o: &Op| {
+            matches!(
+                o,
+                Op::PileSpill { .. } | Op::PileFile(_) | Op::PileFileRef(_)
+            )
+        };
+        if rec.ops.iter().any(pile)
+            && (rec.ops.iter().filter(|o| pile(o)).nth(1).is_some()
+                || !rec.ops.iter().all(|o| {
+                    pile(o) || matches!(o, Op::Put(k, _) if k.first() == Some(&crate::pile::T_PILE))
+                }))
+        {
+            return Err(StoreError::Invalid("pile op mixed with other ops"));
         }
         // runs come after the record's tree ops (the stage emits them last; the tree ops kill run entries as they are
         // before the record); merges are records of their own
@@ -467,7 +582,7 @@ impl State {
             .nth(1)
             .is_some()
         {
-            let mut ids: Vec<u64> = rec
+            let mut ids: Vec<OmapId> = rec
                 .ops
                 .iter()
                 .filter_map(|o| match o {
@@ -564,10 +679,12 @@ impl State {
         self.check(rec)?;
         self.touched_chunks(rec);
         let h = self.tree.height() as usize + 2;
-        let has_range = rec
-            .ops
-            .iter()
-            .any(|o| matches!(o, Op::DelRange(..) | Op::RunMerge { .. }));
+        let has_range = rec.ops.iter().any(|o| {
+            matches!(
+                o,
+                Op::DelRange(..) | Op::RunMerge { .. } | Op::PileFile(_) | Op::PileFileRef(_)
+            )
+        });
         let alloc_change = !rec.data.is_empty() || !rec.frees.is_empty();
         // a tree op kills the run entries of its key before its walk, which must not miss after that (reads would see
         // the tree's older state meanwhile): a key a run holds live (a value or a removal) takes the probed path
@@ -614,9 +731,31 @@ impl State {
                         .probe_range(a, b)
                         .map(|_| self.tree.probe_range_paths(a, b, &mut self.ps))
                 }
-                Op::RunPut(..) | Op::Omap(_) => {
+                Op::RunPut(..) | Op::Omap(_) | Op::PileSpill { .. } => {
                     self.at.push(NO_LEG);
                     Ok(())
+                }
+                Op::PileFile(_) | Op::PileFileRef(_) => {
+                    let blob = op
+                        .pile_file_blob()
+                        .expect("check() refuses unresolved references");
+                    self.at.push(NO_LEG);
+                    let mut r = Ok(());
+                    let (tree, ps, cur) = (&mut self.tree, &mut self.ps, &mut self.mcur);
+                    cur.reset();
+                    for i in 0..blob.len() {
+                        let (k, v) = blob.entry(i);
+                        // a removal's leaf is probed too (the batch removes the key there), it never splits
+                        match tree.probe_sorted(cur, k, ps) {
+                            Ok(()) if !is_tomb(v) => {
+                                ps.note_put();
+                                put_bytes += 4 + k.len() + v.len();
+                            }
+                            Ok(()) => {}
+                            Err(e) => r = Err(e),
+                        }
+                    }
+                    r
                 }
                 Op::RunMerge { id, upto, a, b, .. } => {
                     self.at.push(NO_LEG);
@@ -648,8 +787,9 @@ impl State {
                     crate::dbg::prep_miss(match op {
                         Op::Put(k, _) | Op::Del(k) => k,
                         Op::DelRange(a, _) | Op::RunMerge { a, .. } => a,
-                        Op::RunPut(r) => r.first(),
-                        Op::Omap(_) => &[],
+                        Op::RunPut(r) | Op::PileFile(r) => r.first(),
+                        Op::PileFileRef(f) => f.blob.as_ref().map_or(&[][..], |b| b.first()),
+                        Op::Omap(_) | Op::PileSpill { .. } => &[],
                     });
                 }
                 Err(e) => return Err(e),
@@ -715,9 +855,12 @@ impl State {
                     }
                     self.pc.set(k, Some(v));
                     if k.len() == 2 && k[0] == b'Z' && (k[1] as usize) < 64 {
-                        let _ = self.dicts.slots[k[1] as usize].set(std::sync::Arc::new(
-                            crate::obj::onode::ZDict::new(v.clone()),
-                        ));
+                        let installed = self.dicts.slots[k[1] as usize]
+                            .set(std::sync::Arc::new(crate::obj::onode::ZDict::new(
+                                v.clone(),
+                            )))
+                            .is_ok();
+                        self.dict_installs += u64::from(installed);
                     }
                 }
                 Op::Del(k) => {
@@ -799,6 +942,32 @@ impl State {
                         self.runs.retire(*id, *upto, a, b);
                     }
                 }
+                Op::PileSpill { upto } => {
+                    *torn = true;
+                    self.runs.drop_through(*upto);
+                }
+                Op::PileFile(_) | Op::PileFileRef(_) => {
+                    let blob = op
+                        .pile_file_blob()
+                        .expect("check() refuses unresolved references");
+                    let mut comp = MergeComp {
+                        min: self.vc_min,
+                        dicts: &self.dicts,
+                        stats: &mut self.run_vcomp,
+                        vc: &mut self.vc,
+                        cv: &mut self.vc_buf,
+                    };
+                    let (tree, pc) = (&mut self.tree, &mut self.pc);
+                    let cur = &mut self.mcur;
+                    cur.reset();
+                    *torn = true;
+                    let mut src = BlobSrc {
+                        blob,
+                        at: 0,
+                        comp: &mut comp,
+                    };
+                    tree.write_sorted_batch(cur, &mut src, |k, v| pc.set(k, v))?;
+                }
             }
         }
         *torn = true;
@@ -835,7 +1004,7 @@ impl State {
 
     /// Fill [`State::mix`] with the merge positions of the slice `[a, b)` of object `id`'s runs up to order `upto`,
     /// unless it already holds them for the current run set.
-    fn merge_positions(&mut self, id: u64, upto: u64, a: &[u8], b: &[u8]) {
+    fn merge_positions(&mut self, id: OmapId, upto: u64, a: &[u8], b: &[u8]) {
         let ver = self.runs.ver();
         if self
             .mix_tag
@@ -860,7 +1029,7 @@ impl State {
     /// `prepare` and `apply` of the slice `[a, returned key or end)` reuse the positions.
     pub fn plan_merge(
         &mut self,
-        id: u64,
+        id: OmapId,
         upto: u64,
         a: &[u8],
         end: &[u8],
@@ -909,7 +1078,8 @@ impl State {
                         self.runs.retire(*id, *upto, a, b);
                     }
                 }
-                Op::Omap(_) => {}
+                Op::PileSpill { upto } => self.runs.drop_through(*upto),
+                Op::Omap(_) | Op::PileFile(_) | Op::PileFileRef(_) => {}
             }
         }
     }

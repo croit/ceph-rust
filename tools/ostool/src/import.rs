@@ -89,7 +89,7 @@ fn commit_split<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>, ops: Vec<TOp<'static>>
     let mut t = OTxn::new();
     t.sys = true;
     t.ops = ops;
-    let mut ops = match c.ad.with_store(|s| s.commit(&t)) {
+    let mut ops = match c.ad.with_store(|s| s.commit(&store::Mounting::new(), &t)) {
         Err(store::obj::ObjError::TooLarge) => std::mem::take(&mut t.ops),
         r => return r.map_err(Fail::from),
     };
@@ -345,7 +345,7 @@ pub fn op_import<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> R {
                 TxnBytes::Owned(vec![1u8]),
             )],
         });
-        ad.with_store(|s| s.commit(&t))?;
+        ad.with_store(|s| s.commit(&store::Mounting::new(), &t))?;
     }
     let r = import_objects(c, &mut rd, spg, &pm, pg_num);
     let r = r.and_then(|skipped| {
@@ -353,7 +353,11 @@ pub fn op_import<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> R {
         finish_pg(c, spg, ms)
     });
     if let Err(e) = r {
-        if !dry && let Err(cleanup) = c.ad.remove_pg(spg) {
+        if !dry
+            && let Err(cleanup) =
+                c.ad.remove_pg_async(spg, false)
+                    .and_then(|()| c.ad.finish_removals())
+        {
             // the original error keeps the exit status; the marker stays durable and the next mount sweeps it
             writeln!(c.err, "PG {spg} stays marked for removal: {cleanup}")?;
         }
@@ -568,6 +572,7 @@ fn import_one<D: BlockDev, C: Clock, R2: Read>(
         }
         if !ops.is_empty() {
             c.ad.try_submit(
+                &store::Mounting::new(),
                 spg,
                 &StoreTxn {
                     ops: vec![StoreOp::SnapMap(ops)],
@@ -658,6 +663,7 @@ fn finish_pg<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, spg: SpgT, ms: fmt::M
         dups: Default::default(),
     };
     ad.try_submit(
+        &store::Mounting::new(),
         spg,
         &StoreTxn {
             ops: vec![StoreOp::LogReplace(Box::new(base))],
@@ -666,6 +672,7 @@ fn finish_pg<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, spg: SpgT, ms: fmt::M
     // dup records (at most `osd_pg_log_dups_tracked`, one small record each): one txn
     if !dups.is_empty() {
         ad.try_submit(
+            &store::Mounting::new(),
             spg,
             &StoreTxn {
                 ops: vec![StoreOp::LogDups(Vec::from(dups))],
@@ -679,7 +686,7 @@ fn finish_pg<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, spg: SpgT, ms: fmt::M
         } else {
             StoreOp::LogAppend(ch.to_vec())
         };
-        ad.try_submit(spg, &StoreTxn { ops: vec![op] })?;
+        ad.try_submit(&store::Mounting::new(), spg, &StoreTxn { ops: vec![op] })?;
     }
     // The encoded head can be newer than the last retained entry (for example
     // after filtering or mark-complete). Restore it for EC as well, then restore
@@ -691,9 +698,10 @@ fn finish_pg<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, spg: SpgT, ms: fmt::M
             rollback_info_trimmed_to,
         });
     }
-    ad.try_submit(spg, &StoreTxn { ops })?;
+    ad.try_submit(&store::Mounting::new(), spg, &StoreTxn { ops })?;
     // missing set
     ad.try_submit(
+        &store::Mounting::new(),
         spg,
         &StoreTxn {
             ops: vec![StoreOp::MissingClear {
@@ -709,6 +717,7 @@ fn finish_pg<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, spg: SpgT, ms: fmt::M
         .collect();
     for ch in items.chunks(STATE_CHUNK) {
         ad.try_submit(
+            &store::Mounting::new(),
             spg,
             &StoreTxn {
                 ops: vec![StoreOp::Missing(ch.to_vec())],
@@ -743,7 +752,8 @@ fn finish_pg<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, spg: SpgT, ms: fmt::M
             replwire::pgmeta::REMOVE_KEY.as_bytes().to_vec(),
         )],
     });
-    ad.with_store(|s| s.commit(&t)).map_err(Fail::from)
+    ad.with_store(|s| s.commit(&store::Mounting::new(), &t))
+        .map_err(Fail::from)
 }
 
 // ------------------------------------------------------------------ dump-export

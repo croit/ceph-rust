@@ -4,14 +4,19 @@
 //! Classic `smart` route (adr 0056 am. 2, doc/spec/devicehealth.md "Classic SMART probe"): the OSD runs without
 //! CAP_SYS_ADMIN, so on the kernel tier the NVMe admin passthrough is refused. Classic Ceph then gets the data from
 //! `sudo smartctl -x --json=o /dev/<dev>` plus, for a known vendor, `sudo nvme <vendor> smart-log-add --json /dev/<dev>`
-//! (sudoers rule of the ceph packages) and returns smartctl's JSON object with the vendor additions merged in. This module
-//! runs the same two commands (`-n`: never ask for a password) and builds the same object. Runs on the SMART refresh
-//! thread only, never on a core; every child has a hard timeout.
+//! and returns smartctl's JSON object with the vendor additions merged in. This module runs the same two commands through
+//! the package's root helper, `sudo -n <HEALTH> smartctl|nvme-smart-log-add` (the helper validates every argument, so the
+//! sudoers rule needs no argument patterns), and builds the same object. Runs on the SMART refresh thread only, never on
+//! a core; every child has a hard timeout.
 use serde_json::{Value, json};
 use std::os::fd::AsRawFd;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+
+/// The root helper the sudoers file allows (`/etc/sudoers.d/croit-flashstore-smartctl`): mode + arguments, then it runs
+/// `/usr/sbin/smartctl` resp. `/usr/sbin/nvme` as root. Never a sudoers argument pattern, which sudo-rs rejects.
+pub const HEALTH: &str = "/usr/libexec/croit-flashstore-osd/croit-flashstore-health";
 
 /// Classic `osd_smart_report_timeout` default: seconds per child process.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,12 +32,12 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Runs `sudo -n <args>`; `Err` = the child could not be started, read, or timed out.
+/// Runs `sudo -n <HEALTH> ...`; `Err` = the child could not be started, read, or timed out.
 pub type Runner<'a> = &'a dyn Fn(&[&str]) -> Result<Output, String>;
 
-/// The real runner: `sudo -n <args>` with stdin closed and a hard timeout (loud when it fires). `sudo` is resolved in
-/// the fixed root-owned system dirs ([`hwcheck::action::SYSTEM_PATH`], incl. the NixOS setuid wrapper), never through
-/// the inherited `PATH` (a poisoned `PATH` in a root OSD would run a foreign binary as root).
+/// The real runner: `sudo -n <HEALTH> <args>` with stdin closed and a hard timeout (loud when it fires). `sudo` is
+/// resolved in the fixed root-owned system dirs ([`hwcheck::action::SYSTEM_PATH`], incl. the NixOS setuid wrapper), never
+/// through the inherited `PATH` (a poisoned `PATH` in a root OSD would run a foreign binary as root).
 pub fn run_sudo(args: &[&str]) -> Result<Output, String> {
     let sudo = hwcheck::action::resolve("sudo").ok_or_else(|| {
         format!(
@@ -215,7 +220,7 @@ fn smartctl_failed(o: &Output) -> bool {
 /// lowercase drive vendor (see [`vendor`]); empty = unknown.
 pub fn metrics(name: &str, vendor: &str, run: Runner) -> Value {
     let dev = format!("/dev/{name}");
-    let mut base = match run(&["smartctl", "-x", "--json=o", &dev]) {
+    let mut base = match run(&[HEALTH, "smartctl", &dev]) {
         Err(e) => error_obj("smartctl failed", &dev, -EINVAL, &e),
         Ok(o) if smartctl_failed(&o) => {
             let msg = format!(
@@ -240,7 +245,7 @@ pub fn metrics(name: &str, vendor: &str, run: Runner) -> Value {
         return base;
     }
     b.insert("nvme_vendor".into(), json!(vendor));
-    match run(&["nvme", vendor, "smart-log-add", "--json", &dev]) {
+    match run(&[HEALTH, "nvme-smart-log-add", vendor, &dev]) {
         Ok(o) if o.code == Some(0) => match serde_json::from_str::<Value>(&o.stdout) {
             Ok(v) => {
                 b.insert("nvme_smart_health_information_add_log".into(), v);
@@ -360,9 +365,9 @@ mod tests {
 
     #[test]
     fn json_passthrough_with_vendor_additions() {
-        let run = |a: &[&str]| match a[0] {
+        let run = |a: &[&str]| match a[1] {
             "smartctl" => {
-                assert_eq!(a, ["smartctl", "-x", "--json=o", "/dev/nvme2n1"]);
+                assert_eq!(a, [HEALTH, "smartctl", "/dev/nvme2n1"]);
                 // exit status 32 (old self-test errors) only flags findings: data is still valid
                 ok(
                     32,
@@ -371,10 +376,7 @@ mod tests {
                 )
             }
             _ => {
-                assert_eq!(
-                    a,
-                    ["nvme", "samsung", "smart-log-add", "--json", "/dev/nvme2n1"]
-                );
+                assert_eq!(a, [HEALTH, "nvme-smart-log-add", "samsung", "/dev/nvme2n1"]);
                 ok(0, r#"{"Device stats":{"x":1}}"#, "")
             }
         };
@@ -392,7 +394,7 @@ mod tests {
     #[test]
     fn unknown_vendor_skips_the_nvme_command() {
         let run = |a: &[&str]| {
-            assert_eq!(a[0], "smartctl");
+            assert_eq!(a[1], "smartctl");
             ok(0, r#"{"a":1}"#, "")
         };
         let v = metrics("nvme0n1", "", &run);
@@ -438,7 +440,7 @@ mod tests {
 
     #[test]
     fn vendor_command_failures_are_recorded_not_fatal() {
-        let run = |a: &[&str]| match a[0] {
+        let run = |a: &[&str]| match a[1] {
             "smartctl" => ok(0, r#"{"a":1}"#, ""),
             _ => ok(1, "", "no such vendor"),
         };
@@ -451,7 +453,7 @@ mod tests {
                 .unwrap()
                 .contains("no such vendor")
         );
-        let badj = |a: &[&str]| match a[0] {
+        let badj = |a: &[&str]| match a[1] {
             "smartctl" => ok(0, "{}", ""),
             _ => ok(0, "oops", ""),
         };

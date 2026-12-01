@@ -104,7 +104,9 @@ fn generations_are_distinct_objects_invisible_to_listing() {
     assert_eq!(stash[&(a.clone(), 7)].data, [0, 0, b'2', b'3', b'4', b'5']);
     // not in objects(), stats, scrub, ec_read of the live name
     assert_eq!(m.objects(spg()).len(), 1);
-    let p = m.build_scrub_map(spg(), &Hobject::MIN(), &Hobject::MAX(), true, 10, u64::MAX);
+    let p = m
+        .build_scrub_map(spg(), &Hobject::MIN(), &Hobject::MAX(), true, 10, u64::MAX)
+        .expect("scrub slice");
     assert_eq!(p.objects.len(), 1);
     assert_eq!(m.ec_read(spg(), &a, 0, 100).unwrap().1, 10);
 }

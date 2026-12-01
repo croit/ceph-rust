@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -438,7 +438,7 @@ fn contextual_notify_preserves_snapshot_fullness_and_zero_server_default_without
             RequestContext {
                 snapid: 123,
                 full_policy: FullPolicy::Try,
-                mtime: denc::types::UTime::new(8, 9),
+                mtime: denc::types::Time::new(8, 9),
                 ..Default::default()
             },
         )
@@ -460,7 +460,7 @@ fn contextual_notify_preserves_snapshot_fullness_and_zero_server_default_without
     );
 }
 #[test]
-fn contextual_write_charges_snapshot_capacity_and_rejection_preserves_all_input() {
+fn contextual_write_charges_snapshot_ids_and_rejection_preserves_all_input() {
     let request = || ControlRequest {
         target: target(),
         operation: ControlOperation::Register {
@@ -476,18 +476,17 @@ fn contextual_write_charges_snapshot_capacity_and_rejection_preserves_all_input(
             request(),
             RequestContext {
                 snap_sequence: 8,
-                snapshots: snaps,
+                snapshots: snaps.into(),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(
-        q.charged_bytes(),
-        target().object.capacity() as u64 + 16 * 8
-    );
+    // The snapshot ids are charged by their number: the shared list has no
+    // spare capacity to charge (the `Arc` allocation belongs to its owner).
+    assert_eq!(q.charged_bytes(), target().object.capacity() as u64 + 2 * 8);
     let d = q.dispatch(t, route()).unwrap();
     assert_eq!(
-        (d.message.snap_seq, d.message.snaps.as_slice()),
+        (d.message.snap_seq, d.message.snaps.as_ref()),
         (8, &[8, 5][..])
     );
     q.cancel(t).unwrap();
@@ -499,7 +498,7 @@ fn contextual_write_charges_snapshot_capacity_and_rejection_preserves_all_input(
         },
         RequestContext {
             snap_sequence: 8,
-            snapshots: vec![5, 8],
+            snapshots: vec![5, 8].into(),
             ..Default::default()
         },
         RequestContext {

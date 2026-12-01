@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -14,6 +14,7 @@
 mod any;
 mod command_reply;
 mod dedup;
+mod dedup_link;
 mod header;
 mod mgr;
 mod mon;
@@ -30,6 +31,7 @@ pub use any::{
 };
 pub use command_reply::CommandReplyView;
 pub use dedup::*;
+pub use dedup_link::*;
 pub use header::Header2;
 pub use mgr::*;
 pub use mon::*;
@@ -45,7 +47,7 @@ pub use denc::{Error, Result};
 /// Message type ids (msgr2.md section 15).
 pub mod ty {
     pub const PING: u16 = 2;
-    /// Dedup info listing (croit fork `wip-ifed-dedup`).
+    /// Dedup info listing (upstream reference `wip-ifed-dedup`).
     pub const OSD_DEDUP_LIST: u16 = 137;
     pub const OSD_DEDUP_LIST_REPLY: u16 = 138;
     pub const MON_MAP: u16 = 4;

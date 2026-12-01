@@ -18,11 +18,11 @@ fn check_listing(ad: Ad, shared: bool) {
         tx.omap_set(CollT::Pg(pg), &object, b"\x80\0", b"\xff\0");
         tx.omap_set(CollT::Pg(pg), &object, b"\x80\x01", b"second");
         tx.omap_set(CollT::Pg(pg), &object, b"\x81", b"outside-prefix");
-        st.commit(&tx).unwrap();
+        st.commit(&store::Mounting::for_tests(), &tx).unwrap();
     });
     // Independent wire vector: one binary pair, with another matching key left.
     let expected = [1, 0, 0, 0, 2, 0, 0, 0, 0x80, 0, 2, 0, 0, 0, 0xff, 0, 1];
-    ad.ov_nonblock(true);
+    ad.ov_nb_begin();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let read = || loop {
         ad.ov_read_session(Some((73, 1)), true);
@@ -57,7 +57,7 @@ fn check_listing(ad: Ad, shared: bool) {
     }
     ad.ov_read_session(Some((73, 1)), true);
     ad.ov_read_session(None, false);
-    ad.ov_nonblock(false);
+    ad.ov_nb_end();
     // Exclusive after-key, binary prefix, keys-only budget and empty prefix end.
     let keys = ad
         .ov_omap_list_reply(pg, &h, Some(b"\x80\0"), b"\x80", 10, usize::MAX, false)

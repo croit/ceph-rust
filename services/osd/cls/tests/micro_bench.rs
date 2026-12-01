@@ -32,7 +32,7 @@ fn time(name: &str, iters: u32, mut f: impl FnMut()) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "T4: microbench of queue_list_entries with 1000 x 200 B entries"]
 fn bench_queue_list_1000x200() {
     let mut s = MemStore::new();
     s.objects.insert("q".into(), Default::default());
@@ -57,7 +57,7 @@ fn bench_queue_list_1000x200() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "T4: microbench of fifo part list and trim"]
 fn bench_fifo_part_list_and_trim() {
     let mut s = MemStore::new();
     let params = cat(&[

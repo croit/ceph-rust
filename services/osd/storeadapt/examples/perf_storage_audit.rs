@@ -129,15 +129,15 @@ fn main() {
         oi.version = Eversion::new(1, 1);
         let oi = denc::to_vec(&oi).unwrap();
         t.setattr(c, &o, b"_", &oi);
-        st.commit(&t).unwrap();
+        st.commit(&store::Mounting::new(), &t).unwrap();
         let value = vec![0x51; 32 << 10];
         for i in 0..128 {
             let mut t = OTxn::new();
             let key = format!("p/{i:04}");
             t.omap_set(c, &o, key.as_bytes(), &value);
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::new(), &t).unwrap();
         }
-        st.checkpoint().unwrap();
+        st.checkpoint(&store::Mounting::new()).unwrap();
         let image = disk.image();
         for i in 0..samples {
             let (disk, st) = open(&image, &sim, &cfg);
@@ -209,8 +209,8 @@ fn main() {
         oi.size = data.len() as u64;
         let oi = denc::to_vec(&oi).unwrap();
         t.setattr(c, &src, b"_", &oi);
-        st.commit(&t).unwrap();
-        st.checkpoint().unwrap();
+        st.commit(&store::Mounting::new(), &t).unwrap();
+        st.checkpoint(&store::Mounting::new()).unwrap();
         let image = disk.image();
         for i in 0..samples {
             for dst_off in [0, 1] {
@@ -225,7 +225,8 @@ fn main() {
                     dst_off,
                 });
                 let before = disk.stats().read_lbas;
-                let (_, calls, bytes, ns) = measure(|| st.commit(&t).unwrap());
+                let (_, calls, bytes, ns) =
+                    measure(|| st.commit(&store::Mounting::new(), &t).unwrap());
                 let read_lbas = disk.stats().read_lbas - before;
                 assert_eq!(st.read(&c, &dst, dst_off, data.len() as u64).unwrap(), data);
                 print(
@@ -282,7 +283,7 @@ fn main() {
         let c = CollT::Pg(pg());
         let mut t = OTxn::new();
         t.mkcoll(c);
-        st.commit(&t).unwrap();
+        st.commit(&store::Mounting::new(), &t).unwrap();
         for i in 0..9000u32 {
             let o = object(format!("obj-{i:06}").as_bytes(), i);
             let d = vec![(i % 251) as u8; 4096];
@@ -290,15 +291,15 @@ fn main() {
             let mut t = OTxn::new();
             t.write(c, &o, 0, &d);
             t.setattr(c, &o, b"_", &a);
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::new(), &t).unwrap();
         }
         for i in (0..9000u32).filter(|i| i % 10 != 3) {
             let mut t = OTxn::new();
             t.remove(c, &object(format!("obj-{i:06}").as_bytes(), i));
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::new(), &t).unwrap();
         }
-        st.checkpoint().unwrap();
-        st.checkpoint().unwrap();
+        st.checkpoint(&store::Mounting::new()).unwrap();
+        st.checkpoint(&store::Mounting::new()).unwrap();
         let image = disk.image();
         setup.shard.defrag = true;
         for i in 0..samples {
@@ -316,7 +317,7 @@ fn main() {
                     st.idle();
                 }
                 assert_eq!(st.shards[0].defrag_stats().sweeps, 1);
-                st.checkpoint().unwrap();
+                st.checkpoint(&store::Mounting::new()).unwrap();
             });
             let moved = st.shards[0].defrag_stats().moved_blocks;
             assert!(moved > 0);

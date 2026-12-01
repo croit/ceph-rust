@@ -416,6 +416,13 @@ fn enospc_is_a_sticky_failure_not_a_panic() {
             }
             Ok(_) => {}
         }
+        // logged input is never refused for a full FIFO (OQ 207): a refusal while staging surfaces at the poll
+        let mut out = Vec::new();
+        ad.poll_commits(&mut out);
+        if let Some(m) = ad.failed() {
+            failed = Some(m);
+            break;
+        }
     }
     assert!(failed.is_some(), "device never filled up");
     assert!(ad.failed().is_some());
@@ -472,9 +479,10 @@ fn deferred_recreate_hides_the_old_pg_and_fail_stops_on_a_rejected_txn() {
     };
     let (_d, mut ad, _) = new_adapter(64, 1, 3);
     ad.submit_create(s);
-    ad.try_submit(s, &write(0)).unwrap(); // old incarnation: object a
+    ad.try_submit(&store::Mounting::for_tests(), s, &write(0))
+        .unwrap(); // old incarnation: object a
     let rm = StoreTxn {
-        ops: vec![StoreOp::RemovePg],
+        ops: vec![StoreOp::RemovePg { pool_gone: false }],
     };
     assert!(matches!(ad.queue(s, &rm, 1), Queued::Pending));
     ad.remove_nospace_from.set(1);

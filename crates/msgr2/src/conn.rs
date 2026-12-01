@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -22,17 +22,30 @@ use crate::session::*;
 use crate::{
     Banner, BannerError, ConnSecret, Decoder, Encoder, Error, FEATURE_COMPRESSION,
     FEATURE_PLACEMENT, FEATURE_RDMA, FEATURE_REVISION_1, FEATURE_SOURCE_PULL, FLAG_COMPRESSED,
-    FRAME_MIN_RATE, Limits, PREAUTH_TRANSCRIPT_MAX, Revision, Role, Tag,
+    FRAME_MIN_RATE, Limits, PREAUTH_TRANSCRIPT_MAX, Revision, Role, Tag, compress,
 };
 use aws_lc_rs::hmac;
 use bytes::Bytes;
-use denc::types::{EntityAddr, EntityAddrVec, EntityName};
+use denc::types::{EntityAddr, EntityAddrVec, EntityName, Time};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
 type Res<T = ()> = Result<T, FaultReason>;
+
+/// KEEPALIVE2 stamp of the caller's clock: the peer only echoes it, so the u32 wire seconds saturate ([`Time::to_wire`]).
+fn keepalive2(now: Duration) -> Keepalive2 {
+    let w = Time::new(
+        i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
+        now.subsec_nanos(),
+    )
+    .to_wire();
+    Keepalive2 {
+        sec: w.sec,
+        nsec: w.nsec,
+    }
+}
 const PLACEMENT_CONTROL_LEN: usize = 28;
 
 #[cfg(test)]
@@ -88,11 +101,17 @@ pub struct Config {
     pub supported_features: u64,
     /// Policy by peer entity type (used by both roles).
     pub policies: PolicyTable,
-    /// Advertise and handle the (no-op) COMPRESSION handshake. Default false (spec 2).
+    /// Advertise and handle the COMPRESSION handshake (spec 2). Default false: no phase, no compressed frame. The bit is
+    /// advertised only when `compress.algorithms` is non-empty as well.
     pub compression: bool,
+    /// `ms_osd_compress_mode` / `_min_size` / `_algorithm` / `ms_compress_secure` (spec 2): the sender-side policy of this
+    /// messenger. Default: mode `none`, so nothing is ever compressed even with `compression` on.
+    pub compress: compress::Options,
     /// Bind cephx CLIENT_IDENT gids and resumed sessions to the authenticated
-    /// client global id. Default false preserves shared OSD/client behavior;
-    /// MDS frontend listeners opt in to reject cross-client session adoption.
+    /// client global id: a session may only be adopted, replaced or resumed by
+    /// the client that authenticated the connection. Default false keeps the
+    /// classic addrvec/cookie lookup; the OSD public (client-facing) messenger
+    /// and the MDS frontend listeners opt in to reject cross-client adoption.
     pub bind_client_identity: bool,
     /// Behave like a v2.0-only peer: do not advertise REVISION_1, always use v2.0 framing
     /// (compat/testing; default false).
@@ -130,6 +149,18 @@ pub struct Config {
     /// owned by this core stops before CLIENT_IDENT / SESSION_RECONNECT with [`Event::Handoff`], so the driver can move
     /// it to the owning core (one session table per peer). `None` = every connection is handled here.
     pub home: Option<Home>,
+    /// Endpoints with one session table per core whose kernel may steer a client's reconnect to any core (MDS core 2
+    /// workers on one reuse-port group): a server-role connection whose SESSION_RECONNECT names a session this table
+    /// does not hold stops with [`Event::ReconnectElsewhere`] instead of answering SESSION_RESET at once. The driver
+    /// moves it to the core that holds the session ([`Connection::into_handoff`], [`Connection::from_handoff`]) or
+    /// resumes it here ([`Connection::resume_parked`]: the normal reset answer). A connection parks at most once, so a
+    /// resumed or moved one answers from the table it then sees. Default false: nothing changes for other endpoints.
+    pub park_unknown_reconnect: bool,
+    /// With [`Self::park_unknown_reconnect`]: a server-role CLIENT_IDENT (a fresh messenger session, e.g. after the
+    /// client's messenger reset) parks the same way, because the peer's application session may live on another core
+    /// whose table holds the session being replaced. The driver moves it there or resumes it here
+    /// ([`Connection::resume_parked`]: the normal accept). Default false.
+    pub park_client_ident: bool,
     /// Advertise [`FEATURE_RDMA`] and run the RDMA upgrade (spec 18) with peers that advertise it. Default false.
     pub rdma: bool,
     /// Advertise the placement extension only when a qualified provider and the complete
@@ -176,6 +207,7 @@ impl Config {
             supported_features: crate::policy::FEATURES_SUPPORTED_DEFAULT,
             policies,
             compression: false,
+            compress: compress::Options::default(),
             bind_client_identity: false,
             v20_only: false,
             #[cfg(feature = "test-hooks")]
@@ -190,6 +222,8 @@ impl Config {
             ready_timeout: Duration::from_secs(10),
             idle_timeout: Self::DEFAULT_IDLE_TIMEOUT,
             home: None,
+            park_unknown_reconnect: false,
+            park_client_ident: false,
             rdma: false,
             placement: false,
             source_pull: false,
@@ -199,7 +233,8 @@ impl Config {
     fn banner(&self) -> Banner {
         Banner {
             supported: if self.v20_only { 0 } else { FEATURE_REVISION_1 }
-                | if self.compression {
+                // spec 2: advertised only with the switch on AND an implemented algorithm to offer
+                | if self.compression && !self.compress.algorithms.is_empty() {
                     FEATURE_COMPRESSION
                 } else {
                     0
@@ -315,6 +350,14 @@ pub enum Event {
         /// Core owning its sessions.
         owner: usize,
     },
+    /// Server role with [`Config::park_unknown_reconnect`]: the authenticated peer resumes a session this table does
+    /// not hold, or (with [`Config::park_client_ident`]) starts a fresh one; the connection is parked before answering. Move it with [`Connection::into_handoff`] to the core
+    /// holding the session (a lookup the driver owns, keyed by `global_id`), or answer here with
+    /// [`Connection::resume_parked`]. A parked connection runs no timer.
+    ReconnectElsewhere {
+        /// Authenticated global id of the peer (0 = none).
+        global_id: u64,
+    },
 }
 
 /// Coarse public state.
@@ -408,7 +451,7 @@ struct OFrame {
     dispatch: crate::DispatchGuard,
     tag: u8,
     flags: u8,
-    segs: Vec<bytes::Bytes>,
+    segs: crate::FrameSegs,
     data_crc: Option<u32>,
     data_blocks: Option<std::sync::Arc<[u32]>>,
     data_head: usize,
@@ -452,6 +495,124 @@ fn placement_control_valid(record: &[u8], sender: Role) -> bool {
         && record[2..4] == [0, 0]
 }
 
+/// Destination of [`Connection::drain`]: one copied buffer, the ordered shared runs, or the transport's send queue.
+trait Sink {
+    /// Hand the whole prepared output out at once where the shape allows it, without a copy; the bytes to export, or
+    /// `None` when this shape takes the output piece by piece through [`add`](Self::add).
+    fn whole(&mut self, out: &mut Vec<u8>, runs: &mut Vec<Bytes>, receipted: bool)
+    -> Option<usize>;
+
+    /// Take the first `n` bytes of `chunk` (`whole` = all of it).
+    fn add(&mut self, chunk: &mut Bytes, n: usize, whole: bool);
+}
+
+/// [`Connection::poll_output`] / [`Connection::poll_output_bounded`]: one contiguous buffer.
+struct BufferSink(Vec<u8>);
+
+impl BufferSink {
+    fn new(maximum: Option<usize>, runs: &[Bytes]) -> Self {
+        let available = runs.iter().fold(0usize, |n, c| n.saturating_add(c.len()));
+        Self(Vec::with_capacity(
+            maximum.map_or(available, |max| max.min(available)),
+        ))
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl Sink for BufferSink {
+    fn whole(
+        &mut self,
+        out: &mut Vec<u8>,
+        runs: &mut Vec<Bytes>,
+        _receipted: bool,
+    ) -> Option<usize> {
+        if !runs.is_empty() {
+            return None;
+        }
+        self.0 = core::mem::take(out);
+        Some(self.0.len())
+    }
+
+    fn add(&mut self, chunk: &mut Bytes, n: usize, whole: bool) {
+        if whole {
+            self.0.extend_from_slice(chunk);
+        } else {
+            self.0.extend_from_slice(&chunk[..n]);
+            *chunk = chunk.slice(n..);
+        }
+    }
+}
+
+/// [`Connection::poll_output_chunks`] / [`Connection::poll_output_chunks_bounded`]: the ordered shared runs.
+struct RunsSink(Vec<Bytes>);
+
+impl RunsSink {
+    fn finish(self) -> Vec<Bytes> {
+        self.0
+    }
+}
+
+impl Sink for RunsSink {
+    fn whole(
+        &mut self,
+        out: &mut Vec<u8>,
+        runs: &mut Vec<Bytes>,
+        receipted: bool,
+    ) -> Option<usize> {
+        self.0 = core::mem::take(runs);
+        if !out.is_empty() {
+            self.0.push(Bytes::from(core::mem::take(out)));
+        }
+        // `exported` ignores the count without receipts: skip the sum then.
+        Some(if receipted {
+            self.0.iter().map(Bytes::len).sum()
+        } else {
+            0
+        })
+    }
+
+    fn add(&mut self, chunk: &mut Bytes, n: usize, whole: bool) {
+        if whole {
+            let run = core::mem::take(chunk);
+            if !run.is_empty() {
+                self.0.push(run);
+            }
+        } else {
+            self.0.push(chunk.split_to(n));
+        }
+    }
+}
+
+/// [`Connection::poll_output_chunks_into`]: the ordered shared runs pushed straight into the caller's send queue, so a
+/// send batch costs no `Vec` of its own (MSGR-6).
+struct DequeSink<'a>(&'a mut VecDeque<Bytes>);
+
+impl Sink for DequeSink<'_> {
+    /// The runs go into the caller's queue one by one; handing the whole output out at once would need that queue here.
+    fn whole(
+        &mut self,
+        _out: &mut Vec<u8>,
+        _runs: &mut Vec<Bytes>,
+        _receipted: bool,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn add(&mut self, chunk: &mut Bytes, n: usize, whole: bool) {
+        if whole {
+            let run = core::mem::take(chunk);
+            if !run.is_empty() {
+                self.0.push_back(run);
+            }
+        } else {
+            self.0.push_back(chunk.split_to(n));
+        }
+    }
+}
+
 /// One msgr2 connection. See the module docs for the driver contract.
 #[derive(Debug)]
 pub struct Connection {
@@ -477,6 +638,10 @@ pub struct Connection {
     // transport (reset per stream)
     banner_buf: Vec<u8>,
     peer_banner: Option<Banner>,
+    /// Client: the `(is_compress, preferred_methods)` we sent, to validate the server's COMPRESSION_DONE (spec 3.3).
+    compress_asked: Option<(bool, Vec<u32>)>,
+    /// Negotiated compression of this stream ([`Connection::compression`]).
+    negotiated_compress: Option<compress::Method>,
     dec: Decoder,
     enc: Encoder,
     out: Vec<u8>,
@@ -485,7 +650,7 @@ pub struct Connection {
     output_exported: u64,
     output_written: u64,
     write_capacity: usize,
-    write_ends: VecDeque<(u64, crate::write_receipt::WriteToken)>,
+    write_ends: VecDeque<(u64, u32, crate::write_receipt::WriteToken)>,
     /// After descriptor admission, ordinary later messages wait until all placement proofs are encoded.
     placement_hold: bool,
     /// READY control frames generated during placement, encoded after terminal proofs.
@@ -527,6 +692,9 @@ pub struct Connection {
     events: VecDeque<Event>,
     /// The session frame a handoff stopped at (replayed by [`Connection::from_handoff`]).
     parked: Option<OFrame>,
+    /// This stream already parked once for an unknown SESSION_RECONNECT or a CLIENT_IDENT
+    /// ([`Config::park_unknown_reconnect`], [`Config::park_client_ident`]): it never parks again, wherever it resumes.
+    reconnect_parked: bool,
     /// Receive settings reapplied to every fresh decoder (`set_frame_gate`, `set_rx_place`, `set_prewrite`, limits).
     dcfg: DecoderCfg,
     /// An RDMA upgrade was offered on this stream (one per stream).
@@ -600,6 +768,8 @@ impl Connection {
             pending: Vec::new(),
             banner_buf: Vec::new(),
             peer_banner: None,
+            compress_asked: None,
+            negotiated_compress: None,
             dec,
             enc,
             out: Vec::new(),
@@ -634,6 +804,7 @@ impl Connection {
             backoff: Duration::ZERO,
             events: VecDeque::new(),
             parked: None,
+            reconnect_parked: false,
             dcfg,
             rdma_tried: false,
             rdma_active: false,
@@ -774,6 +945,12 @@ impl Connection {
         self.srv_mode
     }
 
+    /// Negotiated on-wire compression of this stream (spec 3.4): the method both directions use. `None` before the
+    /// COMPRESSION phase, without the phase (either banner without the feature bit), and when the phase answered "off".
+    pub fn compression(&self) -> Option<compress::Method> {
+        self.negotiated_compress
+    }
+
     /// Is an event waiting for [`poll_event`](Self::poll_event)?
     pub fn has_events(&self) -> bool {
         !self.events.is_empty()
@@ -809,7 +986,7 @@ impl Connection {
     /// This allocation-free count lets an application bound its replay queue
     /// before transferring ownership to [`send_message`](Self::send_message).
     pub fn queued_messages(&self) -> usize {
-        self.pending.len() + self.sess(|s| s.unsent() + s.unacked()).unwrap_or(0)
+        self.unwritten_messages() + self.unacked_messages()
     }
 
     /// Messages not yet written to the socket (awaiting preparation or write).
@@ -821,9 +998,31 @@ impl Connection {
         self.pending.len() + self.sess(|s| s.unsent()).unwrap_or(0)
     }
 
+    /// Wire bytes of the output this connection still owes its peer (for operator diagnostics; walks the queues,
+    /// O(messages)). The session's queues belong to the peer relationship, so only the connection carrying the session
+    /// counts them (a superseded one still names it but holds none of its frames).
+    pub fn unwritten_bytes(&self) -> usize {
+        let prepared: usize = self
+            .pending
+            .iter()
+            .map(|m| m.wire_bytes() as usize)
+            .sum::<usize>();
+        if !self.owns_session() {
+            return prepared;
+        }
+        prepared + self.sess(|s| s.unsent_bytes()).unwrap_or(0)
+    }
+
     /// Written messages retained for lossless replay until the peer ACKs them.
     pub fn unacked_messages(&self) -> usize {
         self.sess(|s| s.unacked()).unwrap_or(0)
+    }
+
+    /// Messages and wire bytes of the lossless replay retention this connection's session holds: written but
+    /// not yet ACKed by the peer. Accounting only, never a send gate (spec msgr2.md 7.19): a peer that withholds
+    /// ACKs cannot refuse a send here, it only grows these numbers, and its ACK frames release them.
+    pub fn replay_retained(&self) -> (usize, u64) {
+        self.sess(|s| s.retained()).unwrap_or((0, 0))
     }
 
     /// Forget the messenger session after the application has durably closed
@@ -938,13 +1137,6 @@ impl Connection {
     }
 
     fn push_event(&mut self, event: Event) {
-        if matches!(&event, Event::Connected(_)) {
-            let capacity = self.sess(|s| s.writes.capacity()).unwrap_or(0);
-            if capacity != 0 && self.write_capacity == 0 {
-                self.write_ends = VecDeque::with_capacity(capacity);
-                self.write_capacity = capacity;
-            }
-        }
         let was_empty = self.events.is_empty();
         self.events.push_back(event);
         if was_empty {
@@ -954,25 +1146,66 @@ impl Connection {
 
     /// Bytes to write to the socket (empty if none). Also moves queued messages into frames.
     pub fn poll_output(&mut self) -> Vec<u8> {
+        let mut sink = BufferSink::new(None, &self.out_chunks);
+        self.drain(&mut sink, None);
+        sink.finish()
+    }
+
+    /// One drain for every output shape: pump, then hand out at most `maximum` bytes (`None` = all prepared) through
+    /// `sink`. A zero budget neither pumps nor consumes. Every handed-out byte is accounted exactly once through
+    /// [`Self::exported`].
+    fn drain<S: Sink>(&mut self, sink: &mut S, maximum: Option<usize>) {
+        if maximum == Some(0) {
+            return;
+        }
         self.notify_timer();
         if self.check_owned() {
-            self.pump::<false>(usize::MAX);
-            self.answer_keepalive();
+            match maximum {
+                None => {
+                    self.pump::<false>(usize::MAX);
+                    self.answer_keepalive();
+                }
+                Some(max) if self.out.is_empty() && self.out_chunks.is_empty() => {
+                    self.pump::<true>(max);
+                    self.answer_keepalive();
+                }
+                Some(_) => {}
+            }
         }
-        if self.out_chunks.is_empty() {
-            let output = core::mem::take(&mut self.out);
-            self.exported(output.len());
-            return output;
+        // Unbounded output hands the prepared storage out as it is, without a copy where the shape allows one.
+        if maximum.is_none()
+            && let Some(bytes) = sink.whole(
+                &mut self.out,
+                &mut self.out_chunks,
+                self.write_capacity != 0,
+            )
+        {
+            self.exported(bytes);
+            return;
         }
-        let mut v = Vec::with_capacity(
-            self.out_chunks.iter().map(Bytes::len).sum::<usize>() + self.out.len(),
-        );
-        for c in self.out_chunks.drain(..) {
-            v.extend_from_slice(&c);
+        self.stage_out();
+        let mut remaining = maximum.unwrap_or(usize::MAX);
+        let mut consumed = 0;
+        let mut bytes = 0usize;
+        for chunk in &mut self.out_chunks {
+            if remaining == 0 {
+                break;
+            }
+            let len = chunk.len();
+            let n = len.min(remaining);
+            let whole = n == len;
+            sink.add(chunk, n, whole);
+            bytes += n;
+            remaining -= n;
+            if whole {
+                consumed += 1;
+            }
         }
-        v.append(&mut self.out);
-        self.exported(v.len());
-        v
+        self.out_chunks.drain(..consumed);
+        if maximum.is_some() {
+            self.notify_remaining_output();
+        }
+        self.exported(bytes);
     }
 
     /// Encode the owed KEEPALIVE2_ACK, if any (Ready, outside a placement hold).
@@ -998,90 +1231,30 @@ impl Connection {
     /// Drain at most `maximum` ordered wire bytes, retaining the exact suffix.
     /// A zero budget neither pumps nor consumes output.
     pub fn poll_output_bounded(&mut self, maximum: usize) -> Vec<u8> {
-        if maximum == 0 {
-            return Vec::new();
-        }
-        self.notify_timer();
-        if self.check_owned() && self.out.is_empty() && self.out_chunks.is_empty() {
-            self.pump::<true>(maximum);
-            self.answer_keepalive();
-        }
-        self.stage_out();
-        let available = self
-            .out_chunks
-            .iter()
-            .fold(0usize, |n, c| n.saturating_add(c.len()));
-        let mut output = Vec::with_capacity(maximum.min(available));
-        let mut consumed = 0;
-        for chunk in &mut self.out_chunks {
-            let n = chunk.len().min(maximum - output.len());
-            output.extend_from_slice(&chunk[..n]);
-            if n < chunk.len() {
-                *chunk = chunk.slice(n..);
-                break;
-            }
-            consumed += 1;
-            if output.len() == maximum {
-                break;
-            }
-        }
-        self.out_chunks.drain(..consumed);
-        self.notify_remaining_output();
-        self.exported(output.len());
-        output
+        let mut sink = BufferSink::new(Some(maximum), &self.out_chunks);
+        self.drain(&mut sink, Some(maximum));
+        sink.finish()
     }
 
     /// Ordered shared wire prefix, at most `maximum` bytes. Zero does not pump.
     pub fn poll_output_chunks_bounded(&mut self, maximum: usize) -> Vec<Bytes> {
-        if maximum == 0 {
-            return Vec::new();
-        }
-        self.notify_timer();
-        if self.check_owned() && self.out.is_empty() && self.out_chunks.is_empty() {
-            self.pump::<true>(maximum);
-            self.answer_keepalive();
-        }
-        self.stage_out();
-        let mut output = Vec::new();
-        let mut remaining = maximum;
-        let mut consumed = 0;
-        for chunk in &mut self.out_chunks {
-            if chunk.len() > remaining {
-                output.push(chunk.split_to(remaining));
-                {
-                    remaining = 0;
-                }
-                break;
-            }
-            remaining -= chunk.len();
-            if !chunk.is_empty() {
-                output.push(core::mem::take(chunk));
-            }
-            consumed += 1;
-            if remaining == 0 {
-                break;
-            }
-        }
-        self.out_chunks.drain(..consumed);
-        self.notify_remaining_output();
-        self.exported(maximum - remaining);
-        output
+        let mut sink = RunsSink(Vec::new());
+        self.drain(&mut sink, Some(maximum));
+        sink.finish()
     }
 
     /// Like [`poll_output`](Self::poll_output) but large message data segments come out as shared slices (no copy);
     /// write the runs in order.
     pub fn poll_output_chunks(&mut self) -> Vec<Bytes> {
-        self.notify_timer();
-        if self.check_owned() {
-            self.pump::<false>(usize::MAX);
-            self.answer_keepalive();
-        }
-        self.stage_out();
-        let v = core::mem::take(&mut self.out_chunks);
-        if self.write_capacity != 0 {
-            self.exported_tracked(v.iter().map(Bytes::len).sum());
-        }
-        v
+        let mut sink = RunsSink(Vec::new());
+        self.drain(&mut sink, None);
+        sink.finish()
+    }
+
+    /// [`poll_output_chunks`](Self::poll_output_chunks) pushed into the caller's queue (the transport's send state):
+    /// a send batch costs no `Vec` of its own. Same drain, same accounting.
+    pub fn poll_output_chunks_into(&mut self, out: &mut VecDeque<Bytes>) {
+        self.drain(&mut DequeSink(out), None);
     }
 
     /// Admit MESSAGE frames at their header through `gate` (a reservation in the process ingress pool before any body
@@ -1109,7 +1282,7 @@ impl Connection {
         if !(self.dec.awaiting_credit() && self.dec.retry_gate()) {
             return false;
         }
-        self.now = now;
+        self.stamp(now);
         self.process();
         true
     }
@@ -1181,6 +1354,12 @@ impl Connection {
                     .unwrap_or(false))
     }
 
+    /// A queued output notification is still pending: the transport's next drain polls this connection for output.
+    /// Read-only diagnostic query (the OSD's 1 s tick output check); it never re-arms anything.
+    pub fn output_woken(&self) -> bool {
+        self.output_notify.as_ref().is_some_and(|n| n.is_pending())
+    }
+
     /// Attach to this core's output queue; includes output produced before registration.
     pub fn set_output_queue(&mut self, q: &crate::OutputQueue, id: u64) {
         self.output_notify = Some(q.register(id));
@@ -1219,14 +1398,30 @@ impl Connection {
         }
         // Accepted carriers opt in before their first banner is exported;
         // the session and its pool are bound later by CLIENT_IDENT.
-        if self.sid.is_some() && !self.sess(|s| s.writes.configure(capacity)).unwrap_or(false) {
+        if self.sid.is_some() && !self.sess(|s| s.configure_writes(capacity)).unwrap_or(false) {
             return false;
         }
         if self.write_capacity == 0 {
-            self.write_ends = VecDeque::with_capacity(capacity);
-            self.write_capacity = capacity;
+            self.bind_receipt_pool(capacity);
         }
         self.write_capacity == capacity
+    }
+
+    /// A session that carries a receipt pool (replacement of a tracked session) makes this carrier tracked too.
+    #[cold]
+    fn bind_receipt_pool(&mut self, capacity: usize) {
+        self.write_ends = VecDeque::with_capacity(capacity);
+        self.write_capacity = capacity;
+    }
+
+    #[inline]
+    fn bind_carried_receipts(&mut self) {
+        if self.write_capacity == 0 {
+            let capacity = self.sess(|s| s.writes.capacity()).unwrap_or(0);
+            if capacity != 0 {
+                self.bind_receipt_pool(capacity);
+            }
+        }
     }
 
     /// Queue with a bounded receipt; error preserves the exact message.
@@ -1235,6 +1430,9 @@ impl Connection {
     /// The driver must report ordered socket acceptance through
     /// [`Self::acknowledge_output`], including control frames and partial writes.
     /// A lossless session retains the receipt across connection replacement.
+    /// `Temporary` has only two causes: the carrier is not ready or no longer owns its session (lifecycle), or
+    /// the receipt pool is empty. The replay retention is accounting only ([`Self::replay_retained`]), never a
+    /// gate, so a peer that withholds ACKs cannot refuse output.
     #[expect(
         clippy::result_large_err,
         reason = "Return original ownership without allocating"
@@ -1253,7 +1451,7 @@ impl Connection {
             return Err(crate::SendError::Temporary(message));
         };
         let token = receipt.0.clone();
-        self.sess(|s| s.queue_write(message, Some(token)));
+        self.sess(|s| s.queue_write(message, token));
         self.notify_output();
         Ok(receipt)
     }
@@ -1272,21 +1470,24 @@ impl Connection {
         while self
             .write_ends
             .front()
-            .is_some_and(|(end, _)| *end <= written)
+            .is_some_and(|(end, _, _)| *end <= written)
         {
-            if let Some((_, token)) = self.write_ends.pop_front() {
+            if let Some((_, ticket, token)) = self.write_ends.pop_front() {
                 token.complete(crate::WriteStatus::Written);
+                // The socket took the last byte: the receipt is final, so its tracking entry has nothing left to wait
+                // for (a replay re-pump finds no entry and binds nothing). Dropping it here bounds `tracked` by the
+                // messages not yet written, instead of letting it grow with every unacknowledged one.
+                self.sess(|s| s.finish_ticket(ticket, None));
             }
         }
         true
     }
+    /// The one accounting rule for drained output: while write receipts are configured, advance the receipt
+    /// stream's exported-byte counter; without receipts there is no receipt stream and nothing to place.
     fn exported(&mut self, bytes: usize) {
         if self.write_capacity == 0 {
             return;
         }
-        self.exported_tracked(bytes);
-    }
-    fn exported_tracked(&mut self, bytes: usize) {
         match self.output_exported.checked_add(bytes as u64) {
             Some(end) => self.output_exported = end,
             None => self.fault(FaultReason::Protocol("output byte counter overflow")),
@@ -1307,9 +1508,10 @@ impl Connection {
         true
     }
 
-    /// Queue a message. Returns false if the connection is closed or the message cannot be encoded (it exceeds the
-    /// frame limits of [`Config::limits`] or its front rope is broken); the message is dropped then, and later
-    /// messages still flow. [`Message::fits`] answers the same question in advance.
+    /// Queue a message. Returns false only if the connection is closed or the message cannot be encoded (it
+    /// exceeds the frame limits of [`Config::limits`] or its front rope is broken); the message is dropped then.
+    /// The lossless replay retention never refuses here ([`Self::replay_retained`] is accounting only), and
+    /// [`Message::fits`] answers the encoding question in advance.
     /// Queueing moves no deadline ([`Connection::next_timer`]), so it arms no timer probe: the driver re-indexes the
     /// connection on the state changes it does make (`Event::Dial` here, the output wakeup above).
     pub fn send_message(&mut self, m: Message) -> bool {
@@ -1342,15 +1544,13 @@ impl Connection {
         true
     }
 
-    /// Send KEEPALIVE2 now (Ready only). The stamp is `now` as seconds/nanoseconds.
+    /// Send KEEPALIVE2 now (Ready only). The stamp is the caller's clock, which the peer only echoes, so the u32
+    /// wire seconds saturate past 2106 instead of wrapping.
     pub fn send_keepalive(&mut self, now: Duration) {
         self.notify_timer();
-        self.now = now;
+        self.stamp(now);
         if self.st == St::Ready {
-            let p = Keepalive2 {
-                sec: now.as_secs() as u32,
-                nsec: now.subsec_nanos(),
-            };
+            let p = keepalive2(now);
             // a keepalive that cannot be queued leaves the link without a heartbeat: fail it here, not at the peer
             if let Err(r) = self.send(&p) {
                 self.fault(r);
@@ -1397,7 +1597,7 @@ impl Connection {
     /// Run due timers.
     pub fn on_timer(&mut self, now: Duration) {
         self.notify_timer();
-        self.now = now;
+        self.stamp(now);
         if !self.check_owned() {
             return;
         }
@@ -1405,10 +1605,12 @@ impl Connection {
             && now >= f.deadline
         {
             diag::diag!(
-                "WARNING TIMEOUT msgr2 frame not complete within {:.3}s (conn {}, state {:?}, faulting)",
-                f.limit.as_secs_f64(),
-                self.id,
-                self.st
+                "{}",
+                deadline::timeout_line(
+                    "msgr2 frame",
+                    f.limit,
+                    &format!("conn {}, state {:?}, faulting", self.id, self.st)
+                )
             );
             self.frame_rx = None;
             return self.fault(FaultReason::Timeout("frame"));
@@ -1431,10 +1633,12 @@ impl Connection {
             St::Idle | St::Backoff | St::Standby | St::Closed | St::Ready | St::HandOff => {}
             _ if now >= self.hs_deadline => {
                 diag::diag!(
-                    "WARNING TIMEOUT msgr2 handshake exceeded {:.3}s (conn {}, state {:?}, faulting)",
-                    self.cfg.ready_timeout.as_secs_f64(),
-                    self.id,
-                    self.st
+                    "{}",
+                    deadline::timeout_line(
+                        "msgr2 handshake",
+                        self.cfg.ready_timeout,
+                        &format!("conn {}, state {:?}, faulting", self.id, self.st)
+                    )
                 );
                 self.fault(FaultReason::Timeout("ready"));
             }
@@ -1445,7 +1649,7 @@ impl Connection {
     /// Client role: the socket requested by [`Event::Dial`] is up.
     pub fn on_connected(&mut self, now: Duration) {
         self.notify_timer();
-        self.now = now;
+        self.stamp(now);
         if self.role != Role::Client || self.st != St::Idle || !self.check_owned() {
             return;
         }
@@ -1465,7 +1669,7 @@ impl Connection {
     /// The socket failed or was closed by the peer (also: a dial attempt failed).
     pub fn on_closed(&mut self, now: Duration) {
         self.notify_timer();
-        self.now = now;
+        self.stamp(now);
         if matches!(self.st, St::Backoff | St::Standby | St::Closed) {
             return;
         }
@@ -1490,12 +1694,19 @@ impl Connection {
         }
     }
 
+    /// Take the caller's `now`: this link's clock, and the decoder's, which a frame that parks at its header reports
+    /// as its wait start ([`ingress::HeadWait::since_ns`]). No clock is read here.
+    fn stamp(&mut self, now: Duration) {
+        self.now = now;
+        self.dec.set_now_ns(now.as_nanos() as u64);
+    }
+
     /// Gate of every receive loan return (`rx_*_put*`): the same as `on_bytes`. A connection that faulted or lost its
     /// session to a reconnect meanwhile must not dispatch the frame (the buffer is dropped; a faulted connection has a
     /// fresh decoder already). Stamps the clock and activity; false = drop the loan.
     fn rx_gate(&mut self, now: Duration) -> bool {
         self.notify_timer();
-        self.now = now;
+        self.stamp(now);
         if self.st != St::Ready || !self.check_owned() {
             return false;
         }
@@ -1547,7 +1758,7 @@ impl Connection {
         if self.st != St::Ready || !self.check_owned() {
             return;
         }
-        self.now = now;
+        self.stamp(now);
         self.last_activity = now;
         self.notify_timer();
     }
@@ -1596,7 +1807,7 @@ impl Connection {
 
     pub fn on_bytes(&mut self, data: &[u8], now: Duration) {
         self.notify_timer();
-        self.now = now;
+        self.stamp(now);
         if self.dispatch.is_some() {
             return self.fault(FaultReason::Frame(Error::Busy));
         }
@@ -1639,7 +1850,7 @@ impl Connection {
     /// Faults use ordinary events; Idle/Closed never accept an input suffix.
     pub fn on_bytes_admitted(&mut self, data: &[u8], now: Duration) -> crate::RxFeed {
         use crate::{RxFeed, RxFeedState};
-        self.now = now;
+        self.stamp(now);
         if self.dispatch.is_none() {
             self.fault(FaultReason::Frame(Error::Busy));
             return RxFeed {
@@ -1850,6 +2061,9 @@ impl Connection {
         self.enc = Encoder::new(rev);
         self.enc.set_limits(self.cfg.limits);
         self.enc.set_crc_data(self.cfg.crc_data);
+        // a new stream negotiates compression again (spec 3.4); the fresh codec carries no negotiated method
+        self.compress_asked = None;
+        self.negotiated_compress = None;
         Ok(())
     }
 
@@ -1941,7 +2155,7 @@ impl Connection {
         if self.rx_held == held {
             return;
         }
-        self.now = now;
+        self.stamp(now);
         self.rx_held = held;
         self.frame_rx = None;
         if !held {
@@ -1960,13 +2174,29 @@ impl Connection {
     }
 
     /// Test hook for in-process harnesses that move messages between endpoints by hand (the connection never
-    /// reaches the wire, so its queue is never sent nor acked): every message queued so far was delivered.
+    /// reaches the wire, so its queue is never sent nor acked): every message queued so far was delivered, including
+    /// those still awaiting frame preparation.
     #[cfg(feature = "test-hooks")]
     pub fn harness_delivered_all(&mut self) {
+        self.pending.clear();
         self.sess(|s| {
             drop(s.take_unsent());
             s.trim_sent(u64::MAX);
         });
+    }
+
+    /// Test hook for in-process harnesses that move messages between endpoints by hand: their peer is served by the
+    /// harness, so the banner/HELLO/AUTH exchange of this stream is over at `now` and the stream is READY (on the
+    /// session the connection already carries; nothing is attached here). No handshake clock runs against it.
+    #[cfg(feature = "test-hooks")]
+    pub fn harness_established(&mut self, now: Duration) {
+        assert!(
+            self.st != St::Closed,
+            "harness_established on a closed connection"
+        );
+        self.stamp(now);
+        self.pre = PreAuth::default();
+        self.become_ready(false);
     }
 
     // ---- internals: session helpers ----
@@ -2066,6 +2296,7 @@ impl Connection {
         if let Some(mut info) = info {
             info.global_id = self.auth_global_id;
             info.auth_name = self.auth_name;
+            self.bind_carried_receipts();
             self.push_event(Event::Connected(info));
         }
     }
@@ -2171,11 +2402,9 @@ impl Connection {
 
     fn dispatch(&mut self, f: OFrame) -> Res {
         let tag = Tag::from_u8(f.tag).ok_or(FaultReason::Protocol("unknown tag"))?;
-        if f.flags & FLAG_COMPRESSED != 0 {
-            return Err(FaultReason::Protocol(
-                "compressed frame without negotiation",
-            ));
-        }
+        // A compressed frame arrives here already decompressed with the flag cleared (the decoder owns the
+        // negotiation, spec 4.4); a frame it could not decompress never reaches this point.
+        debug_assert_eq!(f.flags & FLAG_COMPRESSED, 0);
         if self.st == St::SessionAccepting
             && matches!(tag, Tag::ClientIdent | Tag::SessionReconnect)
             && let Some((osd, owner)) = self.foreign_osd()
@@ -2185,6 +2414,24 @@ impl Connection {
             // the frame is complete: no frame deadline runs while the driver moves the connection
             self.frame_rx = None;
             self.push_event(Event::Handoff { osd, owner });
+            return Ok(());
+        }
+        if self.st == St::SessionAccepting
+            && self.cfg.park_unknown_reconnect
+            && !self.reconnect_parked
+            && match tag {
+                Tag::SessionReconnect => self.reconnect_unknown(&f.segs[0]),
+                Tag::ClientIdent => self.cfg.park_client_ident,
+                _ => false,
+            }
+        {
+            self.reconnect_parked = true;
+            self.parked = Some(f);
+            self.st = St::HandOff;
+            self.frame_rx = None;
+            self.push_event(Event::ReconnectElsewhere {
+                global_id: self.auth_global_id,
+            });
             return Ok(());
         }
         let s0 = &f.segs[0][..];
@@ -2219,17 +2466,24 @@ impl Connection {
             (St::AuthConnectingSign, Tag::AuthSignature) => {
                 self.check_sig(&dec::<AuthSignature>(s0)?)?;
                 if self.compression_negotiated() {
+                    // spec 3.2: the client asks; the server answers (3.3). Only OSD peers compress (spec 2).
+                    let (ask, methods) = if self.compress_peer() {
+                        self.cfg.compress.request(self.srv_mode == MODE_SECURE)
+                    } else {
+                        (false, Vec::new())
+                    };
                     self.send(&CompressionRequest {
-                        is_compress: false,
-                        preferred_methods: Vec::new(),
+                        is_compress: ask,
+                        preferred_methods: methods.clone(),
                     })?;
+                    self.compress_asked = Some((ask, methods));
                     self.st = St::CompressionConnecting;
                     Ok(())
                 } else {
                     self.c_after_auth()
                 }
             }
-            (St::CompressionConnecting, Tag::CompressionDone) => self.c_after_auth(),
+            (St::CompressionConnecting, Tag::CompressionDone) => self.c_compression_done(dec(s0)?),
             (St::RdmaOffered, Tag::RdmaUpgrade) => self.c_rdma_answer(dec(s0)?),
             // tolerated: a server that runs the compression phase although we did not ask
             (St::SessionConnecting | St::SessionReconnecting, Tag::CompressionDone) => Ok(()),
@@ -2297,11 +2551,25 @@ impl Connection {
                 Ok(())
             }
             (St::CompressionAccepting, Tag::CompressionRequest) => {
-                let _: CompressionRequest = dec(s0)?;
+                let m: CompressionRequest = dec(s0)?;
+                // spec 3.3: first client-preferred method we implement; false when either side is off, on a secure
+                // connection without `ms_compress_secure`, when nothing is in common, or for a non-OSD peer (spec 2)
+                let (accept, method) = if self.compress_peer() {
+                    self.cfg.compress.answer(
+                        m.is_compress,
+                        &m.preferred_methods,
+                        self.srv_mode == MODE_SECURE,
+                    )
+                } else {
+                    (false, compress::METHOD_NONE)
+                };
                 self.send(&CompressionDone {
-                    is_compress: false,
-                    method: 0,
+                    is_compress: accept,
+                    method,
                 })?;
+                self.install_compression(
+                    accept.then(|| compress::Method::from_id(method)).flatten(),
+                );
                 self.st = St::SessionAccepting;
                 Ok(())
             }
@@ -2360,7 +2628,41 @@ impl Connection {
             .then(|| (n.num, h.owner(n.num)))
     }
 
-    /// Detach a connection that raised [`Event::Handoff`] (after reading the event) so it can move to its owning core.
+    /// A SESSION_RECONNECT (segment 0) for a session this table does not hold. An undecodable frame is not parked:
+    /// the normal path faults it.
+    #[cold]
+    fn reconnect_unknown(&self, s0: &[u8]) -> bool {
+        dec::<SessionReconnect>(s0)
+            .is_ok_and(|rc| self.table.id_of(&SessionKey::Peer(rc.addrs)).is_none())
+    }
+
+    /// Answer a connection parked by [`Event::ReconnectElsewhere`] on this core after all (no other core holds the
+    /// session, or the move failed): the parked SESSION_RECONNECT (normally a SESSION_RESET) or CLIENT_IDENT is
+    /// processed now against this table, buffered input right after. No-op in any other state.
+    pub fn resume_parked(&mut self, now: Duration) {
+        if self.st != St::HandOff || !self.reconnect_parked || self.parked.is_none() {
+            return;
+        }
+        self.now = now;
+        self.st = St::SessionAccepting;
+        self.hs_deadline = now.saturating_add(self.cfg.ready_timeout);
+        self.last_activity = now;
+        self.replay_parked();
+        self.notify_timer();
+    }
+
+    /// Process the parked session frame, then the input buffered behind it.
+    fn replay_parked(&mut self) {
+        if let Some(f) = self.parked.take() {
+            if let Err(r) = self.dispatch(f) {
+                self.fault(r);
+                return;
+            }
+            self.process();
+        }
+    }
+
+    /// Detach a connection that raised [`Event::Handoff`] or [`Event::ReconnectElsewhere`] (after reading the event) so it can move to its owning core.
     /// The socket stays with the driver, which then relays bytes: input to [`Connection::on_bytes`] of the resumed
     /// connection, its output ([`Connection::poll_output_chunks`]) back to the socket. `None` in any other state.
     pub fn into_handoff(mut self) -> Option<Handoff> {
@@ -2407,20 +2709,57 @@ impl Connection {
         // the handshake restarts on this core: the transfer time (cross-core queue, scheduling) is not the peer's delay
         c.hs_deadline = now.saturating_add(c.cfg.ready_timeout);
         c.last_activity = now;
-        if let Some(f) = c.parked.take() {
-            if let Err(r) = c.dispatch(f) {
-                c.fault(r);
-                c.input_guard = Default::default();
-                return c;
-            }
-            c.process();
-        }
+        c.replay_parked();
         c.input_guard = Default::default();
         c
     }
 
     fn compression_negotiated(&self) -> bool {
-        self.cfg.compression && self.peer_banner.is_some_and(|b| b.compression())
+        self.cfg.compression
+            && !self.cfg.compress.algorithms.is_empty()
+            && self.peer_banner.is_some_and(|b| b.compression())
+    }
+
+    /// Spec 2: the stock option family is `ms_osd_*`, so only OSD peers are ever compressed. The phase still runs with
+    /// every peer type (the banner bit is per messenger); a non-OSD peer is answered "off".
+    fn compress_peer(&self) -> bool {
+        self.peer_type == EntityName::OSD
+    }
+
+    /// Apply the negotiated compression to both directions of this connection (spec 3.4). The method is one for both
+    /// directions; `min_size` is the send-side frame threshold (spec 4.2).
+    fn install_compression(&mut self, method: Option<compress::Method>) {
+        self.negotiated_compress = method;
+        self.enc
+            .set_compression(method.map(|method| compress::Compress {
+                method,
+                min_size: self.cfg.compress.min_size,
+            }));
+        self.dec.set_compression(method);
+    }
+
+    /// Client: the server's COMPRESSION_DONE (spec 3.3). A method that was not requested, or was not implemented, and
+    /// any other `(is_compress, method)` combination than "false/0" or "true/requested id" faults the connection.
+    fn c_compression_done(&mut self, d: CompressionDone) -> Res {
+        let (asked, methods) = self
+            .compress_asked
+            .take()
+            .ok_or(FaultReason::Protocol("unexpected COMPRESSION_DONE"))?;
+        let method = match (d.is_compress, d.method) {
+            (false, compress::METHOD_NONE) => None,
+            (true, id) => {
+                if !asked || !methods.contains(&id) {
+                    return Err(FaultReason::Protocol("compression method not requested"));
+                }
+                Some(
+                    compress::Method::from_id(id)
+                        .ok_or(FaultReason::Protocol("compression method not implemented"))?,
+                )
+            }
+            _ => return Err(FaultReason::Protocol("bad COMPRESSION_DONE")),
+        };
+        self.install_compression(method);
+        self.c_after_auth()
     }
 
     fn on_hello(&mut self, h: Hello) -> Res {
@@ -2811,7 +3150,7 @@ impl Connection {
     /// Client role, answer to [`Event::RdmaPrepare`]: `Some(endpoint)` sends the offer, `None` (no QP available) goes
     /// on over TCP. False (ignored) in any other state: the prepared QP is not wanted any more.
     pub fn rdma_offer(&mut self, endpoint: Option<Vec<u8>>, now: Duration) -> bool {
-        self.now = now;
+        self.stamp(now);
         if self.st != St::RdmaPreparing || !self.check_owned() {
             return false;
         }
@@ -2836,7 +3175,7 @@ impl Connection {
     /// peer closed). `None` declines; the connection stays on TCP.
     /// False (ignored) in any other state: the connected QP is not wanted any more.
     pub fn rdma_answer(&mut self, endpoint: Option<Vec<u8>>, now: Duration) -> bool {
-        self.now = now;
+        self.stamp(now);
         if self.st != St::RdmaAnswering || !self.check_owned() {
             return false;
         }
@@ -2863,7 +3202,7 @@ impl Connection {
     /// Client role, after [`Event::RdmaAnswer`] with an endpoint: the QP is connected (RTS), the socket is liveness only;
     /// the session handshake continues over the QP. False (ignored) in any other state: the QP is not wanted any more.
     pub fn rdma_ready(&mut self, now: Duration) -> bool {
-        self.now = now;
+        self.stamp(now);
         if self.st != St::RdmaSwitching || !self.check_owned() {
             return false;
         }
@@ -2960,6 +3299,8 @@ impl Connection {
 
     /// Move messages queued before this connection had a session ([`Connection::send_message`]) into the session it just
     /// got, in order. Queued answers belong to the peer that is ending its handshake, whichever frame it ends it with.
+    /// They wait in `out`, which the replay retention does not charge: a message handed over without a session had no
+    /// credit to check, and its sender already bounds that queue.
     fn queue_pending(&mut self, key: &SessionKey) {
         let pending = core::mem::take(&mut self.pending);
         self.table
@@ -3045,7 +3386,7 @@ impl Connection {
         let me = self.id;
         let t = self.table.clone();
         let mut reset_event = false;
-        let mut carry: Vec<Queued> = Vec::new();
+        let mut carry: (Vec<Queued>, Vec<(u32, Tracked)>) = Default::default();
         let mut carry_writes = None;
         let mut exists = false;
         if !anon {
@@ -3067,7 +3408,8 @@ impl Connection {
                         if !x.lossy && t.keeps_owed(&x.policy, x.peer_name.num) {
                             // replaced session: frames that never left move to the new one
                             {
-                                carry = x.take_unsent_tracked();
+                                let (queued, tokens) = x.take_unsent_tracked();
+                                carry = (queued, tokens);
                                 carry_writes = Some(x.carry_writes());
                             }
                         }
@@ -3137,10 +3479,7 @@ impl Connection {
             .ok_or(FaultReason::Dropped)?;
         self.sid = self.table.id_of(&key);
         self.table.with_key(&key, |s| {
-            if let Some(writes) = carry_writes {
-                s.writes = writes;
-            }
-            carry.into_iter().for_each(|q| s.queue_carried(q));
+            s.adopt_carried(carry_writes, carry.0, carry.1);
         });
         self.queue_pending(&key);
         self.send(&si)?;
@@ -3232,6 +3571,18 @@ impl Connection {
 
     // ---- ready ----
 
+    /// The loud fault of a MESSAGE frame above what the connection's input lease can take.
+    fn frame_over_input_limit(&self, size: usize, limit: u64) -> FaultReason {
+        diag::diag!(
+            "WARNING msgr2 message frame of {size} bytes exceeds the input limit {limit}, faulting the connection \
+             (conn {}, peer {} {})",
+            self.id,
+            EntityName::new(self.peer_type, -1),
+            self.target
+        );
+        FaultReason::Frame(Error::FrameTooLarge(limit))
+    }
+
     fn on_message(&mut self, f: OFrame) -> Res {
         let dispatch = f.dispatch;
         let dcrc = f.data_crc;
@@ -3245,6 +3596,16 @@ impl Connection {
         let front = it.next().unwrap_or_default();
         let middle = it.next().unwrap_or_default();
         let data = it.next().unwrap_or_default();
+        // An ungated frame is charged to the input lease below. A peer-sized frame the lease cannot take is a limit
+        // violation of this connection: fault it before the sequence advances (nothing is lost for a lossless
+        // session) and never abort the core.
+        let size = front.len() + middle.len() + data.len();
+        if credit.0.is_none()
+            && let Some(lease) = &self.input_guard.0
+            && size as u64 > lease.frame_allowance()
+        {
+            return Err(self.frame_over_input_limit(size, lease.frame_allowance()));
+        }
         let (verdict, in_seq) = self
             .sess(|s| {
                 if !s.lossy {
@@ -3294,7 +3655,9 @@ impl Connection {
                     credit
                 } else {
                     if let Some(lease) = &self.input_guard.0 {
-                        lease.retain_frame(front.len() + middle.len() + data.len());
+                        lease
+                            .retain_frame(size)
+                            .map_err(|limit| self.frame_over_input_limit(size, limit))?;
                     }
                     self.input_guard.clone()
                 },
@@ -3451,8 +3814,8 @@ impl Connection {
                     q.msg.tid,
                     self.id
                 );
-                if TRACKED && let Some(token) = &q.write {
-                    token.complete(crate::WriteStatus::Discarded);
+                if TRACKED && q.ticket != 0 {
+                    self.sess(|s| s.finish_ticket(q.ticket, Some(crate::WriteStatus::Discarded)));
                 }
                 return self.fault(FaultReason::Frame(e));
             }
@@ -3470,19 +3833,36 @@ impl Connection {
                 buffered += bytes;
             }
             if TRACKED
-                && let Some(token) = &q.write
-                && token.pending()
+                && q.ticket != 0
+                && let Some(Some(token)) = self.sess(|s| s.bind_ticket(q.ticket, q.seq))
             {
-                if self.write_ends.len() == self.write_capacity {
-                    self.write_ends.retain(|(_, token)| token.pending());
+                if !token.pending() {
+                    // The caller dropped the receipt before its write: no completion is wanted, so the tracking
+                    // entry ends here instead of waiting for a peer ACK that may never come.
+                    self.sess(|s| s.finish_ticket(q.ticket, None));
+                } else {
+                    if self.write_ends.len() == self.write_capacity {
+                        // A receipt dropped before its write finished is no longer pending: its tracking entry goes
+                        // with its write end, so neither table keeps it.
+                        let mut ends = core::mem::take(&mut self.write_ends);
+                        ends.retain(|(_, ticket, token)| {
+                            let keep = token.pending();
+                            if !keep {
+                                self.sess(|s| s.finish_ticket(*ticket, None));
+                            }
+                            keep
+                        });
+                        self.write_ends = ends;
+                    }
+                    if self.write_ends.len() == self.write_capacity {
+                        return self
+                            .fault(FaultReason::Protocol("write receipt capacity invariant"));
+                    }
+                    let Some(end) = self.output_exported.checked_add(buffered as u64) else {
+                        return self.fault(FaultReason::Protocol("output byte counter overflow"));
+                    };
+                    self.write_ends.push_back((end, q.ticket, token.clone()));
                 }
-                if self.write_ends.len() == self.write_capacity {
-                    return self.fault(FaultReason::Protocol("write receipt capacity invariant"));
-                }
-                let Some(end) = self.output_exported.checked_add(buffered as u64) else {
-                    return self.fault(FaultReason::Protocol("output byte counter overflow"));
-                };
-                self.write_ends.push_back((end, token.clone()));
             }
             self.sess(|s| s.mark_sent(q));
             wrote = true;

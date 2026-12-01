@@ -20,6 +20,7 @@ fn append_only(pg: &mut TPg) {
         allows_optimizations: false,
         requires_aligned_append: true,
         required_alignment: 4096,
+        ..EcCaps::default()
     };
 }
 
@@ -29,6 +30,7 @@ fn overwrites(pg: &mut TPg) {
         allows_optimizations: true,
         requires_aligned_append: false,
         required_alignment: 4096,
+        ..EcCaps::default()
     };
 }
 
@@ -154,6 +156,7 @@ fn replicated_pool_is_not_gated() {
         allows_optimizations: false,
         requires_aligned_append: true,
         required_alignment: 4096,
+        ..EcCaps::default()
     };
     let mut eng = engine(&pg);
     assert_eq!(

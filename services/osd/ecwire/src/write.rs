@@ -10,8 +10,22 @@ use bytes::Bytes;
 use denc::types::{Eversion, Hobject, OsdReqId, PgShard, SpgT};
 use denc::{Decode, Decoder, Encode, Error, Result};
 use messages::{Message, Segments, front_with, meta};
-use pgwire::{LogEntry, PgStat};
 use std::collections::BTreeSet;
+
+/// An empty `vec<pg_log_entry_t>`: the count, no entries.
+pub const EMPTY_LOG: [u8; 4] = [0; 4];
+
+/// The encoded `pg_stat_t` of a default [`pgwire::PgStat`]: the stats of a sub-write that carries no state of its own.
+pub fn default_stats() -> Bytes {
+    static STATS: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    STATS
+        .get_or_init(|| {
+            denc::to_vec(&pgwire::PgStat::default())
+                .expect("encode pg stats")
+                .into()
+        })
+        .clone()
+}
 
 /// ECSubWrite (struct v1..5, compat 1). The transaction is kept as the segments replwire decodes:
 /// struct v<=4 = the whole v9 transaction inline (`txn_middle` empty, `txn_data` = its envelope);
@@ -22,7 +36,9 @@ pub struct ECSubWrite {
     pub tid: u64,
     pub reqid: OsdReqId,
     pub soid: Hobject,
-    pub stats: PgStat,
+    /// Raw `pg_stat_t` envelope (the shape of the replicated `MOSDRepOp::pg_stats`): the primary encodes it once per
+    /// write and hands the same `Bytes` to every sub-write of the fan-out, the peer decodes it (`pgwire::PgStat`).
+    pub stats: Bytes,
     pub txn_middle: Bytes,
     pub txn_data: Bytes,
     /// Shared runs spliced into `txn_data` (encode side only, struct v4: the v9 blob as a rope, zero-copy shard payloads,
@@ -40,7 +56,9 @@ pub struct ECSubWrite {
     pub txn_payload_at: Option<usize>,
     pub at_version: Eversion,
     pub trim_to: Eversion,
-    pub log_entries: Vec<LogEntry>,
+    /// Raw `vec<pg_log_entry_t>` (u32 count, then the enveloped entries; the shape of the replicated
+    /// `MOSDRepOp::logbl`): encoded once per write, shared by the fan-out's sub-writes, decoded by the peer.
+    pub logbl: Bytes,
     pub temp_added: BTreeSet<Hobject>,
     pub temp_removed: BTreeSet<Hobject>,
     /// Raw pg_hit_set_history_t envelope (expected `None`).
@@ -68,7 +86,7 @@ impl std::fmt::Debug for ECSubWrite {
             txn_payload_at,
             at_version,
             trim_to,
-            log_entries,
+            logbl,
             temp_added,
             temp_removed,
             updated_hit_set_history,
@@ -88,7 +106,7 @@ impl std::fmt::Debug for ECSubWrite {
             .field("tid", tid)
             .field("reqid", reqid)
             .field("soid", soid)
-            .field("stats", stats)
+            .field("stats", &BytesLen(stats.len()))
             .field("txn_middle", &BytesLen(txn_middle.len()))
             .field("txn_data", &BytesLen(txn_data.len()))
             .field("txn_zc", &runs)
@@ -97,7 +115,7 @@ impl std::fmt::Debug for ECSubWrite {
             .field("txn_payload_at", txn_payload_at)
             .field("at_version", at_version)
             .field("trim_to", trim_to)
-            .field("log_entries", log_entries)
+            .field("logbl", &BytesLen(logbl.len()))
             .field("temp_added", temp_added)
             .field("temp_removed", temp_removed)
             .field(
@@ -128,7 +146,7 @@ impl PartialEq for ECSubWrite {
             txn_payload_at: _,
             at_version,
             trim_to,
-            log_entries,
+            logbl,
             temp_added,
             temp_removed,
             updated_hit_set_history,
@@ -146,7 +164,7 @@ impl PartialEq for ECSubWrite {
             && *txn_data_more == o.txn_data_more
             && *at_version == o.at_version
             && *trim_to == o.trim_to
-            && *log_entries == o.log_entries
+            && *logbl == o.logbl
             && *temp_added == o.temp_added
             && *temp_removed == o.temp_removed
             && *updated_hit_set_history == o.updated_hit_set_history
@@ -162,7 +180,7 @@ impl Default for ECSubWrite {
             tid: 0,
             reqid: OsdReqId::default(),
             soid: Hobject::default(),
-            stats: PgStat::default(),
+            stats: default_stats(),
             txn_middle: Bytes::new(),
             txn_data: Bytes::new(),
             txn_zc: Vec::new(),
@@ -171,7 +189,7 @@ impl Default for ECSubWrite {
             txn_payload_at: None,
             at_version: Eversion::default(),
             trim_to: Eversion::default(),
-            log_entries: Vec::new(),
+            logbl: Bytes::from_static(&EMPTY_LOG),
             temp_added: BTreeSet::new(),
             temp_removed: BTreeSet::new(),
             updated_hit_set_history: None,
@@ -207,6 +225,25 @@ fn check_env(b: &[u8]) -> Result<()> {
         Ok(())
     } else {
         Err(Error::BadValue("opaque envelope blob"))
+    }
+}
+
+/// [`check_env`] of a `vec<enveloped item>`: the count and that many whole envelopes, nothing else (the log entries).
+fn check_env_vec(b: &[u8]) -> Result<()> {
+    let mut d = Decoder::new(b);
+    d.envelope_vec_raw()?;
+    if d.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::BadValue("opaque envelope vec blob"))
+    }
+}
+
+/// `raw` (a slice of the message `front`) as a `Bytes`: a slice of `owner` when the front is one, else a copy.
+fn shared(raw: &[u8], owner: Option<&Bytes>) -> Bytes {
+    match owner {
+        Some(o) if contains(o, raw) => o.slice_ref(raw),
+        _ => Bytes::copy_from_slice(raw),
     }
 }
 
@@ -283,6 +320,8 @@ impl ECSubWrite {
         } else {
             check_env(&self.txn_middle)?;
         }
+        check_env(&self.stats)?;
+        check_env_vec(&self.logbl)?;
         if let Some(h) = &self.updated_hit_set_history {
             check_env(h)?;
         }
@@ -291,7 +330,7 @@ impl ECSubWrite {
             e.u64(self.tid)?;
             self.reqid.encode(e)?;
             self.soid.encode(e)?;
-            self.stats.encode(e)?;
+            e.raw(&self.stats)?;
             if v == 4 {
                 e.raw_rope(&self.txn_data, &self.txn_zc)?;
             } else {
@@ -299,7 +338,7 @@ impl ECSubWrite {
             }
             self.at_version.encode(e)?;
             self.trim_to.encode(e)?;
-            self.log_entries.encode(e)?;
+            e.raw(&self.logbl)?;
             self.temp_added.encode(e)?;
             self.temp_removed.encode(e)?;
             match &self.updated_hit_set_history {
@@ -314,7 +353,8 @@ impl ECSubWrite {
         })
     }
 
-    /// `owner`: the buffer the decoder reads (the v9 transaction is kept as a slice of it, no copy).
+    /// `owner`: the buffer the decoder reads (the v9 transaction, `stats` and the log entries are kept as slices of it,
+    /// no copy).
     fn decode_from(d: &mut Decoder<'_>, data: &Bytes, owner: Option<&Bytes>) -> Result<Self> {
         // struct_v 1..; refused only when the sender's struct_compat exceeds the version this decoder reads (5), the
         // rule of every Ceph decoder: a later struct_v whose compat is <= 5 keeps our fields in place and appends
@@ -323,12 +363,8 @@ impl ECSubWrite {
             let tid = d.u64()?;
             let reqid = OsdReqId::decode(d)?;
             let soid = Hobject::decode(d)?;
-            let stats = PgStat::decode(d)?;
-            let raw = d.envelope_raw()?;
-            let txn = match owner {
-                Some(o) if contains(o, raw) => o.slice_ref(raw),
-                _ => Bytes::copy_from_slice(raw),
-            };
+            let stats = shared(d.envelope_raw()?, owner);
+            let txn = shared(d.envelope_raw()?, owner);
             let (txn_middle, txn_data) = if v >= 5 {
                 (txn, data.clone())
             } else {
@@ -336,7 +372,7 @@ impl ECSubWrite {
             };
             let at_version = Eversion::decode(d)?;
             let trim_to = Eversion::decode(d)?;
-            let log_entries = Vec::<LogEntry>::decode(d)?;
+            let logbl = shared(d.envelope_vec_raw()?, owner);
             let temp_added = BTreeSet::<Hobject>::decode(d)?;
             let temp_removed = BTreeSet::<Hobject>::decode(d)?;
             let updated_hit_set_history = if v >= 2 && d.u8()? != 0 {
@@ -370,7 +406,7 @@ impl ECSubWrite {
                 txn_payload_at: None,
                 at_version,
                 trim_to,
-                log_entries,
+                logbl,
                 temp_added,
                 temp_removed,
                 updated_hit_set_history,

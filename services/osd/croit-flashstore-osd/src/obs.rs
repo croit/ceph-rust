@@ -112,7 +112,8 @@ pub(crate) fn spawn_helper(name: &str, consequence: &str, f: impl FnOnce() + Sen
 /// Preserve the crash tail immediately; enqueue a bounded sink copy without waiting.
 pub(crate) fn emit(t0: Instant, line: osd::LogLine) {
     osd::crash::note(&line.text);
-    let r = logsink::line_entry(t0.elapsed().as_secs_f64(), line.prio, &line.text);
+    let mut r = logsink::line_entry(t0.elapsed().as_secs_f64(), line.prio, &line.text);
+    r.ring_only = line.ring_only;
     if let Some(tx) = LOG_TX.get() {
         if !logsink::enqueue_line(tx, r) {
             logsink::LOG_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -130,7 +131,7 @@ pub(crate) fn emit(t0: Instant, line: osd::LogLine) {
 /// `LOG_TEXT_MAX`), sighup, sd-watchdog, asok-accept.
 #[derive(Debug, Default)]
 pub(crate) struct Obs {
-    _asok: Option<osd::asok::AsokServer>,
+    _asok: Option<osd::asok::AdminSocket>,
 }
 
 impl Drop for Obs {
@@ -152,7 +153,18 @@ impl Drop for Obs {
 /// and never stop the daemon.
 pub(crate) fn setup<B: Backend>(osd: &mut Osd<B>) -> Obs {
     let id = osd.whoami();
-    let (log_file, to_stderr, crash_dir, asok_path, max_recent, max_new) = {
+    let (
+        log_file,
+        to_stderr,
+        stop_at_utilization,
+        net,
+        err_net,
+        net_warn,
+        crash_dir,
+        asok_path,
+        max_recent,
+        max_new,
+    ) = {
         let c = osd.config();
         let cluster = c.get("cluster").unwrap_or("ceph").to_owned();
         let meta = osd::schema::Meta::new(&cluster, id, osd.hostname());
@@ -161,12 +173,43 @@ pub(crate) fn setup<B: Backend>(osd: &mut Osd<B>) -> Obs {
                 .map(|s| s.trim().to_owned())
                 .unwrap_or_default()
         };
-        for k in ["log_to_syslog", "log_to_journald", "log_to_graylog"] {
-            if c.bool(k, false) {
-                eprintln!(
-                    "croit-flashstore-osd: WARNING {k} is set but not implemented (logs go to the file / stderr sink)"
-                );
-            }
+        let facility = || logsink::parse_syslog_facility(&get("clog_to_syslog_facility"));
+        let graylog = || {
+            let host = get("log_graylog_host");
+            (
+                if host.is_empty() {
+                    "127.0.0.1".to_owned()
+                } else {
+                    host
+                },
+                c.u64("log_graylog_port", 12201),
+            )
+        };
+        let cfg = logsink::NetCfg {
+            journald: c.bool("log_to_journald", false),
+            syslog: c.bool("log_to_syslog", false).then(facility),
+            graylog: c.bool("log_to_graylog", false).then(graylog),
+            ident: "croit-flashstore-osd".to_owned(),
+            host: osd.hostname().to_owned(),
+            fsid: osd.identity().cluster_fsid.to_string(),
+        };
+        // the `err_to_*` outputs are the same destinations with the error-class threshold: stock's error output adds no
+        // second socket where the normal output already covers every record
+        let err_cfg = logsink::NetCfg {
+            journald: c.bool("err_to_journald", false) && !cfg.journald,
+            syslog: (c.bool("err_to_syslog", false) && cfg.syslog.is_none()).then(facility),
+            graylog: (c.bool("err_to_graylog", false) && cfg.graylog.is_none()).then(graylog),
+            ident: cfg.ident.clone(),
+            host: cfg.host.clone(),
+            fsid: cfg.fsid.clone(),
+        };
+        let (net, net_warn) = logsink::NetSink::open(&cfg);
+        let (err_net, err_warn) = logsink::NetSink::open(&err_cfg);
+        // options whose value this daemon does not read (`not_applicable` / `missing`) and that a startup source sets to
+        // a non-default value: one `WARNING CONFIG` line each, once at start (adr 0021 am. 85). An option a sink above
+        // consumes is implemented, so it never appears here.
+        for line in osd::optclass::startup_warnings(c) {
+            eprintln!("{line}");
         }
         (
             if c.bool("log_to_file", false) {
@@ -175,12 +218,21 @@ pub(crate) fn setup<B: Backend>(osd: &mut Osd<B>) -> Obs {
                 String::new()
             },
             c.bool("log_to_stderr", true),
+            // `log_stop_at_utilization` (spec 6.9.1): the utilization above which the file sink stops; the pinned
+            // default applies while the option is unset
+            c.f64("log_stop_at_utilization", 0.97),
+            net,
+            err_net,
+            net_warn.into_iter().chain(err_warn).collect::<Vec<_>>(),
             get("crash_dir"),
             get("admin_socket"),
             c.u64("log_max_recent", 10_000) as usize,
             c.u64("log_max_new", 1_000) as usize,
         )
     };
+    for w in net_warn {
+        eprintln!("croit-flashstore-osd: WARNING {w} (continuing without this sink)");
+    }
     let mut file = None;
     if !log_file.is_empty() {
         let p = PathBuf::from(&log_file);
@@ -195,7 +247,17 @@ pub(crate) fn setup<B: Backend>(osd: &mut Osd<B>) -> Obs {
     }
     // never lose the diagnostics because the file could not be opened
     let to_stderr = to_stderr || (file.is_none() && !log_file.is_empty());
-    let sink = Sink::new(to_stderr, file, max_recent, max_new, log_file.clone());
+    let mut sink = Sink::new(
+        to_stderr,
+        file,
+        net,
+        err_net,
+        max_recent,
+        max_new,
+        log_file.clone(),
+    );
+    // without a log file the option has no effect: the startup/mon config warning names it (`optclass`)
+    sink.set_stop_at_utilization(stop_at_utilization);
     osd::set_helper_thread_start(place_helper);
     #[cfg(feature = "knet")]
     if let Some(h) = rt::helper_cpus() {
@@ -246,10 +308,11 @@ pub(crate) fn setup<B: Backend>(osd: &mut Osd<B>) -> Obs {
     });
     let mut o = Obs::default();
     if !asok_path.is_empty() {
-        match osd::asok::start(std::path::Path::new(&asok_path)) {
-            Ok((srv, rx)) => {
-                osd.attach_asok(rx);
-                o._asok = Some(srv);
+        // the socket's mode is `admin_socket_mode` of the effective config; a value that is no octal mode is an error
+        // naming the option, never a silent 0660
+        match osd::asok::AdminSocket::start(osd, std::path::Path::new(&asok_path)) {
+            Ok(socket) => {
+                o._asok = Some(socket);
                 eprintln!("croit-flashstore-osd: admin socket {asok_path}");
             }
             Err(e) => eprintln!(
@@ -354,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "local slow-socket sink comparison; baseline synchronous algorithm versus bounded worker"]
+    #[ignore = "T4: local slow-socket sink comparison; baseline synchronous algorithm versus bounded worker"]
     fn perf_slow_log_sink_owner_residence() {
         use std::io::Read;
         use std::os::fd::OwnedFd;
@@ -379,6 +442,8 @@ mod tests {
                 Sink::new(
                     false,
                     Some((PathBuf::new(), file)),
+                    logsink::NetSink::default(),
+                    logsink::NetSink::default(),
                     100,
                     LINES,
                     String::new(),
@@ -405,6 +470,7 @@ mod tests {
                 osd::LogLine {
                     prio: 1,
                     text: text.clone(),
+                    ring_only: false,
                 },
             );
         }

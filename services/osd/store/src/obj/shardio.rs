@@ -6,19 +6,33 @@
 //! One shard + the blocking glue the object layer needs: event pump, waits, tree get/scan with miss
 //! handling, device reads, "written but not yet durable" tracking.
 
-use super::keys::{T_COLL, T_LNAME, T_NAME, T_ONODE};
-use super::{ObjError, Result};
+use super::keys::{OmapId, T_COLL, T_LNAME, T_NAME, T_ONODE};
+use super::{ObjError, Result, STALL_NS};
 use crate::BLK;
 use crate::codec::blk_seed;
-use crate::dev::{BlockDev, Clock, IoBuf, IoError};
+use crate::dev::{BlockDev, Clock, IoBuf, IoError, OldestIo, Op};
 use crate::error::StoreError;
 use crate::fx::{FxMap, FxSet};
 use crate::shard::{Event, PF_TOKEN, Shard};
-use crate::sio::Stall;
+use crate::sio::{Stall, Wait, note_wait};
 use crate::tree::{ScanCursor, ScanStatus};
 use bytes::Bytes;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::MaybeUninit;
+
+pub(crate) struct CacheWrite {
+    pba: u64,
+    data: Bytes,
+    crcs: Vec<u32>,
+    written: Option<(u64, std::sync::Arc<super::datacache::WriteReceipt>)>,
+    reservation: Option<super::datacache::WriteReservation>,
+}
+
+impl CacheWrite {
+    pub(crate) fn is_written(&self) -> bool {
+        self.written.is_some()
+    }
+}
 
 /// A piece of a shared read result ([`ShardStore::read_runs_shared`]): blocks `[dst, dst + data.len() / BLK)` of the read
 /// (the runs' destination numbering), device block `pba` first; their crcs sit at `ci..` of the returned crc vector.
@@ -60,6 +74,17 @@ pub(crate) enum Sink<'a> {
 }
 
 impl Sink<'_> {
+    fn part(&mut self, off: usize, n: usize) -> Sink<'_> {
+        match self {
+            Sink::Copy(out) => Sink::Copy(&mut out[off * BLK..(off + n) * BLK]),
+            Sink::Share { segs, dst, ci } => Sink::Share {
+                segs,
+                dst: *dst + off,
+                ci: *ci + off,
+            },
+        }
+    }
+
     /// Deliver bytes that are exactly this command's / run's blocks: shared by reference (block crcs computed in place,
     /// no copy) or copied into the flat destination.
     fn whole(self, data: Bytes, pba: u64, known: Option<&[u32]>, crcs: &mut [u32]) {
@@ -134,8 +159,6 @@ pub struct ObjStats {
     /// User omap values (counted objects; not PG logs) stored compressed (adr 0021 am. 58) and the bytes that saved.
     pub val_comp: u64,
     pub val_comp_saved: u64,
-    /// Value-compression dictionaries this shard installed (adr 0021 am. 58).
-    pub dict_installs: u64,
     pub inline_promotions: u64,
     /// Compression (adr 0059 am. 1): chunks stored compressed / rejected (ratio or no room) / decompressed on read.
     pub comp_ok: u64,
@@ -176,6 +199,19 @@ pub struct ObjStats {
     /// that ended in a slice (budget used, the request runs again at the next poll).
     pub scan_resumes: u64,
     pub scan_slices: u64,
+    /// Wake checks of an executor listing parked on a cold leaf that kept it parked: less than half of its read-ahead
+    /// had loaded (`ShardStore::listing_ready`, adr 0818).
+    pub scan_wake_holds: u64,
+    /// Listing passes of an executor request that continued its memo without loading the object's onode again (adr 0818).
+    pub scan_quick_resumes: u64,
+    /// Synchronous read fallbacks (`read_runs_inner`): calls, blocks, wall ns waiting for the device (the process-wide
+    /// `dbg::SYNC_*` lab counters, per shard for `perf dump`).
+    pub sync_calls: u64,
+    pub sync_blocks: u64,
+    pub sync_ns: u64,
+    /// Prefetch admission refusals no capacity can ever fit (`PF_MAX_BLOCKS`, the device queue share, adr 0043):
+    /// the read stays synchronous (`dbg::PF_SKIP`).
+    pub pf_skips: u64,
 }
 
 /// What an operator cache drop released ([`ShardStore::drop_caches`]); also its running total (`dropped`).
@@ -208,9 +244,228 @@ impl CacheDropped {
     }
 }
 
+/// The clock every blocking wait of the object store runs on (adr 0754-store-waits-drive-the-core): its idle round
+/// drives the core's whole device-level store work, not only the waiting shard. Only [`CoreClk`] implements it, so a
+/// blocking wait (and a [`super::stage::Stage`], which may wait) cannot be entered with a bare [`Clock`].
+pub trait CoreClock: Clock {
+    /// The core's other shards for a stall report (formatted only when printed).
+    fn others(&self) -> &dyn std::fmt::Display;
+}
+
+/// Clock of a blocking operation on one shard of a per-core store: the core's other mounted shards (`lo`, `hi`: those
+/// before and after it) get a round of their own IO ([`ShardStore::drive`]) in every idle round of any wait inside the
+/// operation, and their store sweep every `SWEEP_NS`. Waits depend on shared device resources (the admission window,
+/// adr 0643; the DMA budget, adr 0175 am. 4; the tree page budget, adr 0062 am. 3) that only the holder's reap or sweep
+/// gives back: a wait that pumps one shard of a core that owns several never ends once another shard of the same core
+/// holds them (the 2-shards-per-core field stall). Their FIFOs, background work and elastic pool stay with the core's
+/// next poll, which visits every shard (`sweep_due` cleared).
+pub struct CoreClk<'a, D: BlockDev, C: Clock> {
+    clk: &'a mut C,
+    lo: &'a mut [ShardStore<D>],
+    hi: &'a mut [ShardStore<D>],
+    /// The store's next sweep time: 0 after a round, so the next poll visits (and merges the events of) every shard.
+    sweep_due: &'a mut u64,
+    /// Next sweep of the other shards inside this operation.
+    next_sweep: u64,
+}
+
+impl<D: BlockDev, C: Clock> std::fmt::Debug for CoreClk<'_, D, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreClk")
+            .field("others", &(self.lo.len() + self.hi.len()))
+            .field("next_sweep", &self.next_sweep)
+            .finish()
+    }
+}
+
+impl<'a, D: BlockDev, C: Clock> CoreClk<'a, D, C> {
+    /// Shard `si` of a store's `shards` and the clock of an operation on it (the store's `clk` and `next_sweep`).
+    pub(crate) fn split(
+        shards: &'a mut [ShardStore<D>],
+        clk: &'a mut C,
+        sweep_due: &'a mut u64,
+        si: usize,
+    ) -> (&'a mut ShardStore<D>, Self) {
+        let (lo, rest) = shards.split_at_mut(si);
+        let (s, hi) = rest.split_first_mut().expect("shard index of this store");
+        let c = CoreClk {
+            clk,
+            lo,
+            hi,
+            sweep_due,
+            next_sweep: 0,
+        };
+        (s, c)
+    }
+}
+
+/// Store sweep period of a core's shards (poll and [`CoreClk`]).
+pub(crate) const SWEEP_NS: u64 = 1_000_000;
+
+impl<D: BlockDev, C: Clock> Clock for CoreClk<'_, D, C> {
+    fn now(&mut self) -> crate::dev::Nanos {
+        self.clk.now()
+    }
+    fn idle(&mut self, hint: Option<crate::dev::Nanos>) {
+        let now = self.clk.now();
+        let sweep = now >= self.next_sweep;
+        if sweep {
+            self.next_sweep = now + SWEEP_NS;
+        }
+        let mut hint = hint;
+        let mut events = false;
+        for s in self.lo.iter_mut().chain(self.hi.iter_mut()) {
+            events |= s.drive(now);
+            if sweep {
+                s.sweep(now);
+            }
+            hint = match (hint, s.sh.dev().next_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        if !self.lo.is_empty() || !self.hi.is_empty() {
+            *self.sweep_due = 0;
+        }
+        // an event of another shard may have freed what the wait needs: look again at once
+        self.clk.idle(if events { Some(now) } else { hint });
+    }
+    fn wall_time(&self) -> bool {
+        self.clk.wall_time()
+    }
+}
+
+impl<D: BlockDev, C: Clock> CoreClock for CoreClk<'_, D, C> {
+    fn others(&self) -> &dyn std::fmt::Display {
+        self
+    }
+}
+
+/// The core's other shards (stall reports).
+impl<D: BlockDev, C: Clock> std::fmt::Display for CoreClk<'_, D, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "other shards of the core:")?;
+        for s in self.lo.iter().chain(self.hi.iter()) {
+            write!(f, " [shard {}: {}]", s.idx, s.sh.wait_state())?;
+        }
+        Ok(())
+    }
+}
+
+/// Cadence of the device-stall check ([`ShardStore::dev_stall`]): one look at the shard's oldest in-flight command per
+/// second. The age reported is the device's own, so the cadence only bounds how late the line may appear.
+const DEV_STALL_CHECK_NS: u64 = 1_000_000_000;
+
+/// Device-stall report state of one shard (diagnostics only, nothing fails or retries): when the shard's device next
+/// looks at its oldest in-flight command, which command that was, and when it printed its last line.
+#[derive(Default)]
+struct DevStall {
+    /// Next time [`DevStall::due`] lets a check run.
+    next_check: u64,
+    /// Identity of the oldest command the last check saw: queue, op, LBA and device issue stamp.
+    seen: Option<(u32, Op, u64, u64)>,
+    /// Store time of the check that first saw `seen` as the oldest command: the age it is judged by starts there.
+    first_seen: u64,
+    /// Store time of the last line that named `seen` (`None` = not reported since it became the oldest).
+    reported_at: Option<u64>,
+    /// Identity of the command the slow-IO check is judging and whether it counted it already.
+    slow_id: Option<(u32, Op, u64, u64)>,
+    slow_counted: bool,
+}
+
+impl DevStall {
+    /// Whether a check of the device runs at `now`: at most one per [`DEV_STALL_CHECK_NS`].
+    fn due(&mut self, now: u64) -> bool {
+        if now < self.next_check {
+            return false;
+        }
+        self.next_check = now.saturating_add(DEV_STALL_CHECK_NS);
+        true
+    }
+
+    /// Forget the oldest command (nothing is in flight): the next one starts its own stretch.
+    fn forget(&mut self) {
+        self.seen = None;
+        self.reported_at = None;
+        self.slow_id = None;
+        self.slow_counted = false;
+    }
+
+    /// `(op, lba, judged age)` of the oldest in-flight command `o` once, when the shard's device has held it for at
+    /// least `slow_ns` (`0` = off): age is measured from actual submission on the backend's clock, so even the
+    /// first scan can report a hung command. Backends exclude unsubmitted/already-reaped commands.
+    fn slow(&mut self, o: OldestIo, _now: u64, slow_ns: u64) -> Option<(Op, u64, u64)> {
+        let id = (o.queue, o.op, o.lba, o.issued_ns);
+        if self.slow_id != Some(id) {
+            self.slow_id = Some(id);
+            self.slow_counted = false;
+        }
+        let age_ns = o.age_ns;
+        if slow_ns == 0 || age_ns < slow_ns || self.slow_counted {
+            return None;
+        }
+        self.slow_counted = true;
+        Some((o.op, o.lba, age_ns))
+    }
+
+    /// The line of the oldest in-flight command `o` of `shard` at `now`: `None` while its judged age `min(o.age_ns,
+    /// now - first_seen)` is under [`STALL_NS`], and while it is the command the last line named less than another
+    /// [`STALL_NS`] ago (one line per stalled command per period). A new oldest command (identity from its device
+    /// issue stamp) starts its own stretch at `now`, so a stale device stamp on a command a long-idle shard just
+    /// submitted never reports an age the store did not see pass.
+    fn line(&mut self, shard: u32, o: OldestIo, now: u64) -> Option<String> {
+        let id = (o.queue, o.op, o.lba, o.issued_ns);
+        if self.seen != Some(id) {
+            self.seen = Some(id);
+            self.first_seen = now;
+            self.reported_at = None;
+        }
+        let age_ns = o.age_ns.min(now.saturating_sub(self.first_seen));
+        if age_ns < STALL_NS {
+            return None;
+        }
+        if let Some(at) = self.reported_at
+            && now.saturating_sub(at) < STALL_NS
+        {
+            return None;
+        }
+        self.reported_at = Some(now);
+        Some(device_stall_line(shard, o, age_ns))
+    }
+}
+
+/// The `WARNING TIMEOUT` line of a device command judged stalled: the command (`queue`, `op`, `lba`) did not complete,
+/// `age_ns` whole seconds since the store first saw it as the oldest. Diagnostics only: the command stays in flight.
+fn device_stall_line(shard: u32, o: OldestIo, age_ns: u64) -> String {
+    format!(
+        "WARNING TIMEOUT device command exceeded {}s (shard {shard}, queue {}, op {:?}, lba {}, age {}s, still in flight)",
+        STALL_NS / 1_000_000_000,
+        o.queue,
+        o.op,
+        o.lba,
+        age_ns / 1_000_000_000
+    )
+}
+
+/// One collection's record in memory, the shard's copy of the tree entry (adr 0756 step 13): the counters reads
+/// ([`super::Store::coll_stats`]) and the staging runs ([`super::stage::Stage::coll_ent`]) answer from it, so no core
+/// waits for the collection page. Loaded by [`super::Store::load_coll_stats`] at mount, updated where [`super::stage::Stage`]
+/// stages the record's new value onto a committed txn.
+#[derive(Clone, Debug)]
+pub(crate) enum CollRec {
+    /// The record as the tree holds it (or will hold it once the staging txn is submitted).
+    Info(super::onode::CollInfo),
+    /// The tree holds a record that does not decode: a load reports it as the on-demand read did, the counters are none.
+    Bad,
+}
+
 pub struct ShardStore<D: BlockDev> {
     pub sh: Shard<D>,
     pub idx: u32,
+    /// Error a [`CoreClk`] round met on this shard while the core waited on another one: returned by its next pump.
+    fault: Option<ObjError>,
+    /// This shard's collection records, keyed by collection (`None` for the shard: no such collection).
+    colls: FxMap<denc::types::CollT, CollRec>,
     /// Capacity of the device when the shard was opened (compared with the size mkfs recorded, [`Store::size_mismatch`]).
     pub dev_bytes: u64,
     pub(crate) tok: u64,
@@ -221,6 +476,15 @@ pub struct ShardStore<D: BlockDev> {
     rolling: Vec<RollingRead>,
     rolling_tokens: FxMap<u64, usize>,
     read_session: Option<(u64, u64)>,
+    /// TEST ONLY (`test-knobs`, [`crate::obj::Store::set_nb_session_strict`]): a non-blocking rolling read without a read
+    /// session panics (its result is consumed on the first hit, so a re-run reads it again).
+    #[cfg(feature = "test-knobs")]
+    pub(crate) nb_session_strict: bool,
+    /// Sessions a nested run opened over ([`ShardStore::read_session`]): the request's session is restored, with its
+    /// per-run state, when the nested run ends.
+    outer: smallvec::SmallVec<[SessionFrame; 2]>,
+    /// Requests waiting for a rolling read slot, in arrival order ([`ShardStore::rolling_room`]).
+    slot_waiters: VecDeque<(u64, u64)>,
     wake: bool,
     pub(crate) released: u64,
     /// onode id -> LSN of its newest (possibly not yet durable) data write.
@@ -262,12 +526,22 @@ pub struct ShardStore<D: BlockDev> {
     pub(crate) comp_off: bool,
     /// `FEAT_DEDUP` is durable (adr 0593-dedup-deep-scrub-reformat): data version tracking and dedup records may be written.
     pub dedup: bool,
+    /// Pools whose PG collections are created with data version tracking on (`Store::set_pool_dv`; their deep-scrub engines
+    /// need it). Stored with `FEAT_DEDUP` only.
+    pub(crate) dv_pools: Vec<u64>,
+    /// UNREF index puts made visible by accepted submissions since mount: preparation and rejected submissions do
+    /// not notify. The OSD's UNREF drain scans when this moves ([`super::Store::unref_added`]).
+    pub(crate) unref_added: u64,
+    /// Pending index puts made visible by accepted submissions since mount: the pending resolver scans when this moves
+    /// ([`super::Store::pend_added`]).
+    pub(crate) pend_added: u64,
     /// The store has `FEAT_SHARED_EXT` (adr 0021 am. 32; mkfs). Without it clones copy eagerly.
     pub shared_ext: bool,
     /// `ShardCfg::shared_clone` off, or the store lacks `FEAT_SHARED_EXT`: clones copy eagerly.
     pub(crate) share_off: bool,
     /// `ShardCfg::pf_retain`: runs that served a read whole stay in the data cache (`dc`, adr 0043 "Data cache").
     pub(crate) pf_retain: bool,
+    pub(crate) cache_only: bool,
     /// Decompressed chunks of recent reads (adr 0059 am. 1).
     pub(crate) dcache: crate::compress::DecompCache,
     pub(crate) codec: crate::compress::SoftCodec,
@@ -282,6 +556,8 @@ pub struct ShardStore<D: BlockDev> {
     pf: BTreeMap<u64, Pf<D::Buf>>,
     /// Time of the last `pump_at`.
     now: u64,
+    /// Device-stall diagnostic ([`DevStall`]): check cadence and the command the last line named.
+    stall_diag: DevStall,
     /// Blocks held by `pf` entries (leased ready runs excepted: `pf_leased`).
     pf_blocks: u64,
     /// Completed prefetch errors still awaiting a reader; avoids scanning healthy reads.
@@ -295,6 +571,20 @@ pub struct ShardStore<D: BlockDev> {
     leases: FxMap<u64, Lease>,
     /// Lease of the probe in progress (0 = none, [`super::Store::lease_use`]).
     pub(crate) lease: u64,
+    /// The lease in progress is a client lease that pins past the budget ([`super::Store::lease_use_client`]).
+    pub(crate) lease_first: bool,
+    /// Pages pinned and blocks held by the client leases of this shard (adr 0756 step 6): a client lease that is not its
+    /// engine's first pins or holds only while they stay within [`ShardStore::client_lease_budget`].
+    client_leased: (usize, u64),
+    /// The probe or run in progress was refused room under the client lease budget: its cause is the shard's lease token
+    /// (`toks::tok_lease`), not the loads it submitted (it waits for room, not for them).
+    lease_starved: bool,
+    /// The lease refused prefetch admission in the probe or run in progress (0 = none, reset by
+    /// [`ShardStore::cause_begin`]): a later sub-probe of the same request that fits keeps that lease's place
+    /// (`PfWait::admitted` is set only while no sub-probe of the request is refused).
+    pf_refused: u64,
+    /// An op waits for room under the client lease budget: the next release of a client lease of the shard wakes it.
+    lease_waiters: bool,
     /// Miss buffer of the leased probes, reused (`Shard::pin_log`).
     pub(crate) pin_scratch: Vec<u64>,
     /// Data cache (pinless, invalidated by frees): runs that served a read. Capacity [`ShardStore::dc_cap`]: the floor
@@ -309,6 +599,10 @@ pub struct ShardStore<D: BlockDev> {
     pub(crate) hot: Option<super::stage::HotProbe>,
     /// Prefetch admission queue: ops denied capacity, in first-denial order (`pf_admit`).
     pf_q: VecDeque<PfWait>,
+    /// Read-admission counters of this shard (`pf_admit` / `pf_freed`; `perf dump`).
+    pf_adm: PfAdm,
+    /// An unleased probe refused admission; opening its lease schedules its leased probe.
+    pf_unleased: bool,
     /// Commands still in flight per submission batch (`Pf::batch`): the batch wakes its ops once, when the last one completes.
     pf_batch: FxMap<u64, u32>,
     /// Reused event buffer of `pump_at`.
@@ -323,12 +617,13 @@ pub struct ShardStore<D: BlockDev> {
     /// A page load finished since `Store::poll` last looked (parked ops may run).
     pub(crate) woke: bool,
     /// Specific wakes since `Store::poll` last looked: tree pages loaded, prefetch runs completed (adr 0043 am. 9).
-    pub(crate) wtoks: crate::toks::Toks<16>,
+    pub(crate) wtoks: crate::toks::Toks<32>,
     /// Prefetch runs the current probe waits on or submitted (see [`ShardStore::cause_begin`]).
     clog: std::cell::Cell<crate::toks::Toks<8>>,
     /// A refused run made progress since `Store::take_rm_progress` last looked (listing slice, data admission).
     pub(crate) rm_progress: bool,
-    #[cfg(feature = "splinterdb")]
+    /// A refused read waits for a read credit another request of this core holds ([`ShardStore::omap_miss_wait`]).
+    #[cfg(any(feature = "splinterdb", feature = "rocksdb"))]
     pub(crate) local_wait: bool,
     /// Listings of executor requests in progress (adr 0021 S8), at most one per (request, object, scan).
     pub(crate) memos: Vec<ScanMemo>,
@@ -360,7 +655,7 @@ pub struct ShardStore<D: BlockDev> {
     pub(crate) wb_why: &'static str,
     /// The omap run admission (object, WAL op bytes) of the last `WouldBlock` when it came from run room
     /// ([`Shard::run_admit_blocks`]); `None` for every other origin.
-    pub(crate) wb_run: Option<(u64, usize)>,
+    pub(crate) wb_run: Option<(OmapId, usize)>,
     /// Free-space defragmentation (adr 0021 am. 33): switch and sweep state.
     pub defrag: bool,
     pub(crate) df: super::defrag::Defrag<D::Buf>,
@@ -433,7 +728,7 @@ fn engine_page_retains_full_backing_charge_through_consumption() {
 pub(crate) struct RangeKey<'a> {
     pub session: (u64, u64),
     pub seq: u32,
-    pub id: u64,
+    pub id: OmapId,
     pub first: &'a [u8],
     pub last: &'a [u8],
 }
@@ -447,7 +742,7 @@ pub(crate) struct RangeKey<'a> {
 pub(crate) struct RangeMemo {
     pub session: (u64, u64),
     pub seq: u32,
-    pub id: u64,
+    pub id: OmapId,
     pub first: Bytes,
     pub last: Bytes,
     pub generation: u64,
@@ -491,6 +786,9 @@ pub(crate) struct ScanMemo {
     /// The key walk ended (`Some(next)`): only the values of `holes` are left to read.
     pub walked: Option<Option<Vec<u8>>>,
     pub touched: u64,
+    /// The last pass ended on a cold leaf (not a slice): the shard's tree load count at which half of the read-ahead it
+    /// had requested has loaded (`ShardStore::listing_ready`, adr 0818); 0 = none.
+    pub ready_at: u64,
 }
 #[cfg(feature = "rocksdb")]
 pub(crate) struct RocksScanMemo {
@@ -585,6 +883,8 @@ impl<D: BlockDev> ShardStore<D> {
         let dev_bytes = g.capacity_bytes();
         ShardStore {
             idx,
+            fault: None,
+            colls: FxMap::default(),
             dev_bytes,
             tok: 0,
             acked: Vec::new(),
@@ -593,6 +893,10 @@ impl<D: BlockDev> ShardStore<D> {
             rolling: Vec::new(),
             rolling_tokens: Default::default(),
             read_session: None,
+            #[cfg(feature = "test-knobs")]
+            nb_session_strict: false,
+            outer: Default::default(),
+            slot_waiters: VecDeque::new(),
             wake: false,
             released: 0,
             wlsn: FxMap::default(),
@@ -617,6 +921,7 @@ impl<D: BlockDev> ShardStore<D> {
             shared_ext: false,
             share_off: false,
             pf_retain: false,
+            cache_only: false,
             dcache: Default::default(),
             codec: Default::default(),
             cbuf: Vec::new(),
@@ -628,18 +933,26 @@ impl<D: BlockDev> ShardStore<D> {
             evbuf: Vec::new(),
             pf: BTreeMap::new(),
             now: 0,
+            stall_diag: DevStall::default(),
             pf_blocks: 0,
             pf_errors: 0,
             pf_leased: (0, 0),
             pf_gen: 0,
             leases: Default::default(),
             lease: 0,
+            lease_first: false,
+            client_leased: (0, 0),
+            lease_starved: false,
+            pf_refused: 0,
+            lease_waiters: false,
             pin_scratch: Vec::new(),
             dc: Default::default(),
             dropped: CacheDropped::default(),
             drops: 0,
             hot: None,
             pf_q: VecDeque::new(),
+            pf_adm: PfAdm::default(),
+            pf_unleased: false,
             pf_batch: Default::default(),
             nonblock: false,
             barrier: false,
@@ -648,7 +961,7 @@ impl<D: BlockDev> ShardStore<D> {
             wtoks: Default::default(),
             clog: Default::default(),
             rm_progress: false,
-            #[cfg(feature = "splinterdb")]
+            #[cfg(any(feature = "splinterdb", feature = "rocksdb"))]
             local_wait: false,
             memos: Vec::new(),
             #[cfg(feature = "rocksdb")]
@@ -669,8 +982,64 @@ impl<D: BlockDev> ShardStore<D> {
             df: Default::default(),
             rc: Default::default(),
             dedup: false,
+            dv_pools: Vec::new(),
+            unref_added: 0,
+            pend_added: 0,
             sh,
         }
+    }
+
+    /// The collection record in memory (`None`: this shard has no such collection, see [`CollRec`]).
+    pub(crate) fn coll_rec(&self, cid: &denc::types::CollT) -> Option<&CollRec> {
+        self.colls.get(cid)
+    }
+
+    /// The counters of `cid` from the in-memory record: `None` for a collection this shard does not have and for one
+    /// whose record does not decode (both answer no counters, as the on-demand read of the record did).
+    pub(crate) fn coll_rec_stats(&self, cid: &denc::types::CollT) -> Option<super::CollStats> {
+        match self.colls.get(cid)? {
+            CollRec::Info(i) => Some(super::CollStats {
+                bits: i.bits,
+                nobj: i.nobj.max(0) as u64,
+                nbytes: i.nbytes.max(0) as u64,
+                comp: i.comp.max(0) as u64,
+                comp_orig: i.comp_orig.max(0) as u64,
+                link_bytes: i.link_bytes.max(0) as u64,
+                link_objs: i.link_objs.max(0) as u64,
+            }),
+            CollRec::Bad => None,
+        }
+    }
+
+    /// Install the records a submitting txn staged ([`super::stage::Built::colls`], the same values its tree puts carry):
+    /// the in-memory copy moves with the persisted record, so a read after the ack sees the value the tree holds.
+    /// `None` drops the record of a removed collection.
+    pub(crate) fn coll_recs_put(
+        &mut self,
+        recs: Vec<(denc::types::CollT, Option<super::onode::CollInfo>)>,
+    ) {
+        for (c, i) in recs {
+            match i {
+                Some(i) => {
+                    self.colls.insert(c, CollRec::Info(i));
+                }
+                None => {
+                    self.colls.remove(&c);
+                }
+            }
+        }
+    }
+
+    /// Replace the records of the shard (mount, and the offline repair after it rewrote them).
+    pub(crate) fn coll_recs_set(&mut self, recs: FxMap<denc::types::CollT, CollRec>) {
+        self.colls = recs;
+    }
+
+    /// Install one collection's record as an accepted txn wrote it ([`CollRec::Bad`] for a value that does not decode).
+    /// The repair path writes its correction records as raw tree puts, so it hands each one here right after the shard
+    /// accepted it, independent of what the rest of the repair does.
+    pub(crate) fn coll_rec_set(&mut self, cid: denc::types::CollT, rec: CollRec) {
+        self.colls.insert(cid, rec);
     }
 
     /// One poll: reaps device completions and shard events (acks go to the ack list).
@@ -682,14 +1051,17 @@ impl<D: BlockDev> ShardStore<D> {
 
     /// [`ShardStore::pump`] with the caller-supplied time (one clock read for all shards of a `Store::poll`).
     pub fn pump_at(&mut self, now: u64) -> Result<bool> {
+        if let Some(e) = self.fault.take() {
+            return Err(e);
+        }
         self.now = now;
         let mut ev = std::mem::take(&mut self.evbuf);
+        let reaped = self.sh.stats.io_completions;
         self.sh.poll(now, &mut ev);
+        self.dev_stall(now);
         let events = !ev.is_empty();
-        if !ev.is_empty() && !self.pf_q.is_empty() {
-            // any completion may have freed device queue slots a waiting prefetch needs
-            self.woke = true;
-        }
+        // every reaped device command frees a queue slot, also those that report no event (trims, WAL, checkpoint)
+        let freed = self.sh.stats.io_completions != reaped;
         for e in ev.drain(..) {
             match e {
                 // defrag moves (adr 0021 am. 33) are the store's own txns: never reported
@@ -720,6 +1092,17 @@ impl<D: BlockDev> ShardStore<D> {
                     self.wake = true;
                     self.wtoks.push(crate::toks::tok_page(self.idx as usize, a));
                 }
+                Event::PileRead => {
+                    // pile point-read pages landed: the ops that missed one run again (adr 0815 am. 3)
+                    self.wake = true;
+                    self.wtoks.push(crate::toks::tok_pile(self.idx as usize));
+                }
+                Event::PileChunk(b) => {
+                    // a pile request landed: the overlay scans waiting for it run again (adr 0815 am. 19)
+                    self.wake = true;
+                    self.wtoks
+                        .push(crate::toks::tok_pile_req(self.idx as usize, b));
+                }
                 Event::Released { .. } => self.released += 1,
                 Event::Failed(f) => return Err(f.into()),
             }
@@ -739,11 +1122,8 @@ impl<D: BlockDev> ShardStore<D> {
             self.wl_wait = false;
             self.woke = true;
         }
-        // a prefetch admission waiter nobody probed any more (its op ran another way, or the first missing run it keyed on was
-        // prefetched by another op) is dropped here; ops queued behind it were denied because of it and nothing in flight
-        // would ever wake them: wake the gate. A leased waiter is never dropped as gone: its lease release removes it.
-        if self.pf_expire_waiters(now) {
-            self.woke = true;
+        if events || freed {
+            self.pf_freed(); // completions also free device queue slots
         }
         if self.sh.is_failed() {
             return Err(StoreError::Failed.into());
@@ -754,24 +1134,55 @@ impl<D: BlockDev> ShardStore<D> {
         Ok(events)
     }
 
+    /// One device-stall check ([`DEV_STALL_CHECK_NS`] cadence, [`DevStall`]): the shard's oldest command in flight,
+    /// judged by the age the store itself saw pass (never by a stale device stamp alone), is reported at
+    /// [`STALL_NS`] (`WARNING TIMEOUT device command ...`, once per command per period). Separately, it counts once
+    /// as slow when its proven device age from submission reaches `flashstore_slow_io_ms` (adr 0785). Called from
+    /// [`ShardStore::pump_at`], the path every shard poll takes. Diagnostics only: nothing fails, nothing is retried,
+    /// nothing changes.
+    fn dev_stall(&mut self, now: u64) {
+        if !self.stall_diag.due(now) {
+            return;
+        }
+        let Some(o) = self.sh.dev().oldest_in_flight() else {
+            // nothing in flight: the command the last line named completed
+            self.stall_diag.forget();
+            return;
+        };
+        // a command still in flight at the slow threshold counts before it completes (one compare per check)
+        let slow_ns = self.sh.slow_io_ns();
+        if let Some((op, lba, age_ns)) = self.stall_diag.slow(o, now, slow_ns) {
+            self.sh.stats.slow_io.note(op, lba, age_ns, now);
+        }
+        if let Some(line) = self.stall_diag.line(self.idx, o, now) {
+            eprintln!("{line}");
+        }
+    }
+
     /// [`pump`](Self::pump) inside a bounded wait: a device completion, a submit or a shard event is progress for
-    /// `stall`. A stretch without any is reported (`WARNING TIMEOUT`, see [`Stall`]); it fails the wait only with device
-    /// IO in flight (nothing completed or submitted for the whole stretch while IO was outstanding: a device stall). With
-    /// nothing in flight the shard waits for memory (DMA budget refusals, adr 0175 am. 4: the IO that frees it runs on
-    /// other cores) or for another core: pressure throttles, it never fails the op, so the wait goes on and the next
-    /// stretch starts.
-    fn pump_bounded<C: Clock>(
+    /// `stall`. A stretch without any is reported (`WARNING TIMEOUT`, see [`Stall`], naming the wait, this shard's state
+    /// and the core's other shards); it fails the wait only with device IO in flight (nothing completed or submitted
+    /// for the whole stretch while IO was outstanding: a device stall). With nothing in flight the shard waits for
+    /// memory (DMA budget refusals, adr 0175 am. 4: the IO that frees it runs on other cores) or for another core:
+    /// pressure throttles, it never fails the op, so the wait goes on and the next stretch starts.
+    fn pump_bounded<C: CoreClock>(
         &mut self,
         clk: &mut C,
         stall: &mut Stall,
-        ctx: std::fmt::Arguments,
+        what: Wait,
     ) -> Result<()> {
         let ios = self.sh.stats.io_completions;
         let busy = self.in_flight();
         // without a completion, more IO in flight than before means a submit
         if self.pump(clk)? || self.sh.stats.io_completions != ios || self.in_flight() > busy {
             stall.progress();
-        } else if stall.expired(ctx) {
+        } else if stall.expired(format_args!(
+            "{}, shard {}: {}; {}",
+            what.name(),
+            self.idx,
+            self.sh.wait_state(),
+            clk.others()
+        )) {
             if self.in_flight() > 0 {
                 return Err(ObjError::Invalid("wait timed out".into()));
             }
@@ -782,13 +1193,37 @@ impl<D: BlockDev> ShardStore<D> {
 
     /// Device commands of this shard in flight.
     fn in_flight(&mut self) -> usize {
-        let dev = self.sh.dev();
-        dev.queue_depth().saturating_sub(dev.queue_space())
+        self.sh.dev().in_flight()
     }
 
-    pub fn idle<C: Clock>(&mut self, clk: &mut C) {
+    /// One idle round of a blocking wait: this thread's parked DMA buffers go back when another core ran short (the
+    /// sweep the core's loop would run), then the clock drives the core's other shards and sleeps until a deadline.
+    pub fn idle<C: CoreClock>(&mut self, clk: &mut C) {
+        self.sh.release_pooled();
         let h = self.sh.dev().next_deadline();
         clk.idle(h);
+    }
+
+    /// One round of this shard's IO while its core blocks in a wait on another shard ([`CoreClk`]): completions, the
+    /// data backlog under the device window, group commit and doorbell (`pump_at`); true on an event. An error stays
+    /// on the shard for its next pump (the core's next poll fails its queued txns).
+    fn drive(&mut self, now: u64) -> bool {
+        if self.fault.is_some() {
+            return false;
+        }
+        self.pump_at(now).unwrap_or_else(|e| {
+            self.fault = Some(e);
+            false
+        })
+    }
+
+    /// The store sweep of one shard (every `SWEEP_NS`, between operations): tree page budget exchange (adr 0062 am.
+    /// 3), idle prefetch expiry, the run cache's share (adr 0633 am. 5), parked DMA buffers (adr 0175 am. 4).
+    pub(crate) fn sweep(&mut self, now: u64) {
+        self.sh.page_exchange(now);
+        self.pf_expire(now);
+        self.sh.olsm_fit_cache();
+        self.sh.release_pooled();
     }
 
     /// One round of a synchronous read's wait for a device queue slot or in-flight IO memory (adr 0175 am. 4), holding
@@ -798,15 +1233,20 @@ impl<D: BlockDev> ShardStore<D> {
     /// of its own (`croit-flashstore-osd` refuses to start otherwise), so that IO completes while this core waits. A stretch of
     /// `stall` without progress is reported (`WARNING TIMEOUT`, once per stretch) and the wait goes on: pressure never
     /// fails the read.
-    fn short_wait<C: Clock>(
-        &mut self,
-        clk: &mut C,
-        stall: &mut Stall,
-        ctx: std::fmt::Arguments,
-    ) -> Result<()> {
+    fn short_wait<C: CoreClock>(&mut self, clk: &mut C, stall: &mut Stall) -> Result<()> {
+        let _note = note_wait(Wait::ReadSlot);
         let ios = self.sh.stats.io_completions;
         // no progress for a stretch: reported, and the next stretch starts
-        if self.pump(clk)? || self.sh.stats.io_completions != ios || stall.expired(ctx) {
+        if self.pump(clk)?
+            || self.sh.stats.io_completions != ios
+            || stall.expired(format_args!(
+                "{}, shard {}: {}; {}",
+                Wait::ReadSlot.name(),
+                self.idx,
+                self.sh.wait_state(),
+                clk.others()
+            ))
+        {
             stall.progress();
         }
         self.pf_expire(clk.now());
@@ -814,18 +1254,21 @@ impl<D: BlockDev> ShardStore<D> {
         Ok(())
     }
 
-    /// Pump until `f` holds; bounded by [`Stall`].
-    pub fn wait<C: Clock>(
+    /// Pump until `f` holds; bounded by [`Stall`]. `what` names the wait (stall report, liveness slot); every idle
+    /// round drives the core's other shards ([`CoreClk`]).
+    pub fn wait<C: CoreClock>(
         &mut self,
         clk: &mut C,
+        what: Wait,
         mut f: impl FnMut(&mut Self) -> bool,
     ) -> Result<()> {
-        let mut stall = Stall::new("shard wait");
+        let _note = note_wait(what);
+        let mut stall = Stall::new("store wait");
         loop {
             if f(self) {
                 return Ok(());
             }
-            self.pump_bounded(clk, &mut stall, format_args!("pump/idle loop"))?;
+            self.pump_bounded(clk, &mut stall, what)?;
             if f(self) {
                 return Ok(());
             }
@@ -834,18 +1277,18 @@ impl<D: BlockDev> ShardStore<D> {
     }
 
     /// Force a checkpoint covering everything submitted so far and wait for it.
-    pub fn checkpoint<C: Clock>(&mut self, clk: &mut C) -> Result<()> {
+    pub fn checkpoint<C: CoreClock>(&mut self, clk: &mut C) -> Result<()> {
         if self.sh.read_only() {
             return Err(StoreError::Invalid("read-only mount: checkpoint refused").into());
         }
         #[cfg(feature = "splinterdb")]
         if self.sh.splinter_selected() {
             self.sh.request_omap_flush();
-            self.wait(clk, |s| s.sh.splinter_drained())?;
+            self.wait(clk, Wait::OmapFlush, |s| s.sh.splinter_drained())?;
             // Publication submission clears the overlay; make that native record durable
             // before declaring the explicit checkpoint/drain complete.
             let target = self.sh.next_lsn() - 1;
-            self.wait(clk, |s| s.sh.durable_lsn() >= target)?;
+            self.wait(clk, Wait::Durable, |s| s.sh.durable_lsn() >= target)?;
         }
         let target = self.sh.next_lsn() - 1;
         // background merges (adr 0021 am. 33) need a checkpoint even with nothing logged: wait for one that starts now
@@ -855,15 +1298,15 @@ impl<D: BlockDev> ShardStore<D> {
         }
         let n = self.sh.stats.checkpoints + u64::from(self.sh.ckpt_active());
         self.sh.request_checkpoint();
-        self.wait(clk, |s| {
+        self.wait(clk, Wait::Checkpoint, |s| {
             s.sh.ckpt_lsn() >= target && (!bg || s.sh.stats.checkpoints > n)
         })
     }
 
     /// One round of a blocking caller's backpressure wait (allocation or submit retry after `Busy`/`WalFull`): the
-    /// next shard event round. `stall` (one per wait, named after what the caller waits for) bounds the wait like
-    /// [`Self::wait`]: past it the wait fails loudly instead of reporting backpressure as a full store.
-    pub(crate) fn backpressure_round<C: Clock>(
+    /// next shard event round. `stall` fails a device stall only with IO outstanding.
+    /// A quiescent admission retry needs its own progress bound (as in omap upgrade).
+    pub(crate) fn backpressure_round<C: CoreClock>(
         &mut self,
         clk: &mut C,
         stall: &mut Stall,
@@ -872,18 +1315,19 @@ impl<D: BlockDev> ShardStore<D> {
             self.wb_why = "backpressure";
             return Err(ObjError::WouldBlock);
         }
-        // blocking caller at the allocation gate with the pool open: nobody pumps the pool request here, the store
-        // level (`queue_blocking`) takes the chunk and retries
-        #[cfg(feature = "elastic")]
+        // a blocking caller (mount, replay, an offline tool) at the allocation gate with the pool open: nobody pumps the
+        // pool request here, and the store's queued form (which parks and is retried after the grant) is not in play
+        // either (adr 0756 step 11): the shard has no space now
         if self.sh.lend.want {
             return Err(ObjError::NoSpace);
         }
-        self.pump_bounded(clk, stall, format_args!("store backpressure"))?;
+        let _note = note_wait(Wait::Backpressure);
+        self.pump_bounded(clk, stall, Wait::Backpressure)?;
         self.idle(clk);
         Ok(())
     }
 
-    pub fn miss_wait<C: Clock>(&mut self, clk: &mut C) -> Result<()> {
+    pub fn miss_wait<C: CoreClock>(&mut self, clk: &mut C) -> Result<()> {
         if self.nonblock {
             self.wb_why = TREE_MISS;
             return Err(ObjError::WouldBlock);
@@ -891,24 +1335,35 @@ impl<D: BlockDev> ShardStore<D> {
         self.wake = false;
         #[cfg(feature = "lab")]
         let t0 = std::time::Instant::now();
-        let r = self.wait(clk, |s| s.wake);
+        let r = self.wait(clk, Wait::PageMiss, |s| s.wake);
         #[cfg(feature = "lab")]
         crate::dbg::miss_wait_done(t0);
         r
     }
 
+    /// The refusal of a read that waits for a credit another request of this core holds: a local wait, an unnamed
+    /// wake (the release), no page token and no scan progress.
+    #[cfg(any(feature = "splinterdb", feature = "rocksdb"))]
+    fn local_credit_wait(&mut self) -> ObjError {
+        self.local_wait = true;
+        let mut cause = self.clog.get();
+        cause.set_overflow(); // Local release is an unnamed wake, not a page token.
+        self.clog.set(cause);
+        self.wb_why = "foreign read credit";
+        ObjError::WouldBlock
+    }
+
     /// Foreign read credit is released by another request on this same core.
     /// Never pump/block waiting for it, even if the executor selected IO fallback.
     /// Other engines and genuine independent IO misses retain miss_wait policy.
-    pub(crate) fn omap_miss_wait<C: Clock>(&mut self, clk: &mut C) -> Result<()> {
+    pub(crate) fn omap_miss_wait<C: CoreClock>(&mut self, clk: &mut C) -> Result<()> {
         #[cfg(feature = "splinterdb")]
         if self.sh.splinter_credit_blocked() {
-            self.local_wait = true;
-            let mut cause = self.clog.get();
-            cause.set_overflow(); // Local release is an unnamed wake, not a page token.
-            self.clog.set(cause);
-            self.wb_why = "foreign read credit";
-            return Err(ObjError::WouldBlock);
+            return Err(self.local_credit_wait());
+        }
+        #[cfg(feature = "rocksdb")]
+        if self.sh.rocks_credit_blocked() {
+            return Err(self.local_credit_wait());
         }
         #[cfg(feature = "splinterdb")]
         if self.sh.splinter_independent_reads() {
@@ -916,12 +1371,32 @@ impl<D: BlockDev> ShardStore<D> {
             // foreign worker reads are synchronous here; native allocation and
             // page admission keep their existing nonblocking preparation policy.
             self.wake = false;
-            return self.wait(clk, |s| s.wake);
+            return self.wait(clk, Wait::PageMiss, |s| s.wake);
+        }
+        if self.nonblock {
+            // The label names what the refused read waits on: the LSM engine's run cache (`run miss`), or another
+            // engine's (RocksDB, SplinterDB) demand read in flight, a tree miss - a parked head's stall clock and
+            // page-DMA gate treat the two alike.
+            self.wb_why = RUN_MISS;
+            #[cfg(feature = "rocksdb")]
+            if self.sh.rocks_selected() {
+                self.wb_why = TREE_MISS;
+            }
+            #[cfg(feature = "splinterdb")]
+            if self.sh.splinter_selected() {
+                self.wb_why = TREE_MISS;
+            }
+            return Err(ObjError::WouldBlock);
         }
         self.miss_wait(clk)
     }
 
-    pub fn tget<C: Clock>(&mut self, clk: &mut C, key: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+    pub fn tget<C: CoreClock>(
+        &mut self,
+        clk: &mut C,
+        key: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
         loop {
             match self.sh.get(key, out) {
                 Err(StoreError::Miss) => {
@@ -935,7 +1410,7 @@ impl<D: BlockDev> ShardStore<D> {
     }
 
     /// Scan step with the engine's budget; retries misses. Returns whether the range is exhausted.
-    pub fn tscan<C: Clock>(
+    pub fn tscan<C: CoreClock>(
         &mut self,
         clk: &mut C,
         cur: &mut ScanCursor,
@@ -965,17 +1440,31 @@ impl<D: BlockDev> ShardStore<D> {
     }
 
     /// Load the tree pages of `[a, b)` (parallel reads); the later point lookups then hit the cache.
-    pub fn tprefetch<C: Clock>(&mut self, clk: &mut C, a: &[u8], b: &[u8]) -> Result<()> {
+    pub fn tprefetch<C: CoreClock>(&mut self, clk: &mut C, a: &[u8], b: &[u8]) -> Result<()> {
         loop {
-            match self.sh.prefetch(a, b) {
-                Err(StoreError::Miss) => self.miss_wait(clk)?,
-                r => return r.map_err(Into::into),
+            match self.sh.prefetch_counted(a, b) {
+                (Err(StoreError::Miss), asked) => self.prefetch_wait(clk, asked)?,
+                (r, _) => return r.map_err(Into::into),
             }
         }
     }
 
-    /// A listing pass of the current executor request ends after its CPU slice (adr 0021 S8): a non-blocking run that
-    /// [`crate::obj::Store::list_whole`] did not exempt.
+    /// The wait of [`Self::tprefetch`] after a walk that asked for `asked` page reads: until half as many pages have
+    /// loaded (or no page read is pending), not just the next one. Every wake walks the whole range again, so a wait
+    /// per completed read made a cold range cost its pages once per read; halving keeps it to a few walks per level.
+    fn prefetch_wait<C: CoreClock>(&mut self, clk: &mut C, asked: usize) -> Result<()> {
+        if self.nonblock || asked < 2 {
+            return self.miss_wait(clk);
+        }
+        let target = self.sh.tree_stats().loads + (asked / 2) as u64;
+        self.wake = false;
+        self.wait(clk, Wait::PageMiss, |s| {
+            s.wake && (s.sh.tree_stats().loads >= target || !s.sh.loads_pending())
+        })
+    }
+
+    /// Whether the current request uses the soft listing slice (adr 0021 S8).
+    /// `list_whole` exempts this soft slice; native LSM walks independently enforce their hard visit quantum.
     pub(crate) fn list_sliced(&self) -> bool {
         self.memo_session().is_some() && !self.list_whole
     }
@@ -1009,6 +1498,24 @@ impl<D: BlockDev> ShardStore<D> {
     pub(crate) fn memo_put(&mut self, mut m: ScanMemo) {
         m.touched = self.now;
         self.memos.push(m);
+    }
+
+    /// May the listing of request `session` parked on a cold leaf run again (adr 0818)? Not before half of the read-ahead
+    /// its pass had requested has loaded, unless no tree read that can wake it is left (an evicted or dropped want).
+    /// The shard's load count includes other requests' loads: the check can only end the wait early. A listing that
+    /// ended in a slice, or has no memo here, is ready.
+    pub(crate) fn listing_ready(&mut self, session: (u64, u64)) -> bool {
+        if self.memos.is_empty() {
+            return true;
+        }
+        let loads = self.sh.tree_stats().loads;
+        let held = self
+            .memos
+            .iter()
+            .any(|m| m.session == session && m.ready_at > loads)
+            && self.sh.wake_loads_pending();
+        self.stats.scan_wake_holds += u64::from(held);
+        !held
     }
 
     #[cfg(feature = "rocksdb")]
@@ -1146,7 +1653,7 @@ impl<D: BlockDev> ShardStore<D> {
     }
 
     /// Wait until the data of onode `id` is durable (reads must not race the data write of an unacked txn).
-    pub fn wait_durable<C: Clock>(&mut self, clk: &mut C, id: u64) -> Result<()> {
+    pub fn wait_durable<C: CoreClock>(&mut self, clk: &mut C, id: u64) -> Result<()> {
         if let Some(&l) = self.wlsn.get(&id)
             && l > self.sh.durable_lsn()
         {
@@ -1156,7 +1663,7 @@ impl<D: BlockDev> ShardStore<D> {
                 self.wb_why = "data durable";
                 return Err(ObjError::WouldBlock);
             }
-            self.wait(clk, |s| s.sh.durable_lsn() >= l)?;
+            self.wait(clk, Wait::DataDurable, |s| s.sh.durable_lsn() >= l)?;
         }
         Ok(())
     }
@@ -1166,48 +1673,33 @@ impl<D: BlockDev> ShardStore<D> {
         self.wq.push_back((lsn, id));
     }
 
-    /// Read `(pba, nblk)` runs from the device (concurrently, split at the transfer limit). No crc check.
-    pub fn read_runs<C: Clock>(
-        &mut self,
-        clk: &mut C,
-        runs: &[(u64, u32)],
-    ) -> Result<Vec<Vec<u8>>> {
-        let mut dst = 0usize;
-        let placed: Vec<(u64, u32, usize)> = runs
-            .iter()
-            .map(|&(pba, n)| {
-                let r = (pba, n, dst);
-                dst += n as usize;
-                r
-            })
-            .collect();
-        let mut flat: Vec<u8> = Vec::with_capacity(dst * BLK);
-        // This helper is used by deep check: verify media, never a client prefetch/result cache.
+    /// Read `(pba, nblk)` from the device (split at the transfer limit). No crc check. Deep check and repair only:
+    /// verify media, never a client prefetch/result cache.
+    pub fn read_run<C: CoreClock>(&mut self, clk: &mut C, pba: u64, n: u32) -> Result<Vec<u8>> {
+        let len = n as usize * BLK;
+        let mut flat: Vec<u8> = Vec::with_capacity(len);
         self.read_runs_into(
             clk,
-            &placed,
-            &mut flat.spare_capacity_mut()[..dst * BLK],
+            &[(pba, n, 0)],
+            &mut flat.spare_capacity_mut()[..len],
             true,
         )?;
-        // SAFETY: the runs cover every block of `flat` (placed back to back) and the read returned Ok.
-        unsafe { flat.set_len(dst * BLK) };
-        Ok(placed
-            .iter()
-            .map(|&(_, n, d)| flat[d * BLK..(d + n as usize) * BLK].to_vec())
-            .collect())
+        // SAFETY: the run covers every block of `flat` and the read returned Ok.
+        unsafe { flat.set_len(len) };
+        Ok(flat)
     }
 
     /// Read `(pba, nblk, dst_blk)` runs from the device straight into `out` (run data lands at block `dst_blk` of
     /// `out`; concurrent, split at the transfer limit). One pass per block: DMA buffer -> `out` fused with the block
     /// crc (`codec::blk_crc` of the engine block address). Returns the crcs of all blocks in run order. No crc check.
     /// `media` bypasses prefetch and retained request results (scrub/deep check must verify device bytes).
-    pub fn read_runs_into<C: Clock>(
+    pub fn read_runs_into<C: CoreClock>(
         &mut self,
         clk: &mut C,
         runs: &[(u64, u32, usize)],
         out: &mut [MaybeUninit<u8>],
         media: bool,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<crate::state::Crcs> {
         self.read_runs_inner(clk, runs, Out::Flat(out), media, false)
     }
 
@@ -1221,35 +1713,56 @@ impl<D: BlockDev> ShardStore<D> {
     /// the transport for an RMA WRITE: only device buffers come from the registered buffer arena, a piece served from
     /// the cache region or a retained request result would be outside it and the transport would have to refuse the
     /// placement (spec rdma-placement-runtime.md). Ordinary reads pass false and keep cache and prefetch.
-    pub fn read_runs_shared<C: Clock>(
+    pub fn read_runs_shared<C: CoreClock>(
         &mut self,
         clk: &mut C,
         runs: &[(u64, u32, usize)],
         segs: &mut Vec<Seg>,
         media: bool,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<crate::state::Crcs> {
         self.read_runs_inner(clk, runs, Out::Shared(segs), media, false)
     }
 
     /// Retain completed physical results until the whole compressed read has finished.
-    pub(crate) fn read_runs_kept<C: Clock>(
+    pub(crate) fn read_runs_kept<C: CoreClock>(
         &mut self,
         clk: &mut C,
         runs: &[(u64, u32, usize)],
         out: &mut [MaybeUninit<u8>],
         media: bool,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<crate::state::Crcs> {
         self.read_runs_inner(clk, runs, Out::Flat(out), media, true)
     }
 
-    fn read_runs_inner<C: Clock>(
+    fn read_runs_inner<C: CoreClock>(
         &mut self,
         clk: &mut C,
         runs: &[(u64, u32, usize)],
         mut out: Out<'_>,
         media: bool,
         keep: bool,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<crate::state::Crcs> {
+        if self.cache_only {
+            let mut crcs = vec![0; runs.iter().map(|r| r.1 as usize).sum()];
+            let mut at = 0;
+            for &(pba, n, dst) in runs {
+                let mut off = 0;
+                while off < n {
+                    let pba = pba + u64::from(off);
+                    let c = self.dc.prefix(pba, n - off).ok_or(ObjError::NoEnt)?;
+                    let (data, known) = self.dc.peek(pba, c).ok_or(ObjError::NoEnt)?;
+                    out.sink(dst + off as usize, c as usize, at).whole(
+                        data,
+                        pba,
+                        Some(known),
+                        &mut crcs[at..at + c as usize],
+                    );
+                    at += c as usize;
+                    off += c;
+                }
+            }
+            return Ok(crcs.into());
+        }
         let media = media || self.media;
         // Prefetch is the first device read of this operation, not a speculative
         // error that may be hidden by issuing the same command again. Check
@@ -1328,8 +1841,11 @@ impl<D: BlockDev> ShardStore<D> {
             n: u32,
             tok: u64,
         }
-        let mut jobs = Vec::new();
-        let mut base = Vec::with_capacity(runs.len());
+        // one- and two-run reads (a 4K read is one run, one job) stay on the stack: no descriptor or result vector in
+        // the heap for them
+        let mut jobs: smallvec::SmallVec<[Job; 2]> = smallvec::SmallVec::new();
+        let mut base: smallvec::SmallVec<[usize; 2]> =
+            smallvec::SmallVec::with_capacity(runs.len());
         let mut nb = 0usize;
         for (i, &(pba, n, _)) in runs.iter().enumerate() {
             base.push(nb);
@@ -1348,7 +1864,7 @@ impl<D: BlockDev> ShardStore<D> {
                 off += c;
             }
         }
-        let mut crcs = vec![0u32; nb];
+        let mut crcs = crate::state::Crcs::from_elem(0, nb);
         // runs in the data cache or read ahead by a client op's `warm_data`: no device wait
         if !media && (!self.pf.is_empty() || self.dc.len() > 0) {
             jobs.retain(|j| {
@@ -1360,8 +1876,11 @@ impl<D: BlockDev> ShardStore<D> {
         }
         if !jobs.is_empty() {
             use std::sync::atomic::Ordering::Relaxed;
+            let blocks: u64 = jobs.iter().map(|j| u64::from(j.n)).sum();
             crate::dbg::SYNC_CALLS.fetch_add(1, Relaxed);
-            crate::dbg::SYNC_BLOCKS.fetch_add(jobs.iter().map(|j| u64::from(j.n)).sum(), Relaxed);
+            crate::dbg::SYNC_BLOCKS.fetch_add(blocks, Relaxed);
+            self.stats.sync_calls += 1;
+            self.stats.sync_blocks += blocks;
         }
         // clock only for a synchronous read (diagnostics): a read served from the prefetch table (the common case) reads
         // none (adr 0043: one clock read per loop iteration)
@@ -1383,11 +1902,7 @@ impl<D: BlockDev> ShardStore<D> {
                         Ok(()) => break,
                         Err(StoreError::Busy) if sent > 0 => break 'submit,
                         Err(StoreError::Busy) => {
-                            if let Err(e) = self.short_wait(
-                                clk,
-                                &mut stall,
-                                format_args!("device queue full or DMA budget short"),
-                            ) {
+                            if let Err(e) = self.short_wait(clk, &mut stall) {
                                 err = Some(e);
                                 break 'submit;
                             }
@@ -1409,7 +1924,9 @@ impl<D: BlockDev> ShardStore<D> {
                 *t = j.tok;
             }
             let toks = &toks[..batch.len()];
-            if let Err(e) = self.wait(clk, |s| toks.iter().all(|t| s.reads.contains_key(t))) {
+            if let Err(e) = self.wait(clk, Wait::ReadData, |s| {
+                toks.iter().all(|t| s.reads.contains_key(t))
+            }) {
                 err.get_or_insert(e);
             }
             for j in batch {
@@ -1432,16 +1949,21 @@ impl<D: BlockDev> ShardStore<D> {
                 }
             }
             if let Some(e) = err {
+                self.sync_time(sync_t0);
                 return Err(e);
             }
         }
-        if let Some(t0) = sync_t0 {
-            crate::dbg::SYNC_NS.fetch_add(
-                t0.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        self.sync_time(sync_t0);
         Ok(crcs)
+    }
+
+    /// The time of a synchronous read (`None`: it read nothing from the device), failed ones too, into `sync_ns`.
+    fn sync_time(&mut self, t0: Option<std::time::Instant>) {
+        if let Some(t0) = t0 {
+            let ns = t0.elapsed().as_nanos() as u64;
+            crate::dbg::SYNC_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+            self.stats.sync_ns += ns;
+        }
     }
 }
 
@@ -1449,8 +1971,10 @@ impl<D: BlockDev> ShardStore<D> {
 
 /// Ready prefetched runs older than this are dropped (their reader pin delays block reuse).
 const PF_TTL_NS: u64 = 200_000_000;
-/// A waiter in the admission queue not re-probed for this long is dropped (its op is gone).
-const PF_WAIT_NS: u64 = 50_000_000;
+/// Device queue slots a prefetch admission leaves free for synchronous reads and writes (of queue depth `depth`).
+fn pf_q_keep(depth: usize) -> usize {
+    (depth / 16).max(8)
+}
 /// Cap on prefetch entries per shard; beyond it reads stay synchronous.
 const PF_MAX: usize = 1024;
 /// Cap on prefetched blocks per shard (reads in flight or waiting for their op); beyond it reads stay synchronous.
@@ -1471,9 +1995,21 @@ pub(crate) const BUILD_SESSION: u64 = u64::MAX - 2;
 pub(crate) const RC_SESSION: u64 = u64::MAX - 3;
 /// Scrub media reads (`Store::read_media_async`), keyed by the scrub session.
 pub(crate) const MEDIA_SESSION: u64 = u64::MAX - 4;
+/// Listings of a PG's primary passes that wait for store loads (`Store::lease_session`, adr 0756), keyed by the pass's
+/// residency lease.
+pub(crate) const LEASE_SESSION: u64 = u64::MAX - 5;
+/// Reads of a store user's background job (`Store::job_session`: a queued PG split or merge, adr 0756 step 4), keyed by
+/// the job.
+pub(crate) const JOB_SESSION: u64 = u64::MAX - 6;
 
-/// `ShardStore::wb_why` of a tree page miss (the parked head's stall clock counts page loads while it waits for pages).
+/// `ShardStore::wb_why` of a tree page miss (the parked head's stall clock counts page loads while it waits for the
+/// pages of a tree or a run miss).
 pub(crate) const TREE_MISS: &str = "tree miss";
+
+/// `ShardStore::wb_why` of an omap run block miss (the omap LSM engine's run cache, a `run miss` reader): distinct
+/// from [`TREE_MISS`], so a form R read that made no progress names the kind of page it waits on. Another engine's
+/// omap miss (RocksDB, SplinterDB: a demand read in flight) carries [`TREE_MISS`], which names its wait.
+pub(crate) const RUN_MISS: &str = "run miss";
 
 /// The shard FIFO head's own reads (its preparation and translation) never wait for a session slot: executor requests
 /// keep their completed reads while they wait at the visibility fence for that head, so a head refused a slot waited
@@ -1483,9 +2019,15 @@ fn fifo_session(s: Option<(u64, u64)>) -> bool {
     matches!(s, Some((STAGE_SESSION | BUILD_SESSION, _)))
 }
 
+/// A session of the store itself (its own namespaces above, and the executor's internal requests, which use
+/// `u64::MAX`): never a client request's session. Such a session is never counted as a leaked request session.
+fn own_session(s: Option<(u64, u64)>) -> bool {
+    matches!(s, Some((conn, _)) if conn >= JOB_SESSION)
+}
+
 /// Runs of one read as `(first block, blocks)` sorted by block (disjoint inside one read).
-fn by_pba(runs: &[(u64, u32, usize)]) -> Vec<(u64, u32)> {
-    let mut v: Vec<(u64, u32)> = runs.iter().map(|&(b, n, _)| (b, n)).collect();
+fn by_pba(runs: &[(u64, u32, usize)]) -> smallvec::SmallVec<[(u64, u32); 2]> {
+    let mut v: smallvec::SmallVec<[(u64, u32); 2]> = runs.iter().map(|&(b, n, _)| (b, n)).collect();
     v.sort_unstable();
     v
 }
@@ -1516,6 +2058,14 @@ impl Shape {
     }
 }
 
+/// A session a nested run opened over ([`ShardStore::outer`]): the request's session, with the per-run state its own run
+/// had, is restored when the nested run ends.
+struct SessionFrame {
+    session: Option<(u64, u64)>,
+    pass_listed: usize,
+    list_whole: bool,
+}
+
 struct RollingRead {
     session: Option<(u64, u64)>,
     media: bool,
@@ -1524,17 +2074,17 @@ struct RollingRead {
     runs: Vec<(u64, u32, usize)>,
     /// `(first block, blocks)` of `runs` ordered by block: [`ShardStore::rolling_covers`] is asked once per piece of every
     /// object read (900 for a fragmented 4 MiB object) and must not scan the runs of every read in flight.
-    by_pba: Vec<(u64, u32)>,
+    by_pba: smallvec::SmallVec<[(u64, u32); 2]>,
     shape: Shape,
     /// `Shape::Flat`: the result buffer.
     data: Vec<MaybeUninit<u8>>,
     /// `Shape::Shared`: the pieces read so far (immutable: a retained read hands out clones on every retry).
     segs: Vec<Seg>,
-    crcs: Vec<u32>,
+    crcs: crate::state::Crcs,
     run: usize,
     off: usize,
     base: usize,
-    jobs: Vec<ReadJob>,
+    jobs: smallvec::SmallVec<[ReadJob; 2]>,
     error: Option<String>,
     epoch: u64,
     touched: u64,
@@ -1566,7 +2116,7 @@ impl<D: BlockDev> ShardStore<D> {
         out: Out<'_>,
         media: bool,
         keep: bool,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<crate::state::Crcs> {
         let shape = Shape::of(&out);
         let pos = self.rolling.iter().position(|r| {
             r.session == self.read_session && r.media == media && r.runs == runs && r.shape == shape
@@ -1574,6 +2124,15 @@ impl<D: BlockDev> ShardStore<D> {
         let i = match pos {
             Some(i) => i,
             None => {
+                // TEST ONLY (`test-knobs`, [`Store::set_nb_session_strict`]): a non-blocking read outside a request's
+                // read session is consumed by its first hit, so a later read of the same range submits it again and a
+                // request that reads one value twice per run (a `V_EXT` SnapSet: state load, then the clone's size check)
+                // never finishes. A sibling that reintroduces such a read fails the simulations loudly.
+                #[cfg(feature = "test-knobs")]
+                assert!(
+                    !(self.nb_session_strict && self.read_session.is_none()),
+                    "non-blocking read without a read session (its result is lost on the first hit)"
+                );
                 if !self.rolling_room() {
                     self.rm_progress = true; // data admission waits must never fall back to a blocking scan
                     self.rolling_wait = true;
@@ -1597,11 +2156,11 @@ impl<D: BlockDev> ShardStore<D> {
                     shape,
                     data,
                     segs: Vec::new(),
-                    crcs: vec![0; runs.iter().map(|r| r.1 as usize).sum()],
+                    crcs: crate::state::Crcs::from_elem(0, runs.iter().map(|r| r.1 as usize).sum()),
                     run: 0,
                     off: 0,
                     base: 0,
-                    jobs: Vec::new(),
+                    jobs: smallvec::SmallVec::new(),
                     error: None,
                     epoch: self.sh.read_pin(),
                     touched: self.now,
@@ -1655,12 +2214,27 @@ impl<D: BlockDev> ShardStore<D> {
         Ok(crcs)
     }
 
-    /// The current session may hold another rolling read: a FIFO head session, a session that holds one already, or one
-    /// of at most `ROLLING_READS` request sessions.
-    fn rolling_room(&self) -> bool {
+    /// The current session may take a rolling read slot: a FIFO head session always, a session that holds one already
+    /// (it may add reads), else a free slot for the request that has waited longest: a request without a read is queued
+    /// ([`ShardStore::slot_waiters`]) and served before every request that was refused after it, so a freed slot goes to
+    /// the oldest refused request (the first of the engine's residency leases, like its tree-page lease) and no request
+    /// starves. A request that finds no room is refused ([`ShardStore::rolling_wait`], woken by the next release) and runs
+    /// again after it. Deadlock-free: a holder always has room, so it never waits for a slot, and a waiter holds no read,
+    /// so it cannot delay a release.
+    fn rolling_room(&mut self) -> bool {
         let cur = self.read_session;
         if fifo_session(cur) || self.rolling.iter().any(|r| r.session == cur) {
             return true;
+        }
+        if let Some(cur) = cur
+            && !self.slot_waiters.contains(&cur)
+        {
+            self.slot_waiters.push_back(cur);
+        }
+        if let Some(cur) = cur
+            && self.slot_waiters.front() != Some(&cur)
+        {
+            return false; // a request refused before it holds the next free slot
         }
         let mut seen = [None; ROLLING_READS];
         let mut n = 0;
@@ -1673,7 +2247,14 @@ impl<D: BlockDev> ShardStore<D> {
                 n += 1;
             }
         }
-        n < ROLLING_READS
+        // every slot is held: the waiter stays at the front of the queue and is served by the next release
+        if n == ROLLING_READS {
+            return false;
+        }
+        if cur.is_some() {
+            self.slot_waiters.pop_front();
+        }
+        true
     }
 
     /// `Some`: a run of request `session` begins. `None`: the current run ends; `keep` = it was refused and the request
@@ -1681,67 +2262,61 @@ impl<D: BlockDev> ShardStore<D> {
     /// e.g. at a listing that starts over: dropping them made every retry re-read one value and drop the next, a request
     /// that never finished). Reads a retry no longer asks for (relocated extents) expire after `PF_TTL_NS` idle; `!keep`
     /// (the request ended) releases all of them.
+    ///
+    /// One executor request keeps one session from its state load through its write's checks and plan (adr 0756 am. 21):
+    /// a value block it read on an earlier run (a `V_EXT` SnapSet, an attribute page) is served from the retained result
+    /// instead of being read again, and a sessionless read would consume it on the first hit
+    /// ([`ShardStore::rolling_read`]). A nested run (the FIFO head's preparation and translation, a residency lease's
+    /// reads, a job) restores the session it runs over when it ends, so a request's session stays reachable across it.
     pub(crate) fn read_session(&mut self, session: Option<(u64, u64)>, keep: bool) {
         #[cfg(feature = "rocksdb")]
         if self.sh.rocks_selected() {
             self.sh.rocks_session(session, keep);
-            if session.is_none()
-                && !keep
-                && let Some(cur) = self.read_session
-            {
-                self.rocks_memos.retain(|m| m.session != cur);
-            }
         }
         #[cfg(feature = "splinterdb")]
         self.sh.splinter_session(session, keep);
-        #[cfg(feature = "splinterdb")]
-        if session.is_none()
-            && !keep
-            && let Some(cur) = self.read_session
-        {
-            self.splinter_memos.retain(|m| m.session != cur);
-        }
-        self.list_whole = false;
-        if session.is_none()
-            && !keep
-            && let Some(cur) = self.read_session
-            && !self.memos.is_empty()
-        {
-            self.memos.retain(|m| m.session != cur); // the request is done: its listings with it
-        }
-        if session.is_none()
-            && !keep
-            && let Some(cur) = self.read_session
-        {
-            self.range_memo_release(cur);
-        }
-        if session.is_none()
-            && !keep
-            && let Some(cur) = self.read_session
-        {
-            self.list_barriers.retain(|b| b.0 != cur);
-        }
-        if let Some(session) = session {
-            self.pass_listed = 0; // a new run of a request
-            for r in &mut self.rolling {
-                if r.session == Some(session) {
-                    r.used = false;
+        match session {
+            Some(s) => {
+                // always a frame: every `Some` is closed by one `None`, so a nested
+                // run of the same session restores it like any other
+                self.outer.push(SessionFrame {
+                    session: self.read_session,
+                    pass_listed: self.pass_listed,
+                    list_whole: self.list_whole,
+                });
+                self.read_session = Some(s);
+                self.list_whole = false;
+                self.pass_listed = 0; // a new run of a request
+                // a wake target describes the run that set it: a run refused before its walk (a parked txn ahead,
+                // admission) must not be held for an earlier run's read-ahead (adr 0818)
+                for m in &mut self.memos {
+                    if m.session == s {
+                        m.ready_at = 0;
+                    }
+                }
+                for r in &mut self.rolling {
+                    if r.session == Some(s) {
+                        r.used = false;
+                    }
                 }
             }
-        } else if !keep {
-            let mut i = 0;
-            while i < self.rolling.len() {
-                if self.rolling[i].session == self.read_session {
-                    let mut r = self.rolling.remove(i);
-                    self.cache_decoded(&mut r);
-                    self.sh.read_unpin(r.epoch);
-                    self.rolling_freed();
+            None => {
+                if let Some(cur) = self.read_session
+                    && !keep
+                {
+                    self.session_drop(cur); // the request is done: its listings, memos and reads with it
+                }
+                let frame = self.outer.pop();
+                self.read_session = frame.as_ref().map(|f| f.session).unwrap_or(None);
+                if let Some(f) = frame {
+                    self.pass_listed = f.pass_listed;
+                    self.list_whole = f.list_whole;
                 } else {
-                    i += 1;
+                    self.list_whole = false;
                 }
             }
         }
-        self.read_session = session;
+        self.sync_session();
         #[cfg(feature = "rocksdb")]
         if self.sh.rocks_selected() {
             self.sh.rocks_scan_charge(
@@ -1760,15 +2335,112 @@ impl<D: BlockDev> ShardStore<D> {
         );
     }
 
+    /// Release everything session `key` left in this shard, also when it is not the current session: a refused request
+    /// that leaves the refusal cycle without a run (dropped, parked elsewhere, interval change, teardown) must give its
+    /// rolling read slot and its retained reads back at once, not at the `PF_TTL_NS` expiry.
+    pub(crate) fn session_release(&mut self, key: (u64, u64)) {
+        // Releasing resources never closes a run: its matching `None` still owns the stack pop. Invalidate every
+        // saved reference too, or a nested run would resurrect the released request when it returns.
+        if self.read_session == Some(key) {
+            self.read_session = None;
+            self.pass_listed = 0;
+            self.list_whole = false;
+        }
+        for frame in &mut self.outer {
+            if frame.session == Some(key) {
+                frame.session = None;
+                frame.pass_listed = 0;
+                frame.list_whole = false;
+            }
+        }
+        self.session_drop(key);
+        // Backend credit windows can belong to a suspended request too. End that tag explicitly, then restore the
+        // surviving run below; dropping only the decoded scan memos would leave its engine credits admitted.
+        #[cfg(feature = "rocksdb")]
+        {
+            self.sh.rocks_session(Some(key), true);
+            self.sh.rocks_session(None, false);
+        }
+        #[cfg(feature = "splinterdb")]
+        {
+            self.sh.splinter_session(Some(key), true);
+            self.sh.splinter_session(None, false);
+        }
+        self.sync_session();
+    }
+
+    /// Request sessions this shard still holds: a retained rolling read or a slot ticket of a session that is not one of
+    /// the store's own namespaces ([`own_session`]).
+    /// The keys of [`ShardStore::client_sessions`] (diagnostics: which request left its session behind).
+    pub(crate) fn client_session_keys(&self) -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = self
+            .rolling
+            .iter()
+            .filter_map(|r| r.session.filter(|s| !own_session(Some(*s))))
+            .collect();
+        v.extend(self.slot_waiters.iter().filter(|s| !own_session(Some(**s))));
+        v
+    }
+
+    pub(crate) fn client_sessions(&self) -> usize {
+        self.rolling
+            .iter()
+            .filter(|r| r.session.is_some() && !own_session(r.session))
+            .count()
+            + self
+                .slot_waiters
+                .iter()
+                .filter(|s| !own_session(Some(**s)))
+                .count()
+    }
+
+    /// Drop what session `s` holds: its retained reads (their decoded chunks go to the client cache), its listings,
+    /// range memos, barriers and its slot ticket.
+    fn session_drop(&mut self, s: (u64, u64)) {
+        #[cfg(feature = "rocksdb")]
+        if self.sh.rocks_selected() {
+            self.rocks_memos.retain(|m| m.session != s);
+        }
+        #[cfg(feature = "splinterdb")]
+        self.splinter_memos.retain(|m| m.session != s);
+        if !self.memos.is_empty() {
+            self.memos.retain(|m| m.session != s);
+        }
+        self.range_memo_release(s);
+        self.list_barriers.retain(|b| b.0 != s);
+        let was_head = self.slot_waiters.front() == Some(&s);
+        self.slot_waiters.retain(|k| *k != s);
+        if was_head {
+            // A ticket can be cancelled without releasing a read. Its successor still needs a wake.
+            self.woke = true;
+        }
+        let mut i = 0;
+        while i < self.rolling.len() {
+            if self.rolling[i].session == Some(s) {
+                let mut r = self.rolling.remove(i);
+                if !r.jobs.is_empty() || (r.error.is_none() && r.run < r.runs.len()) {
+                    // the read was in flight: its completion no longer finds the entry, so wake the gate here (the
+                    // request runs again and submits its read anew, whose completion wakes it)
+                    self.woke = true;
+                }
+                self.cache_decoded(&mut r);
+                self.sh.read_unpin(r.epoch);
+                self.rolling_freed();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub(crate) fn session_context(&self) -> Option<(u64, u64)> {
         self.read_session
     }
-    pub(crate) fn restore_session(&mut self, session: Option<(u64, u64)>) {
-        self.read_session = session;
+    /// Backends have a single current-session field; restore it from the same stack as the rolling reads.
+    fn sync_session(&mut self) {
         #[cfg(feature = "rocksdb")]
-        self.sh.rocks_session(session, true);
+        self.sh.rocks_session(self.read_session, true);
         #[cfg(feature = "splinterdb")]
-        self.sh.splinter_session(session, true);
+        self.sh.splinter_session(self.read_session, true);
     }
 
     fn cache_decoded(&mut self, r: &mut RollingRead) {
@@ -1828,15 +2500,15 @@ impl<D: BlockDev> ShardStore<D> {
                 media,
                 used: true,
                 runs: vec![(pba, n, 0)],
-                by_pba: vec![(pba, n)],
+                by_pba: smallvec::smallvec![(pba, n)],
                 shape: Shape::Flat(0),
                 data: Vec::new(),
                 segs: Vec::new(),
-                crcs: Vec::new(),
+                crcs: crate::state::Crcs::new(),
                 run: 1,
                 off: 0,
                 base: 0,
-                jobs: Vec::new(),
+                jobs: smallvec::SmallVec::new(),
                 error: None,
                 epoch: self.sh.read_pin(),
                 touched: self.now,
@@ -2040,6 +2712,9 @@ pub(crate) struct Pf<B> {
 struct Lease {
     runs: Vec<(u64, u64)>,
     pages: FxSet<u64>,
+    /// A client op's lease (adr 0756 step 6): its pages and the blocks of its runs (`blocks`) count in `client_leased`.
+    client: bool,
+    blocks: u64,
 }
 
 impl<D: BlockDev> ShardStore<D> {
@@ -2057,18 +2732,34 @@ impl<D: BlockDev> ShardStore<D> {
 
     /// Start collecting what a probe waits on (adr 0043 am. 9): tree pages it misses and prefetch runs in flight.
     pub(crate) fn cause_begin(&mut self) {
-        #[cfg(feature = "splinterdb")]
+        #[cfg(any(feature = "splinterdb", feature = "rocksdb"))]
         {
             self.local_wait = false;
         }
         self.sh.miss_log_clear();
         self.clog.set(Default::default());
+        self.lease_starved = false;
+        self.pf_refused = 0;
     }
 
-    /// Add the causes collected since [`ShardStore::cause_begin`] to `out` (shard-prefixed tokens).
+    /// Add the causes collected since [`ShardStore::cause_begin`] to `out` (shard-prefixed tokens). A run refused room
+    /// under the client lease budget waits for the shard's lease token only: its loads may be evicted before it runs
+    /// again, a re-run on their wakes would load them again without end.
     pub(crate) fn cause_collect(&self, out: &mut crate::toks::Toks<8>) {
+        if self.lease_starved {
+            out.push(crate::toks::tok_lease(self.idx as usize));
+            return;
+        }
         for &a in self.sh.miss_log().as_slice() {
             out.push(crate::toks::tok_page(self.idx as usize, a));
+        }
+        if self.sh.pile_missed() {
+            out.push(crate::toks::tok_pile(self.idx as usize));
+        }
+        if let Some((a, b)) = self.sh.pile_scan_wait() {
+            // the data or the crc page of the scan's last missing chunk (adr 0815 am. 19)
+            out.push(crate::toks::tok_pile_req(self.idx as usize, a));
+            out.push(crate::toks::tok_pile_req(self.idx as usize, b));
         }
         if self.sh.miss_log().overflowed() {
             out.set_overflow();
@@ -2077,8 +2768,13 @@ impl<D: BlockDev> ShardStore<D> {
     }
 
     fn cause_pf(&self, key: u64) {
+        self.cause_push(crate::toks::tok_pf(self.idx as usize, key));
+    }
+
+    /// Log that the current probe waits for token `t` (one the store delivers when what refused it ends).
+    pub(crate) fn cause_push(&self, t: u64) {
         let mut c = self.clog.get();
-        c.push(crate::toks::tok_pf(self.idx as usize, key));
+        c.push(t);
         self.clog.set(c);
     }
 
@@ -2116,66 +2812,104 @@ impl<D: BlockDev> ShardStore<D> {
         }
     }
 
-    /// Admission of one op's missing runs (`blocks` blocks in `runs` runs, `key` = its first block) into the
+    /// Admission of one op's missing runs (`blocks` blocks in `runs` runs) into the
     /// prefetch table, all or nothing (an op never holds capacity it cannot complete with: no partial-hold
     /// livelock) and in first-denial order (`pf_q`: a later op only passes when the free capacity also covers every
-    /// op queued before it, so the oldest waiter is never starved by younger ones). `No` = wait for the wake
-    /// (capacity frees on consume/expiry), `Skip` = never fits (the read stays synchronous).
+    /// op queued before it, so the oldest waiter is never starved by younger ones). `No` = wait for a named
+    /// admission wake, `Skip` = never fits (the read stays synchronous).
     /// A leased op (`self.lease`) keeps its place until it is admitted or its lease is released (it is never dropped as
     /// gone: [`ShardStore::pf_freed`] wakes it when capacity frees).
-    pub(crate) fn pf_admit(&mut self, key: u64, blocks: u64, runs: usize) -> PfAdmit {
+    pub(crate) fn pf_admit(&mut self, blocks: u64, runs: usize) -> PfAdmit {
         // device queue slots: one command per run; a share stays free for the WAL writes (acks of writes must not queue
         // behind a full queue of reads), and an op is admitted only when ALL its commands fit now (a half submitted op
         // holds ready data that expires before its rest is read: thrash)
         let (q_space, q_depth) = self.sh.read_queue();
-        let q_keep = (q_depth / 16).max(8);
+        let q_keep = pf_q_keep(q_depth);
         let q_room = q_depth.saturating_sub(q_keep);
         if runs > q_room {
             crate::dbg::PF_SKIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stats.pf_skips += 1;
             return PfAdmit::Skip;
         }
         let free_q = q_space.saturating_sub(q_keep);
         if blocks > PF_MAX_BLOCKS || runs > PF_MAX {
             crate::dbg::PF_SKIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stats.pf_skips += 1;
             return PfAdmit::Skip;
         }
         let (now, lease) = (self.now, self.lease);
-        self.pf_expire_waiters(now);
         let (mut ab, mut ar, mut pos) = (0u64, 0usize, None);
         for (i, w) in self.pf_q.iter().enumerate() {
-            if (lease != 0 && w.lease == lease) || (lease == 0 && w.lease == 0 && w.key == key) {
+            debug_assert_ne!(w.lease, 0);
+            if lease != 0 && w.lease == lease {
                 pos = Some(i);
                 break;
             }
-            ab += w.blocks;
-            ar += w.runs;
+            if !w.starved && !w.admitted {
+                ab += w.blocks;
+                ar += w.runs;
+            }
         }
         // cached runs never cost an admission its room
         self.dc_fit(self.pf_blocks + self.pf_leased.1 + ab + blocks);
         let free_b = PF_MAX_BLOCKS.saturating_sub(self.pf_blocks);
         let free_r = PF_MAX.saturating_sub(self.pf.len() - self.pf_leased.0);
         if free_b >= ab + blocks && free_r >= ar + runs && free_q >= ar + runs {
-            if let Some(i) = pos {
-                self.pf_q.remove(i);
+            // A sub-probe of a request refused earlier in this probe keeps the place it waits on. A delivered
+            // admission wake (`notified`) proves a new probe: a caller that probes again without
+            // `cause_begin` (a stale `pf_refused`) is admitted on it; un-notified it stays a waiter, and the next
+            // `pf_freed` notifies it (a delay, never a lost wake).
+            if let Some(i) = pos
+                && !self.pf_q[i].admitted
+                && (self.pf_refused != lease || self.pf_q[i].notified)
+            {
+                self.pf_q[i].admitted = true;
+                let t0 = self.pf_q[i].t0;
+                self.pf_wait_end(t0);
+                self.pf_waiting_note();
             }
-            self.sh.set_read_admission_waiting(!self.pf_q.is_empty());
             crate::dbg::PF_YES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return PfAdmit::Yes;
         }
+        // First probes (including EC warm-ahead) have no lease yet. They never join the FIFO. The owner opens
+        // a lease on refusal and re-probes; lease_open delivers the bootstrap token if that is deferred.
+        self.cause_push(crate::toks::tok_admit(self.idx as usize, lease));
+        if lease == 0 {
+            self.pf_unleased = true;
+            return PfAdmit::No;
+        }
+        debug_assert_ne!(lease, 0);
+        debug_assert!(self.leases.contains_key(&lease));
+        // this probe was refused room under the client lease budget (a run hold above): it waits for the lease token,
+        // and reserves nothing meanwhile (client leases are the engine's, whose probes all start at `cause_begin`)
+        let starved = self.lease_starved && self.leases.get(&lease).is_some_and(|l| l.client);
+        self.pf_refused = lease;
         match pos {
             Some(i) => {
                 let w = &mut self.pf_q[i];
-                (w.key, w.t, w.blocks, w.runs) = (key, now, blocks, runs);
+                (w.blocks, w.runs, w.notified, w.starved) = (blocks, runs, false, starved);
+                if w.admitted {
+                    // a new wait of the request, from its old place
+                    (w.admitted, w.t0) = (false, now);
+                }
             }
-            None => self.pf_q.push_back(PfWait {
-                key,
-                blocks,
-                runs,
-                t: now,
-                lease,
-            }),
+            None => {
+                self.pf_q.push_back(PfWait {
+                    blocks,
+                    runs,
+                    t0: now,
+                    lease,
+                    notified: false,
+                    starved,
+                    admitted: false,
+                });
+                self.pf_adm.max = self.pf_adm.max.max(self.pf_q.len() as u64);
+            }
         }
-        self.sh.set_read_admission_waiting(!self.pf_q.is_empty());
+        self.pf_waiting_note();
+        if starved {
+            self.pf_freed(); // a reservation this waiter held is free for the waiters behind it
+        }
         PfAdmit::No
     }
 
@@ -2230,7 +2964,18 @@ impl<D: BlockDev> ShardStore<D> {
 
     /// Prefetch admission waiters queued (tests, diagnostics).
     pub fn pf_waiters(&self) -> usize {
-        self.pf_q.len()
+        self.pf_q.iter().filter(|w| !w.admitted).count()
+    }
+
+    /// Tell the shard whether a waiter that is not yet admitted is queued (hints must not take its device slots).
+    fn pf_waiting_note(&mut self) {
+        let waiting = self.pf_q.iter().any(|w| !w.admitted);
+        self.sh.set_read_admission_waiting(waiting);
+    }
+
+    /// Read-admission counters of this shard (`perf dump`, tests).
+    pub(crate) fn pf_adm(&self) -> &PfAdm {
+        &self.pf_adm
     }
 
     /// A probe left its resolved read for the read that follows (see [`ShardStore::hot`]).
@@ -2258,9 +3003,13 @@ impl<D: BlockDev> ShardStore<D> {
         let floor = self.sh.data_floor_blocks();
         let cap = self.dc_cap();
         self.dc.set_cap(cap);
-        self.dc.evict_to(cap.saturating_sub(pf));
+        self.dc
+            .evict_to(cap.saturating_sub(pf + self.dc.pending_blocks()));
+        let used = self.dc.blocks() + pf + self.dc.pending_blocks();
         self.sh
-            .set_data_cache_held((self.dc.blocks() + pf).saturating_sub(floor) * BLK as u64);
+            .set_data_cache_held(used.saturating_sub(floor) * BLK as u64);
+        self.sh
+            .set_data_cache_floor_free(floor.saturating_sub(used) * BLK as u64);
         self.sh.trim_ram();
     }
 
@@ -2316,23 +3065,63 @@ impl<D: BlockDev> ShardStore<D> {
             .any(|p| p.buf.is_none() && p.failed.is_none())
     }
 
-    /// Capacity was freed: ops waiting in the admission queue must retry.
-    fn pf_freed(&mut self) {
-        if !self.pf_q.is_empty() {
-            self.woke = true;
+    /// Notify the fitting FIFO prefix once, reserving its cumulative blocks, entries and commands until probed.
+    ///
+    /// A waiter starved under the client lease budget (`PfWait::starved`) is skipped: it reserves nothing and is not
+    /// notified (it waits for the shard's lease token). Progress with the client lease budget held: a probe pins its
+    /// pages before it asks for admission, so the budget can be held by waiters queued behind the head while the head
+    /// cannot pin. Were the head's reservation kept, they would wait for it and it for them. Skipped, every
+    /// non-starved waiter has its pages (or is its engine's first lease, which pins past the budget) and needs only
+    /// table and queue room, which in-flight runs, consumes, the TTL of unheld runs and lease releases free; the oldest
+    /// of them is admitted, its op runs and its lease release returns budget and wakes the starved ones
+    /// (`toks::tok_lease`). Regression: `tests::pf_admission_starved_head_reserves_nothing`.
+    pub(crate) fn pf_freed(&mut self) {
+        if self.pf_q.is_empty() {
+            return;
+        }
+        let (space, depth) = self.sh.read_queue();
+        let (mut blocks, mut runs) = (0, 0);
+        let free_q = space.saturating_sub(pf_q_keep(depth));
+        let free_b = PF_MAX_BLOCKS.saturating_sub(self.pf_blocks);
+        let free_r = PF_MAX.saturating_sub(self.pf.len() - self.pf_leased.0);
+        for w in &mut self.pf_q {
+            debug_assert_ne!(w.lease, 0);
+            if w.starved || w.admitted {
+                continue;
+            }
+            blocks += w.blocks;
+            runs += w.runs;
+            if blocks > free_b || runs > free_r || runs > free_q {
+                break;
+            }
+            if !w.notified {
+                w.notified = true;
+                self.wtoks
+                    .push(crate::toks::tok_admit(self.idx as usize, w.lease));
+            }
         }
     }
 
     /// Serve `[pba, pba+n)` from the data cache or a ready prefetch entry into `dst` with the block crcs. False = in
     /// neither.
-    fn serve_ready(&mut self, pba: u64, n: u32, dst: Sink<'_>, crcs: &mut [u32]) -> bool {
-        match self.dc.get(pba, n) {
-            Some((data, known)) => {
-                dst.whole(data, pba, Some(known), crcs);
-                true
-            }
-            None => self.pf_serve(pba, n, dst, crcs),
+    fn serve_ready(&mut self, pba: u64, n: u32, mut dst: Sink<'_>, crcs: &mut [u32]) -> bool {
+        if !self.dc.covers(pba, n) {
+            return self.pf_serve(pba, n, dst, crcs);
         }
+        let mut off = 0;
+        while off < n {
+            let pba = pba + u64::from(off);
+            let c = self.dc.prefix(pba, n - off).unwrap();
+            let (data, known) = self.dc.get(pba, c).unwrap();
+            dst.part(off as usize, c as usize).whole(
+                data,
+                pba,
+                Some(known),
+                &mut crcs[off as usize..(off + c) as usize],
+            );
+            off += c;
+        }
+        true
     }
 
     /// Serve `[pba, pba+n)` from a ready prefetch entry with its physical block crcs. Shared destinations retain
@@ -2495,24 +3284,57 @@ impl<D: BlockDev> ShardStore<D> {
         if l.runs.contains(&(k, e.ver)) {
             return;
         }
+        let n = u64::from(e.n);
+        if l.client {
+            if !self.lease_first && self.client_leased.1 + n > PF_MAX_BLOCKS / 2 {
+                self.lease_starve(lease);
+                return;
+            }
+            l.blocks += n;
+            self.client_leased.1 += n;
+        }
         l.runs.push((k, e.ver));
         e.holders += 1;
         self.pf_lease_acct(k);
     }
 
-    /// Open lease `id` (no pins yet).
-    pub(crate) fn lease_open(&mut self, id: u64) {
-        self.leases.insert(id, Lease::default());
+    /// Open lease `id` (no pins yet); `client`: a client op's lease, bounded by the client lease budget.
+    pub(crate) fn lease_open(&mut self, id: u64, client: bool) {
+        debug_assert_ne!(id, 0);
+        if std::mem::take(&mut self.pf_unleased) {
+            self.wtoks
+                .push(crate::toks::tok_admit(self.idx as usize, 0));
+        }
+        self.leases.insert(
+            id,
+            Lease {
+                client,
+                ..Lease::default()
+            },
+        );
     }
 
-    /// Pin the tree pages a leased probe missed (`addrs`, from [`crate::shard::Shard::pin_log`]).
+    /// Pin the tree pages a leased probe missed (`addrs`, from [`crate::shard::Shard::pin_log`]). A client lease that is
+    /// not its engine's first pins them only while the client leases stay within the page budget; else none (the run
+    /// waits for a client lease release, `lease_starve`).
     pub(crate) fn lease_pin_pages(&mut self, id: u64, addrs: &[u64]) {
+        let budget = self.client_lease_budget().0;
         let Some(l) = self.leases.get_mut(&id) else {
             return;
         };
+        if l.client && !self.lease_first {
+            let new = addrs.iter().filter(|a| !l.pages.contains(*a)).count();
+            if new > 0 && self.client_leased.0 + new > budget {
+                self.lease_starve(id);
+                return;
+            }
+        }
         for &a in addrs {
             if l.pages.insert(a) {
                 self.sh.pin_page(a);
+                if l.client {
+                    self.client_leased.0 += 1;
+                }
             }
         }
     }
@@ -2523,6 +3345,13 @@ impl<D: BlockDev> ShardStore<D> {
         let Some(l) = self.leases.remove(&id) else {
             return;
         };
+        if l.client {
+            self.client_leased.0 -= l.pages.len();
+            self.client_leased.1 -= l.blocks;
+            if std::mem::take(&mut self.lease_waiters) {
+                self.wtoks.push(crate::toks::tok_lease(self.idx as usize));
+            }
+        }
         for a in l.pages {
             self.sh.unpin_page(a);
         }
@@ -2543,53 +3372,166 @@ impl<D: BlockDev> ShardStore<D> {
                 self.pf_consumed(k, true, Cached::Plain(None));
             }
         }
-        let before = self.pf_q.len();
-        self.pf_q.retain(|w| w.lease != id);
-        self.sh.set_read_admission_waiting(!self.pf_q.is_empty());
-        if self.pf_q.len() != before {
+        if let Some(i) = self.pf_q.iter().position(|w| w.lease == id) {
+            let w = self.pf_q.remove(i).expect("waiter of the released lease");
+            if w.admitted {
+                return; // its request was admitted: nothing waits on the place
+            }
+            self.pf_wait_end(w.t0);
+            self.pf_waiting_note();
+            // its op may still be gated (connection loss, an order hold): it waits for this lease's admission token,
+            // which no admission delivers any more; this wake makes it probe again (and lease again if still refused)
+            self.wtoks
+                .push(crate::toks::tok_admit(self.idx as usize, id));
             self.pf_freed(); // the waiters behind it may fit now
         }
     }
 
-    /// Copies of the partial last blocks `txn` writes (its `tails`): `(pba, bytes, block crc)`, taken before the submit
-    /// consumes the buffers ([`ShardStore::cache_tails`] files them once it is accepted). Empty unless `pf_retain`.
-    pub(crate) fn tail_blocks(&self, txn: &crate::shard::Txn<D::Buf>) -> Vec<(u64, Bytes, u32)> {
+    /// Waiter `w` left the admission queue (admitted, or its lease released): its wait into the counters.
+    fn pf_wait_end(&mut self, t0: u64) {
+        let wait = self.now.saturating_sub(t0);
+        let a = &mut self.pf_adm;
+        a.wait_ns += wait;
+        a.wait_max_ns = a.wait_max_ns.max(wait);
+        a.wait_n += 1;
+    }
+
+    /// Snapshot candidate device runs and ordinary partial tails before submit consumes them. Reuse staging CRCs;
+    /// reservations charge snapshots to the data cache while a refused submit retries. Empty unless `pf_retain`.
+    pub(crate) fn tail_blocks(&mut self, txn: &crate::shard::Txn<D::Buf>) -> Vec<CacheWrite> {
         if !self.pf_retain {
             return Vec::new();
         }
-        let runs = txn.tails.iter().filter_map(|&i| {
-            let (pba, buf) = txn.data.get(i as usize)?;
-            Some((*pba, buf.as_slice(), txn.data_crcs.get(i as usize)?))
+        self.dc_fit(self.pf_blocks + self.pf_leased.1);
+        let available = self
+            .dc_cap()
+            .saturating_sub(self.pf_blocks + self.pf_leased.1);
+        let mut written = std::collections::HashMap::new();
+        let mut blocks = std::collections::HashMap::<_, (u64, u64)>::new();
+        for &(id, pba, n, ident) in &txn.written {
+            written.insert((pba, n), (id, ident));
+            blocks.entry(id).or_default().0 += u64::from(n);
+        }
+        let tails: std::collections::HashSet<_> = txn.tails.iter().copied().collect();
+        let mut out = Vec::new();
+        let data = txn.data.iter().enumerate().filter_map(|(i, (pba, b))| {
+            Some((
+                *pba,
+                b.as_slice(),
+                &txn.data_crcs.get(i)?[..],
+                tails.contains(&(i as u32)),
+            ))
         });
-        let copies = (txn.copies.iter())
-            .filter(|c| c.tail)
-            .map(|c| (c.blk, &c.src[..], &c.crcs));
-        runs.chain(copies)
-            .filter_map(|(pba, src, crcs)| {
-                let n = src.len() / BLK;
-                let last = src.get((n - 1) * BLK..n * BLK)?;
-                Some((
-                    pba + n as u64 - 1,
-                    Bytes::copy_from_slice(last),
-                    *crcs.get(n - 1)?,
-                ))
-            })
-            .collect()
+        let copies = txn
+            .copies
+            .iter()
+            .map(|r| (r.blk, &r.src[..], &r.crcs[..], r.tail));
+        let pre = txn.pre.iter().filter_map(|r| {
+            Some((
+                r.blk,
+                self.sh.pre_bytes(r.id)?.get(..r.nblk as usize * BLK)?,
+                &r.crcs[..],
+                false,
+            ))
+        });
+        let runs = data.chain(copies).chain(pre);
+        // Check that every hint has bytes before reserving space for the whole candidate.
+        if !written.is_empty() {
+            for (pba, bytes, _, _) in runs.clone() {
+                let n = (bytes.len() / BLK) as u32;
+                if let Some(&(id, _)) = written.get(&(pba, n)) {
+                    blocks.get_mut(&id).unwrap().1 += u64::from(n);
+                }
+            }
+        }
+        let mut receipts = std::collections::HashMap::new();
+        for (pba, bytes, crcs, tail) in runs {
+            let n = (bytes.len() / BLK) as u32;
+            if let Some(&(id, ident)) = written.get(&(pba, n)) {
+                let mut reservation = None;
+                let receipt = receipts.entry(id).or_insert_with(|| {
+                    let (expected, present) = blocks[&id];
+                    if expected == present {
+                        reservation = self.dc.reserve_write(expected, available);
+                    }
+                    reservation
+                        .as_ref()
+                        .map(|_| std::sync::Arc::new(super::datacache::WriteReceipt::new(ident)))
+                });
+                let Some(receipt) = receipt else { continue };
+                out.push(CacheWrite {
+                    pba,
+                    data: Bytes::copy_from_slice(bytes),
+                    crcs: crcs.to_vec(),
+                    written: Some((id, receipt.clone())),
+                    reservation,
+                });
+            } else if tail && n > 0 {
+                out.push(CacheWrite {
+                    pba: pba + u64::from(n) - 1,
+                    data: Bytes::copy_from_slice(&bytes[(n as usize - 1) * BLK..]),
+                    crcs: vec![crcs[n as usize - 1]],
+                    written: None,
+                    reservation: None,
+                });
+            }
+        }
+        out
     }
 
-    /// Put the tail blocks of an accepted txn ([`ShardStore::tail_blocks`]) into the data cache: the next append to the
-    /// object finds its partial last block resident instead of reading it back from the device. Committed data is
-    /// never written in place and every free passes [`ShardStore::forget_freed`], so the entry is as valid as one filled
-    /// by a read; reads still wait for the txn to be durable (`wlsn_pending`).
-    pub(crate) fn cache_tails(&mut self, tails: Vec<(u64, Bytes, u32)>) {
-        for (pba, data, crc) in tails {
-            self.dc.put(pba, 1, data, vec![crc]);
+    /// Install accepted writes using staging CRCs, then fit the shared envelope including in-flight prefetches.
+    pub(crate) fn cache_tails(&mut self, mut writes: Vec<CacheWrite>) {
+        self.dc_fit(self.pf_blocks + self.pf_leased.1);
+        // Reservations cover whole candidates and may span several runs in this batch.
+        for w in &mut writes {
+            drop(w.reservation.take());
         }
+        for w in writes {
+            let n = (w.data.len() / BLK) as u32;
+            if let Some((id, receipt)) = w.written {
+                self.dc.put_written(id, w.pba, n, w.data, w.crcs, receipt);
+            } else {
+                self.dc.put(w.pba, n, w.data, w.crcs);
+            }
+        }
+        self.dc_fit(self.pf_blocks + self.pf_leased.1);
     }
 
     /// Leased ready runs: (entries, blocks) (tests, diagnostics).
     pub fn pf_leased_usage(&self) -> (usize, u64) {
         self.pf_leased
+    }
+
+    /// Pages pinned and blocks held by the client leases (tests, diagnostics).
+    pub fn client_leased_usage(&self) -> (usize, u64) {
+        self.client_leased
+    }
+
+    /// The client lease budget of the shard (adr 0756 step 6): `(pages, blocks)`, half its tree page share and half the
+    /// prefetch block cap, so client ops waiting for their loads never pin the whole cache. Each engine's first lease is
+    /// not bounded by it (its op must complete however small the cache is, and releases what it holds then).
+    ///
+    /// Fixed at mount: the tree's own share (`cfg.cache_pages`), not the page pool's cap, which the pool rebalances at
+    /// run time. Room under it therefore grows only by a client lease release, the one place that raises
+    /// `toks::tok_lease` ([`ShardStore::lease_release`]); a budget that could grow would need that wake too.
+    /// Regression: `tests::client_lease_budget_ignores_the_pool_cap`.
+    pub(crate) fn client_lease_budget(&self) -> (usize, u64) {
+        (self.sh.txn_page_budget(), PF_MAX_BLOCKS / 2)
+    }
+
+    /// Client lease `id` was refused room under the budget: its run waits for a client lease release, and its admission
+    /// waiter (if queued) reserves nothing meanwhile ([`ShardStore::pf_freed`]).
+    fn lease_starve(&mut self, id: u64) {
+        self.lease_starved = true;
+        self.lease_waiters = true;
+        if let Some(w) = self
+            .pf_q
+            .iter_mut()
+            .find(|w| w.lease == id && !w.starved && !w.admitted)
+        {
+            (w.starved, w.notified) = (true, false);
+            self.pf_freed(); // the waiters behind it may fit now
+        }
     }
 
     /// The blocks of `frees` are freed by a txn being submitted: the caches drop them (no copy may outlive the free), runs
@@ -2652,16 +3594,6 @@ impl<D: BlockDev> ShardStore<D> {
                 .wtoks
                 .push(crate::toks::tok_pf(self.idx as usize, batch)),
         }
-    }
-
-    /// Drop the client-op admission waiters nobody probed for `PF_WAIT_NS`; true if one went. A leased waiter stays: its
-    /// lease release removes it.
-    fn pf_expire_waiters(&mut self, now: u64) -> bool {
-        let n = self.pf_q.len();
-        self.pf_q
-            .retain(|w| w.lease != 0 || now.saturating_sub(w.t) <= PF_WAIT_NS);
-        self.sh.set_read_admission_waiting(!self.pf_q.is_empty());
-        self.pf_q.len() != n
     }
 
     /// Drop ready/failed entries nobody claimed (op gone, partial overlap, ...).
@@ -2756,12 +3688,43 @@ pub(crate) enum PfAdmit {
 
 /// An op waiting for prefetch capacity.
 pub(crate) struct PfWait {
-    key: u64,
     blocks: u64,
     runs: usize,
-    t: u64,
-    /// Residency lease of the op (0 = a client op: dropped `PF_WAIT_NS` after its last probe).
+    /// First denial (admission wait time from here).
+    t0: u64,
+    /// Residency lease of the op; never zero.
     lease: u64,
+    /// Its fitting-prefix wake has been delivered.
+    notified: bool,
+    /// Its last probe was refused room under the client lease budget (`lease_starve`): it keeps its place but reserves
+    /// nothing until it probes again (see [`ShardStore::pf_freed`]).
+    starved: bool,
+    /// Every sub-probe of its request fitted: it reserves nothing and is not notified, but the place stays the lease's
+    /// until its release, so a later refused sub-probe of the request waits from it again (one owner of the place: a
+    /// sub-probe that fits never drops the place another sub-probe of the request still waits on).
+    admitted: bool,
+}
+
+/// Read-admission queue maximum and wait times (`Store::perf_counters`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PfAdm {
+    /// Most ops the queue ever held.
+    pub max: u64,
+    /// Admission wait of the waiters that left the queue, admitted or by their lease's release: sum, max, count (ns,
+    /// from the first denial).
+    pub wait_ns: u64,
+    pub wait_max_ns: u64,
+    pub wait_n: u64,
+}
+
+impl PfAdm {
+    /// Fold another shard's counters in (sums; `max` = the fullest shard).
+    pub(crate) fn merge(&mut self, o: &PfAdm) {
+        self.max = self.max.max(o.max);
+        self.wait_ns += o.wait_ns;
+        self.wait_max_ns = self.wait_max_ns.max(o.wait_max_ns);
+        self.wait_n += o.wait_n;
+    }
 }
 
 impl<D: BlockDev> ShardStore<D> {
@@ -2807,13 +3770,96 @@ impl<D: BlockDev> ShardStore<D> {
 
 #[cfg(test)]
 mod tests {
-    use super::ShardStore;
-    use crate::dev::{SimClock, SimConfig, SimDev, SimDisk};
+    use super::{DEV_STALL_CHECK_NS, DevStall, STALL_NS, ShardStore, device_stall_line};
+    use crate::dev::{OldestIo, Op, SimClock, SimConfig, SimDev, SimDisk};
     use crate::layout::{MkfsParams, mkfs, read_super};
     use crate::obj::{OTxn, Store, StoreCfg};
+    use bytes::Bytes;
     use denc::types::{CollT, Ghobject, Hobject, PgT, ShardId, SnapId, SpgT};
 
-    /// Codex review (adr 0175 am. 4): a blocking wait past its stall bound with nothing in flight waits for memory or
+    /// NVME-5: the stall line names the command and its judged age in whole seconds.
+    #[test]
+    fn the_device_stall_line_names_the_command_and_its_age() {
+        let o = OldestIo {
+            queue: 0,
+            op: Op::Read,
+            lba: 4096,
+            age_ns: STALL_NS + 1_500_000_000,
+            issued_ns: 7,
+        };
+        assert_eq!(
+            device_stall_line(3, o, o.age_ns),
+            "WARNING TIMEOUT device command exceeded 30s (shard 3, queue 0, op Read, lba 4096, age 31s, still in flight)"
+        );
+    }
+
+    /// NVME-5: a command is judged by the age the store saw pass, not by a stale device stamp: the huge device age of a
+    /// command first seen late reports only after a full `STALL_NS` of the store's own time, and the line names that
+    /// judged age.
+    #[test]
+    fn a_stale_device_stamp_is_judged_from_the_first_sighting() {
+        let mut d = DevStall::default();
+        let o = OldestIo {
+            queue: 0,
+            op: Op::Read,
+            lba: 4096,
+            age_ns: 1_000 * STALL_NS,
+            issued_ns: 7,
+        };
+        let at = 10 * STALL_NS;
+        assert_eq!(d.line(0, o, at), None, "first sighting reports nothing");
+        assert_eq!(d.line(0, o, at + STALL_NS - 1), None);
+        let line = d.line(0, o, at + STALL_NS).expect("a full period seen");
+        assert!(line.ends_with("age 30s, still in flight)"), "{line}");
+    }
+
+    /// NVME-5: one line per stalled command per period: a second check inside the period prints nothing, a check after
+    /// another full period prints again; a new oldest command starts its own stretch.
+    #[test]
+    fn the_device_stall_line_repeats_once_per_period() {
+        let mut d = DevStall::default();
+        let o = OldestIo {
+            queue: 1,
+            op: Op::Write,
+            lba: 64,
+            age_ns: STALL_NS,
+            issued_ns: 3,
+        };
+        assert_eq!(d.line(0, o, 10 * STALL_NS), None, "first sighting");
+        assert!(d.line(0, o, 11 * STALL_NS).is_some(), "one full period");
+        let later = OldestIo {
+            age_ns: o.age_ns + DEV_STALL_CHECK_NS,
+            ..o
+        };
+        assert_eq!(d.line(0, later, 11 * STALL_NS + DEV_STALL_CHECK_NS), None);
+        let again = OldestIo {
+            age_ns: o.age_ns + STALL_NS,
+            ..o
+        };
+        assert!(
+            d.line(0, again, 12 * STALL_NS).is_some(),
+            "another full period"
+        );
+        // a different oldest command (another issue stamp) is judged from the check that first saw it
+        let next = OldestIo {
+            lba: 128,
+            issued_ns: 4,
+            ..o
+        };
+        assert_eq!(d.line(0, next, 13 * STALL_NS), None);
+        assert!(d.line(0, next, 14 * STALL_NS).is_some());
+    }
+
+    /// NVME-5: the check runs at most once per `DEV_STALL_CHECK_NS`, whatever the poll rate.
+    #[test]
+    fn a_device_stall_check_runs_once_per_second() {
+        let mut d = DevStall::default();
+        assert!(d.due(0));
+        assert!(!d.due(DEV_STALL_CHECK_NS - 1));
+        assert!(d.due(DEV_STALL_CHECK_NS));
+    }
+
+    /// Review (adr 0175 am. 4): a blocking wait past its stall bound with nothing in flight waits for memory or
     /// another core (DMA budget refusals): reported, never failed, and its next stretch starts. With IO in flight and no
     /// completion for the whole stretch it is a device stall and fails.
     #[test]
@@ -2829,17 +3875,17 @@ mod tests {
         mkfs(&mut disk.queue(), &mut SimClock::default(), &p).unwrap();
         let (mut st, _) =
             Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
-        let mut clk = st.clk.clone();
-        let sh = &mut st.shards[0];
+        let (sh, mut clk) =
+            super::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
         // nothing in flight, every in-flight IO buffer refused: no progress, the wait goes on
         disk.refuse_io_bufs(u64::MAX);
         let mut stall = crate::sio::Stall::aged("test wait");
         assert!(
-            sh.pump_bounded(&mut clk, &mut stall, format_args!("memory"))
+            sh.pump_bounded(&mut clk, &mut stall, crate::sio::Wait::Backpressure)
                 .is_ok()
         );
         assert!(
-            sh.pump_bounded(&mut clk, &mut stall, format_args!("memory"))
+            sh.pump_bounded(&mut clk, &mut stall, crate::sio::Wait::Backpressure)
                 .is_ok(),
             "the next stretch started"
         );
@@ -2849,12 +3895,12 @@ mod tests {
         assert!(sh.sh.dev().submit_read(0, buf, u64::MAX >> 8).is_ok());
         let mut stall = crate::sio::Stall::aged("test wait");
         assert!(
-            sh.pump_bounded(&mut clk, &mut stall, format_args!("device"))
+            sh.pump_bounded(&mut clk, &mut stall, crate::sio::Wait::ReadData)
                 .is_err()
         );
     }
 
-    /// Codex review: a stretch that waited for memory with nothing in flight ends with the round that finally submits
+    /// Review: a stretch that waited for memory with nothing in flight ends with the round that finally submits
     /// (a checkpoint whose buffers the budget refused until now): the submit is progress, the new IO starts a fresh
     /// stretch, so the wait does not fail although no completion came yet.
     #[test]
@@ -2883,44 +3929,35 @@ mod tests {
         let mut t = OTxn::new();
         t.mkcoll(c);
         t.write(c, &o, 0, &[7; 4096]);
-        st.commit(&t).unwrap();
-        let mut clk = st.clk.clone();
-        let sh = &mut st.shards[0];
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        let (sh, mut clk) =
+            super::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
         disk.refuse_io_bufs(u64::MAX);
         sh.sh.request_checkpoint();
         // the checkpoint runs up to its first write, refused: nothing in flight
         for _ in 0..1000 {
-            if disk.stats().refused_io_bufs > 0
-                && sh.sh.dev().queue_space() == sh.sh.dev().queue_depth()
-            {
+            if disk.stats().refused_io_bufs > 0 && sh.sh.dev().in_flight() == 0 {
                 break;
             }
             let mut stall = crate::sio::Stall::new("test wait");
             assert!(
-                sh.pump_bounded(&mut clk, &mut stall, format_args!("memory"))
+                sh.pump_bounded(&mut clk, &mut stall, crate::sio::Wait::Backpressure)
                     .is_ok()
             );
             sh.idle(&mut clk);
         }
         let dev = sh.sh.dev();
-        assert_eq!(
-            dev.queue_space(),
-            dev.queue_depth(),
-            "refused: nothing in flight"
-        );
+        assert_eq!(dev.in_flight(), 0, "refused: nothing in flight");
         assert!(disk.stats().refused_io_bufs > 0);
         // memory back: this round submits the checkpoint at the end of an aged stretch, no completion yet
         disk.clear_faults();
         let mut stall = crate::sio::Stall::aged("test wait");
         assert!(
-            sh.pump_bounded(&mut clk, &mut stall, format_args!("submit"))
+            sh.pump_bounded(&mut clk, &mut stall, crate::sio::Wait::Backpressure)
                 .is_ok()
         );
         let dev = sh.sh.dev();
-        assert!(
-            dev.queue_space() < dev.queue_depth(),
-            "the checkpoint went out"
-        );
+        assert!(dev.in_flight() > 0, "the checkpoint went out");
     }
 
     /// L2 / M1 (store reviews): a synchronous read batch whose first job fails must not leave the completions (device
@@ -2957,8 +3994,8 @@ mod tests {
             t.mkcoll(c);
             t.write(c, &a, 0, &[1; 4096]);
             t.write(c, &b, 0, &big);
-            st.commit(&t).unwrap();
-            st.checkpoint().unwrap();
+            st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+            st.checkpoint(&crate::Mounting::for_tests()).unwrap();
         }
         let (mut st, _) =
             Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
@@ -3017,6 +4054,387 @@ mod tests {
         assert!(!s.pf[&(b + 5)].freed);
     }
 
+    fn admission_store() -> (Store<SimDev, SimClock>, u64) {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        let p = MkfsParams {
+            shards: 1,
+            wal_blocks: 1024,
+            align_blocks: 1,
+            meta_pct: 8,
+            ..Default::default()
+        };
+        mkfs(&mut disk.queue(), &mut SimClock::default(), &p).unwrap();
+        let (_, dirs) = read_super(&mut disk.queue(), &mut SimClock::default()).unwrap();
+        let (st, _) =
+            Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+        (st, dirs[0].data_start)
+    }
+
+    #[test]
+    fn pf_admission_fifo_has_no_expiry_and_wakes_only_the_fitting_head() {
+        use super::{PF_MAX_BLOCKS, PfAdmit};
+        let (mut st, b) = admission_store();
+        let s = &mut st.shards[0];
+        assert!(s.pf_submit(b, 64, b));
+        s.lease_open(1, false);
+        s.lease = 1;
+        assert_eq!(s.pf_admit(PF_MAX_BLOCKS - 32, 1), PfAdmit::No);
+        s.lease_open(2, false);
+        s.lease = 2;
+        assert_eq!(s.pf_admit(64, 1), PfAdmit::No);
+        let t0 = s.now;
+        s.now += 10_000_000_000;
+        s.pf_expire(s.now);
+        assert_eq!(s.pf_q.iter().map(|w| w.lease).collect::<Vec<_>>(), [1, 2]);
+        s.woke = false;
+        s.wtoks.clear();
+        s.pf_drop(b);
+        assert_eq!(s.wtoks.as_slice(), [crate::toks::tok_admit(0, 1)]);
+        assert!(!s.woke);
+        s.pf_freed();
+        assert_eq!(s.wtoks.as_slice().len(), 1, "no repeated notification");
+        // The younger op still cannot take the room reserved for the head.
+        assert_eq!(s.pf_admit(64, 1), PfAdmit::No);
+        s.lease = 1;
+        assert_eq!(s.pf_admit(PF_MAX_BLOCKS - 32, 1), PfAdmit::Yes);
+        assert_eq!(s.pf_adm().wait_n, 1);
+        assert_eq!(s.pf_adm().wait_ns, s.now - t0);
+        assert_eq!(s.pf_adm().max, 2);
+        s.lease_release(1);
+        s.lease_release(2);
+        assert_eq!(s.pf_waiters(), 0);
+    }
+
+    /// A released waiter leaves the queue with its own admission wake first (its op may still be gated: connection
+    /// loss, an order hold; it must probe again, not wait for a token no admission delivers), its wait is counted, and
+    /// the waiters behind it that fit now are notified.
+    #[test]
+    fn pf_admission_releasing_head_or_middle_wakes_the_next_fitting_waiter() {
+        use super::{PF_MAX_BLOCKS, PfAdmit};
+        for released in [1, 2] {
+            let (mut st, b) = admission_store();
+            let s = &mut st.shards[0];
+            assert!(s.pf_submit(b, 64, b));
+            for (id, blocks) in [(1, PF_MAX_BLOCKS - 32), (2, 32), (3, 1)] {
+                s.lease_open(id, false);
+                s.lease = id;
+                assert_eq!(s.pf_admit(blocks, 1), PfAdmit::No);
+            }
+            if released == 2 {
+                s.pf_drop(b); // the head and middle fit, the tail does not
+            }
+            s.wtoks.clear();
+            s.woke = false;
+            let waits = s.pf_adm().wait_n;
+            s.lease_release(released);
+            assert_eq!(
+                s.pf_adm().wait_n,
+                waits + 1,
+                "a wait ended by release counts"
+            );
+            let expected = if released == 1 {
+                vec![1, 2, 3]
+            } else {
+                vec![2, 3]
+            };
+            assert_eq!(
+                s.wtoks.as_slice(),
+                expected
+                    .iter()
+                    .map(|id| crate::toks::tok_admit(0, *id))
+                    .collect::<Vec<_>>()
+            );
+            assert!(!s.woke);
+            assert!(s.pf_q.iter().all(|w| w.lease != released && w.lease != 0));
+            for id in 1..=3 {
+                s.lease_release(id);
+            }
+            assert_eq!(s.pf_waiters(), 0);
+        }
+    }
+
+    #[test]
+    fn pf_admission_unleased_probe_never_queues_and_opening_its_lease_wakes_it() {
+        use super::{PF_MAX_BLOCKS, PfAdmit};
+        let (mut st, b) = admission_store();
+        let s = &mut st.shards[0];
+        assert!(s.pf_submit(b, 64, b));
+        s.cause_begin();
+        assert_eq!(s.pf_admit(PF_MAX_BLOCKS, 1), PfAdmit::No);
+        assert_eq!(s.pf_waiters(), 0);
+        let mut causes = crate::toks::Toks::new();
+        s.cause_collect(&mut causes);
+        assert_eq!(causes.as_slice(), [crate::toks::tok_admit(0, 0)]);
+        s.wtoks.clear();
+        s.lease_open(1, false);
+        assert_eq!(s.wtoks.as_slice(), [crate::toks::tok_admit(0, 0)]);
+        s.lease = 1;
+        assert_eq!(s.pf_admit(PF_MAX_BLOCKS, 1), PfAdmit::No);
+        assert_eq!(s.pf_q.front().unwrap().lease, 1);
+        s.lease_release(1);
+        assert_eq!(s.pf_waiters(), 0);
+    }
+
+    /// Medium 3 of the FIFO review: a device command whose completion reports no shard event (trim, WAL, checkpoint,
+    /// superblock) frees a queue slot too; a waiter that needs it is notified by that completion, not by unrelated
+    /// later activity.
+    #[test]
+    fn pf_admission_completion_without_event_wakes_the_head() {
+        use super::{PfAdmit, pf_q_keep};
+        let (mut st, _) = admission_store();
+        let s = &mut st.shards[0];
+        let (space, depth) = s.sh.read_queue();
+        assert_eq!(space, depth, "nothing in flight after mount");
+        let room = depth - pf_q_keep(depth);
+        assert!(s.sh.super_read(None, 0), "one command without an event");
+        s.lease_open(1, false);
+        s.lease = 1;
+        assert_eq!(s.pf_admit(room as u64, room), PfAdmit::No);
+        s.lease = 0;
+        s.wtoks.clear();
+        let mut now = s.now;
+        for _ in 0..1000 {
+            if s.sh.read_queue().0 == depth {
+                break;
+            }
+            now += 1_000_000;
+            s.pump_at(now).unwrap();
+        }
+        assert_eq!(s.sh.read_queue().0, depth, "the command completed");
+        assert_eq!(s.wtoks.as_slice(), [crate::toks::tok_admit(0, 1)]);
+        s.lease = 1;
+        s.cause_begin();
+        assert_eq!(s.pf_admit(room as u64, room), PfAdmit::Yes);
+        s.lease = 0;
+        s.lease_release(1);
+    }
+
+    /// Codex round 3: one request probes a refused read part, then a write tail that fits (and whose submission may
+    /// fail without IO in flight). The fitting sub-probe must not drop the place the refused part waits on: the next
+    /// completion notifies it. Once every sub-probe of a probe fits, the place stays the lease's (`admitted`, reserving
+    /// nothing); a later refusal of the request waits from it again, ahead of younger waiters.
+    #[test]
+    fn pf_admission_a_fitting_subprobe_keeps_the_place_a_refused_one_waits_on() {
+        use super::{PfAdmit, pf_q_keep};
+        let mut sim = SimConfig::new(64 << 20);
+        (sim.queue_depth, sim.jitter_ns) = (16, 0);
+        let disk = SimDisk::new(sim);
+        let p = MkfsParams {
+            shards: 1,
+            wal_blocks: 1024,
+            align_blocks: 1,
+            meta_pct: 8,
+            ..Default::default()
+        };
+        mkfs(&mut disk.queue(), &mut SimClock::default(), &p).unwrap();
+        let (_, dirs) = read_super(&mut disk.queue(), &mut SimClock::default()).unwrap();
+        let (mut st, _) =
+            Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+        let b = dirs[0].data_start;
+        let s = &mut st.shards[0];
+        let (space, depth) = s.sh.read_queue();
+        assert_eq!(space, depth);
+        // room for one more command
+        let busy = depth - pf_q_keep(depth) - 1;
+        for i in 0..busy as u64 {
+            assert!(s.pf_submit(b + i, 1, b + i));
+        }
+        s.lease_open(1, false);
+        s.lease = 1;
+        s.cause_begin();
+        assert_eq!(s.pf_admit(2, 2), PfAdmit::No, "the read part waits");
+        assert_eq!(s.pf_admit(1, 1), PfAdmit::Yes, "the write tail fits");
+        assert_eq!(s.pf_waiters(), 1, "the read part keeps its place");
+        s.lease = 0;
+        s.wtoks.clear();
+        let mut now = s.now;
+        for _ in 0..1000 {
+            if s.in_flight() == 0 {
+                break;
+            }
+            now += 1_000_000;
+            s.pump_at(now).unwrap();
+        }
+        assert!(s.wtoks.as_slice().contains(&crate::toks::tok_admit(0, 1)));
+        // the request probes again and fits whole: its place reserves nothing, a younger waiter is not held by it
+        s.lease = 1;
+        s.cause_begin();
+        assert_eq!(s.pf_admit(2, 2), PfAdmit::Yes);
+        assert_eq!(s.pf_admit(1, 1), PfAdmit::Yes);
+        assert_eq!(s.pf_waiters(), 0);
+        s.lease_open(2, false);
+        s.lease = 2;
+        s.cause_begin();
+        let room = depth - pf_q_keep(depth);
+        assert_eq!(s.pf_admit(room as u64, room), PfAdmit::Yes);
+        // a later refusal of request 1 waits from its old place, ahead of the younger request 2
+        assert!(s.pf_submit(b + 100, 1, b + 100));
+        s.cause_begin();
+        assert_eq!(s.pf_admit(room as u64, room), PfAdmit::No);
+        s.lease = 1;
+        s.cause_begin();
+        assert_eq!(s.pf_admit(room as u64, room), PfAdmit::No);
+        assert_eq!(s.pf_q.iter().map(|w| w.lease).collect::<Vec<_>>(), [1, 2]);
+        s.lease = 0;
+        s.lease_release(1);
+        s.lease_release(2);
+        assert!(s.pf_q.is_empty());
+    }
+
+    /// Kernel-tier queues on one thread share its ring (`BlockDev::queue_space` is capped by its SQE headroom): a
+    /// sibling shard's completion makes room for a waiter on a shard with nothing of its own in flight, whose own
+    /// completion count never moves. The store poll re-checks every shard's waiters when any shard reaped a command.
+    #[test]
+    fn pf_admission_sibling_completion_on_a_shared_ring_wakes_the_waiter() {
+        use super::{PfAdmit, pf_q_keep};
+        use nvme::BlockDev as _;
+        let mut sim = SimConfig::new(64 << 20);
+        (sim.queue_depth, sim.ring_sqes, sim.jitter_ns) = (16, 16, 0);
+        let disk = SimDisk::new(sim);
+        let p = MkfsParams {
+            shards: 2,
+            wal_blocks: 1024,
+            align_blocks: 1,
+            meta_pct: 8,
+            ..Default::default()
+        };
+        mkfs(&mut disk.queue(), &mut SimClock::default(), &p).unwrap();
+        let (mut st, _) =
+            Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+        let mut acked = Vec::new();
+        let idle = |st: &mut Store<SimDev, SimClock>| {
+            st.shards.iter_mut().all(|s| s.sh.dev().in_flight() == 0)
+        };
+        for _ in 0..1000 {
+            if idle(&mut st) {
+                break;
+            }
+            st.clk.t += 1_000_000;
+            st.poll(&mut acked).unwrap();
+        }
+        assert!(idle(&mut st), "mount IO settled");
+        let (space, depth) = st.shards[0].sh.read_queue();
+        assert_eq!(space, depth);
+        let room = depth - pf_q_keep(depth);
+        assert!(
+            st.shards[1].sh.super_read(None, 0),
+            "the sibling holds one ring entry"
+        );
+        assert_eq!(
+            st.shards[0].sh.read_queue().0,
+            depth - 1,
+            "capped by the shared ring"
+        );
+        let s = &mut st.shards[0];
+        s.lease_open(1, false);
+        s.lease = 1;
+        assert_eq!(s.pf_admit(room as u64, room), PfAdmit::No);
+        s.lease = 0;
+        let (mut toks, mut all) = (crate::toks::Toks::new(), false);
+        st.take_wake_set(&mut toks, &mut all);
+        toks.clear();
+        for _ in 0..1000 {
+            if st.shards[1].sh.dev().in_flight() == 0 {
+                break;
+            }
+            st.clk.t += 1_000_000;
+            st.poll(&mut acked).unwrap();
+        }
+        assert_eq!(
+            st.shards[1].sh.dev().in_flight(),
+            0,
+            "the sibling command completed"
+        );
+        assert_eq!(
+            st.shards[0].sh.dev().in_flight(),
+            0,
+            "the waiting shard had nothing of its own"
+        );
+        st.take_wake_set(&mut toks, &mut all);
+        assert!(toks.as_slice().contains(&crate::toks::tok_admit(0, 1)));
+        let s = &mut st.shards[0];
+        s.lease = 1;
+        s.cause_begin();
+        assert_eq!(s.pf_admit(room as u64, room), PfAdmit::Yes);
+        s.lease = 0;
+        s.lease_release(1);
+    }
+
+    /// Medium 5 of the FIFO review: a head refused room under the client lease budget (the budget held by waiters
+    /// queued behind it) keeps its place but reserves nothing, so the waiter behind it is notified and admitted; its
+    /// next probe that is not starved reserves again.
+    #[test]
+    fn pf_admission_starved_head_reserves_nothing() {
+        use super::{PF_MAX_BLOCKS, PfAdmit};
+        let (mut st, b) = admission_store();
+        let s = &mut st.shards[0];
+        assert!(s.pf_submit(b, 64, b));
+        let head = PF_MAX_BLOCKS - 64 + 1; // never fits while the 64 blocks are in flight
+        for (id, blocks) in [(1, head), (2, 32)] {
+            s.lease_open(id, true);
+            s.lease = id;
+            s.cause_begin();
+            assert_eq!(s.pf_admit(blocks, 1), PfAdmit::No);
+        }
+        s.wtoks.clear();
+        // the head probes again and cannot pin its pages: the budget is full
+        s.client_leased.0 = s.client_lease_budget().0;
+        s.lease = 1;
+        s.cause_begin();
+        s.lease_pin_pages(1, &[1]);
+        assert!(s.lease_starved);
+        assert_eq!(s.wtoks.as_slice(), [crate::toks::tok_admit(0, 2)]);
+        s.lease = 2;
+        s.cause_begin();
+        assert_eq!(
+            s.pf_admit(32, 1),
+            PfAdmit::Yes,
+            "the starved head reserves nothing"
+        );
+        // the budget frees: the head probes, pins and reserves its place again
+        s.client_leased.0 = 0;
+        s.lease = 1;
+        s.cause_begin();
+        assert_eq!(s.pf_admit(head, 1), PfAdmit::No);
+        assert!(s.pf_q.iter().all(|w| !w.starved));
+        s.lease = 0;
+        s.lease_release(1);
+        s.lease_release(2);
+        assert_eq!(s.pf_waiters(), 0);
+    }
+
+    /// A run starved under the client lease budget waits for `toks::tok_lease`, raised only by a client lease release:
+    /// the budget must not move with the page pool's cap (a pool grant would add room without that wake).
+    #[test]
+    fn client_lease_budget_ignores_the_pool_cap() {
+        let (mut st, _) = admission_store();
+        let s = &mut st.shards[0];
+        let budget = s.client_lease_budget();
+        let cap = s.sh.state_mut().tree.cap();
+        for c in [budget.0, 4 * cap] {
+            s.sh.state_mut().tree.set_cap(c);
+            assert_eq!(s.client_lease_budget(), budget, "cap {c}");
+        }
+        s.sh.state_mut().tree.set_cap(cap);
+    }
+
+    #[test]
+    fn pf_admission_collection_teardown_removes_all_waiters() {
+        use super::{PF_MAX_BLOCKS, PfAdmit};
+        let (mut st, b) = admission_store();
+        let cid = denc::types::CollT::Meta;
+        let ids: Vec<_> = (0..3).map(|_| st.lease_open(&cid).unwrap()).collect();
+        let s = &mut st.shards[0];
+        assert!(s.pf_submit(b, 64, b));
+        for id in ids {
+            s.lease = id;
+            assert_eq!(s.pf_admit(PF_MAX_BLOCKS, 1), PfAdmit::No);
+        }
+        st.lease_release_coll(&cid);
+        assert_eq!(st.shards[0].pf_waiters(), 0);
+        assert_eq!(st.leases_open(), 0);
+    }
+
     /// The run cache and the data cache each borrow the tree page budget the tree has not allocated, at least half
     /// each (adr 0633 am. 5): after the other cache filled, and again after the tree grew into the budget, both give an
     /// overshoot back at the next sweep / driver pass, without an insertion of their own.
@@ -3046,11 +4464,14 @@ mod tests {
             (b as u64, own as u64, cap as u64)
         };
         let dc = |s: &ShardStore<SimDev>| (s.dc.blocks() * blk).saturating_sub(floor);
+        // the run cache's borrow of shares their owners leave unused (adr 0633 am. 6: memtable reserve, data floor) is
+        // on top of the tree budget the two caches share: the convergence below is about the tree budget only
+        let sl = |s: &ShardStore<SimDev>| s.sh.olsm_slack_for_test();
         // the run cache fills its cap: its own plus the whole lendable budget (the data cache holds nothing)
         let l = st.shards[0].sh.lendable();
         assert!(l > 16 * blk, "lendable {l}");
         let (bytes, own, cap) = run(&st.shards[0]);
-        assert_eq!(cap, own + l);
+        assert_eq!(cap, own + l + sl(&st.shards[0]));
         st.shards[0]
             .sh
             .fill_run_cache_for_test((cap - bytes) as usize / crate::BLK);
@@ -3064,7 +4485,7 @@ mod tests {
         }
         assert_eq!(dc(&st.shards[0]), st.shards[0].sh.data_cache_lend());
         assert!(
-            run(&st.shards[0]).0 - own + dc(&st.shards[0]) > l,
+            (run(&st.shards[0]).0 - own).saturating_sub(sl(&st.shards[0])) + dc(&st.shards[0]) > l,
             "the shares overshoot before the pass"
         );
         // one sweep re-fits the data cache, then the run cache from the bytes it leaves
@@ -3072,12 +4493,12 @@ mod tests {
         st.poll(&mut acked).unwrap();
         let (l, rb, db) = (
             st.shards[0].sh.lendable(),
-            run(&st.shards[0]).0 - own,
+            (run(&st.shards[0]).0 - own).saturating_sub(sl(&st.shards[0])),
             dc(&st.shards[0]),
         );
         assert!(rb + db <= l, "run {rb} + data {db} over the lendable {l}");
         assert!(db <= st.shards[0].sh.data_cache_lend());
-        assert!(rb <= run(&st.shards[0]).2 - own);
+        assert!(rb <= run(&st.shards[0]).2 - own - sl(&st.shards[0]));
         // the tree grows into the lendable part (a smaller page budget under the same held pages): the sweep's two
         // fits follow it, the data cache first, the run cache from the bytes it leaves (the page exchange would
         // restore the budget here, so the fits run without it)
@@ -3092,9 +4513,279 @@ mod tests {
         assert!(l2 < l);
         st.shards[0].pf_expire(st.clk.t + 10_000_000);
         st.shards[0].sh.olsm_fit_cache();
-        let (rb, db) = (run(&st.shards[0]).0 - own, dc(&st.shards[0]));
+        let (rb, db) = (
+            (run(&st.shards[0]).0 - own).saturating_sub(sl(&st.shards[0])),
+            dc(&st.shards[0]),
+        );
         assert!(rb + db <= l2, "run {rb} + data {db} over the lendable {l2}");
         assert!(db <= st.shards[0].sh.data_cache_lend());
-        assert!(rb <= run(&st.shards[0]).2 - own);
+        assert!(rb <= run(&st.shards[0]).2 - own - sl(&st.shards[0]));
+    }
+
+    /// A one-block read keeps its job, its run base and its result crcs on the stack: the ready-data path of
+    /// `read_runs_inner` allocates no container for a 4K read and submits no device job for it. The device jobs are
+    /// counted in the shard's own `stats` (`dbg::SYNC_CALLS` is a process-wide lab counter that the other test threads
+    /// move as well); the last read below is outside the cache and must move the same counter by one, so the assertion
+    /// above fails if the cached read ever turns into a device wait.
+    #[test]
+    fn a_one_block_read_allocates_no_containers() {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        let p = MkfsParams {
+            shards: 1,
+            wal_blocks: 1024,
+            align_blocks: 1,
+            ..Default::default()
+        };
+        mkfs(&mut disk.queue(), &mut SimClock::default(), &p).unwrap();
+        let (_, dirs) = read_super(&mut disk.queue(), &mut SimClock::default()).unwrap();
+        let (mut st, _) =
+            Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+        let pba = dirs[0].data_start;
+        let data = Bytes::from(vec![0x5au8; crate::BLK]);
+        let crc = crate::codec::blk_crc(pba, &data);
+        st.shards[0].dc.put(pba, 1, data, vec![crc]);
+        let (sh, mut clk) =
+            super::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let mut out = [std::mem::MaybeUninit::<u8>::new(0); crate::BLK];
+        let ios = sh.stats.read_ios;
+        let n = crate::test_alloc::allocations(|| {
+            let got = sh
+                .read_runs_into(&mut clk, &[(pba, 1, 0)], &mut out, false)
+                .unwrap();
+            assert_eq!(got[..], [crc][..]);
+        });
+        assert_eq!(
+            sh.stats.read_ios, ios,
+            "the cached one-block read waited for the device"
+        );
+        // the descriptor and the check results are inline; at most one allocation (the served buffer) may remain
+        assert!(n <= 1, "a one-block read allocated {n} times");
+        // the same counter counts the device job of a read the cache cannot serve
+        let mut cold = [std::mem::MaybeUninit::<u8>::new(0); crate::BLK];
+        sh.read_runs_into(&mut clk, &[(pba + 64, 1, 0)], &mut cold, false)
+            .unwrap();
+        assert_eq!(
+            sh.stats.read_ios,
+            ios + 1,
+            "a device read did not count as one"
+        );
+    }
+
+    /// A tail entry shorter than one block (no producer makes one; sio refuses partial lengths) is dropped instead of
+    /// underflowing `(n - 1) * BLK`; a tail of whole blocks still yields its last block.
+    #[test]
+    fn a_sub_block_tail_entry_is_dropped() {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        let p = MkfsParams {
+            shards: 1,
+            wal_blocks: 1024,
+            align_blocks: 1,
+            ..Default::default()
+        };
+        mkfs(&mut disk.queue(), &mut SimClock::default(), &p).unwrap();
+        let (mut st, _) =
+            Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+        let s = &mut st.shards[0];
+        s.pf_retain = true;
+        let mut t: crate::shard::Txn<Vec<u8>> = crate::shard::Txn::new(0);
+        t.data.push((10, vec![7u8; 2 * crate::BLK]));
+        t.data_crcs.push(smallvec::smallvec![1, 0x5a5a]);
+        t.tails.push(0);
+        t.data.push((20, vec![9u8; 100])); // shorter than one block
+        t.data_crcs.push(smallvec::smallvec![2]);
+        t.tails.push(1);
+        assert_eq!(
+            s.tail_blocks(&t)
+                .into_iter()
+                .map(|w| (w.pba, w.data, w.crcs[0]))
+                .collect::<Vec<_>>(),
+            vec![(11, Bytes::from(vec![7u8; crate::BLK]), 0x5a5a)]
+        );
     }
 }
+
+#[cfg(test)]
+mod slot_tests {
+    //! The rolling read slot table: `ROLLING_READS` request sessions hold reads, the next one is refused (also when
+    //! exactly `ROLLING_READS` are held, never `ROLLING_READS + 1`) and the first freed slot goes to the oldest waiter.
+    use super::*;
+    use crate::dev::SimClock;
+    use crate::dev::sim::{SimConfig, SimDev, SimDisk};
+    use crate::layout::{MkfsParams, mkfs};
+    use crate::obj::StoreCfg;
+
+    type S = ShardStore<SimDev>;
+
+    fn shard() -> S {
+        let mut sim = SimConfig::new(64 << 20);
+        sim.jitter_ns = 0;
+        let disk = SimDisk::new(sim);
+        let p = MkfsParams {
+            shards: 1,
+            wal_blocks: 256,
+            align_blocks: 1,
+            ..Default::default()
+        };
+        mkfs(&mut disk.queue(), &mut SimClock::default(), &p).unwrap();
+        let (mut st, _) =
+            crate::obj::Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default())
+                .unwrap();
+        st.shards.remove(0)
+    }
+
+    /// `session` holds one completed, retained read (no device IO: nothing left to submit).
+    fn retain(s: &mut S, session: (u64, u64)) {
+        s.rolling.push(RollingRead {
+            session: Some(session),
+            media: false,
+            used: true,
+            runs: vec![(0, 1, 0)],
+            by_pba: smallvec::smallvec![(0, 1)],
+            shape: Shape::Flat(0),
+            data: Vec::new(),
+            segs: Vec::new(),
+            crcs: crate::state::Crcs::new(),
+            run: 1,
+            off: 0,
+            base: 0,
+            jobs: smallvec::SmallVec::new(),
+            error: None,
+            epoch: s.sh.read_pin(),
+            touched: s.now,
+            decoded: None,
+            waiting: false,
+        });
+    }
+
+    /// `session` starts a run and takes a slot.
+    fn hold(s: &mut S, session: (u64, u64)) {
+        s.read_session(Some(session), true);
+        assert!(s.rolling_room(), "session {session:?} takes a slot");
+        retain(s, session);
+    }
+
+    fn queue(s: &S) -> Vec<(u64, u64)> {
+        s.slot_waiters.iter().copied().collect()
+    }
+
+    /// Sessions that hold a rolling read (a slot), store-internal ones excluded.
+    fn holders(s: &S) -> usize {
+        s.rolling.iter().filter(|r| !own_session(r.session)).count()
+    }
+
+    #[test]
+    fn a_full_table_refuses_the_next_session_and_serves_waiters_in_order() {
+        let mut s = shard();
+        for i in 0..ROLLING_READS {
+            hold(&mut s, (10, i as u64));
+        }
+        assert_eq!(holders(&s), ROLLING_READS);
+        assert_eq!(s.client_sessions(), ROLLING_READS, "no ticket yet");
+        // the table is full: the next request is refused, not admitted as slot ROLLING_READS + 1
+        let w1 = (20, 1);
+        s.read_session(Some(w1), true);
+        assert!(!s.rolling_room(), "a full table refuses a new session");
+        assert_eq!(queue(&s), vec![w1], "the refused request waits in line");
+        let w2 = (20, 2);
+        s.read_session(Some(w2), true);
+        assert!(
+            !s.rolling_room(),
+            "the second waiter waits behind the first"
+        );
+        assert_eq!(queue(&s), vec![w1, w2]);
+        assert_eq!(
+            s.client_sessions(),
+            ROLLING_READS + 2,
+            "the holders and both tickets"
+        );
+        // one holder goes: the slot goes to the oldest waiter, the other keeps waiting
+        s.session_release((10, 0));
+        assert_eq!(holders(&s), ROLLING_READS - 1);
+        s.read_session(Some(w1), true);
+        assert!(s.rolling_room(), "the freed slot goes to the first waiter");
+        assert_eq!(queue(&s), vec![w2]);
+        retain(&mut s, w1);
+        s.read_session(Some(w2), true);
+        assert!(!s.rolling_room(), "the table is full again");
+        assert_eq!(queue(&s), vec![w2]);
+        s.session_release((10, 1));
+        s.read_session(Some(w2), true);
+        assert!(s.rolling_room(), "the second waiter is served next");
+        assert!(queue(&s).is_empty());
+    }
+
+    #[test]
+    fn cancelling_the_head_ticket_wakes_its_successor_without_a_read_release() {
+        let mut s = shard();
+        // A free slot exists but w2 cannot overtake w1. Cancelling w1 must provide the wake even with no IO in flight.
+        let w1 = (20, 1);
+        let w2 = (20, 2);
+        s.slot_waiters.extend([w1, w2]);
+        s.read_session(Some(w2), true);
+        assert!(!s.rolling_room());
+        s.read_session(None, true);
+        s.woke = false;
+        s.session_release(w1);
+        assert!(s.woke);
+        s.read_session(Some(w2), true);
+        assert!(s.rolling_room());
+        s.read_session(None, false);
+        assert!(s.slot_waiters.is_empty());
+    }
+
+    #[test]
+    fn releasing_an_outer_request_does_not_close_or_resurrect_a_nested_run() {
+        let mut s = shard();
+        let request = (20, 1);
+        let nested = (STAGE_SESSION, 7);
+        s.read_session(Some(request), true);
+        s.list_whole = true;
+        s.pass_listed = 17;
+        retain(&mut s, request);
+        s.read_session(Some(nested), true);
+        s.session_release(request);
+        assert_eq!(s.session_context(), Some(nested));
+        s.read_session(None, false);
+        assert_eq!(s.session_context(), None);
+        assert!(!s.list_whole);
+        assert_eq!(s.pass_listed, 0);
+        s.read_session(None, false); // close the released request's run
+        assert!(s.outer.is_empty());
+        assert_eq!(s.client_sessions(), 0);
+    }
+
+    #[test]
+    fn releasing_the_current_request_keeps_its_matching_stack_pop() {
+        let mut s = shard();
+        let outer = (STAGE_SESSION, 7);
+        let request = (20, 1);
+        s.read_session(Some(outer), true);
+        s.list_whole = true;
+        s.pass_listed = 17;
+        s.read_session(Some(request), true);
+        s.session_release(request);
+        s.read_session(None, false);
+        assert_eq!(s.session_context(), Some(outer));
+        assert!(s.list_whole);
+        assert_eq!(s.pass_listed, 17);
+        s.read_session(None, false);
+        assert!(s.outer.is_empty());
+    }
+
+    /// A holder may add reads while the table is full (it owns a slot); a FIFO head's own session never waits.
+    #[test]
+    fn a_holder_and_the_fifo_head_are_never_refused() {
+        let mut s = shard();
+        for i in 0..ROLLING_READS {
+            hold(&mut s, (10, i as u64));
+        }
+        s.read_session(Some((10, 0)), true);
+        assert!(s.rolling_room(), "a session that holds a read may add one");
+        s.read_session(Some((STAGE_SESSION, 7)), true);
+        assert!(s.rolling_room(), "the FIFO head's own session never waits");
+    }
+}
+
+#[cfg(test)]
+#[path = "slowio_tests.rs"]
+mod slowio_tests;

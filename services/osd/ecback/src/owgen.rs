@@ -24,9 +24,10 @@
 //! and the `written_shards` set (via the pool's chunk mapping).
 
 use crate::oext::{Ext, Geo};
-use crate::wgen::{Hint, OldObj, Overlay, Post, SharedTxn, contains};
+use crate::wgen::{LIVE, OI_KEY, OldObj, Overlay, Post, ReduceMode, SharedTxn, Work, reduce};
 use crate::{Backend, EFBIG, EINVAL, EIO, EOPNOTSUPP, MAX_OBJECT_SIZE, io};
 use bytes::Bytes;
+use denc::dedup::LINK_ATTR;
 use denc::types::{CollT, Eversion, Ghobject, Hobject, PgT, ShardId, SpgT};
 use ec::moddesc::{EcOmap, ModDescBuilder, OmapUp};
 use pgwire::ObjectModDesc;
@@ -36,32 +37,10 @@ use replwire::txn::{Transaction, TxnOp};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-const LIVE: u64 = Ghobject::NO_GEN;
-const OI_KEY: &[u8] = b"_";
-const OI_OMAP: u32 = replwire::oi::flag::OMAP;
-const HINFO: &[u8] = ec::HINFO_KEY.as_bytes();
 const A: u64 = ec::geom::OPT_ALIGN;
 
 fn al(x: u64) -> u64 {
     x.next_multiple_of(A)
-}
-
-/// Does the committed object carry omap data (object_info FLAG_OMAP)? Undecodable = treated as yes (keep the object).
-fn old_has_omap(old: &OldObj) -> bool {
-    old.attrs
-        .get(OI_KEY)
-        .is_none_or(|b| denc::from_slice::<ObjectInfo>(b).is_ok_and(|oi| oi.flags & OI_OMAP != 0))
-}
-
-/// Working object of an omap op: the pool must allow omap; the op creates a missing object like a write.
-fn omap_target<'a>(ws: &'a mut Works, ok: bool, soid: &Hobject) -> Result<&'a mut Work, i32> {
-    if !ok {
-        return Err(EOPNOTSUPP);
-    }
-    let w = ws.get(soid);
-    w.ensure();
-    w.dirty = true;
-    Ok(w)
 }
 
 /// Membership and interval facts of one write.
@@ -72,382 +51,6 @@ pub struct OCtx<'a> {
     pub members: &'a [u32],
     /// `first_write_in_interval`: the first object generated is written to all shards (consumed by this plan).
     pub first_write: bool,
-}
-
-// ---- logical reduction (same op model as the legacy generator) ----------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct Work {
-    soid: Hobject,
-    old: OldObj,
-    exists: bool,
-    /// The old object is moved away first (`delete_first`: delete, recreate, truncate-to-0 rewrite).
-    deleted: bool,
-    /// Created by this transaction.
-    fresh: bool,
-    clone_of: Option<Hobject>,
-    /// Move a committed copy temp into place instead of cloning it.
-    move_from: bool,
-    /// Index of the Clone op (`usize::MAX`: none); clones run first in transaction order.
-    clone_at: usize,
-    size: u64,
-    /// Old content still valid: `min(old size, truncate points)`.
-    b: u64,
-    /// A truncate op ran (not the truncate-to-0 rewrite).
-    truncated: bool,
-    alloc_hint: Option<Hint>,
-    overlay: Overlay,
-    reclaim: bool,
-    attrs: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    dirty: bool,
-    /// Omap mutations of this transaction as sequential EC_OMAP records (`OmapAcc`).
-    omap: OmapAcc,
-}
-
-impl Work {
-    fn new(soid: Hobject, old: OldObj) -> Work {
-        Work {
-            exists: old.exists,
-            size: if old.exists { old.size } else { 0 },
-            b: if old.exists { old.size } else { 0 },
-            soid,
-            old,
-            deleted: false,
-            fresh: false,
-            clone_of: None,
-            move_from: false,
-            clone_at: usize::MAX,
-            truncated: false,
-            alloc_hint: None,
-            overlay: Overlay::default(),
-            reclaim: false,
-            attrs: BTreeMap::new(),
-            dirty: false,
-            omap: OmapAcc::default(),
-        }
-    }
-    fn ensure(&mut self) {
-        if !self.exists {
-            self.exists = true;
-            self.fresh = true;
-            self.size = 0;
-            self.b = 0;
-        }
-    }
-}
-
-/// Omap mutations of one object in one transaction, as sequential EC_OMAP records. A shard applies a record as
-/// header, clear, updates (classic order), so a clear starts a fresh record and a header set after a clear gets its
-/// own record (ec-optimized.md 18 UI-3: no record may carry clear + header).
-#[derive(Debug, Default, Clone)]
-struct OmapAcc {
-    recs: Vec<EcOmap>,
-}
-
-impl OmapAcc {
-    fn last(&mut self) -> &mut EcOmap {
-        if self.recs.is_empty() {
-            self.recs.push(EcOmap::default());
-        }
-        self.recs.last_mut().unwrap()
-    }
-    fn clear(&mut self) {
-        // everything before is wiped anyway
-        self.recs = vec![EcOmap {
-            clear: true,
-            ..Default::default()
-        }];
-    }
-    fn header(&mut self, h: &[u8]) {
-        if self.recs.last().is_some_and(|r| r.clear) {
-            self.recs.push(EcOmap::default());
-        }
-        self.last().header = Some(h.to_vec());
-    }
-    fn up(&mut self, u: OmapUp) {
-        self.last().ups.push(u);
-    }
-}
-
-struct Works<'a> {
-    olds: &'a BTreeMap<Hobject, OldObj>,
-    order: Vec<Hobject>,
-    map: BTreeMap<Hobject, Work>,
-}
-
-impl Works<'_> {
-    fn get(&mut self, soid: &Hobject) -> &mut Work {
-        if !self.map.contains_key(soid) {
-            self.order.push(soid.clone());
-            let old = self.olds.get(soid).cloned().unwrap_or_default();
-            self.map.insert(soid.clone(), Work::new(soid.clone(), old));
-        }
-        self.map.get_mut(soid).unwrap()
-    }
-}
-
-fn reduce(
-    t: &Transaction,
-    owners: &[Bytes],
-    olds: &BTreeMap<Hobject, OldObj>,
-    s: u64,
-    (ow, omap_ok): (bool, bool),
-) -> Result<Vec<Work>, i32> {
-    let mut ws = Works {
-        olds,
-        order: Vec::new(),
-        map: BTreeMap::new(),
-    };
-    let obj = |ox| -> Result<Hobject, i32> {
-        let g = t.get_obj(ox);
-        if g.generation != LIVE {
-            return Err(EINVAL);
-        }
-        Ok(g.hobj.clone())
-    };
-    for (i, op) in t.ops.iter().enumerate() {
-        match &op.op {
-            TxnOp::Nop | TxnOp::CollHint { .. } => {}
-            TxnOp::SetAllocHint {
-                oid,
-                expected_object_size,
-                expected_write_size,
-                flags,
-            } => {
-                let w = ws.get(&obj(*oid)?);
-                w.ensure();
-                w.alloc_hint = Some(Hint::merge(
-                    w.alloc_hint,
-                    *expected_object_size,
-                    *expected_write_size,
-                    *flags,
-                ));
-            }
-            TxnOp::Create { oid } | TxnOp::Touch { oid } => {
-                ws.get(&obj(*oid)?).ensure();
-            }
-            TxnOp::Write { oid, off, data } => {
-                let w = ws.get(&obj(*oid)?);
-                if w.clone_of.is_some() {
-                    return Err(EINVAL);
-                }
-                w.ensure();
-                let len = data.len() as u64;
-                if !ow && (*off % s != 0 || *off != w.size) {
-                    return Err(EOPNOTSUPP);
-                }
-                if off.checked_add(len).is_none_or(|end| end > MAX_OBJECT_SIZE) {
-                    return Err(EFBIG);
-                }
-                w.dirty = true;
-                let bytes = match owners.iter().find(|o| contains(o, data.head)) {
-                    Some(o) if data.mid.is_empty() && data.tail.is_empty() => {
-                        o.slice_ref(data.head)
-                    }
-                    _ => Bytes::from(data.to_vec()),
-                };
-                w.overlay.put(*off, bytes);
-                w.size = w.size.max(off + len);
-            }
-            TxnOp::Zero { oid, off, len } => {
-                let w = ws.get(&obj(*oid)?);
-                if !ow {
-                    return Err(EOPNOTSUPP);
-                }
-                if w.clone_of.is_some() {
-                    return Err(EINVAL);
-                }
-                if !w.exists {
-                    continue;
-                }
-                // clamped to the object (ec-optimized-wgen.md U-W2)
-                let end = off.saturating_add(*len).min(w.size);
-                if *off < end {
-                    if end > MAX_OBJECT_SIZE {
-                        return Err(EFBIG);
-                    }
-                    w.dirty = true;
-                    w.reclaim = true;
-                    w.overlay
-                        .put(*off, Bytes::from(vec![0u8; (end - off) as usize]));
-                }
-            }
-            TxnOp::Truncate { oid, size } => {
-                let w = ws.get(&obj(*oid)?);
-                if w.clone_of.is_some() {
-                    return Err(EINVAL);
-                }
-                w.ensure();
-                if *size > MAX_OBJECT_SIZE {
-                    return Err(EFBIG);
-                }
-                if *size == w.size {
-                    continue;
-                }
-                w.reclaim = true;
-                if *size == 0
-                    && w.old.exists
-                    && !w.deleted
-                    && w.old.size > 0
-                    && w.omap.recs.is_empty()
-                    && !old_has_omap(&w.old)
-                {
-                    // truncate to 0 of an existing object = delete_first + create, cached attrs kept (wgen 2.1b)
-                    let mut keep: BTreeMap<Vec<u8>, Option<Vec<u8>>> = w
-                        .old
-                        .attrs
-                        .iter()
-                        .filter(|(k, _)| k.as_slice() != HINFO)
-                        .map(|(k, v)| (k.clone(), Some(v.clone())))
-                        .collect();
-                    for (k, v) in std::mem::take(&mut w.attrs) {
-                        keep.insert(k, v);
-                    }
-                    keep.retain(|_, v| v.is_some());
-                    w.deleted = true;
-                    w.fresh = true;
-                    w.exists = true;
-                    w.size = 0;
-                    w.b = 0;
-                    w.overlay = Overlay::default();
-                    w.attrs = keep;
-                    w.dirty = true;
-                    continue;
-                }
-                if !ow {
-                    if *size == 0 && w.fresh {
-                        w.overlay = Overlay::default();
-                        w.size = 0;
-                        continue;
-                    }
-                    return Err(EOPNOTSUPP);
-                }
-                w.dirty = true;
-                w.truncated = true;
-                if *size < w.size {
-                    w.overlay.cut_range(*size, u64::MAX);
-                    w.b = w.b.min(*size);
-                }
-                w.size = *size;
-            }
-            TxnOp::Remove { oid } => {
-                let w = ws.get(&obj(*oid)?);
-                if w.exists {
-                    if w.old.exists && !w.deleted {
-                        w.deleted = true;
-                    }
-                    w.exists = false;
-                    w.fresh = false;
-                    w.size = 0;
-                    w.b = 0;
-                    w.truncated = false;
-                    w.alloc_hint = None;
-                    w.overlay = Overlay::default();
-                    w.attrs.clear();
-                    w.clone_of = None;
-                    w.clone_at = usize::MAX;
-                    w.omap = OmapAcc::default();
-                    w.dirty = true;
-                }
-            }
-            TxnOp::SetAttr { oid, name, value } => {
-                let w = ws.get(&obj(*oid)?);
-                w.ensure();
-                w.attrs.insert(name.to_vec(), Some(value.to_vec()));
-            }
-            TxnOp::SetAttrs { oid, attrs } => {
-                let w = ws.get(&obj(*oid)?);
-                w.ensure();
-                for (n, v) in attrs {
-                    w.attrs.insert(n.to_vec(), Some(v.to_vec()));
-                }
-            }
-            TxnOp::RmAttr { oid, name } => {
-                let w = ws.get(&obj(*oid)?);
-                w.ensure();
-                w.attrs.insert(name.to_vec(), None);
-            }
-            TxnOp::TryRename { oid, dest_oid } => {
-                let sk = obj(*oid)?;
-                let dk = obj(*dest_oid)?;
-                if !sk.is_temp() || sk.pool != Hobject::temp_pool(dk.pool) || sk.hash != dk.hash {
-                    return Err(EOPNOTSUPP);
-                }
-                let src = ws.get(&sk);
-                if !src.exists || src.deleted || src.dirty || src.fresh {
-                    return Err(EINVAL);
-                }
-                let (size, attrs) = (src.size, src.old.attrs.clone());
-                src.exists = false;
-                // Cleanup also survives a later destination DELETE that reduces away the rename.
-                src.deleted = true;
-                let dest = ws.get(&dk);
-                if dest.exists {
-                    return Err(EINVAL);
-                }
-                dest.exists = true;
-                dest.fresh = true;
-                dest.size = size;
-                dest.b = 0;
-                dest.clone_of = Some(sk);
-                dest.move_from = true;
-                dest.clone_at = i;
-                dest.old.attrs = attrs;
-            }
-            TxnOp::Clone { oid, dest_oid } => {
-                let sk = obj(*oid)?;
-                let src = ws.get(&sk);
-                if !src.exists || src.deleted || src.dirty || src.fresh {
-                    return Err(EINVAL);
-                }
-                let (size, src_attrs) = (src.size, src.old.attrs.clone());
-                let d = ws.get(&obj(*dest_oid)?);
-                if d.exists {
-                    return Err(EINVAL);
-                }
-                d.exists = true;
-                d.fresh = true;
-                d.size = size;
-                d.b = 0;
-                d.clone_of = Some(sk);
-                d.clone_at = i;
-                d.old.attrs = src_attrs;
-            }
-            TxnOp::OmapClear { oid } => {
-                let w = omap_target(&mut ws, omap_ok, &obj(*oid)?)?;
-                w.omap.clear();
-            }
-            TxnOp::OmapSetHeader { oid, header } => {
-                let w = omap_target(&mut ws, omap_ok, &obj(*oid)?)?;
-                w.omap.header(header);
-            }
-            TxnOp::OmapSetKeys { oid, pairs } => {
-                let w = omap_target(&mut ws, omap_ok, &obj(*oid)?)?;
-                let kv = pairs
-                    .iter()
-                    .map(|(k, v)| (k.to_vec(), v.to_vec()))
-                    .collect();
-                w.omap.up(OmapUp::Insert(kv));
-            }
-            TxnOp::OmapRmKeys { oid, keys } => {
-                let w = omap_target(&mut ws, omap_ok, &obj(*oid)?)?;
-                w.omap
-                    .up(OmapUp::Remove(keys.iter().map(|k| k.to_vec()).collect()));
-            }
-            TxnOp::OmapRmKeyRange { oid, first, last } => {
-                let w = omap_target(&mut ws, omap_ok, &obj(*oid)?)?;
-                w.omap
-                    .up(OmapUp::RemoveRange(first.to_vec(), last.to_vec()));
-            }
-            // temp objects, everything else: not on optimized EC pools
-            _ => return Err(EOPNOTSUPP),
-        }
-    }
-    let Works { order, mut map, .. } = ws;
-    let mut works: Vec<Work> = order.iter().map(|k| map.remove(k).unwrap()).collect();
-    // clones copy the committed source: they run first, in transaction order
-    works.sort_by_key(|w| w.clone_at);
-    Ok(works)
 }
 
 // ---- per-object plan -------------------------------------------------------------------------------------------
@@ -603,7 +206,14 @@ impl Backend {
         versions: &BTreeMap<Hobject, u64>,
         ctx: OCtx<'_>,
     ) -> Result<OWritePlan, i32> {
-        let works = reduce(t, owners, olds, self.s, (self.overwrites, self.omap))?;
+        let works = reduce(
+            t,
+            owners,
+            olds,
+            self.s,
+            self.overwrites,
+            ReduceMode::Optimized { omap_ok: self.omap },
+        )?;
         let n = self.n();
         let mut member = vec![false; n];
         for &sh in ctx.members {
@@ -649,7 +259,7 @@ impl Backend {
         let mut ops: Vec<Vec<SOp>> = vec![Vec::new(); n];
         let mut written = ShardIdSet::default();
         let mut forced =
-            first_write || w.alloc_hint.is_some() || del || w.fresh || trunc.is_some() || o != p;
+            first_write || w.hint.is_some() || del || w.fresh || trunc.is_some() || o != p;
         let push_all = |ops: &mut Vec<Vec<SOp>>, op: SOp| {
             for (r, v) in ops.iter_mut().enumerate() {
                 if member[r] {
@@ -685,7 +295,7 @@ impl Backend {
                     md.create();
                 }
             }
-            if let Some(h) = w.alloc_hint {
+            if let Some(h) = w.hint {
                 let (oso, wso, flags) = h.shard(g.s(), self.c);
                 push_all(&mut ops, SOp::AllocHint { oso, wso, flags });
             }
@@ -932,6 +542,23 @@ impl Backend {
         for r in k..n {
             set_insert(&mut written, self.mapping[r]);
         }
+        // link write (adr 0777-ec-dedup-source-linking 2): `dedup_link` set, removed or gone with the object reaches
+        // every shard that holds bytes of the object (Z+)
+        let link = attrs.get(LINK_ATTR).cloned();
+        let post_link = w.exists
+            && match &link {
+                Some(v) => v.is_some(),
+                None => (w.clone_of.is_some() || !w.fresh) && w.old.attrs.contains_key(LINK_ATTR),
+            };
+        let link_write = link.is_some() || w.linked != post_link;
+        let zplus = |r: usize| e_of(o.max(p), r) > 0;
+        if link_write {
+            for r in 0..n {
+                if zplus(r) {
+                    set_insert(&mut written, self.mapping[r]);
+                }
+            }
+        }
         if forced || set_len(&written) as usize == n {
             written = ShardIdSet::default();
         }
@@ -946,12 +573,15 @@ impl Backend {
             if all {
                 sv.clear();
             } else {
+                // A queued write is planned against its predecessor's projected object_info.
+                // The incoming prior_version may still name the last copy visible in the store.
+                let prior = old_oi.as_ref().map_or(oi.prior_version, |old| old.version);
                 for r in 1..k {
                     let s = ShardId(self.mapping[r] as i8);
                     if is_written(r) {
                         sv.remove(&s);
                     } else {
-                        sv.entry(s).or_insert(oi.prior_version);
+                        sv.entry(s).or_insert(prior);
                     }
                 }
             }
@@ -960,8 +590,11 @@ impl Backend {
                 attrs.insert(OI_KEY.to_vec(), Some(io(denc::to_vec(&*oi))?));
             }
         }
-        // 10. attributes: PC shards all, written NP shards only `_`
+        // 10. attributes: PC shards all, written NP shards `_` and `dedup_link` (never on a zero-size shard)
         if w.exists {
+            if matches!(link, Some(Some(_))) && p == 0 {
+                return Err(EINVAL);
+            }
             let sets: Vec<(Vec<u8>, Vec<u8>)> = attrs
                 .iter()
                 .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), v.clone())))
@@ -981,8 +614,19 @@ impl Backend {
                             ops[r].push(SOp::RmAttr(key.clone()));
                         }
                     }
-                } else if is_written(r) && !oi_only.is_empty() {
-                    ops[r].push(SOp::SetAttrs(oi_only.clone()));
+                } else if is_written(r) {
+                    let mut np = oi_only.clone();
+                    if let Some(Some(v)) = &link
+                        && e_of(p, r) > 0
+                    {
+                        np.push((LINK_ATTR.to_vec(), v.clone()));
+                    }
+                    if !np.is_empty() {
+                        ops[r].push(SOp::SetAttrs(np));
+                    }
+                    if matches!(link, Some(None)) && zplus(r) {
+                        ops[r].push(SOp::RmAttr(LINK_ATTR.to_vec()));
+                    }
                 }
             }
             if !w.fresh {
@@ -1000,6 +644,20 @@ impl Backend {
             if member[r] && !ops[r].is_empty() && !is_written(r) {
                 return Err(EIO);
             }
+        }
+        // link invariants: a link write reaches every Z+ shard; no zero-size shard gets `dedup_link`
+        if link_write && (0..n).any(|r| zplus(r) && !is_written(r)) {
+            return Err(EIO);
+        }
+        if matches!(link, Some(Some(_)))
+            && (0..n).any(|r| {
+                e_of(p, r) == 0
+                && ops[r].iter().any(
+                    |op| matches!(op, SOp::SetAttrs(a) if a.iter().any(|(k, _)| k == LINK_ATTR)),
+                )
+            })
+        {
+            return Err(EIO);
         }
         // resulting state
         let post = if w.exists {
@@ -1264,7 +922,7 @@ impl OWritePlan {
                 Default::default()
             };
             Ok(SharedTxn {
-                inline,
+                inline: inline.into(),
                 zc,
                 payload_at: t.payload_at(),
                 skel,

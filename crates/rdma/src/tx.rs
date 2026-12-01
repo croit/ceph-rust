@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Send side of one core, sans-IO: the core-wide pool of send-arena slots ([`Tx`]), the send state of one connection
@@ -271,6 +271,13 @@ impl Tx {
         self.free.len()
     }
 
+    /// Take one send slot for a WRITE posted from it ([`crate::verbs::Core`] stages bytes the zero-copy
+    /// registration does not cover). The slot returns to the pool with that WRITE's completion, or with the
+    /// QP's drain ([`Tx::reclaim`]). `None` = no slot free now (the owner retries after a WRITE retires).
+    pub fn claim(&mut self) -> Option<u32> {
+        self.free.pop()
+    }
+
     /// Why the next SEND `w` cannot be posted (`pending` WRs are about to be pushed to `s.sq`, their slots already taken).
     fn refuse(&self, s: &Sender, cr: &Credits, w: &Shape, pending: u32) -> Option<Stall> {
         if !cr.can_send_data() {
@@ -468,6 +475,11 @@ mod tests {
 
         /// `Core::send` of `len` bytes on connection `i`; returns the bytes taken.
         fn send(&mut self, i: usize, len: usize) -> usize {
+            self.try_send(i, len).taken
+        }
+
+        /// [`Model::send`] with the stall the plan ended on.
+        fn try_send(&mut self, i: usize, len: usize) -> Sent {
             let c = &mut self.conns[i];
             let wire = &mut c.wire;
             let r = self.tx.send(i as u32, &mut c.s, &mut c.cr, len, |w| {
@@ -476,7 +488,7 @@ mod tests {
                 true
             });
             assert!(c.s.sq.covered(), "I1: a slot holder behind the last signal");
-            r.taken
+            r
         }
 
         /// One round trip, in `Core::poll` order: the peer receives everything posted and returns credits (whole halves
@@ -578,6 +590,34 @@ mod tests {
         }
         m.round();
         assert_eq!(m.tx.free(), 24, "every slot back once both are quiet");
+    }
+
+    /// A peer window above the send queue depth is backpressure, not a deadlock: a SEND that finds the queue full waits
+    /// (`Stall::Queue`, `rdma_queue_stalls`) and is never dropped, the HCA's own completions retire the queue without
+    /// peer software progress, and the whole 256-credit window goes out without a credit or slot stall.
+    #[test]
+    fn a_client_window_above_the_send_queue_stalls_only_on_the_queue() {
+        let depth = 64;
+        let window = 256;
+        let mut m = Model::new(1024, depth, &[window]);
+        // one window less the reserved credit-only SEND: 255 SENDs, four send queue lengths
+        let total = (window as usize - 1) * SLOT as usize;
+        let mut sent = 0;
+        let mut stalls = 0;
+        while sent < total {
+            let r = m.try_send(0, total - sent);
+            sent += r.taken;
+            if sent == total {
+                break;
+            }
+            assert_eq!(r.stall, Some(Stall::Queue), "only the queue stalls");
+            stalls += 1;
+            assert!(m.round().contains(&0), "the HCA retires the queue");
+        }
+        assert_eq!(stalls, 3, "255 SENDs in four queue lengths of 64");
+        m.round();
+        assert_eq!(m.tx.free(), 1024, "every send slot is back");
+        assert_eq!(m.conns[0].s.sq.outstanding(), 0);
     }
 
     /// Cost of I1 under streaming: signaled WRs per 4 MiB message (header chunk, 64 data SENDs, inline epilogue) stay at
@@ -1032,5 +1072,28 @@ mod tests {
         for _ in 0..3 {
             q.lease_at(seq, Bytes::from_static(b"x"));
         }
+    }
+
+    /// A send slot a WRITE holds for its staged source comes back to the core's pool with that WRITE's completion,
+    /// and with the QP's drain when the QP is destroyed first (the placement WRITE-to-reply owner relies on both:
+    /// it stages a piece it cannot post by reference and never owns the pool itself).
+    #[test]
+    fn a_staging_slot_returns_with_the_write_that_holds_it() {
+        let mut tx = Tx::new(4, 1);
+        assert_eq!(tx.free(), 4);
+        let mut q = SendQueue::new(8);
+        let slot = tx.claim().expect("free send slot");
+        assert_eq!(tx.free(), 3);
+        let seq = q.push_signaled(slot);
+        let mut freed = Vec::new();
+        q.complete(seq, |s| freed.push(s));
+        tx.reclaim(&freed);
+        assert_eq!(tx.free(), 4, "the WRITE's completion returns its slot");
+        let slot = tx.claim().expect("free send slot");
+        let _seq = q.push_signaled(slot);
+        let mut drained = Vec::new();
+        q.drain(|s| drained.push(s), drop::<Bytes>);
+        tx.reclaim(&drained);
+        assert_eq!(tx.free(), 4, "an unreported slot returns with the QP");
     }
 }

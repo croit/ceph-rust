@@ -310,7 +310,7 @@ fn resent_writes_reach_a_new_primary_that_got_the_dups_through_peering() {
     assert!(p.a.osds[0].pg.set.pg(spg).unwrap().log().tail() >= first[3].1);
     // osd.1 restarts and is up again: peering brings its PG up to date (log with the dup records, backfill)
     p.b.restart();
-    p.acc.retain(|k, _| k.0 != 1);
+    p.w.acc.retain(|k, _| k.0 != 1);
     p.b.deliver(m11);
     let mut m = p.map(12, [10, 12]);
     m.osd_info[1].down_at = 11;

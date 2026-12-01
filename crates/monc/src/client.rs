@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -24,7 +24,9 @@ use cephx::modes::AUTH_CEPHX;
 #[cfg(test)]
 use cephx::modes::AUTH_NONE;
 use cephx::monclient::{MonAuthClient, MonReply};
-use denc::types::{EntityAddr, EntityAddrVec, EntityName, UTime, Uuid};
+#[cfg(test)]
+use denc::types::UTime;
+use denc::types::{EntityAddr, EntityAddrVec, EntityName, Time, Uuid};
 pub use directed::{MonitorTarget, MonitorTargetError, MonitorTargetSeed};
 use messages::{
     AnyMessage, Header2, MAuth, MMonCommand, MMonGetOSDMap, MMonGetVersion, MMonSubscribe, MOSDMap,
@@ -39,7 +41,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const TICK: Duration = Duration::from_secs(1);
-const AUTH_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 const ETIMEDOUT: i32 = -denc::errno::ETIMEDOUT;
 
 /// Socket operations for the driver.
@@ -92,6 +93,11 @@ pub enum MonEvent {
     MonMapUpdated {
         /// New epoch.
         epoch: u32,
+    },
+    /// A monmap was rejected because its cluster FSID differs from this client's FSID.
+    ForeignMonMap {
+        /// FSID of the rejected map.
+        fsid: Uuid,
     },
     /// The held OSDMap advanced to `epoch`. `msg` is the verbatim message (store/forward its map blobs). `map` is the
     /// map AT `epoch`: several MOSDMaps can be handled before the events are drained, so [`MonClient::osdmap`] may
@@ -213,6 +219,9 @@ pub struct MonClient {
     /// Interval of the running hunt round (for its timeout line).
     hunt_round: Duration,
     timeouts: u64,
+    /// `resubscribe` calls that forced the subscription table again (the map re-ask and the PG-create re-solicit
+    /// bypass the monc dedup; one count each).
+    resubscribes: u64,
     ever_connected: bool,
     // session timers
     tick_at: Duration,
@@ -226,7 +235,10 @@ pub struct MonClient {
     events_drained: u64,
     last_log: Duration,
     last_sub_flush: Duration,
-    auth_req_at: Option<Duration>,
+    /// A renewal on this session was refused by the mon (one log line per session).
+    auth_refused: bool,
+    /// Wall time of the last refusal: the next renewal waits one keepalive interval (stock's retry cadence).
+    auth_refused_at: Option<Duration>,
     // state
     subs: Subs,
     next_tid: u64,
@@ -238,6 +250,10 @@ pub struct MonClient {
     pg_watch: osdmap::PgWatch,
     /// Bumped by every map install; lets readers hold per-map derived caches that die with the map.
     osdmap_generation: u64,
+    /// This client's instance address, checked against every installed map ([`MonClient::watch_blocklist`]).
+    blocklist_watch: Option<EntityAddr>,
+    /// First installed epoch that blocklisted `blocklist_watch` since the last [`MonClient::take_blocklist_hit`].
+    blocklist_hit: Option<u32>,
     map_req: Option<u32>,
     /// Outstanding inclusive full-map range; retain its suffix across short replies.
     full_req: Option<(u32, u32)>,
@@ -398,6 +414,7 @@ impl MonClient {
         msgr_cfg.compression = cfg.compression;
         msgr_cfg.limits = cfg.frame_limits;
         msgr_cfg.crc_data = cfg.crc_data;
+        msgr_cfg.idle_timeout = cfg.idle_timeout;
         let table = SessionTable::new(splitmix(&mut rng));
         let mut s = Self {
             pinned: None,
@@ -424,6 +441,7 @@ impl MonClient {
             hunts: 0,
             hunt_round: Duration::ZERO,
             timeouts: 0,
+            resubscribes: 0,
             ever_connected: false,
             tick_at: Duration::ZERO,
             last_ping: Duration::ZERO,
@@ -432,7 +450,8 @@ impl MonClient {
             events_drained: 0,
             last_log: Duration::ZERO,
             last_sub_flush: Duration::ZERO,
-            auth_req_at: None,
+            auth_refused: false,
+            auth_refused_at: None,
             subs: Subs::default(),
             next_tid: 1,
             cmds: BTreeMap::new(),
@@ -441,6 +460,8 @@ impl MonClient {
             osdmap: None,
             pg_watch: osdmap::PgWatch::default(),
             osdmap_generation: 0,
+            blocklist_watch: None,
+            blocklist_hit: None,
             map_req: None,
             full_req: None,
             inc_fallbacks: 0,
@@ -483,8 +504,9 @@ impl MonClient {
     pub fn osdmap(&self) -> Option<&OsdMap> {
         self.osdmap.as_deref()
     }
-    /// `(epoch, error)` of a full map from the mon that does not decode while the held map is still older: asking
-    /// again returns the same bytes, so the owner cannot follow the cluster (the OSD stops, as classic aborts).
+    /// `(epoch, error)` of a full map from the mon that does not decode while the held map is still older: the
+    /// epoch is re-requested once per tick, and while the same bytes come back the owner cannot follow the cluster
+    /// (the OSD stops, as classic aborts).
     pub fn undecodable_osdmap(&self) -> Option<&(u32, String)> {
         self.undecodable.as_ref()
     }
@@ -500,6 +522,26 @@ impl MonClient {
     pub fn osdmap_generation(&self) -> u64 {
         self.osdmap_generation
     }
+    /// An MOSDMap an OSD sent on a client session (client-ops spec 5.9: an OSD shares its newer maps
+    /// with a client whose op carried an older epoch, and drops such an op when its PG split or
+    /// changed primary since). Taken like a monitor's MOSDMap when it names the held map's
+    /// cluster: epochs that continue the held map are installed, a gap or a newer `newest_map` is
+    /// fetched from the monitor. Without this a client whose OSDMap subscription is one-time (a
+    /// daemon) keeps resending dropped ops with its old epoch. No held map: ignored (the
+    /// monitor's first map comes first).
+    pub fn on_peer_osdmap(&mut self, m: MOSDMap) {
+        let Some(held) = self.osdmap.as_deref().map(|map| map.fsid) else {
+            return;
+        };
+        if m.fsid != held {
+            self.diag(format!(
+                "dropping OSD-shared osdmap from fsid {} (held map {held})",
+                m.fsid
+            ));
+            return;
+        }
+        self.on_osdmap(m);
+    }
     /// Seed the held OSDMap (e.g. the newest stored map at OSD start) so only newer epochs are
     /// requested/applied.
     pub fn set_osdmap(&mut self, m: OsdMap) {
@@ -513,8 +555,26 @@ impl MonClient {
             .expect("OSD map generation exhausted");
         self.pg_watch
             .observe_generation(self.osdmap.as_deref(), &m, generation);
+        if self.blocklist_hit.is_none()
+            && self
+                .blocklist_watch
+                .is_some_and(|address| m.is_blocklisted(&address))
+        {
+            self.blocklist_hit = Some(m.epoch);
+        }
         self.osdmap = Some(Arc::new(m));
         self.osdmap_generation = generation;
+    }
+    /// Check `address` (this client's instance address) against every OSD map epoch installed from now on, so an
+    /// entry added and removed again between two looks at the held map is not lost (eviction fencing, CephFS
+    /// client-protocol s2.9 B). Replaces an earlier address and its pending hit.
+    pub fn watch_blocklist(&mut self, address: EntityAddr) {
+        self.blocklist_watch = Some(address);
+        self.blocklist_hit = None;
+    }
+    /// The first installed epoch that blocklisted the watched address since the last call, if any; clears it.
+    pub fn take_blocklist_hit(&mut self) -> Option<u32> {
+        self.blocklist_hit.take()
     }
     /// Follow `pg` of a request sent with map `epoch` through every map epoch applied from now on.
     pub fn track_pg(&mut self, pg: denc::types::PgT, epoch: u32) {
@@ -599,6 +659,23 @@ impl MonClient {
         self.timeouts
     }
 
+    /// Subscription re-asks forced through [`Self::resubscribe`] (they bypass the dedup; diagnostics and tests).
+    pub fn resubscribes(&self) -> u64 {
+        self.resubscribes
+    }
+
+    /// The current `what` subscription entry (a pending one wins over the sent; `None` = none): its `start` and
+    /// flags, as the mon sees them or is about to (diagnostics and tests).
+    pub fn subscription(&self, what: &str) -> Option<SubItem> {
+        self.subs.get(what)
+    }
+
+    /// Current hunt interval multiple: the next round waits `mon_client_hunt_interval` x this, capped at
+    /// `mon_client_hunt_interval_max_multiple` and floored at `mon_client_hunt_interval_min_multiple`.
+    pub fn hunt_interval_multiple(&self) -> f64 {
+        self.reopen_mult
+    }
+
     // ---------------------------------------------------------------- driver API
 
     /// Begin hunting for a mon. With no usable auth method (cephx-only list and no key, or an empty list) no
@@ -614,6 +691,21 @@ impl MonClient {
         if self.active.is_none() && self.slots.is_empty() {
             self.start_hunt();
         }
+    }
+
+    /// In-process harness hook (feature `test-hooks`): the harness plays the mon itself — it hands the owner the mon's
+    /// messages by hand and no socket of it serves the mon address the config names. Stop hunting: the dial `start`
+    /// issued is dropped and no round follows, so no round reports the loud `WARNING TIMEOUT mon hunt round` for a mon
+    /// the harness answers directly. A real client always hunts ([`Self::start`]).
+    #[cfg(feature = "test-hooks")]
+    pub fn harness_mon_by_hand(&mut self) {
+        self.next_hunt = None;
+        let dialed: Vec<u64> = self.slots.keys().copied().collect();
+        for id in dialed {
+            self.drop_slot(id);
+        }
+        // the harness owns the mon: no socket action (dial or close) is left for its driver
+        self.io.clear();
     }
 
     /// Next socket operation.
@@ -765,16 +857,21 @@ impl MonClient {
 
     // ---------------------------------------------------------------- public operations
 
-    /// Subscribe (`what`, first wanted epoch, flags; `SubItem::ONETIME` = 1). No-op if identical.
-    pub fn subscribe(&mut self, what: &str, start: u64, flags: u8) {
+    /// Subscribe (`what`, first wanted epoch, flags; `SubItem::ONETIME` = 1). No-op if identical: `false` = the
+    /// entry the table already holds is unchanged, `true` = it was queued (sent at once when a session exists — the
+    /// caller may take a queued ask as progress).
+    pub fn subscribe(&mut self, what: &str, start: u64, flags: u8) -> bool {
         if self.subs.want(what, start, flags) {
             self.flush_subs();
+            return true;
         }
+        false
     }
 
     /// Send the subscription to `what` from `start` again even when it is unchanged (the mon then sends what it has from
-    /// `start` once more, e.g. `osd_pg_creates` after creates were withheld).
+    /// `start` once more, e.g. `osd_pg_creates` after creates were withheld). Counts in [`Self::resubscribes`].
     pub fn resubscribe(&mut self, what: &str, start: u64, flags: u8) {
+        self.resubscribes += 1;
         self.subs.force(what, start, flags);
         self.flush_subs();
     }
@@ -937,21 +1034,38 @@ impl MonClient {
         .ok_or(MonSendError::Rejected)
     }
 
-    /// Queue a cluster-log entry (sent every `mon_client_log_interval`, resent until acked).
+    /// Queue a cluster-log entry (sent every `mon_client_log_interval`, resent until acked). The stamp is the full wall
+    /// clock like classic's `utime_t`: sec and nsec both reach the mon's log.
     pub fn log(&mut self, prio: u16, channel: &str, msg: &str) {
+        self.log_tracked(prio, channel, msg);
+    }
+
+    /// Queue a log entry and return its sequence to a caller waiting for the monitor's acknowledgement.
+    pub fn log_tracked(&mut self, prio: u16, channel: &str, msg: &str) -> u64 {
         let n = self.cfg.auth_name();
         self.log_seq += 1;
+        let wall = self.wall_now();
         let e = messages::ByteLogEntry {
             name: messages::ByteCephEntityName { ty: n.ty, id: n.id },
             rank: self.cfg.msgr_name(),
             addrs: self.my_addrs.clone(),
-            stamp: UTime::new(self.unix_now() as u32, 0),
+            stamp: Time::new(
+                i64::try_from(wall.as_secs()).unwrap_or(i64::MAX),
+                wall.subsec_nanos(),
+            )
+            .to_wire(),
             seq: self.log_seq,
             prio,
             msg: msg.to_owned(),
             channel: channel.to_owned(),
         };
         self.logq.push_back(LogQ { e, sent: false });
+        self.log_seq
+    }
+
+    /// Whether the monitor has yet to acknowledge this queued entry.
+    pub fn log_pending(&self, seq: u64) -> bool {
+        self.logq.binary_search_by_key(&seq, |l| l.e.seq).is_ok()
     }
 
     /// Force a re-hunt (drop the session and look for a mon again).
@@ -1154,7 +1268,6 @@ impl MonClient {
         self.drop_slot(id);
         self.active_mon = None;
         self.active_addr = None;
-        self.auth_req_at = None;
         self.events.push_back(MonEvent::SessionLost(why.to_owned()));
         for h in std::mem::take(&mut self.versions) {
             self.events.push_back(MonEvent::VersionFailed { handle: h });
@@ -1226,6 +1339,8 @@ impl MonClient {
         self.last_ping = self.now;
         self.last_log = self.now;
         self.last_sub_flush = self.now;
+        self.auth_refused = false;
+        self.auth_refused_at = None;
         self.tick_at = self.now + TICK;
         let ev = MonEvent::Authenticated {
             global_id: self.auth.global_id(),
@@ -1252,7 +1367,10 @@ impl MonClient {
     // ---------------------------------------------------------------- connection events
 
     fn drain(&mut self, id: u64) {
-        while let Some(ev) = self.slots.get_mut(&id).and_then(|s| s.conn.poll_event()) {
+        loop {
+            let Some(ev) = self.slots.get_mut(&id).and_then(|s| s.conn.poll_event()) else {
+                break;
+            };
             self.events_drained += 1;
             let is_active = self.active == Some(id);
             match ev {
@@ -1265,6 +1383,7 @@ impl MonClient {
                 }
                 // clients have no placement config and never enable the RDMA upgrade
                 Event::Handoff { .. }
+                | Event::ReconnectElsewhere { .. }
                 | Event::RdmaPrepare
                 | Event::RdmaOffer { .. }
                 | Event::RdmaAnswer { .. } => {}
@@ -1291,9 +1410,28 @@ impl MonClient {
                     }
                 }
                 Event::Fault(r) => {
-                    self.io.push_back(IoCmd::Close { conn: id });
-                    if let msgr2::FaultReason::Auth(s) = &r {
-                        self.events.push_back(MonEvent::AuthFailed(s.clone()));
+                    let rejected = match &r {
+                        msgr2::FaultReason::Auth(s) => Some(s.clone()),
+                        _ => None,
+                    };
+                    // A rejected candidate cannot authenticate in this round (the mon answers the
+                    // same rejection to a redial): stop its slot instead of letting the connection
+                    // hunt again on its own.
+                    if rejected.is_some() && !is_active {
+                        self.drop_slot(id);
+                    } else {
+                        self.io.push_back(IoCmd::Close { conn: id });
+                    }
+                    if let Some(s) = rejected {
+                        // The round has failed once no live (not closed, not rejected) candidate is
+                        // left: the owner must hear AuthFailed instead of waiting for its mount
+                        // timeout. A rejection among live candidates stays silent.
+                        let candidate = self.slots.iter().any(|(&other, slot)| {
+                            other != id && slot.conn.state() != msgr2::ConnState::Closed
+                        });
+                        if is_active || !candidate {
+                            self.events.push_back(MonEvent::AuthFailed(s));
+                        }
                     }
                     if is_active {
                         self.session_lost(&format!("fault: {r:?}"));
@@ -1516,7 +1654,8 @@ impl MonClient {
         true
     }
 
-    fn flush_log(&mut self) {
+    /// Hand queued cluster logs to the active session before their next periodic flush.
+    pub fn flush_log(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -1617,9 +1756,12 @@ impl MonClient {
                 s.conn.send_keepalive(now);
                 self.ping_unacked.get_or_insert(now);
             }
+            // Stock relaxes the hunt backoff once per keepalive (`MonClient::tick`), not once per 1 s
+            // tick: a mon that keeps accepting and dropping sessions must not fall back to the minimum
+            // hunt interval within a few seconds of a lost session.
+            self.reopen_mult =
+                (self.reopen_mult / self.cfg.hunt_backoff).max(self.cfg.hunt_min_multiple);
         }
-        self.reopen_mult =
-            (self.reopen_mult / self.cfg.hunt_backoff).max(self.cfg.hunt_min_multiple);
         if now.saturating_sub(self.last_log) >= self.cfg.log_interval {
             self.last_log = now;
             self.flush_log();
@@ -1630,18 +1772,21 @@ impl MonClient {
             self.subs.reopen();
             self.flush_subs();
         }
-        if self
-            .auth_req_at
-            .is_some_and(|t| now.saturating_sub(t) >= AUTH_REQ_TIMEOUT)
+        // A full map that did not decode ended its request (`on_osdmap`): ask for that epoch again from the tick
+        // rather than wait for an unrelated event (a new epoch, a peer's epoch hint, the subscription renewal), so
+        // a quiet cluster cannot leave the held map behind. One attempt per tick; `request_full`'s
+        // outstanding-range marker holds the next one off until the mon answered, so an undecodable answer
+        // re-arms exactly one more ask (a live session answers every request) instead of spinning.
+        if self.full_req.is_none()
+            && let Some((e, err)) = self.undecodable.clone()
+            && e > self.osdmap.as_ref().map_or(0, |m| m.epoch)
         {
-            // an established session that leaves a cephx request unanswered is broken: a new session starts the
-            // auth state over, so no retired request can shadow the answers to later ones
-            self.warn_timeout(
-                "mon auth request",
-                AUTH_REQ_TIMEOUT,
-                "re-hunting the mon session",
+            diag::diag!(
+                "ERROR osdmap full {e} does not decode: {err} (held map stays at epoch {}); re-requesting the \
+                 full map",
+                self.osdmap.as_ref().map_or(0, |m| m.epoch)
             );
-            self.rehunt("mon auth request timed out");
+            self.request_full(e, e);
         }
         self.auth_poll();
         // flush anything the above queued
@@ -1673,12 +1818,54 @@ impl MonClient {
         }
     }
 
+    /// Retire the cephx request in flight once it has been unanswered for one keepalive interval, so the next
+    /// [`MonAuthClient::poll`] re-sends it on the established session.
+    fn retire_unanswered_auth(&mut self, wall: Duration) {
+        let Some((request_type, sent)) = self
+            .auth
+            .cephx
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.pending_request())
+        else {
+            return;
+        };
+        let unanswered = wall.saturating_sub(sent);
+        if unanswered < self.cfg.ping_interval {
+            return;
+        }
+        if self
+            .auth
+            .cephx
+            .borrow_mut()
+            .as_mut()
+            .and_then(|c| c.retire_unanswered())
+            .is_some()
+        {
+            self.diag(format!(
+                "MAuth {request_type:#06x} unanswered for {}s, resending",
+                unanswered.as_secs()
+            ));
+        }
+    }
+
     fn auth_poll(&mut self) {
         // Reconnect retains credentials for reclaim, but NONE owns no renewal work.
         if self.active.is_none() || self.auth.method.get() != AUTH_CEPHX || self.next_tid == 0 {
             return;
         }
         let wall = self.wall_now();
+        // A mon that refused the last renewal retries once per keepalive interval, not once per tick.
+        if let Some(refused_at) = self.auth_refused_at
+            && wall.saturating_sub(refused_at) < self.cfg.ping_interval
+        {
+            return;
+        }
+        // A mon can leave an MAuth unanswered while the session and its keepalives stay up (an election queues it
+        // until quorum, a mon-side session reset drops it). Stock re-sends from every tick; retire the request
+        // after one keepalive interval and let `poll` build the resend on the same session: no re-hunt, no session
+        // drop, and no `WARNING TIMEOUT` (a resend at that cadence is normal Ceph behaviour).
+        self.retire_unanswered_auth(wall);
         let (req, skew) = match self.auth.cephx.borrow_mut().as_mut() {
             Some(c) => (c.poll(wall), c.rotating_clock_skew(wall)),
             None => return,
@@ -1692,14 +1879,19 @@ impl MonClient {
                     ));
                 }
                 let Some(tid) = self.alloc_tid() else { return };
-                self.auth_req_at = Some(self.now);
                 let m = MAuth {
                     version: 0,
                     protocol: u32::from(AUTH_CEPHX as u16),
                     auth_payload: r.payload,
                     monmap_epoch: 0,
                 };
-                self.send_any(&m.into(), tid);
+                if !self.send_any(&m.into(), tid) {
+                    // The session refused the hand-off: no reply can arrive, so forget the request and let
+                    // the next tick build a new MAuth.
+                    if let Some(c) = self.auth.cephx.borrow_mut().as_mut() {
+                        c.cancel_pending();
+                    }
+                }
             }
             Ok(None) => {}
             Err(e) => self.diag(format!("cephx poll: {e:?}")),
@@ -1714,13 +1906,14 @@ impl MonClient {
         };
         match res {
             Ok(MonReply::Installed) => {
-                self.auth_req_at = None;
+                self.auth_refused = false;
+                self.auth_refused_at = None;
                 self.events.push_back(MonEvent::KeysUpdated);
                 self.auth_poll();
             }
             Ok(MonReply::Ignored) => {
-                // late or stale reply (timed out request, pre-wipe request): keep the session and whatever request
-                // is still in flight
+                // late or stale reply (retired request, pre-wipe request): keep the session and whatever request is
+                // still in flight
                 let n = self
                     .auth
                     .cephx
@@ -1732,8 +1925,19 @@ impl MonClient {
                 ));
                 self.auth_poll();
             }
+            Err(e @ cephx::Error::Status(_)) => {
+                // The mon refused the renewal (`ceph auth` changed the key or the caps): record it and keep the
+                // session. The tickets stay usable until they expire and the next handshake reports the refusal;
+                // the retry waits one keepalive interval (stock's cadence), and one line per session keeps a mon
+                // that refuses every renewal from flooding the log.
+                self.auth_refused_at = Some(wall);
+                if !self.auth_refused {
+                    self.auth_refused = true;
+                    self.diag(format!("MAuthReply: {e:?} ({})", r.result_msg));
+                }
+            }
             Err(e) => {
-                self.auth_req_at = None;
+                // A matched reply whose body does not decode or verify is a broken session, not a refusal.
                 self.events.push_back(MonEvent::AuthFailed(format!(
                     "MAuthReply: {e:?} ({})",
                     r.result_msg
@@ -1755,6 +1959,8 @@ impl MonClient {
                 "dropping monmap from fsid {} (ours {})",
                 m.fsid, self.cfg.fsid
             ));
+            self.events
+                .push_back(MonEvent::ForeignMonMap { fsid: m.fsid });
             return;
         }
         let epoch = m.epoch;
@@ -1846,7 +2052,7 @@ impl MonClient {
     /// session; a session reset clears it and the new session's subscription from the next epoch (re-armed by
     /// `session_lost` when unfinished full-map demand outlived a onetime subscription) brings the failing incrementals
     /// again, which ask anew (classic re-requests its full maps on a mon reconnect). An answer whose full
-    /// map does not decode ends the request too (`on_osdmap`).
+    /// map does not decode ends the request too (`on_osdmap`); `tick` then re-requests that epoch.
     fn request_full(&mut self, e: u32, last: u32) {
         let last = last.max(e);
         if self
@@ -1959,10 +2165,11 @@ impl MonClient {
                             cur = e;
                         }
                         Err(err) => {
-                            // the mon's own full map: asking for it again returns the same bytes
+                            // the mon's own full map: asking for it again returns the same bytes for now, but
+                            // `tick` re-asks (loudly) once per tick until the epoch decodes
                             diag::diag!(
                                 "ERROR osdmap full {e} does not decode: {err} (held map stays at epoch {cur}; the \
-                                 next map push, subscription renewal or session asks again)"
+                                 next tick re-requests it)"
                             );
                             self.diag(format!("osdmap full {e}: {err}"));
                             self.undecodable = Some((e, err.to_string()));
@@ -2009,8 +2216,8 @@ impl MonClient {
             self.subs.got("osdmap", u64::from(cur));
         }
         if undecodable {
-            // nothing is outstanding any more (the dedup would swallow every later ask for this epoch); the next
-            // mon push, subscription renewal or session asks again
+            // nothing is outstanding any more (the dedup would swallow every later ask for this epoch); `tick`
+            // re-requests the epoch while `undecodable` stands
             self.map_req = None;
             self.full_req = None;
         } else if let Some(e) = want_full {
@@ -2235,7 +2442,6 @@ mod identity_tests {
         assert_eq!(c.logq.len(), 1);
         assert!(!c.logq[0].sent);
         c.auth_poll();
-        assert_eq!(c.auth_req_at, None);
         assert!(c.io.is_empty());
         c.active = None;
         assert_eq!(
@@ -2258,6 +2464,36 @@ mod method_tests {
         c.set_now(Duration::from_millis(1_500));
         assert_eq!(c.wall_now(), origin + Duration::from_millis(1_500));
         assert_eq!(c.unix_now(), 1_700_000_001);
+    }
+
+    /// A cluster-log stamp keeps the sub-second part of the wall clock: classic stamps a `utime_t` of the send time, and
+    /// the wire encoding (u32 sec, u32 nsec) carries it to the mon's log.
+    #[test]
+    fn cluster_log_stamp_keeps_sub_second_precision() {
+        let mut c = MonClient::new(Config::new("osd.1", None));
+        c.set_wall_origin(Duration::new(1_700_000_000, 123_456_789));
+        c.set_now(Duration::from_millis(1_500));
+        c.log(0, "test", "sub-second");
+        let stamp = c.logq[0].e.stamp;
+        assert_eq!(stamp, UTime::new(1_700_000_001, 623_456_789));
+        assert_ne!(stamp.nsec, 0, "the fraction of the clock is kept");
+        let mut want = Vec::new();
+        want.extend_from_slice(&stamp.sec.to_le_bytes());
+        want.extend_from_slice(&stamp.nsec.to_le_bytes());
+        assert_eq!(
+            denc::to_vec(&stamp).unwrap(),
+            want,
+            "the wire encoding carries sec and nsec"
+        );
+    }
+
+    /// A cluster-log stamp past 2106 saturates at the u32 wire boundary instead of wrapping.
+    #[test]
+    fn cluster_log_stamp_past_2106_encodes_the_saturated_wire_value() {
+        let mut c = MonClient::new(Config::new("osd.1", None));
+        c.set_wall_origin(Duration::from_secs(u64::from(u32::MAX) + 1));
+        c.log(0, "test", "past 2106");
+        assert_eq!(c.logq[0].e.stamp, UTime::new(u32::MAX, 0));
     }
 
     /// A changed method list applies to the next connection; without a key cephx never enters it.
@@ -2745,8 +2981,8 @@ mod handoff_tests {
         cfg.default_subs = false;
         cfg.max_log_entries = 1;
         let mut c = MonClient::new_bytes(cfg);
-        c.log(1, "alpha", "first");
-        c.log(2, "beta", "second");
+        let first = c.log_tracked(1, "alpha", "first");
+        let second = c.log_tracked(2, "beta", "second");
         input.fill(b'x');
         c.spawn(0);
         let id = c.conn_ids()[0];
@@ -2766,6 +3002,7 @@ mod handoff_tests {
         let logs = exchange(&mut c, &mut peer, id);
         assert_eq!(logs.len(), 2);
         assert!(c.logq.iter().all(|entry| entry.sent));
+        assert!(c.log_pending(first) && c.log_pending(second));
         for (index, log) in logs.iter().enumerate() {
             assert_eq!(log.fsid, Uuid([7; 16]));
             assert_eq!(log.entries.len(), 1);
@@ -2785,6 +3022,7 @@ mod handoff_tests {
         assert!(exchange(&mut c, &mut peer, id).is_empty());
         assert_eq!(c.logq.len(), 1);
         assert_eq!(c.logq[0].e.channel, "beta");
+        assert!(!c.log_pending(first) && c.log_pending(second));
         c.rehunt("log ownership fixture");
         assert!(!c.logq[0].sent);
         let next = c.conn_ids()[0];
@@ -2795,6 +3033,7 @@ mod handoff_tests {
         ack(&mut next_peer, "beta");
         assert!(exchange(&mut c, &mut next_peer, next).is_empty());
         assert!(c.logq.is_empty());
+        assert!(!c.log_pending(second));
         c.log(1, "cluster", "retained on rejected handoff");
         c.slots.get_mut(&next).unwrap().conn.close();
         c.flush_log();
@@ -3283,10 +3522,6 @@ mod auth_transition_tests {
             client.active = Some(1);
             client.set_now(now);
             client.auth_poll();
-            assert_eq!(
-                client.auth_req_at, None,
-                "NONE must not start a CEPHX deadline"
-            );
             assert!(
                 client
                     .auth
@@ -3300,6 +3535,99 @@ mod auth_transition_tests {
                 "NONE must not consume retained CEPHX renewal work"
             );
         }
+    }
+
+    /// RADOS-20: a refused MAuth hand-off must not leave the cephx renewal pending for its whole
+    /// deadline; forgetting the request lets the next tick issue a new MAuth on a live session.
+    #[test]
+    fn refused_m_auth_handoff_clears_pending_and_retries_next_tick() {
+        let key = CryptoKey::new(cephx::KeyType::Aes, UTime::default(), &[7; 16]);
+        let mut cfg = Config::new_client("client.refused", Some(key.clone()));
+        cfg.want = ENTITY_AUTH;
+        cfg.mon_host = crate::parse_mon_host("v2:127.0.0.1:3300").unwrap();
+        let mut old = MonAuthClient::new_bytes(cfg.auth_cfg(key.clone()));
+        old.start();
+        old.on_reply_more(
+            &ServerChallenge {
+                server_challenge: 41,
+            }
+            .encode_to_vec()
+            .unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let mut reply = Encoder::new();
+        ResponseHeader {
+            request_type: CEPHX_GET_AUTH_SESSION_KEY,
+            status: 0,
+        }
+        .encode(&mut reply)
+        .unwrap();
+        reply
+            .raw(
+                &encode_ticket_reply(
+                    &[TicketEntry {
+                        service_id: ENTITY_AUTH,
+                        session_key: key.clone(),
+                        validity: UTime::new(100, 0),
+                        blob: TicketBlob {
+                            secret_id: 1,
+                            blob: vec![1],
+                        },
+                    }],
+                    &key,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        old.on_done(17, CON_MODE_CRC, reply.buf(), Duration::ZERO)
+            .unwrap();
+        // The AUTH ticket expired: the next request is the ticket renewal (MAuth).
+        let renewal = Duration::from_secs(200);
+        assert_eq!(
+            old.clone().poll(renewal).unwrap().unwrap().request_type,
+            CEPHX_GET_AUTH_SESSION_KEY
+        );
+        let mut client = MonClient::new(cfg);
+        client.auth =
+            AuthShared::new_bytes(Some(old), client.cfg.auth_name(), 17, client.clock.clone());
+        client.auth.method.set(AUTH_CEPHX);
+        client.spawn(0);
+        let live = client.conn_ids()[0];
+        // No such slot: the MAuth hand-off cannot be accepted, so no reply and no deadline may
+        // stay behind.
+        client.active = Some(live + 1);
+        client.set_now(renewal);
+        client.auth_poll();
+        assert!(
+            client
+                .auth
+                .cephx
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .clone()
+                .poll(renewal)
+                .unwrap()
+                .is_some(),
+            "the refused hand-off must not leave the renewal pending"
+        );
+        // The next tick issues a new MAuth; the live session accepts it, so the state machine holds it in
+        // flight until its reply.
+        client.active = Some(live);
+        client.auth_poll();
+        assert!(
+            client
+                .auth
+                .cephx
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .poll(renewal)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -3495,6 +3823,46 @@ mod full_request_handoff_tests {
             "short full reply must request remaining full maps directly"
         );
     }
+    /// MON-1: a full map that does not decode must not leave the held map behind the cluster until an unrelated
+    /// event (a new epoch, a peer's epoch hint, the 24 h renewal). The client's own tick asks for that epoch again,
+    /// loudly; the outstanding-range marker holds the next attempt off until the mon answered, so a mon that keeps
+    /// returning the same undecodable bytes costs exactly one request per answer (at most one per tick).
+    #[test]
+    fn undecodable_full_map_is_re_requested_from_the_tick() {
+        let (mut c, id, mut peer) = fixture(); // held map: epoch 10
+        let corrupt = || MOSDMap {
+            fsid: Uuid([7; 16]),
+            maps: [(11, vec![0xff; 16])].into(),
+            newest_map: 11,
+            ..Default::default()
+        };
+        c.on_osdmap(corrupt());
+        assert_eq!(c.osdmap().unwrap().epoch, 10);
+        assert_eq!(c.undecodable_osdmap().map(|(e, _)| *e), Some(11));
+        assert_eq!(c.full_req, None);
+        assert!(
+            requests(&mut c, id, &mut peer).is_empty(),
+            "the failed decode itself asks for nothing"
+        );
+        // No new epoch, no peer message, no subscription renewal: only the client's own timer is due.
+        c.on_timer(Duration::from_secs(2));
+        assert_eq!(
+            requests(&mut c, id, &mut peer),
+            [(11, 11)],
+            "the tick re-requests the epoch that did not decode"
+        );
+        // While that ask is outstanding the tick repeats nothing.
+        c.on_timer(Duration::from_secs(3));
+        assert!(
+            requests(&mut c, id, &mut peer).is_empty(),
+            "one attempt per tick, deduplicated while the request is outstanding"
+        );
+        // The mon answers with the same undecodable map: the next tick asks again instead of parking the map.
+        c.on_osdmap(corrupt());
+        assert_eq!(c.undecodable_osdmap().map(|(e, _)| *e), Some(11));
+        c.on_timer(Duration::from_secs(4));
+        assert_eq!(requests(&mut c, id, &mut peer), [(11, 11)]);
+    }
     #[test]
     fn rejected_expansion_preserves_the_accepted_range() {
         let (mut c, id, mut peer) = fixture();
@@ -3576,5 +3944,42 @@ mod full_request_handoff_tests {
             Some((12, 12)),
             "newer fallback owns the outstanding request"
         );
+    }
+}
+
+#[cfg(test)]
+mod blocklist_watch_tests {
+    use super::*;
+
+    fn map(epoch: u32, listed: Option<EntityAddr>) -> OsdMap {
+        let mut map = OsdMap::default();
+        map.epoch = epoch;
+        if let Some(mut address) = listed {
+            address.ty = EntityAddr::TYPE_ANY;
+            map.blocklist.insert(address, UTime::default());
+        }
+        map
+    }
+
+    /// An entry added and removed again between two looks at the held map is
+    /// still reported: every installed epoch is checked (CephFS client-protocol
+    /// s2.9 B).
+    #[test]
+    fn a_blocklist_entry_gone_by_the_next_look_is_still_reported() {
+        let me = EntityAddr::v4(EntityAddr::TYPE_MSGR2, 4711, [192, 0, 2, 7], 0);
+        let mut other = me;
+        other.nonce = 4712;
+        let mut client = MonClient::new(Config::new_client("client.test", None));
+        client.set_osdmap(map(1, Some(me)));
+        client.watch_blocklist(me);
+        assert_eq!(client.take_blocklist_hit(), None, "watching starts now");
+        client.set_osdmap(map(2, Some(other)));
+        assert_eq!(client.take_blocklist_hit(), None, "another nonce");
+        client.set_osdmap(map(3, Some(me)));
+        client.set_osdmap(map(4, Some(me)));
+        client.set_osdmap(map(5, None));
+        assert!(!client.osdmap().expect("map").is_blocklisted(&me));
+        assert_eq!(client.take_blocklist_hit(), Some(3), "first listing epoch");
+        assert_eq!(client.take_blocklist_hit(), None, "taken once");
     }
 }

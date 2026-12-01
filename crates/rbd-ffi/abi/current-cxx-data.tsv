@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 croit GmbH
+# SPDX-FileContributor: Martin Verges, croit GmbH
+# Ceph 21.2.0 exported public librbd C++ RTTI/vtable name<TAB>ELF type<TAB>demangled name
+_ZTIN6librbd14UpdateWatchCtxE	D	typeinfo for librbd::UpdateWatchCtx
+_ZTIN6librbd15ProgressContextE	D	typeinfo for librbd::ProgressContext
+_ZTIN6librbd15QuiesceWatchCtxE	D	typeinfo for librbd::QuiesceWatchCtx
+_ZTSN6librbd14UpdateWatchCtxE	R	typeinfo name for librbd::UpdateWatchCtx
+_ZTSN6librbd15ProgressContextE	R	typeinfo name for librbd::ProgressContext
+_ZTSN6librbd15QuiesceWatchCtxE	R	typeinfo name for librbd::QuiesceWatchCtx
+_ZTVN6librbd15ProgressContextE	D	vtable for librbd::ProgressContext

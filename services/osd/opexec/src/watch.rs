@@ -12,6 +12,7 @@ use crate::types::WatchKey;
 use denc::types::{EntityAddr, EntityName, Hobject};
 use opwire::{MWatchNotify, NotifyCompleteData, consts::notify as nop, errno};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 pub type Mono = u64;
 const NS: u64 = 1_000_000_000;
@@ -43,7 +44,9 @@ struct Notify {
 
 #[derive(Debug, Default)]
 pub struct Watches {
-    objs: HashMap<Hobject, HashMap<WatchKey, WState>>,
+    /// Every watcher is under its object (the persistent list it lives in); the object is shared with the per-connection
+    /// index (`Rc`) so a watcher (re)bind costs a refcount, not an `Hobject` copy.
+    objs: HashMap<Rc<Hobject>, HashMap<WatchKey, WState>>,
     notifies: HashMap<u64, Notify>,
     counter: u32,
     /// Multiset of every live deadline (watchers and notifies): `next_deadline` runs after every op of the PG, so
@@ -56,7 +59,7 @@ pub struct Watches {
 
 #[derive(Debug, Default)]
 struct ConnRefs {
-    watchers: HashSet<(Hobject, WatchKey)>,
+    watchers: HashSet<(Rc<Hobject>, WatchKey)>,
     notifies: HashSet<u64>,
 }
 
@@ -72,17 +75,31 @@ impl Watches {
         self.by_conn.clear();
     }
 
-    fn conn_add_watcher(&mut self, conn: u64, head: &Hobject, key: WatchKey) {
+    /// The shared key of one object entry (a bind inserts it with its watcher).
+    fn obj_rc(&mut self, head: &Hobject) -> Rc<Hobject> {
+        if let Some((k, _)) = self.objs.get_key_value(head) {
+            return Rc::clone(k);
+        }
+        let k = Rc::new(head.clone());
+        self.objs.insert(Rc::clone(&k), HashMap::new());
+        k
+    }
+
+    fn conn_add_watcher(&mut self, conn: u64, head: &Rc<Hobject>, key: WatchKey) {
         self.by_conn
             .entry(conn)
             .or_default()
             .watchers
-            .insert((head.clone(), key));
+            .insert((Rc::clone(head), key));
     }
 
     fn conn_del_watcher(&mut self, conn: u64, head: &Hobject, key: &WatchKey) {
+        let Some((rc, _)) = self.objs.get_key_value(head) else {
+            return;
+        };
+        let rc = Rc::clone(rc);
         if let Some(r) = self.by_conn.get_mut(&conn) {
-            r.watchers.remove(&(head.clone(), *key));
+            r.watchers.remove(&(rc, *key));
             if r.watchers.is_empty() && r.notifies.is_empty() {
                 self.by_conn.remove(&conn);
             }
@@ -136,7 +153,8 @@ impl Watches {
             return;
         }
         // the head had no entry: every key is new
-        let m = self.objs.entry(head.clone()).or_default();
+        let head = self.obj_rc(head);
+        let m = self.objs.get_mut(&head).expect("just inserted");
         let mut deadlines = Vec::with_capacity(watchers.len());
         for (k, t, a) in watchers {
             let deadline = Some(now + u64::from(*t) * NS);
@@ -181,7 +199,8 @@ impl Watches {
         out: &mut Vec<Out>,
     ) {
         let deadline = (will_ping || conn.is_none()).then(|| now + u64::from(timeout) * NS);
-        let m = self.objs.entry(head.clone()).or_default();
+        let head = self.obj_rc(head);
+        let m = self.objs.get_mut(&head).expect("just inserted");
         if conn.is_some() && m.get(&key).is_some_and(|s| s.conn == conn) {
             // already bound to this connection: nothing to re-deliver, no new lease (classic Watch::connect)
             return;
@@ -197,10 +216,10 @@ impl Watches {
             },
         );
         if let Some(c) = old.as_ref().and_then(|s| s.conn) {
-            self.conn_del_watcher(c, head, &key);
+            self.conn_del_watcher(c, &head, &key);
         }
         if let Some(c) = conn {
-            self.conn_add_watcher(c, head, key);
+            self.conn_add_watcher(c, &head, key);
         }
         self.due_del(old.and_then(|s| s.deadline));
         self.due_add(deadline);
@@ -441,7 +460,7 @@ impl Watches {
                 .iter()
                 .flat_map(|(h, m)| m.iter().map(move |(k, s)| (h, k, s)))
                 .filter(|(_, _, s)| s.conn == Some(conn))
-                .map(|(h, k, _)| (h.clone(), *k))
+                .map(|(h, k, _)| (Rc::clone(h), *k))
                 .collect::<HashSet<_>>(),
             "connection index drifted from the watcher bindings"
         );
@@ -456,7 +475,7 @@ impl Watches {
         );
         let mut started = Vec::new();
         for (h, k) in &refs.watchers {
-            if let Some(s) = self.objs.get_mut(h).and_then(|m| m.get_mut(k)) {
+            if let Some(s) = self.objs.get_mut(&**h).and_then(|m| m.get_mut(k)) {
                 s.conn = None;
                 if s.deadline.is_none() {
                     let d = now + u64::from(s.timeout) * NS;
@@ -516,7 +535,7 @@ impl Watches {
         for (h, m) in &self.objs {
             for (k, s) in m {
                 if s.deadline.is_some_and(|d| d <= now) {
-                    dead.push((h.clone(), *k));
+                    dead.push(((**h).clone(), *k));
                 }
             }
         }
@@ -529,7 +548,7 @@ impl Watches {
         for (h, m) in &self.objs {
             for (k, s) in m {
                 if pred(&s.addr) {
-                    v.push((h.clone(), *k));
+                    v.push(((**h).clone(), *k));
                 }
             }
         }
@@ -541,7 +560,7 @@ impl Watches {
         let mut v = Vec::new();
         for (h, m) in &self.objs {
             for (k, s) in m {
-                v.push((h.clone(), *k, s.timeout, s.addr));
+                v.push(((**h).clone(), *k, s.timeout, s.addr));
             }
         }
         v

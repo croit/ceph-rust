@@ -12,9 +12,9 @@
 //! transaction out); everything else lives in the engine.
 
 use crate::exec::{MOp, enc};
-use denc::types::{Eversion, Hobject, SnapId, UTime};
-use peering::WriteEntry;
+use denc::types::{Eversion, Hobject, SnapId, Time};
 use peering::snaps::{Ivs, encode_snaps, iv_contains, iv_intersect};
+use peering::{WriteEntry, WriteReq};
 use pgwire::LogOp;
 use replwire::{ObjectInfo, SnapSet};
 
@@ -36,6 +36,35 @@ impl Default for TrimCfg {
     }
 }
 
+/// QoS cost of one trim step (adr 0752 am. 6): the bytes the step writes — its encoded transaction plus its log
+/// entries (the clone's DELETE/MODIFY and the head's MODIFY/DELETE). A step frees the clone's data and writes metadata
+/// only, so classic's per-round `avg_object_size x osd_pg_max_concurrent_snap_trims` bills a 2-clone round of a 4 MiB
+/// pool like megabytes of IO that never happens; this is what the trimmer charges instead, per submitted step, with the
+/// Qos applying its own floor (`min_cost`, or the wpq per-unit cost) on top. The entries are encoded without their two
+/// versions (their varints add a few bytes) and with the primary's default clean regions.
+pub fn step_cost(w: &WriteReq) -> u64 {
+    let txn = w.txn_data.len() as u64 + w.txn_refs.iter().map(|b| b.len() as u64).sum::<u64>();
+    let entries: u64 = w
+        .entries
+        .iter()
+        .map(|we| {
+            let mut e = pgwire::LogEntry::new(
+                we.op,
+                we.soid.clone(),
+                Eversion::default(),
+                Eversion::default(),
+            );
+            e.user_version = we.user_version;
+            e.mtime = we.mtime;
+            e.snaps = we.snaps.clone();
+            e.return_code = we.return_code;
+            e.op_returns = we.op_returns.clone();
+            denc::to_vec(&e).map_or(0, |b| b.len() as u64)
+        })
+        .sum();
+    txn + entries
+}
+
 /// Why a step cannot run (PG gets SNAPTRIM_ERROR; classic stalls too, scrub repairs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepErr {
@@ -47,6 +76,10 @@ pub enum StepErr {
     SeqZero,
     /// The clone is not in `snapset.clones`.
     NotInClones,
+    /// A listed clone has no `clone_overlap` entry.
+    NoCloneOverlap,
+    /// A listed clone has no `clone_size` entry.
+    NoCloneSize,
 }
 
 impl StepErr {
@@ -56,6 +89,8 @@ impl StepErr {
             StepErr::EmptyCloneSnaps => "Empty clone_snaps in snapset",
             StepErr::SeqZero => "Snapset seq is zero",
             StepErr::NotInClones => "Snap not in clones",
+            StepErr::NoCloneOverlap => "Missing clone_overlap entry in snapset",
+            StepErr::NoCloneSize => "Missing clone_size entry in snapset",
         }
     }
 }
@@ -72,7 +107,7 @@ pub struct StepIn<'a> {
     pub head_oi: &'a ObjectInfo,
     pub ss: &'a SnapSet,
     pub clone_oi: &'a ObjectInfo,
-    pub now: UTime,
+    pub now: Time,
     /// Version of the clone's log entry; the head's is the next one.
     pub v: Eversion,
 }
@@ -88,14 +123,18 @@ pub struct Step {
     pub ss: SnapSet,
     pub clone_deleted: bool,
     pub head_deleted: bool,
+    /// Signed change of the PG's `num_bytes` and `num_object_clones` (spec replication.md 5.4): the deleted clone's
+    /// unique bytes leave and the clone count drops by one, the next older clone's overlap is intersected (its unique
+    /// bytes grow). The head's size never changes here.
+    pub stat: replwire::snap::StatDelta,
 }
 
-fn entry(op: LogOp, soid: &Hobject, uv: u64, mtime: UTime, snaps: Vec<u8>) -> WriteEntry {
+fn entry(op: LogOp, soid: &Hobject, uv: u64, mtime: Time, snaps: Vec<u8>) -> WriteEntry {
     WriteEntry {
         op,
         soid: soid.clone(),
         user_version: uv,
-        mtime,
+        mtime: mtime.to_wire(),
         snaps,
         return_code: 0,
         op_returns: Vec::new(),
@@ -106,7 +145,7 @@ fn entry(op: LogOp, soid: &Hobject, uv: u64, mtime: UTime, snaps: Vec<u8>) -> Wr
 /// Plan one trim step (spec 5).
 pub fn plan_step(i: &StepIn<'_>) -> Result<Step, StepErr> {
     let c = i.clone.snap;
-    let mut ss = i.ss.clone();
+    let ss = i.ss;
     if ss.seq == 0 {
         return Err(StepErr::SeqZero);
     }
@@ -115,6 +154,15 @@ pub fn plan_step(i: &StepIn<'_>) -> Result<Step, StepErr> {
         Some(v) if v.is_empty() => return Err(StepErr::EmptyCloneSnaps),
         Some(v) => v.iter().map(|s| s.0).collect(),
     };
+    // Every listed clone needs an explicit overlap (possibly empty) and size.
+    for clone in &ss.clones {
+        if !ss.clone_overlap.contains_key(clone) {
+            return Err(StepErr::NoCloneOverlap);
+        }
+        if !ss.clone_size.contains_key(clone) {
+            return Err(StepErr::NoCloneSize);
+        }
+    }
     // all queued snaps go in one pass, not only the one being trimmed
     let new: Vec<u64> = old
         .iter()
@@ -122,6 +170,7 @@ pub fn plan_step(i: &StepIn<'_>) -> Result<Step, StepErr> {
         .filter(|x| *x != i.snap && !iv_contains(i.queue, *x))
         .collect();
     let clone_deleted = new.is_empty();
+    let mut ss = ss.clone();
     let mut txn: Vec<(Hobject, MOp)> = Vec::new();
     let mut entries = Vec::with_capacity(2);
     let v1 = Eversion::new(i.v.epoch, i.v.version + 1);
@@ -131,10 +180,8 @@ pub fn plan_step(i: &StepIn<'_>) -> Result<Step, StepErr> {
         };
         if idx > 0 {
             let older = ss.clones[idx - 1];
-            if let (Some(oo), Some(co)) = (ss.clone_overlap.get(&older), ss.clone_overlap.get(&c)) {
-                let n = iv_intersect(oo, co);
-                ss.clone_overlap.insert(older, n);
-            }
+            let overlap = iv_intersect(&ss.clone_overlap[&older], &ss.clone_overlap[&c]);
+            ss.clone_overlap.insert(older, overlap);
         }
         ss.clones.remove(idx);
         ss.clone_overlap.remove(&c);
@@ -200,6 +247,10 @@ pub fn plan_step(i: &StepIn<'_>) -> Result<Step, StepErr> {
         (Some(hoi), false)
     };
     Ok(Step {
+        stat: replwire::snap::stat_delta(
+            replwire::snap::obj_stat(head_oi.as_ref(), &ss),
+            replwire::snap::obj_stat(Some(i.head_oi), i.ss),
+        ),
         entries,
         txn,
         head_oi,
@@ -266,7 +317,7 @@ mod tests {
             head_oi: &hoi,
             ss,
             clone_oi: &coi,
-            now: UTime::new(9, 9),
+            now: Time::new(9, 9),
             v: Eversion::new(4, 100),
         })
     }
@@ -304,6 +355,34 @@ mod tests {
         assert_eq!(s2.ss.clone_overlap[&SnapId(4)], BTreeMap::from([(0, 10)]));
         assert!(!s2.ss.clone_size.contains_key(&SnapId(8)));
         assert!(!s2.ss.clone_snaps.contains_key(&SnapId(8)));
+    }
+
+    #[test]
+    fn trim_reports_the_logical_byte_delta() {
+        // spec replication.md 5.4: the deleted clone's unique bytes leave, the next older clone's overlap is
+        // intersected (its unique bytes grow). Head size 0 here, so only the clones count.
+        let mut ss = ss0();
+        ss.clones = vec![SnapId(4), SnapId(8)];
+        ss.clone_overlap.insert(SnapId(4), BTreeMap::from([(0, 4)]));
+        ss.clone_overlap.insert(SnapId(8), BTreeMap::from([(2, 6)]));
+        ss.clone_size
+            .retain(|k, _| matches!(*k, SnapId(4) | SnapId(8)));
+        ss.clone_snaps
+            .retain(|k, _| matches!(*k, SnapId(4) | SnapId(8)));
+        // unique bytes: 4 -> 6, 8 -> 4
+        // trimming the newest clone (8, snaps 7 and 5) intersects the older overlap: 4 -> [0,4) & [2,8) = [2,4)
+        let s = run(&ss, 8, 7, &iv_from_pairs(&[(5, 3)]), false).unwrap();
+        assert!(s.clone_deleted);
+        assert_eq!(s.ss.clone_overlap[&SnapId(4)], BTreeMap::from([(2, 2)]));
+        assert_eq!((s.stat.bytes, s.stat.clones), (-2, -1));
+        // trimming the oldest clone (4, snaps 3 and 2) intersects nothing: its 6 unique bytes leave
+        let s = run(&ss, 4, 3, &iv_from_pairs(&[(2, 2)]), false).unwrap();
+        assert!(s.clone_deleted);
+        assert_eq!((s.stat.bytes, s.stat.clones), (-6, -1));
+        // a clone that keeps snap 5 changes no byte count
+        let s = run(&ss, 8, 7, &iv_from_pairs(&[(7, 1)]), false).unwrap();
+        assert!(!s.clone_deleted);
+        assert_eq!((s.stat.bytes, s.stat.clones), (0, 0));
     }
 
     #[test]
@@ -378,5 +457,22 @@ mod tests {
         ss.clones.retain(|c| c.0 != 8);
         let q = iv_from_pairs(&[(5, 1), (7, 1)]);
         assert_eq!(run(&ss, 8, 7, &q, false).unwrap_err(), StepErr::NotInClones);
+    }
+
+    /// The QoS cost model of a step (adr 0752 am. 6): its transaction plus its two log entries, nothing of the data it
+    /// frees. Pinned so a change of the entry layout shows up here (the charge follows this number).
+    #[test]
+    fn step_cost_is_the_bytes_the_step_writes() {
+        let q = iv_from_pairs(&[(7, 1)]);
+        let s = run(&ss0(), 8, 7, &q, false).unwrap();
+        let txn: bytes::Bytes = vec![0u8; 512].into();
+        let wr = WriteReq {
+            entries: s.entries.clone(),
+            txn_data: txn,
+            ..Default::default()
+        };
+        let cost = step_cost(&wr);
+        // the 512 B transaction plus the two log entries of the vector-1 step (clone MODIFY, head MODIFY)
+        assert_eq!(cost, 882, "the step's own write is {cost} B");
     }
 }

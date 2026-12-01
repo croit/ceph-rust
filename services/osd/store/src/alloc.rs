@@ -26,11 +26,22 @@
 //! allocates; only an empty pool (burst) falls back to the heap (`pool_misses`). RAM = 2 bits per block (was 4) +
 //! 10 B per chunk + 17 B per window (busy count, run summary, run tree) + 512 B per chunk of reserved bits + the pool.
 //! `MetaAlloc`: bitmap of tree pages in the meta region (persisted wholesale per checkpoint, A/B).
+//!
+//! Device indirection unit (QLC): a drive that rewrites a whole unit for a write inside it ([`Alloc::set_iu_bytes`],
+//! decided once at device open) gets runs that start on a unit boundary and end on a whole number of units. That placement
+//! is a policy parameter of the search ([`Place`]): `Blk` is the identity (the 4 KiB allocator, TLC, keeps its exact
+//! instructions, scans and placement - the golden-sequence test in this file holds it), `Iu` moves a start to the next
+//! unit boundary and rounds lengths to whole units. The search has one body; every public placement entry point tests the
+//! mode field once and runs it with one of the two.
 
+use crate::BLK;
 use crate::state::Bitmap;
 
 /// Blocks per summary window (1 MiB).
 pub const WIN: u64 = 256;
+/// Largest device indirection unit the placement rule aligns runs to (64 blocks = 256 KiB, one maximal data run): no
+/// NVMe reports more, and a larger unit would cost more free space than its read-modify-write saves.
+const IU_MAX_BLOCKS: u64 = 64;
 /// Window free-run summary not known (adr 0475): recomputed by the next scan that reads it.
 const RUNS_DIRTY: u32 = u32::MAX;
 /// Children per run-summary tree node (adr 0475 am. 2): a walk reads at most FAN nodes per level and side.
@@ -108,10 +119,8 @@ fn pack_runs(pre: u64, suf: u64, max: u64) -> u32 {
 /// n / 16384 calls (16 GiB of device per call).
 const FRAG_STEP: usize = 16384;
 /// Base hysteresis of a chunk-table region (adr 0021 am. 56): closed to new allocations below this free percentage ...
-#[cfg(feature = "elastic")]
 const BASE_CLOSE_PCT: u64 = 5;
 /// ... reopened at this one.
-#[cfg(feature = "elastic")]
 const BASE_OPEN_PCT: u64 = 10;
 /// Blocks per persisted `f` chunk (512 B of bitmap); also the lazy-allocation unit of the reserved layer.
 pub const CHUNK_BLOCKS: u64 = 4096;
@@ -319,9 +328,7 @@ pub struct Alloc {
     /// Window of the last `reserve_dense` hit (defrag destinations, adr 0021 am. 33).
     dense_cur: usize,
     /// Chunk table (adr 0021 am. 47): log2 blocks of the uniform chunk (0 = plain extents) and chunks sorted by engine block (`(phys, seg index)`).
-    #[cfg(feature = "elastic")]
     ck_shift: u32,
-    #[cfg(feature = "elastic")]
     by_phys: Vec<(u64, u32)>,
     /// Windows with no busy block (`free_windows`), kept with `win_busy`.
     free_wins: u64,
@@ -329,29 +336,23 @@ pub struct Alloc {
     /// `base_n / chunk + k`); `base_n == n` = nothing borrowed. A returned slot is a hole (`Seg::phys == HOLE`, its windows
     /// full in `win_busy`, counted in `n_busy`; never scanned). Allocation (am. 56): next-fit in the base while it
     /// has room (hysteresis `base_open`), else next-fit from `bfirst` in the borrowed space.
-    #[cfg(feature = "elastic")]
     base_n: u64,
-    #[cfg(feature = "elastic")]
     bfirst: u64,
     /// Next-fit cursor of the base (borrowed allocations do not move it).
-    #[cfg(feature = "elastic")]
     base_cur: u64,
-    #[cfg(feature = "elastic")]
     holes: u64,
     /// Base hysteresis (adr 0021 am. 56): busy blocks of the base windows (`base_wins`, 0 = no chunk table); whether new
     /// allocations try the base first; the base's free blocks when it was closed.
-    #[cfg(feature = "elastic")]
     base_busy: u64,
-    #[cfg(feature = "elastic")]
     base_wins: usize,
-    #[cfg(feature = "elastic")]
     base_open: bool,
-    #[cfg(feature = "elastic")]
     base_closed_free: u64,
+    /// Indirection unit of the device minus one block ([`Alloc::set_iu_bytes`]): 0 = 4 KiB, i.e. no unit rule, and the
+    /// placement functions of the second `impl Alloc` block are never entered. Set once at device open.
+    iu_mask: u64,
 }
 
 /// Engine block of a returned borrowed chunk slot (adr 0021 am. 49).
-#[cfg(feature = "elastic")]
 pub const HOLE: u64 = u64::MAX;
 
 /// Running sums of a fragmentation walk in window order: `[blocks in whole free windows, free blocks in windows without a
@@ -405,27 +406,18 @@ impl Alloc {
             pad_w: usize::MAX,
             pad: 0,
             dense_cur: 0,
-            #[cfg(feature = "elastic")]
             ck_shift: 0,
-            #[cfg(feature = "elastic")]
             by_phys: Vec::new(),
             free_wins: n.div_ceil(WIN),
-            #[cfg(feature = "elastic")]
             base_n: n,
-            #[cfg(feature = "elastic")]
             bfirst: n,
-            #[cfg(feature = "elastic")]
             base_cur: 0,
-            #[cfg(feature = "elastic")]
             holes: 0,
-            #[cfg(feature = "elastic")]
             base_busy: 0,
-            #[cfg(feature = "elastic")]
             base_wins: 0,
-            #[cfg(feature = "elastic")]
             base_open: true,
-            #[cfg(feature = "elastic")]
             base_closed_free: 0,
+            iu_mask: 0,
         };
         a.tree_grow();
         // padding bits of the last word are permanently busy
@@ -439,14 +431,13 @@ impl Alloc {
 
     /// A region of `chunks` uniform chunks of `chunk` blocks (power of two), chunk `i` at engine block `phys[i]`; chunks need not be adjacent.
     /// Translation is O(1) (rel -> phys: table index) or O(log chunks) (phys -> rel), runs never cross a chunk.
-    #[cfg(all(test, feature = "elastic"))]
+    #[cfg(test)]
     pub fn with_chunks(phys: &[u64], chunk: u64) -> Alloc {
         Alloc::with_lent(phys, &[], chunk)
     }
 
     /// A region of the uniform chunks `base` (engine block of each, need not be adjacent) plus borrowed chunks (adr 0021
     /// am. 49): `lent[k]` = engine block of slot `k` or `HOLE`.
-    #[cfg(feature = "elastic")]
     pub fn with_lent(base: &[u64], lent: &[u64], chunk: u64) -> Alloc {
         assert!(chunk.is_power_of_two() && chunk >= WIN && !base.is_empty());
         let all: Vec<u64> = base.iter().chain(lent).copied().collect();
@@ -475,7 +466,6 @@ impl Alloc {
 
     /// Make chunk `i` a hole (`on`) or usable again: its windows read full / empty in the summary, the free count follows.
     /// The chunk's layer bits are all zero either way (callers check).
-    #[cfg(feature = "elastic")]
     fn hole_mark(&mut self, i: usize, on: bool) {
         let c = 1u64 << self.ck_shift;
         let (w0, nw) = ((i as u64 * c / WIN) as usize, (c / WIN) as usize);
@@ -499,21 +489,14 @@ impl Alloc {
     }
 
     /// Blocks of the region that can hold data (holes of returned chunks excluded).
-    #[cfg(feature = "elastic")]
     pub fn usable_len(&self) -> u64 {
         self.n - (self.holes << self.ck_shift)
     }
-    #[cfg(not(feature = "elastic"))]
-    pub fn usable_len(&self) -> u64 {
-        self.n
-    }
 
     /// Base chunks / borrowed slots (holes included) of a chunk-table region (adr 0021 am. 49).
-    #[cfg(feature = "elastic")]
     pub fn base_blocks(&self) -> u64 {
         self.base_n
     }
-    #[cfg(feature = "elastic")]
     pub fn lent_slots(&self) -> usize {
         if self.ck_shift == 0 {
             0
@@ -523,7 +506,6 @@ impl Alloc {
     }
 
     /// Borrowed slot `k`: `(engine block or HOLE, busy blocks)` (allocated, reserved, held).
-    #[cfg(feature = "elastic")]
     pub fn lent_slot(&self, k: usize) -> (u64, u64) {
         let i = (self.base_n >> self.ck_shift) as usize + k;
         let s = self.segs[i];
@@ -539,7 +521,6 @@ impl Alloc {
 
     /// A chunk granted durably (adr 0021 am. 49) becomes borrowed slot `k`: a hole is filled, or `k` = the next slot
     /// (the region grows by one chunk). Off the hot path (vectors grow).
-    #[cfg(feature = "elastic")]
     pub fn lend_add(&mut self, k: usize, phys: u64) {
         let c = 1u64 << self.ck_shift;
         let i = (self.base_n >> self.ck_shift) as usize + k;
@@ -577,7 +558,6 @@ impl Alloc {
     /// Return borrowed slot `k` (adr 0021 am. 49): only when no block of it is allocated, reserved or held (= no record
     /// after the newest durable checkpoint touches it and that checkpoint's bitmap is zero there). The slot becomes a
     /// hole. False (nothing changed) when the chunk is in use.
-    #[cfg(feature = "elastic")]
     pub fn lend_remove(&mut self, k: usize) -> bool {
         let i = (self.base_n >> self.ck_shift) as usize + k;
         let s = self.segs[i];
@@ -593,7 +573,6 @@ impl Alloc {
     }
 
     /// No bit of any layer is set inside a hole (mount / fsck after loading the persisted bitmap).
-    #[cfg(feature = "elastic")]
     pub fn holes_clear(&self) -> bool {
         self.segs.iter().filter(|s| s.phys == HOLE).all(|s| {
             let (w0, w1) = ((s.rel / 64) as usize, ((s.rel + s.len) / 64) as usize);
@@ -606,8 +585,7 @@ impl Alloc {
     /// finds no run, and reopens at `BASE_OPEN_PCT` % free once it gained `base_n / 50` blocks since: a nearly full base
     /// only has scattered short runs (every long write would be cut into pieces, every miss rescans it), a fresh borrowed
     /// chunk is one long free run. A closed base is still the last resort (never ENOSPC while it has a run).
-    #[cfg(feature = "elastic")]
-    fn find_lent(&mut self, want: u64) -> Option<u64> {
+    fn find_lent<P: Place>(&mut self, want: u64) -> Option<u64> {
         let b = self.base_n;
         let free = b - self.base_busy.min(b);
         if self.base_open {
@@ -619,25 +597,27 @@ impl Alloc {
             self.base_open = true;
         }
         if self.base_open {
-            self.find_base(want).or_else(|| {
+            self.find_base::<P>(want).or_else(|| {
                 self.may_fit(want)
-                    .then(|| self.find_borrowed(want))
+                    .then(|| self.find_borrowed::<P>(want))
                     .flatten()
             })
         } else {
-            self.find_borrowed(want)
-                .or_else(|| self.may_fit(want).then(|| self.find_base(want)).flatten())
+            self.find_borrowed::<P>(want).or_else(|| {
+                self.may_fit(want)
+                    .then(|| self.find_base::<P>(want))
+                    .flatten()
+            })
         }
     }
 
     /// Base part of `find_lent`: next-fit from `base_cur`, wrapping once. A miss closes the base (see `find_lent`).
-    #[cfg(feature = "elastic")]
-    fn find_base(&mut self, want: u64) -> Option<u64> {
-        let b = self.base_n;
+    fn find_base<P: Place>(&mut self, want: u64) -> Option<u64> {
+        let (b, n) = (self.base_n, self.n);
         let from = self.base_cur.min(b);
-        let r = self.scan(from, b, want).or_else(|| {
+        let r = self.scan_fit::<P>(from, b, want, n).or_else(|| {
             self.may_fit(want)
-                .then(|| self.scan(0, (from + want - 1).min(b), want))
+                .then(|| self.scan_fit::<P>(0, (from + want - 1).min(b), want, n))
                 .flatten()
         });
         match r {
@@ -652,13 +632,12 @@ impl Alloc {
     }
 
     /// Borrowed part of `find_lent`: next-fit from the cursor (the newest chunk), wrapping once over the borrowed slots.
-    #[cfg(feature = "elastic")]
-    fn find_borrowed(&mut self, want: u64) -> Option<u64> {
+    fn find_borrowed<P: Place>(&mut self, want: u64) -> Option<u64> {
         let (b, n) = (self.base_n, self.n);
         let from = self.bfirst.clamp(b, n);
-        let r = self.scan(from, n, want).or_else(|| {
+        let r = self.scan_fit::<P>(from, n, want, n).or_else(|| {
             self.may_fit(want)
-                .then(|| self.scan(b, (from + want - 1).min(n), want))
+                .then(|| self.scan_fit::<P>(b, (from + want - 1).min(n), want, n))
                 .flatten()
         });
         if let Some(r) = r {
@@ -742,7 +721,6 @@ impl Alloc {
         if n == 0 {
             return None;
         }
-        #[cfg(feature = "elastic")]
         if self.ck_shift != 0 {
             let i = self.by_phys.partition_point(|e| e.0 <= blk);
             let s = &self.segs[self.by_phys.get(i.checked_sub(1)?)?.1 as usize];
@@ -767,7 +745,6 @@ impl Alloc {
 
     /// Engine block address of relative index `r`.
     pub fn phys_of(&self, r: u64) -> u64 {
-        #[cfg(feature = "elastic")]
         if self.ck_shift != 0 {
             let s = &self.segs[(r >> self.ck_shift) as usize];
             return s.phys + (r - s.rel);
@@ -782,7 +759,6 @@ impl Alloc {
 
     /// End (exclusive) of the extent holding relative index `r`.
     fn seg_end(&self, r: u64) -> u64 {
-        #[cfg(feature = "elastic")]
         if self.ck_shift != 0 {
             return (((r >> self.ck_shift) + 1) << self.ck_shift).min(self.n);
         }
@@ -905,6 +881,18 @@ impl Alloc {
     pub fn is_allocated(&self, blk: u64, n: u32) -> bool {
         self.layer_all(L_ALLOC, blk, n, true)
     }
+    /// Readers may still refer to freed blocks held until their pinned epoch ends.
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_readable(&self, blk: u64, n: u32) -> bool {
+        self.rel(blk, u64::from(n)).is_some_and(|r| {
+            all_bits(
+                |w| self.layer_word(L_ALLOC, w) | self.layer_word(L_HELD, w),
+                r,
+                u64::from(n),
+                true,
+            )
+        })
+    }
     pub fn is_unallocated(&self, blk: u64, n: u32) -> bool {
         self.layer_all(L_ALLOC, blk, n, false)
     }
@@ -942,7 +930,6 @@ impl Alloc {
 
     fn free_runs(&self, from: u64, to: u64, mut f: impl FnMut(u64, u64)) {
         for s in &self.segs {
-            #[cfg(feature = "elastic")]
             if s.phys == HOLE {
                 continue;
             }
@@ -978,22 +965,35 @@ impl Alloc {
 
     // ---------------------------------------------------------------- reservation
 
-    /// Find `want` contiguous allocatable blocks (next-fit from the cursor, wrapping once: the two scans cover every run
-    /// of the region). Relative index.
-    fn find(&mut self, want: u64) -> Option<u64> {
+    /// Find `want` contiguous allocatable blocks placed by `P` (next-fit from the cursor, wrapping once: the two scans
+    /// cover every run of the region). Relative index.
+    fn find<P: Place>(&mut self, want: u64) -> Option<u64> {
         if want == 0 || want > self.n - self.n_busy {
             return None;
         }
-        #[cfg(feature = "elastic")]
         if self.base_n < self.n {
-            return self.find_lent(want);
+            return self.find_lent::<P>(want);
         }
-        let from = self.cursor.min(self.n);
-        self.scan(from, self.n, want).or_else(|| {
+        let (from, n) = (self.cursor.min(self.n), self.n);
+        self.scan_fit::<P>(from, n, want, n).or_else(|| {
             self.may_fit(want)
-                .then(|| self.scan(0, (from + want - 1).min(self.n), want))
+                .then(|| self.scan_fit::<P>(0, (from + want - 1).min(n), want, n))
                 .flatten()
         })
+    }
+
+    /// [`Alloc::scan`] for a run placed by `P`: the first run of `want` blocks with a placeable start inside `[from, to)`
+    /// (`lim` = end of what the run may take). A run without a placeable start is passed and the search continues behind
+    /// it; `Blk` places every run and returns from the first scan.
+    #[inline]
+    fn scan_fit<P: Place>(&self, mut from: u64, to: u64, want: u64, lim: u64) -> Option<u64> {
+        loop {
+            let r = self.scan(from, to, want)?;
+            match P::start(self, r, want, lim) {
+                Some(a) => return Some(a),
+                None => from = r + want,
+            }
+        }
     }
 
     /// A run of `want` exists somewhere (the tree root's longest run): a next-fit search that missed from its cursor asks
@@ -1135,7 +1135,6 @@ impl Alloc {
     /// An extent (chunk) starts at relative block `p`: a run cannot continue from `p - 1` into `p`.
     #[inline]
     fn brk(&self, p: u64) -> bool {
-        #[cfg(feature = "elastic")]
         if self.ck_shift != 0 {
             return p & ((1u64 << self.ck_shift) - 1) == 0;
         }
@@ -1146,7 +1145,6 @@ impl Alloc {
     /// (device expand) can start inside a window.
     #[inline]
     fn cut_after(&self, p: u64, e: u64) -> u64 {
-        #[cfg(feature = "elastic")]
         if self.ck_shift != 0 {
             return e;
         }
@@ -1158,9 +1156,19 @@ impl Alloc {
             .unwrap_or(e)
     }
 
-    /// Reserve `n` contiguous blocks; returns the engine block address.
+    /// Reserve `n` contiguous blocks; returns the engine block address. On a drive with an indirection unit above 4 KiB
+    /// the run starts on a unit boundary ([`Iu`]).
     pub fn reserve(&mut self, n: u32) -> Option<u64> {
-        let r = self.find(n as u64)?;
+        if self.iu_mask != 0 {
+            self.reserve_with::<Iu>(n)
+        } else {
+            self.reserve_with::<Blk>(n)
+        }
+    }
+
+    /// [`Alloc::reserve`] with placement `P`.
+    fn reserve_with<P: Place>(&mut self, n: u32) -> Option<u64> {
+        let r = self.find::<P>(n as u64)?;
         self.take_free(r, n as u64);
         self.cursor = (r + n as u64) % self.n;
         Some(self.phys_of(r))
@@ -1182,19 +1190,38 @@ impl Alloc {
     /// A data run that may come out shorter than asked (adr 0475 am. 3): `want` blocks next-fit, else the longest free run
     /// of the region, whole (the tree root names its length, one more walk places it). A shorter run is never a fraction of
     /// a longer one: that would leave the rest of the run to another object and cost one failed walk per fraction.
+    /// On a drive with an indirection unit above 4 KiB the run starts on a unit boundary, and a cut ends on one ([`Iu`]).
     /// `(engine block, blocks)`, `blocks < want` = cut; None = no free block.
     pub fn reserve_cut(&mut self, want: u32) -> Option<(u64, u32)> {
-        if let Some(b) = self.reserve(want) {
+        if self.iu_mask != 0 {
+            self.reserve_cut_with::<Iu>(want)
+        } else {
+            self.reserve_cut_with::<Blk>(want)
+        }
+    }
+
+    /// [`Alloc::reserve_cut`] with placement `P`: the exact attempt asks for the requested length (a run that fits whole is
+    /// never shortened); a cut keeps as much of the longest free run as still has a placeable start, rounded to whole
+    /// placement units.
+    fn reserve_cut_with<P: Place>(&mut self, want: u32) -> Option<(u64, u32)> {
+        if let Some(b) = self.reserve_with::<P>(want) {
             return Some((b, want));
         }
-        let m = self.longest_run().min(want as u64) as u32;
-        if m == 0 {
-            return None;
+        let lim = self.longest_run().min(u64::from(want));
+        let m = P::cut(self, lim) as u32;
+        if m != 0 {
+            let b = self
+                .reserve_with::<P>(m)
+                .expect("the root names a free run of this length");
+            return Some((b, m));
         }
-        let b = self
-            .reserve(m)
-            .expect("the root names a free run of this length");
-        Some((b, m))
+        // the free rest is below one placement unit plus what a placeable start can cost (a shard at its end): its first
+        // placeable run, up to `want`
+        if lim == 0 {
+            None
+        } else {
+            self.reserve_upto_with::<P>(1, want)
+        }
     }
 
     /// Longest run of allocatable blocks (run-summary tree root, adr 0475 am. 2: runs end at extent starts, holes are busy).
@@ -1203,12 +1230,24 @@ impl Alloc {
         self.sum(self.tree.len(), 0).max
     }
 
-    /// Reserve a run of `min..=max` blocks (the longest free run at the first fit, up to `max`).
+    /// Reserve a run of `min..=max` blocks (the longest free run at the first fit, up to `max`). On a drive with an
+    /// indirection unit above 4 KiB both ends lie on unit boundaries ([`Iu`]).
     pub fn reserve_upto(&mut self, min: u32, max: u32) -> Option<(u64, u32)> {
-        let r = self.find(min as u64)?;
-        let lo = r + min as u64;
-        let lim = self.seg_end(r).min(r + max as u64).max(lo);
-        let len = self.free_upto(lo, lim) - r;
+        if self.iu_mask != 0 {
+            self.reserve_upto_with::<Iu>(min, max)
+        } else {
+            self.reserve_upto_with::<Blk>(min, max)
+        }
+    }
+
+    /// [`Alloc::reserve_upto`] with placement `P`.
+    fn reserve_upto_with<P: Place>(&mut self, min: u32, max: u32) -> Option<(u64, u32)> {
+        let min = P::len(self, u64::from(min));
+        let max = P::len(self, u64::from(max));
+        let r = self.find::<P>(min)?;
+        let lo = r + min;
+        let lim = self.seg_end(r).min(r + max).max(lo);
+        let len = P::len(self, self.free_upto(lo, lim) - r);
         self.take_free(r, len);
         self.cursor = (r + len) % self.n;
         Some((self.phys_of(r), len as u32))
@@ -1237,7 +1276,6 @@ impl Alloc {
     /// run summary.
     #[inline(always)]
     fn win_add(&mut self, wi: usize, d: i32) {
-        #[cfg(feature = "elastic")]
         if wi < self.base_wins {
             self.base_busy = (self.base_busy as i64 + d as i64) as u64;
         }
@@ -1604,45 +1642,58 @@ impl Alloc {
     /// run-summary tree (adr 0475 am. 2). Engine block.
     pub fn reserve_dense(&mut self, n: u32) -> Option<u64> {
         // borrowed chunks (adr 0021 am. 49) are never defrag destinations: moves go back to the base
-        #[cfg(feature = "elastic")]
         let nw = self.base_n.div_ceil(WIN) as usize;
-        #[cfg(not(feature = "elastic"))]
-        let nw = self.win_busy.len();
-        self.dense_in(n, nw)
+        if self.iu_mask != 0 {
+            self.dense_in::<Iu>(n, nw)
+        } else {
+            self.dense_in::<Blk>(n, nw)
+        }
     }
 
     /// `reserve_dense` over every window, borrowed chunks included (evacuation destinations, adr 0021 am. 82: the live
     /// blocks of a chunk given back on demand fill holes, the base's first, and keep the whole free windows).
-    #[cfg(feature = "elastic")]
     pub fn reserve_hole(&mut self, n: u32) -> Option<u64> {
-        self.dense_in(n, self.win_busy.len())
+        let nw = self.win_busy.len();
+        if self.iu_mask != 0 {
+            self.dense_in::<Iu>(n, nw)
+        } else {
+            self.dense_in::<Blk>(n, nw)
+        }
     }
 
-    /// `reserve_dense` over windows `[0, nw)`.
-    fn dense_in(&mut self, n: u32, nw: usize) -> Option<u64> {
-        let want = n as u64;
+    /// `reserve_dense` over windows `[0, nw)` with placement `P`: a window whose runs hold no placeable start for `P` is
+    /// passed and the search continues behind it (in it, then in the next one).
+    fn dense_in<P: Place>(&mut self, n: u32, nw: usize) -> Option<u64> {
+        let want = u64::from(n);
         if want == 0 {
             return None;
         }
         let cur = self.dense_cur.min(nw);
         // the last hit's window, then from it to the end, then wrapping
-        for (lo, hi) in [(cur, nw), (0, cur)] {
-            if lo >= hi {
-                continue;
-            }
-            let x = if self.sum(0, lo).dmax >= want {
-                Some(lo)
-            } else {
-                self.dense_seek(self.tree.len(), 0, lo, hi, want)
-            };
-            if let Some(x) = x {
+        for (mut lo, hi) in [(cur, nw), (0, cur)] {
+            while lo < hi {
+                let x = if self.sum(0, lo).dmax >= want {
+                    Some(lo)
+                } else {
+                    self.dense_seek(self.tree.len(), 0, lo, hi, want)
+                };
+                let Some(x) = x else { break };
                 let (a, e) = (x as u64 * WIN, ((x as u64 + 1) * WIN).min(self.n));
-                let r = self
-                    .scan_win(x, a, e, want, &mut (0, a))
-                    .expect("window summary holds a run of `want`");
-                self.take_free(r, want);
-                self.dense_cur = x;
-                return Some(self.phys_of(r));
+                let mut at = a;
+                while at < e {
+                    let Some(c) = self.scan_win(x, at, e, want, &mut (0, at)) else {
+                        break;
+                    };
+                    match P::start(self, c, want, e) {
+                        Some(r) => {
+                            self.take_free(r, want);
+                            self.dense_cur = x;
+                            return Some(self.phys_of(r));
+                        }
+                        None => at = c + want,
+                    }
+                }
+                lo = x + 1;
             }
         }
         None
@@ -1722,6 +1773,114 @@ impl Alloc {
     }
 }
 
+// ---------------------------------------------------------------- placement policy
+
+/// Placement of an allocation run: where a run may start (`Place::start`) and what a length becomes (`Place::len`).
+/// The search functions carry one body for both; the zero-sized types pick the instantiation, so a hot-path branch is
+/// the mode dispatch in the public entry points and nothing inside a scan.
+trait Place {
+    /// Start of the run of `want` blocks found at `r` (`lim` = end of what the run may take); None = this run holds no
+    /// placeable start.
+    fn start(a: &Alloc, r: u64, want: u64, lim: u64) -> Option<u64>;
+    /// A run length in whole placement units, never below one block.
+    fn len(a: &Alloc, want: u64) -> u64;
+    /// What a cut keeps of the longest free run `lim` (the part of it that still has a placeable start).
+    fn cut(a: &Alloc, lim: u64) -> u64;
+}
+
+/// 4 KiB block placement (TLC): a run starts where the scan found it and has the asked length - identity, so the search
+/// compiles to the pre-unit-rule code.
+struct Blk;
+
+impl Place for Blk {
+    #[inline(always)]
+    fn start(_: &Alloc, r: u64, _: u64, _: u64) -> Option<u64> {
+        Some(r)
+    }
+    #[inline(always)]
+    fn len(_: &Alloc, want: u64) -> u64 {
+        want
+    }
+    #[inline(always)]
+    fn cut(_: &Alloc, lim: u64) -> u64 {
+        lim
+    }
+}
+
+/// Device indirection unit placement (QLC): a run starts on a unit boundary and has a whole number of units.
+struct Iu;
+
+impl Place for Iu {
+    #[inline(always)]
+    fn start(a: &Alloc, r: u64, want: u64, lim: u64) -> Option<u64> {
+        a.aligned_start(r, want, lim)
+    }
+    #[inline(always)]
+    fn len(a: &Alloc, want: u64) -> u64 {
+        a.iu_len(want)
+    }
+    fn cut(a: &Alloc, lim: u64) -> u64 {
+        a.iu_len(lim.saturating_sub(a.iu_mask))
+    }
+}
+
+/// A drive that rewrites a whole indirection unit for any write inside it (NVMe NPWG/NPWA above 4 KiB, typically 16 KiB
+/// on QLC) gets runs that are a whole number of device writes instead of a read-modify-write around each of their two
+/// ends. The mode is decided once at device open ([`Alloc::set_iu_bytes`]); at 4 KiB `iu_mask` is 0 and every entry point
+/// runs the search as [`Blk`]. Nothing here is reached or evaluated on the 4 KiB path.
+impl Alloc {
+    /// Indirection unit of the device (device open, [`crate::dev::Geometry::iu_bytes`]). 0, one block or a unit that is
+    /// no power-of-two multiple of the block size, or one above [`IU_MAX_BLOCKS`], leaves the 4 KiB placement.
+    pub fn set_iu_bytes(&mut self, iu_bytes: u32) {
+        let b = u64::from(iu_bytes) / BLK as u64;
+        let b = if u64::from(iu_bytes).is_multiple_of(BLK as u64)
+            && (2..=IU_MAX_BLOCKS).contains(&b)
+            && b.is_power_of_two()
+        {
+            b
+        } else {
+            1
+        };
+        self.iu_mask = b - 1;
+    }
+
+    /// A run length in whole units, never below one block: a length below one unit keeps its value (its end lies inside a
+    /// unit whatever it is).
+    #[inline(always)]
+    fn iu_len(&self, want: u64) -> u64 {
+        let m = self.iu_mask;
+        (want & !m).max(want.min(m + 1))
+    }
+
+    /// Relative offset that moves `r` up to the next unit-aligned block. The unit boundary is taken from the block's own
+    /// physical address (`phys_of` carries each extent's offset), so a run in a borrowed extent starts on a boundary of
+    /// that extent's device range, not of the region's first extent.
+    #[inline(always)]
+    fn iu_up(&self, r: u64) -> u64 {
+        self.phys_of(r).wrapping_neg() & self.iu_mask
+    }
+
+    /// Placeable start of the free run of `want` blocks at `r` (`lim` = end of what may be taken, the region or a window):
+    /// the run start itself unless it is off a unit boundary, then the next boundary, provided the blocks the run start
+    /// skips (`iu_up(r)`, at most `iu_mask`) are free and in the run's extent. `None` = the run holds no placeable start
+    /// (it is too short for the unit).
+    #[inline]
+    fn aligned_start(&self, r: u64, want: u64, lim: u64) -> Option<u64> {
+        let up = self.iu_up(r);
+        if up == 0 {
+            return Some(r);
+        }
+        let end = r + want + up;
+        let one_extent = if self.ck_shift != 0 {
+            r >> self.ck_shift == (end - 1) >> self.ck_shift
+        } else {
+            !self.segs[1..].iter().any(|s| r < s.rel && s.rel < end)
+        };
+        (end <= lim && one_extent && all_bits(|w| self.busy_word(w), r + want, up, false))
+            .then_some(r + up)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 
 /// A page-aligned physical part of a logical metadata cell. Extents are in logical page order.
@@ -1759,6 +1918,9 @@ pub struct MetaAlloc {
     /// Pages per cell (multiple of 64); 0 = not elastic.
     ppc: u32,
     cells: Vec<Cell>,
+    /// Sum of [`MetaAlloc::cell_bytes`] over `cells`: the image bytes after the base bits, kept incrementally (every
+    /// `blob_len` call would otherwise walk every slot).
+    cells_bytes: usize,
     /// `(start, slot)` of the present cells, ascending (address -> index lookup).
     order: Vec<(u64, u32)>,
     /// `(physical start, slot, logical page offset, extent pages)`, ascending by physical address.
@@ -1778,6 +1940,7 @@ impl MetaAlloc {
             low: 0,
             ppc: 0,
             cells: Vec::new(),
+            cells_bytes: 0,
             order: Vec::new(),
             extent_order: Vec::new(),
             low_cell: 0,
@@ -1964,13 +2127,17 @@ impl MetaAlloc {
             bits: vec![0; self.ppc as usize / 64],
             used: 0,
         };
+        let added = self.cell_bytes(&cell);
         let slot = match self.cells.iter().position(|c| c.start == 0) {
             Some(s) => {
+                let freed = self.cell_bytes(&self.cells[s]);
                 self.cells[s] = cell;
+                self.cells_bytes = self.cells_bytes - freed + added;
                 s
             }
             None => {
                 self.cells.push(cell);
+                self.cells_bytes += added;
                 self.cells.len() - 1
             }
         };
@@ -2073,6 +2240,7 @@ impl MetaAlloc {
         let slot = self.order[at].1 as usize;
         assert_eq!(self.cells[slot].used, 0, "remove_cell: cell in use");
         self.order.remove(at);
+        let removed = self.cell_bytes(&self.cells[slot]);
         self.cells[slot] = Cell {
             start: 0,
             extents: Vec::new(),
@@ -2080,8 +2248,13 @@ impl MetaAlloc {
             bits: Vec::new(),
             used: 0,
         };
+        let vacant = self.cell_bytes(&self.cells[slot]);
+        self.cells_bytes = self.cells_bytes - removed + vacant;
         while self.cells.last().is_some_and(|c| c.start == 0) {
-            self.cells.pop();
+            if let Some(c) = self.cells.pop() {
+                let bytes = self.cell_bytes(&c);
+                self.cells_bytes -= bytes;
+            }
         }
         self.extent_order.retain(|&(_, s, _, _)| s as usize != slot);
         self.layout_gen += 1;
@@ -2177,21 +2350,25 @@ impl MetaAlloc {
         4 + n_extents * 12 + self.ppc as usize / 8
     }
 
+    /// Image bytes of one slot: `4` for a vacant slot (its `extent_count`), else its extent map and page bitmap.
+    fn cell_bytes(&self, c: &Cell) -> usize {
+        if c.start == 0 {
+            4
+        } else {
+            self.added_cell_blob_len(c.extents.len())
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn cells_bytes_recount(&self) -> usize {
+        self.cells.iter().map(|c| self.cell_bytes(c)).sum()
+    }
+
     /// Payload bytes of the elastic image (see `blob_encode`).
     pub fn blob_len(&self) -> usize {
-        BLOB_HDR
-            + words_for(self.n as u64) * 8
-            + self
-                .cells
-                .iter()
-                .map(|c| {
-                    if c.start == 0 {
-                        4
-                    } else {
-                        self.added_cell_blob_len(c.extents.len())
-                    }
-                })
-                .sum::<usize>()
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(self.cells_bytes, self.cells_bytes_recount());
+        BLOB_HDR + words_for(self.n as u64) * 8 + self.cells_bytes
     }
 
     /// MBL3 elastic image: `[magic u32][n u32][ppc u32][nslots u32][used u32]`, base bits, then per slot
@@ -2298,13 +2475,16 @@ impl MetaAlloc {
                 }
             };
             if extents.is_empty() {
-                m.cells.push(Cell {
+                let cell = Cell {
                     start: 0,
                     extents,
                     page_ends: Vec::new(),
                     bits: Vec::new(),
                     used: 0,
-                });
+                };
+                let added = m.cell_bytes(&cell);
+                m.cells_bytes += added;
+                m.cells.push(cell);
                 continue;
             }
             if extents.iter().any(|e| {
@@ -2323,13 +2503,16 @@ impl MetaAlloc {
             m.used = m.used.checked_add(u).ok_or("meta image used overflow")?;
             m.cell_used += u;
             m.order.push((start, m.cells.len() as u32));
-            m.cells.push(Cell {
+            let cell = Cell {
                 start,
                 extents,
                 page_ends: Vec::new(),
                 bits,
                 used: u,
-            });
+            };
+            let added = m.cell_bytes(&cell);
+            m.cells_bytes += added;
+            m.cells.push(cell);
         }
         if o > b.len() || m.used != used {
             return Err("meta image content");
@@ -2482,7 +2665,6 @@ mod tests {
         assert!(a.in_region(355, 1));
     }
 
-    #[cfg(feature = "elastic")]
     #[test]
     fn overflowing_chunk_ranges_are_rejected() {
         let a = Alloc::with_chunks(&[1024], 1024);
@@ -2519,7 +2701,6 @@ mod tests {
 
     /// Borrowed chunks (adr 0021 am. 49, 56): base first until nearly full, borrowed next-fit, back to the base once it reopened,
     /// return only when unused, holes never allocated, holes re-filled by a later grant.
-    #[cfg(feature = "elastic")]
     #[test]
     fn lent_chunks_priority_return_and_holes() {
         const C: u64 = 1024;
@@ -2604,7 +2785,6 @@ mod tests {
 
     /// A full base with frees interleaved (base dirty windows, base cursor kept across borrowed allocations): a request
     /// succeeds exactly when some chunk has a free run of that length, and base runs win over borrowed ones.
-    #[cfg(feature = "elastic")]
     #[test]
     fn lent_full_base_matches_brute_force() {
         const C: u64 = 1024;
@@ -2655,7 +2835,6 @@ mod tests {
         assert!(misses > 100 && spill > 100, "{misses} {spill}");
     }
 
-    #[cfg(feature = "elastic")]
     #[test]
     fn chunk_table_translation_and_runs() {
         // 9 chunks of 1024 blocks, non-adjacent and out of order on the device
@@ -2895,7 +3074,6 @@ mod tests {
     /// Elastic: grant/return (`lend_add`, `lend_remove`, hole marking) keep the whole-window counter exact and the run
     /// tree current (adr 0021 am. 49/51, adr 0475 am. 2): new free windows can hold a dense run, a hole never counts as
     /// free.
-    #[cfg(feature = "elastic")]
     #[test]
     fn free_window_counter_and_dense_search_follow_lend_paths() {
         const C: u64 = 1024;
@@ -3078,12 +3256,10 @@ mod tests {
     /// grants and returns of borrowed slots), checking after each batch that `scan` equals `brute_scan` for random ranges
     /// and lengths, the dense search finds the first partly used window with a run, every clean tree node is current, the
     /// root names the longest run and `reserve_cut` takes `want` or that run whole (adr 0475 am. 3).
-    #[cfg_attr(not(feature = "elastic"), allow(unused_variables))]
     fn tree_exercise(a: &mut Alloc, seed: u64, steps: usize, lend: bool) {
         let mut rng = Rng::new(seed);
         let mut live: Vec<(u64, u32, bool)> = vec![];
         let (mut hits, mut misses, mut cuts) = (0u64, 0u64, 0u64);
-        #[cfg(feature = "elastic")]
         let mut next_phys = 1u64 << 40;
         for step in 0..steps {
             match rng.below(20) {
@@ -3119,7 +3295,6 @@ mod tests {
                         a.unreserve(b, k);
                     }
                 }
-                #[cfg(feature = "elastic")]
                 18 if lend && rng.pct(15) => {
                     // fill a hole or append a slot (the region grows: new windows and tree nodes)
                     let k = (0..a.lent_slots())
@@ -3128,7 +3303,6 @@ mod tests {
                     a.lend_add(k, next_phys);
                     next_phys += 1 << a.ck_shift;
                 }
-                #[cfg(feature = "elastic")]
                 19 if lend && a.lent_slots() > 0 => {
                     let k = rng.below(a.lent_slots() as u64) as usize;
                     if a.lent_slot(k).0 != HOLE {
@@ -3209,7 +3383,6 @@ mod tests {
     }
 
     /// Same on a chunk table with holes, grants (growth past a tree level) and returns.
-    #[cfg(feature = "elastic")]
     #[test]
     fn tree_scan_matches_brute_force_lent() {
         const C: u64 = 1024;
@@ -3384,7 +3557,7 @@ mod tests {
     #[test]
     fn run_extension_equals_bit_by_bit() {
         fn upto_ref(a: &mut Alloc, min: u32, max: u32) -> Option<(u64, u32)> {
-            let r = a.find(min as u64)?;
+            let r = a.find::<Blk>(min as u64)?;
             let mut len = min as u64;
             let lim = a.seg_end(r);
             while len < max as u64 && r + len < lim && a.is_free_rel(r + len) {
@@ -3469,7 +3642,7 @@ mod tests {
     /// fencing a window. Measurement: `cargo test --release -p store --lib alloc::tests::run_extension_cost -- --ignored
     /// --nocapture`.
     #[test]
-    #[ignore = "measurement"]
+    #[ignore = "T4: measurement"]
     fn run_extension_cost() {
         let n = 1u64 << 24;
         for max in [64u32, 256, 1024] {
@@ -3771,6 +3944,61 @@ mod tests {
         );
     }
 
+    /// The incremental `cells_bytes` cache behind the O(1) `blob_len` equals a full recount at every slot mutation
+    /// (reuse of a vacant slot, a released middle cell, trailing pops) and after an image decode.
+    #[test]
+    fn cells_bytes_cache_matches_recount() {
+        let recount = |m: &MetaAlloc| -> usize {
+            BLOB_HDR
+                + words_for(m.n as u64) * 8
+                + m.cells
+                    .iter()
+                    .map(|c| {
+                        if c.start == 0 {
+                            4
+                        } else {
+                            m.added_cell_blob_len(c.extents.len())
+                        }
+                    })
+                    .sum::<usize>()
+        };
+        let mut m = MetaAlloc::new_elastic(128, 64);
+        assert_eq!(m.blob_len(), recount(&m));
+        m.add_cell(1000);
+        m.add_cell(2000);
+        m.add_cell(3000);
+        assert_eq!(m.blob_len(), recount(&m));
+        // a released middle cell leaves a vacant slot; the next cell reuses it
+        m.remove_cell(2000);
+        assert_eq!(m.blob_len(), recount(&m));
+        assert_eq!(m.n_cells(), 2);
+        m.add_cell(2500);
+        assert_eq!(m.blob_len(), recount(&m));
+        // releasing the trailing cells pops their slots
+        m.remove_cell(3000);
+        assert_eq!(m.blob_len(), recount(&m));
+        m.remove_cell(2500);
+        assert_eq!(m.blob_len(), recount(&m));
+        assert_eq!(m.n_cells(), 1);
+        // a fragmented cell carries a larger extent map
+        m.add_cell_extents(vec![
+            MetaExtent {
+                start: 7000,
+                pages: 32,
+            },
+            MetaExtent {
+                start: 9000,
+                pages: 32,
+            },
+        ]);
+        assert_eq!(m.blob_len(), recount(&m));
+        // the decoded image keeps the cache exact
+        let blob = m.blob_encode(&[]);
+        let decoded = MetaAlloc::blob_decode(&blob, 128).unwrap();
+        assert_eq!(decoded.blob_len(), m.blob_len());
+        assert_eq!(decoded.blob_len(), recount(&decoded));
+    }
+
     #[test]
     fn fragmented_meta_extent_validation_uses_actual_page_geometry() {
         let mut m = MetaAlloc::new_elastic(64, 64);
@@ -3934,15 +4162,253 @@ mod tests {
         bad[20] ^= 1;
         assert!(MetaAlloc::decode(&bad, 130).is_err());
     }
+
+    // ------------------------------------------------------------ device indirection unit (qlc step 2)
+
+    /// Placement workload of the 4 KiB identity test: fills a plain region and a chunked (base + borrowed + hole) region
+    /// through every allocation entry point (`reserve`, cut runs, `upto` runs, dense hole fills), commits or aborts the
+    /// runs and frees some, seeded and deterministic. `(engine block, blocks)`, `(u64::MAX, 0)` = no run.
+    fn placement_workload(a: &mut Alloc) -> Vec<(u64, u32)> {
+        let mut out: Vec<(u64, u32)> = Vec::new();
+        let mut live: Vec<(u64, u32)> = Vec::new();
+        let mut rng = Rng::new(0x1ec7);
+        for step in 0..70 {
+            let n = rng.range(1, 65) as u32;
+            let r = match step % 4 {
+                0 | 1 => a.reserve(n).map(|b| (b, n)),
+                2 => a.reserve_cut(n),
+                _ => a.reserve_upto(n, 4 * n),
+            };
+            match r {
+                Some((b, got)) => {
+                    out.push((b, got));
+                    if rng.pct(80) {
+                        a.apply_alloc(b, got);
+                        live.push((b, got));
+                    } else {
+                        a.unreserve(b, got);
+                    }
+                }
+                None => out.push((u64::MAX, 0)),
+            }
+            if live.len() > 4 && rng.pct(40) {
+                let k = rng.below(live.len() as u64) as usize;
+                let (b, got) = live.swap_remove(k);
+                a.apply_free(b, got);
+                a.release_held(b, got);
+            }
+        }
+        for _ in 0..10 {
+            let n = 1 + rng.below(8) as u32;
+            match a.reserve_dense(n) {
+                Some(b) => {
+                    out.push((b, n));
+                    a.apply_alloc(b, n);
+                }
+                None => out.push((u64::MAX, 0)),
+            }
+        }
+        out
+    }
+
+    /// The placement of the allocator before the indirection-unit rule, captured on the unchanged tree: 80 runs of the plain
+    /// region (`Alloc::new(1000, 3000)`) followed by 80 of the chunked one (`with_lent` over 10/11/12 MiB chunks, slots at
+    /// 40 MiB, 30 MiB and one hole, 1024 blocks each).
+    #[rustfmt::skip]
+    const GOLDEN: &[(u64, u32)] = &[
+        (1000, 15), (1015, 50), (1065, 54), (1119, 260),
+        (1379, 24), (1403, 36), (1439, 22), (1461, 168),
+        (1629, 17), (1646, 31), (1677, 25), (1702, 232),
+        (1934, 60), (1994, 27), (2021, 22), (2043, 76),
+        (2119, 59), (2178, 31), (2209, 10), (2219, 232),
+        (2451, 16), (2467, 50), (2517, 59), (2576, 156),
+        (2732, 48), (2780, 31), (2811, 47), (2858, 224),
+        (3082, 61), (3143, 57), (3200, 31), (3231, 228),
+        (3459, 17), (3476, 21), (3497, 3), (3500, 100),
+        (3600, 53), (3653, 8), (3661, 64), (3725, 168),
+        (3893, 21), (3914, 14), (3928, 32), (1461, 185),
+        (1677, 54), (1731, 52), (1783, 1), (1784, 12),
+        (1796, 20), (1816, 58), (1874, 38), (1912, 20),
+        (1932, 6), (1938, 55), (1993, 27), (2043, 135),
+        (2178, 30), (2208, 46), (2254, 21), (2275, 164),
+        (2467, 18), (2485, 58), (2543, 20), (2563, 44),
+        (2607, 50), (2657, 48), (2705, 19), (2724, 87),
+        (2858, 42), (2900, 33), (1000, 6), (1006, 2),
+        (1065, 8), (1073, 8), (1008, 6), (1081, 2),
+        (1083, 3), (1086, 5), (1091, 4), (1095, 6),
+        (10240, 15), (10255, 50), (10305, 54), (10359, 260),
+        (10619, 24), (10643, 36), (10679, 22), (10701, 168),
+        (10869, 17), (10886, 31), (10917, 25), (10942, 232),
+        (11000, 60), (11060, 27), (11087, 22), (11109, 76),
+        (11185, 59), (11264, 31), (11295, 10), (11305, 232),
+        (11537, 16), (11553, 50), (11603, 59), (11662, 156),
+        (11701, 48), (11749, 31), (11780, 47), (11827, 224),
+        (12051, 61), (12112, 57), (12169, 31), (12200, 88),
+        (12288, 17), (12305, 21), (12326, 3), (12329, 100),
+        (12429, 53), (12482, 8), (12490, 64), (12554, 168),
+        (12722, 21), (12743, 14), (12757, 32), (12789, 248),
+        (13037, 54), (13091, 52), (13143, 1), (13144, 12),
+        (13156, 20), (13176, 58), (13234, 38), (13272, 20),
+        (13277, 6), (10619, 55), (10701, 27), (10728, 158),
+        (10917, 30), (10947, 46), (10993, 21), (11014, 73),
+        (11109, 18), (11127, 58), (11185, 20), (11205, 44),
+        (11264, 50), (11314, 48), (11362, 19), (11381, 120),
+        (11501, 42), (11543, 33), (10240, 6), (10246, 2),
+        (10305, 8), (10313, 8), (10248, 6), (10321, 2),
+        (10323, 3), (10326, 5), (10331, 4), (10335, 6),
+    ];
+
+    /// A 4 KiB drive (no unit, and the unit the TLC path reports) takes the placement of the allocator before the rule:
+    /// same blocks, same lengths, same order, same free counts. Nothing about the 4 KiB path is evaluated differently.
+    #[test]
+    fn four_k_iu_keeps_the_golden_allocation_sequence() {
+        for iu in [0u32, 4096] {
+            let mut plain = Alloc::new(1000, 3000);
+            plain.set_iu_bytes(iu);
+            let mut seq = placement_workload(&mut plain);
+            let c = 1024;
+            let mut chunked =
+                Alloc::with_lent(&[10 * c, 11 * c, 12 * c], &[40 * c, HOLE, 30 * c], c);
+            chunked.set_iu_bytes(iu);
+            seq.extend(placement_workload(&mut chunked));
+            assert_eq!(seq, GOLDEN, "iu_bytes {iu}");
+            assert_eq!(
+                (plain.n_free(), chunked.n_free()),
+                (1028, 3260),
+                "iu_bytes {iu}"
+            );
+        }
+    }
+
+    /// 16 KiB unit (QLC): a run starts on a unit boundary and its length is a whole number of units (or below one unit,
+    /// where no end inside the unit can be helped); the placement is no longer the pre-rule one.
+    #[test]
+    fn sixteen_k_iu_places_runs_on_unit_boundaries() {
+        const IU: u64 = 4;
+        let mut a = Alloc::new(1234, 32 * WIN);
+        a.set_iu_bytes(16384);
+        // sequential fill in maximal data runs: block for block, each run on a unit boundary
+        let mut runs = Vec::new();
+        for _ in 0..40 {
+            let (b, n) = a.reserve_cut(64).expect("free region");
+            assert_eq!(
+                (b % IU, u64::from(n) % IU),
+                (0, 0),
+                "{b}+{n} not on a 16 KiB unit"
+            );
+            a.apply_alloc(b, n);
+            runs.push((b, n));
+        }
+        assert_eq!(
+            runs[0].0, 1236,
+            "the region's first unit boundary (1234 is 2 blocks in)"
+        );
+        for w in runs.windows(2) {
+            assert_eq!(
+                w[0].0 + w[0].1 as u64,
+                w[1].0,
+                "next-fit continues behind the last run"
+            );
+        }
+        // a request below one unit: unit-aligned start, its length kept (the end lies inside a unit either way)
+        let (b, n) = a.reserve_cut(3).expect("free region");
+        assert_eq!((b % IU, n), (0, 3));
+        a.unreserve(b, 3);
+        // a shard at its end: a free rest below one unit still hands out a placeable run, never fewer than one block
+        let mut q = Alloc::new(0, 66);
+        q.set_iu_bytes(16384);
+        assert_eq!(q.reserve_cut(64), Some((0, 64)));
+        assert_eq!(q.reserve_cut(8), Some((64, 2)));
+        // a free block off a unit boundary is no place to start a run; the block on it is
+        let mut s = Alloc::new(1234, 8);
+        s.set_iu_bytes(16384);
+        assert_eq!(s.reserve(1), Some(1236));
+        assert_eq!(s.reserve(1), Some(1240));
+        assert_eq!(s.n_free(), 6);
+        assert_eq!(
+            s.reserve(1),
+            None,
+            "free 1234, 1235, 1237..1239 are not placeable"
+        );
+        s.unreserve(1240, 1);
+        assert_eq!(s.reserve(1), Some(1240));
+        // the workload of the 4 KiB identity test: every run it places starts on a unit boundary
+        let mut w = Alloc::new(1234, 8 * WIN);
+        w.set_iu_bytes(16384);
+        let seq = placement_workload(&mut w);
+        assert!(seq.iter().any(|&(b, _)| b != u64::MAX));
+        for (b, n) in seq {
+            assert!(
+                b == u64::MAX || b % IU == 0,
+                "{b}+{n}: run start off a 16 KiB unit"
+            );
+        }
+        // the unit rule changes the placement: the plain region is no longer the pre-rule sequence
+        let mut plain = Alloc::new(1000, 3000);
+        plain.set_iu_bytes(16384);
+        assert_ne!(placement_workload(&mut plain), &GOLDEN[..80]);
+    }
+
+    /// The unit boundary is taken from the physical address of the extent a run lands in, not from the region's first
+    /// extent: a borrowed (lent) extent at its own physical offset is placeable even when the base starts off a unit
+    /// boundary (before the fix `reserve(256)` returned None although the borrowed extent is free and aligned).
+    #[test]
+    fn iu_alignment_uses_each_extents_physical_offset() {
+        const C: u32 = 256;
+        /// 16 KiB indirection unit in 4 KiB blocks.
+        const IU: u64 = 4;
+        // base at 1025 (1 block into a unit), one borrowed extent at 2048 (on a unit boundary)
+        let mut a = Alloc::with_lent(&[1025], &[2048], u64::from(C));
+        a.set_iu_bytes(16384);
+        assert_eq!(
+            a.reserve(C),
+            Some(2048),
+            "the borrowed extent is free and starts on its own unit boundary"
+        );
+        assert_eq!(2048 % IU, 0);
+        // smaller runs in the borrowed extent start on that extent's unit boundary too: the base takes its own first
+        // boundary and is then full
+        let mut b = Alloc::with_lent(&[1028], &[2048], u64::from(C));
+        b.set_iu_bytes(16384);
+        assert_eq!(b.reserve(C), Some(1028), "base extent, on its own boundary");
+        for n in [1u32, 3, 5, 63] {
+            let p = b.reserve(n).unwrap_or_else(|| panic!("run of {n} blocks"));
+            assert_eq!(p % IU, 0, "run of {n} blocks at {p} off a 16 KiB unit");
+        }
+    }
+
+    /// An exact-size data run keeps its length on a drive with a unit above 4 KiB: only the starts lie on unit boundaries.
+    /// A request that cannot fit whole is still cut to whole units (the partial path).
+    #[test]
+    fn exact_request_keeps_its_length_under_the_unit_rule() {
+        /// 16 KiB indirection unit in 4 KiB blocks.
+        const IU: u64 = 4;
+        let mut a = Alloc::new(1234, 64);
+        a.set_iu_bytes(16384);
+        let (b, n) = a.reserve_cut(5).expect("free region");
+        assert_eq!((b % IU, n), (0, 5), "exact 5-block run, unit-aligned start");
+        a.unreserve(b, n);
+        let b = a.reserve(5).expect("free region");
+        assert_eq!(b % IU, 0, "exact reserve(5) at {b} off a unit");
+        // a free run whose aligned start leaves less than five blocks: the cut is rounded to whole units
+        let mut c = Alloc::new(1234, 6);
+        c.set_iu_bytes(16384);
+        assert_eq!(c.reserve(5), None, "no whole 5-block run from a boundary");
+        assert_eq!(
+            c.reserve_cut(5),
+            Some((1236, 2)),
+            "cut rounded down to a unit multiple below one unit"
+        );
+    }
 }
 
 // Measurements (ignored tests, `--release --ignored --nocapture`), kept out of this file.
-#[cfg(all(test, feature = "elastic"))]
+#[cfg(test)]
 mod age_cost;
-#[cfg(all(test, feature = "elastic"))]
+#[cfg(test)]
 mod borrow_cost;
-/// Data-run placement on a filled, aged shard (tsrv2 fill4m sequence, doc/perf/frag4m-20261102.md).
-#[cfg(all(test, feature = "elastic"))]
+/// Data-run placement on a filled, aged shard (reference_host fill4m sequence, doc/perf/frag4m-20261102.md).
+#[cfg(test)]
 mod frag4m;
 #[cfg(test)]
 mod frag_cost;

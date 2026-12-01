@@ -171,6 +171,54 @@ fn read_struct_ladder() {
     }
 }
 
+/// A later struct version appends fields inside the same envelope (spec ceph-oob-rdma-delivery.md 2.6): an ECSubRead
+/// v5 (compat 2) carries `string push_token` after the v4 fields, an ECSubReadReply v4 (compat 2) carries `pushed`,
+/// `pushed_crc` and `push_declined`. Our decoders read the fields they know and skip the tail within the struct
+/// length, so our shard replies inline and we never push.
+#[test]
+fn later_struct_versions_with_push_fields_decode_with_the_tail_skipped() {
+    let envelope = |v: u8, c: u8, body: &[u8]| {
+        let mut b = vec![v, c];
+        b.extend((body.len() as u32).to_le_bytes());
+        b.extend_from_slice(body);
+        b
+    };
+    let h = hob("o");
+    let mut hb = Vec::new();
+    denc_enc(&h, &mut hb);
+    // ECSubRead: from, tid, one object read with one triple, no attrs, one subchunk entry, empty omap containers.
+    let mut body = pgs_bytes(1, 0);
+    body.extend([3, 0, 0, 0, 0, 0, 0, 0]);
+    body.extend([1, 0, 0, 0]);
+    body.extend(&hb);
+    body.extend([1, 0, 0, 0]);
+    body.extend([0x10, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0]);
+    body.extend([0x08, 0, 0, 0]);
+    body.extend([0, 0, 0, 0]);
+    body.extend([1, 0, 0, 0]);
+    body.extend(&hb);
+    body.extend([1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
+    body.extend([0u8; 8]);
+    let v4 = ECSubRead::from_struct_bytes(&envelope(4, 2, &body)).unwrap();
+    let mut v5_body = body.clone();
+    v5_body.extend([4, 0, 0, 0]);
+    v5_body.extend(b"tok1");
+    let v5 = ECSubRead::from_struct_bytes(&envelope(5, 2, &v5_body)).unwrap();
+    assert_eq!(v5, v4, "the v5 push_token is ignored");
+    assert_eq!(v5.tid, 3);
+
+    // ECSubReadReply: from, tid, empty buffers/attrs/errors/omap containers, then the v4 push fields.
+    let mut body = pgs_bytes(1, 0);
+    body.extend([9, 0, 0, 0, 0, 0, 0, 0]);
+    body.extend([0u8; 24]);
+    let v3 = ECSubReadReply::from_struct_bytes(&envelope(3, 2, &body), &Bytes::new()).unwrap();
+    let mut v4_body = body.clone();
+    v4_body.extend([0u8; 9]); // pushed {}, u32 pushed_crc, u8 push_declined
+    let v4 = ECSubReadReply::from_struct_bytes(&envelope(4, 2, &v4_body), &Bytes::new()).unwrap();
+    assert_eq!(v4, v3, "the v4 push fields are ignored");
+    assert_eq!(v4.tid, 9);
+}
+
 /// `struct_compat` names the oldest decoder version that can read the struct: a sender whose compat exceeds the version
 /// our decoder reads must be refused (a compat at or below it is a layout we read: appended fields only). The EC type
 /// ids are not in `messages::HEAD_BY_TYPE`, so this struct gate is the only compat gate these four have. Each decoder

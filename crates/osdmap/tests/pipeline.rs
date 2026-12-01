@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -372,7 +372,7 @@ fn device_class_flags_dropped_for_missing_classes() {
 }
 
 #[test]
-#[ignore = "benchmark: cargo test --release -p osdmap -- --ignored --nocapture"]
+#[ignore = "T4: benchmark: cargo test --release -p osdmap -- --ignored --nocapture"]
 fn bench_pg_mappings_per_sec() {
     let m = OsdMap::decode_from(&std::fs::read(td().join("full/0091.bin")).unwrap()).unwrap();
     let mut pgs = Vec::new();

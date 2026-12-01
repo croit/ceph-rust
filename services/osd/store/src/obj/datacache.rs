@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Per-shard cache of committed data blocks that served a read (adr 0043, "Data cache"): a re-read of the same device
+//! Per-shard cache of committed data blocks filled by reads or eligible whole-object writes (adr 0043, "Data cache"): a re-read of the same device
 //! blocks (a hot object, an EC stash read after the RMW read, a second pass over a working set) is served from memory, no
 //! device read, no prefetch round trip, no gate wait.
 //!
@@ -11,7 +11,8 @@
 //! entry holds no reader pin (unlike a prefetch run): it never delays block reuse, and it can stay until evicted.
 //!
 //! Entries are disjoint runs with their block crcs (computed when the device read completed, adr 0043 am. 14); bytes are
-//! shared (`Bytes`): serving one is a reference, the crc check of the reader uses the stored crcs.
+//! shared (`Bytes`): serving one is a reference, the crc check of the reader uses the stored crcs. Written fills reuse
+//! staging CRCs, enter probation newest, and share a quarter-cap FIFO and eviction receipts (adr 0593 am. 5, stage 2).
 //!
 //! Eviction is a segmented LRU (adr 0633-data-cache-envelope): a run enters the probation list; a later read of it (a re-read: the read
 //! that filled it is the first) moves it to the protected list. Evictions take the oldest probation run; the protected
@@ -20,7 +21,11 @@
 //! (intrusive lists in a slab): an insert, a hit, an eviction, a demotion; no pass over the entries, no compaction, so a
 //! cache of millions of runs never scans on the PG core.
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use crate::BLK;
 
@@ -29,6 +34,34 @@ const NIL: u32 = u32::MAX;
 /// List index: probation (read once), protected (read again since it was cached).
 const PROB: usize = 0;
 const PROT: usize = 1;
+
+/// A candidate holds this receipt, never a payload reference. Any lost physical run invalidates it.
+#[derive(Debug, Default)]
+pub struct WriteReceipt(AtomicBool, Option<super::DataVersion>);
+impl WriteReceipt {
+    pub(crate) fn new(ident: super::DataVersion) -> Self {
+        Self(AtomicBool::new(false), Some(ident))
+    }
+    /// Identity captured from the write transaction, absent only in cache unit-test receipts.
+    pub fn identity(&self) -> super::DataVersion {
+        self.1.expect("staged write receipt has an identity")
+    }
+
+    pub fn resident(&self) -> bool {
+        !self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Charge a submit snapshot to the same cache capacity even while a rejected submit waits to retry.
+pub(crate) struct WriteReservation {
+    held: Arc<AtomicU64>,
+    blocks: u64,
+}
+impl Drop for WriteReservation {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.blocks, Ordering::Relaxed);
+    }
+}
 
 struct Node {
     pba: u64,
@@ -39,6 +72,10 @@ struct Node {
     next: u32,
     /// [`PROB`] or [`PROT`].
     seg: u8,
+    written: Option<(u64, Arc<WriteReceipt>)>,
+    wprev: u32,
+    wnext: u32,
+    wlinked: bool,
 }
 
 /// Doubly linked list over slab slots: `head` = oldest, `tail` = newest.
@@ -70,6 +107,12 @@ pub(crate) struct DataCache {
     lists: [List; 2],
     /// Capacity in blocks ([`DataCache::set_cap`]); the protected list keeps at most half of it.
     cap: u64,
+    written: List,
+    pending: Arc<AtomicU64>,
+    write_limit: u64,
+    receipts: HashMap<u64, Arc<WriteReceipt>>,
+    pub(crate) written_peak: u64,
+    pub(crate) written_bytes: u64,
     pub(crate) hits: u64,
     pub(crate) inserts: u64,
     pub(crate) evictions: u64,
@@ -95,6 +138,7 @@ impl DataCache {
     /// next [`DataCache::evict_to`].
     pub(crate) fn set_cap(&mut self, blocks: u64) {
         self.cap = blocks;
+        self.fit_written();
     }
 
     /// Entries held.
@@ -110,25 +154,47 @@ impl DataCache {
 
     /// Is all of `[pba, pba+n)` cached?
     pub(crate) fn covers(&self, pba: u64, n: u32) -> bool {
-        self.covering(pba, n).is_some()
+        let mut off = 0;
+        while off < n {
+            let Some(c) = self.prefix(pba + u64::from(off), n - off) else {
+                return false;
+            };
+            off += c;
+        }
+        true
     }
 
     /// [`DataCache::covers`] that also moves the entry to the newest end of its list: a probe that counts on the entry
     /// keeps it past an eviction by the admission of the same probe. Not a read: no promotion.
     pub(crate) fn touch(&mut self, pba: u64, n: u32) -> bool {
-        let Some(s) = self.covering(pba, n) else {
+        if !self.covers(pba, n) {
             return false;
-        };
-        let seg = self.slab[s as usize].seg as usize;
-        self.unlink(s);
-        self.push(s, seg);
+        }
+        let mut off = 0;
+        while off < n {
+            let at = pba + u64::from(off);
+            let c = self.prefix(at, n - off).unwrap();
+            let s = self.covering(at, c).unwrap();
+            let seg = self.slab[s as usize].seg as usize;
+            self.unlink(s);
+            self.push(s, seg);
+            off += c;
+        }
         true
+    }
+
+    /// Number of blocks available in the first cached run of a requested span.
+    pub(crate) fn prefix(&self, pba: u64, n: u32) -> Option<u32> {
+        let s = self.covering(pba, 1)?;
+        let e = &self.slab[s as usize];
+        Some(n.min((e.pba + u64::from(e.n) - pba) as u32))
     }
 
     /// The bytes of `[pba, pba+n)` (a slice of the cached run, no copy) and their block crcs. A read: the run moves to
     /// the newest end of the protected list.
     pub(crate) fn get(&mut self, pba: u64, n: u32) -> Option<(Bytes, &[u32])> {
         let s = self.covering(pba, n)?;
+        self.unwrite(s);
         self.hits += 1;
         if self.slab[s as usize].seg as usize == PROB {
             self.promotions += 1;
@@ -151,6 +217,17 @@ impl DataCache {
         ))
     }
 
+    /// Borrow a run without marking a background hash as a client read.
+    pub(crate) fn peek(&self, pba: u64, n: u32) -> Option<(Bytes, &[u32])> {
+        let s = self.covering(pba, n)?;
+        let e = &self.slab[s as usize];
+        let off = (pba - e.pba) as usize;
+        Some((
+            e.data.slice(off * BLK..(off + n as usize) * BLK),
+            &e.crcs[off..off + n as usize],
+        ))
+    }
+
     /// Cache the run `[pba, pba+n)` (`data` = its bytes, `crcs` = its block crcs) on probation; replaces overlapping
     /// entries. The caller keeps the total within its capacity ([`DataCache::evict_to`]).
     pub(crate) fn put(&mut self, pba: u64, n: u32, data: Bytes, crcs: Vec<u32>) {
@@ -165,6 +242,10 @@ impl DataCache {
             prev: NIL,
             next: NIL,
             seg: PROB as u8,
+            written: None,
+            wprev: NIL,
+            wnext: NIL,
+            wlinked: false,
         };
         let s = match self.free.pop() {
             Some(s) => {
@@ -179,6 +260,90 @@ impl DataCache {
         self.map.insert(pba, s);
         self.push(s, PROB);
         self.inserts += 1;
+    }
+
+    /// Written occupancy is bounded by one quarter of capacity and an optional byte ceiling.
+    pub(crate) fn set_write_limit(&mut self, bytes: u64) {
+        self.write_limit = bytes / BLK as u64;
+        self.fit_written();
+    }
+
+    pub(crate) fn written_blocks(&self) -> u64 {
+        self.written.blocks
+    }
+
+    pub(crate) fn take_receipt(&mut self, id: u64) -> Option<Arc<WriteReceipt>> {
+        self.receipts.get(&id).cloned()
+    }
+
+    pub(crate) fn pending_blocks(&self) -> u64 {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reserve_write(&mut self, n: u64, available: u64) -> Option<WriteReservation> {
+        let pending = self.pending_blocks().checked_add(n)?;
+        if pending
+            > self
+                .write_cap()
+                .min(available.saturating_sub(self.lists[PROT].blocks))
+        {
+            return None;
+        }
+        self.pending.store(pending, Ordering::Relaxed);
+        self.written_bytes += n * BLK as u64;
+        self.fit_written();
+        self.evict_to(available.saturating_sub(pending));
+        self.written_peak = self
+            .written_peak
+            .max((self.written.blocks + pending) * BLK as u64);
+        Some(WriteReservation {
+            held: self.pending.clone(),
+            blocks: n,
+        })
+    }
+
+    pub(crate) fn write_limit(&self) -> u64 {
+        self.write_limit
+    }
+
+    pub(crate) fn write_cap(&self) -> u64 {
+        (self.cap / 4).min(self.write_limit)
+    }
+
+    fn fit_written(&mut self) {
+        let max = self.write_cap().saturating_sub(self.pending_blocks());
+        while self.written.blocks > max {
+            self.evictions += 1;
+            self.drop_slot(self.written.head);
+        }
+    }
+
+    /// Cache a write at probation's newest end. The independent FIFO bounds written data even after read promotion.
+    pub(crate) fn put_written(
+        &mut self,
+        id: u64,
+        pba: u64,
+        n: u32,
+        data: Bytes,
+        crcs: Vec<u32>,
+        receipt: Arc<WriteReceipt>,
+    ) {
+        self.put(pba, n, data, crcs);
+        let s = *self.map.get(&pba).unwrap();
+        let tail = self.written.tail;
+        self.slab[s as usize].written = Some((id, receipt.clone()));
+        self.slab[s as usize].wlinked = true;
+        self.slab[s as usize].wprev = tail;
+        if tail == NIL {
+            self.written.head = s;
+        } else {
+            self.slab[tail as usize].wnext = s;
+        }
+        self.written.tail = s;
+        self.written.blocks += u64::from(n);
+        self.receipts.insert(id, receipt);
+        self.fit_written();
+        self.written_peak = self.written_peak.max(self.written.blocks * BLK as u64);
     }
 
     /// Evict until at most `max` blocks are held (oldest probation run first). O(1) per evicted run; protected runs over
@@ -246,11 +411,36 @@ impl DataCache {
     /// Remove slot `s` from its list, the map and the slab (its bytes go now).
     fn drop_slot(&mut self, s: u32) {
         self.unlink(s);
+        if let Some((id, receipt)) = self.slab[s as usize].written.take() {
+            receipt.0.store(true, Ordering::Relaxed);
+            self.receipts.remove(&id);
+            self.unwrite(s);
+        }
         let e = &mut self.slab[s as usize];
         self.map.remove(&e.pba);
         e.data = Bytes::new();
         e.crcs = Box::default();
         self.free.push(s);
+    }
+
+    /// A real read makes this ordinary read-hot data; the receipt still tracks its residency.
+    fn unwrite(&mut self, s: u32) {
+        let e = &mut self.slab[s as usize];
+        if !std::mem::take(&mut e.wlinked) {
+            return;
+        }
+        let (prev, next, n) = (e.wprev, e.wnext, e.n);
+        if prev == NIL {
+            self.written.head = next;
+        } else {
+            self.slab[prev as usize].wnext = next;
+        }
+        if next == NIL {
+            self.written.tail = prev;
+        } else {
+            self.slab[next as usize].wprev = prev;
+        }
+        self.written.blocks -= u64::from(n);
     }
 
     fn unlink(&mut self, s: u32) {
@@ -329,6 +519,169 @@ mod tests {
         }
         assert_eq!(seen, c.map.len());
         assert_eq!(c.slab.len(), seen + c.free.len());
+    }
+
+    fn written(c: &mut DataCache, id: u64, pba: u64) -> Arc<WriteReceipt> {
+        let receipt = Arc::new(WriteReceipt::default());
+        let (d, k) = run(pba, 1, 9);
+        let reservation = c.reserve_write(1, c.cap()).unwrap();
+        drop(reservation);
+        c.put_written(id, pba, 1, d, k, receipt.clone());
+        receipt
+    }
+
+    #[test]
+    fn written_enters_probation_newest_and_only_a_read_promotes() {
+        let mut c = cache(16);
+        c.set_write_limit(u64::MAX);
+        put(&mut c, 0, 1);
+        let r = written(&mut c, 1, 10);
+        let slot = c.map[&10];
+        assert_eq!(c.lists[PROB].tail, slot);
+        assert_eq!(c.lists[PROT].blocks, 0);
+        assert_eq!(c.written_blocks(), 1);
+        assert_eq!(c.peek(10, 1).unwrap().0[0], 9);
+        assert_eq!((c.hits, c.promotions), (0, 0));
+        assert_eq!(c.lists[PROB].tail, slot);
+        c.get(10, 1).unwrap();
+        assert_eq!(c.lists[PROT].tail, slot);
+        assert_eq!(c.written_blocks(), 0);
+        assert_eq!((c.hits, c.promotions), (1, 1));
+        assert!(r.resident());
+        check(&c);
+    }
+
+    #[test]
+    fn written_cap_evicts_oldest_written_even_when_reads_are_older() {
+        let mut c = cache(16);
+        c.set_write_limit(2 * BLK as u64);
+        put(&mut c, 0, 1);
+        let first = written(&mut c, 1, 10);
+        let second = written(&mut c, 2, 20);
+        written(&mut c, 3, 30);
+        assert!(!first.resident());
+        assert!(second.resident());
+        assert!(
+            c.covers(0, 1),
+            "older read-filled data survives the written cap"
+        );
+        assert_eq!(
+            (c.written_blocks(), c.written_peak, c.evictions),
+            (2, 2 * BLK as u64, 1)
+        );
+        assert_eq!(c.written_bytes, 3 * BLK as u64);
+        c.set_cap(4); // quarter capacity overrides the byte ceiling
+        assert!(!second.resident());
+        assert_eq!(c.written_blocks(), 1);
+        check(&c);
+    }
+
+    #[test]
+    fn written_admission_never_takes_space_from_protected_data() {
+        let mut c = cache(16);
+        c.set_write_limit(u64::MAX);
+        for pba in 0..8 {
+            put(&mut c, pba, 1);
+            c.get(pba, 1).unwrap();
+        }
+        // In-flight prefetches own the other half. Refuse the write instead of evicting protected data.
+        assert!(c.reserve_write(1, 8).is_none());
+        assert_eq!((c.blocks(), c.evictions, c.pending_blocks()), (8, 0, 0));
+        assert!((0..8).all(|pba| c.covers(pba, 1)));
+        check(&c);
+    }
+
+    #[test]
+    fn submit_snapshots_share_capacity_and_release_their_charge_on_drop() {
+        let mut c = cache(16);
+        c.set_write_limit(u64::MAX);
+        let first = written(&mut c, 1, 0);
+        for i in 1..4 {
+            written(&mut c, i + 1, i * 10);
+        }
+        let reserve = c.reserve_write(2, 16).unwrap();
+        assert!(!first.resident());
+        assert_eq!((c.written_blocks(), c.pending_blocks()), (2, 2));
+        assert!(c.reserve_write(3, 16).is_none());
+        assert!(c.blocks() + c.pending_blocks() <= 16);
+        drop(reserve); // rejected / discarded submit
+        assert_eq!(c.pending_blocks(), 0);
+        assert!(c.reserve_write(4, 16).is_some());
+        check(&c);
+    }
+
+    #[test]
+    fn adjacent_cached_runs_cover_a_coalesced_extent_without_joining_bytes() {
+        let mut c = cache(16);
+        c.set_write_limit(u64::MAX);
+        written(&mut c, 1, 10);
+        written(&mut c, 2, 11);
+        assert!(c.covers(10, 2));
+        assert!(c.touch(10, 2));
+        assert_eq!(c.prefix(10, 2), Some(1));
+        assert_eq!(c.promotions, 0);
+        assert!(!c.covers(10, 3), "the uncovered suffix cannot be served");
+        assert!(!c.covers(9, 3), "a gap at the start is still a miss");
+        check(&c);
+    }
+
+    #[test]
+    fn default_written_share_is_one_quarter_of_capacity() {
+        let mut c = cache(16);
+        c.set_write_limit(u64::MAX);
+        let first = written(&mut c, 1, 0);
+        for i in 1..5 {
+            written(&mut c, i + 1, i * 10);
+        }
+        assert!(!first.resident());
+        assert_eq!((c.written_blocks(), c.evictions), (4, 1));
+        check(&c);
+    }
+
+    #[test]
+    fn forgetting_any_written_block_invalidates_the_whole_candidate() {
+        let mut c = cache(16);
+        c.set_write_limit(u64::MAX);
+        let r = Arc::new(WriteReceipt::default());
+        let (d, k) = run(10, 2, 1);
+        c.put_written(7, 10, 2, d, k, r.clone());
+        let receipt = c.take_receipt(7).unwrap();
+        c.forget(&[(11, 1)]);
+        assert!(!receipt.resident());
+        assert!(c.take_receipt(7).is_none());
+        assert_eq!((c.written_blocks(), c.forgets), (0, 1));
+        assert_eq!(c.evictions, 0);
+        // A recache at the same address does not resurrect the candidate.
+        written(&mut c, 8, 10);
+        assert!(!r.resident());
+        c.clear();
+        assert_eq!(c.written_blocks(), 0);
+        check(&c);
+    }
+
+    #[test]
+    fn written_stream_and_read_stream_preserve_the_protected_half() {
+        let mut c = cache(16);
+        c.set_write_limit(u64::MAX);
+        for pba in 0..8 {
+            put(&mut c, pba, 1);
+            c.get(pba, 1).unwrap();
+        }
+        // Include a written run promoted by a real read in the protected half.
+        let hot = written(&mut c, 1, 100);
+        c.get(100, 1).unwrap();
+        for i in 0..1000 {
+            written(&mut c, 2 + i, 1000 + i);
+            put(&mut c, 10000 + i, 1);
+            c.evict_to(16);
+        }
+        assert!(hot.resident());
+        for pba in 1..8 {
+            assert!(c.covers(pba, 1));
+        }
+        assert!(c.covers(100, 1));
+        assert!(c.written_blocks() <= 4);
+        check(&c);
     }
 
     #[test]

@@ -155,9 +155,12 @@ impl FileCtrl {
             geo: Geometry {
                 lba_size: LBA,
                 lba_count: lbas,
+                iu_bytes: 0,
+                nows_bytes: 0,
                 awupf_lbas: 1,
                 awun_lbas: 1,
                 vwc: false, // writes complete after fdatasync
+                cache_attested: true,
                 max_xfer_lbas: MAX_XFER_LBAS,
                 dealloc: cfg!(target_os = "linux"),
                 write_zeroes: false,
@@ -377,8 +380,12 @@ impl FileDev {
         out.extend(self.inflight.drain(..).map(|f| Completion {
             tag: f.tag,
             op: f.op,
+            lba: 0,
             result: f.result,
             buf: f.buf,
+            // the IO ran at submit (pread/pwrite): no time to measure
+            latency_ns: 0,
+            device_latency_ns: 0,
         }));
         n
     }
@@ -396,9 +403,12 @@ mod tests {
                 geo: Geometry {
                     lba_size: LBA,
                     lba_count: 1,
+                    iu_bytes: 0,
+                    nows_bytes: 0,
                     awupf_lbas: 1,
                     awun_lbas: 1,
                     vwc: false,
+                    cache_attested: true,
                     max_xfer_lbas: 1,
                     dealloc: false,
                     write_zeroes: false,

@@ -89,6 +89,7 @@ fn seed(ad: &Ad, pg: SpgT, h: &Hobject, salt: u32) -> Ghobject {
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -155,7 +156,7 @@ fn held_client_scan_survives_replicated_and_ec_recovery_on_the_same_shard() {
         "park an actual partially consumed 1024-row answer"
     );
 
-    // A different tagged request must still yield, including blocking fallback.
+    // A different tagged request must still yield, also when it reads blocking.
     let contender = || {
         ad.with_store(|st| {
             st.read_session(Some((7, 2)), false);

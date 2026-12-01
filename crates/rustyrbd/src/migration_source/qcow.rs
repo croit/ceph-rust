@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Format `qcow` (v1, v2 and v3): header parsing, the common L1/L2 lookup
@@ -17,9 +17,9 @@ use serde_json::Value;
 
 use crate::journal_backend::{EINVAL, ENOENT, ERANGE};
 use crate::migration_source::{
-    CEPH_NOSNAP, ENOMEM, ENOSYS, ENOTSUP, RevisionDelta, SourceSnapshot, SourceStream,
-    SourceTimestamp, build_stream, delta_extents, extent_total, intersect, merge_intervals,
-    requested_positions, uuid_string, zero_buffer,
+    CEPH_NOSNAP, ENOMEM, ENOSYS, ENOTSUP, OpenContext, RevisionDelta, SourceSnapshot, SourceStream,
+    SourceTimestamp, be_u16, be_u32, be_u64, build_stream, delta_extents, extent_total, intersect,
+    merge_intervals, requested_positions, uuid_string, zero_buffer,
 };
 use crate::snapshot_query::SnapshotNamespace;
 
@@ -67,17 +67,17 @@ pub(crate) struct QcowSource {
 impl QcowSource {
     /// Open order: build and open the stream, read 8 bytes at offset 0,
     /// parse magic and version, then the version's header.
-    pub(crate) fn open(root: &Value) -> Result<Self, i32> {
+    pub(crate) fn open(root: &Value, context: &dyn OpenContext) -> Result<Self, i32> {
         let ty = root.get("type").and_then(Value::as_str).ok_or(EINVAL)?;
         if ty != "qcow" {
             return Err(ENOSYS);
         }
-        let mut stream = build_stream(root)?;
+        let mut stream = build_stream(root, context)?;
         stream.open()?;
         let mut head = [0u8; 8];
         stream.read(&[(0, 8)], &mut head)?;
-        let magic = be32(&head[0..4]);
-        let version = be32(&head[4..8]);
+        let magic = be_u32(&head[0..4], 0);
+        let version = be_u32(&head[4..8], 0);
         if magic != MAGIC {
             return Err(EINVAL);
         }
@@ -129,13 +129,14 @@ impl QcowSource {
     /// one (the empty baseline for the first), cluster by cluster: an
     /// equal masked entry is no output, a dropped entry or an explicit
     /// zero cluster is ZEROED, the rest DATA. The shrink tail between the
-    /// previous requested size and its own is ZEROED.
+    /// previous requested size and its own is ZEROED. `regions` are
+    /// `(start, end)` intervals.
     pub(crate) fn list_snaps(
         &self,
-        extents: &[(u64, u64)],
+        regions: &[(u64, u64)],
         snap_ids: &[u64],
     ) -> Result<Vec<RevisionDelta>, i32> {
-        let region = merge_intervals(extents);
+        let region = merge_intervals(regions);
         if region.is_empty() {
             return Ok(Vec::new());
         }
@@ -229,21 +230,28 @@ impl QcowSource {
         Ok(deltas)
     }
 
+    /// The masked L1 entry of one cluster; `None` when the cluster is
+    /// beyond the L1 table.
+    fn l1_offset(&self, revision: &Revision, cluster: u64) -> Option<u64> {
+        let raw = *revision.l1.get((cluster >> self.l1_shift) as usize)?;
+        Some(match self.l1_mask {
+            Some(mask) => raw & mask,
+            None => raw,
+        })
+    }
+
     /// The masked L2 entry of one cluster for `list_snaps`; 0 when the L1
-    /// index or entry is absent.
+    /// index is beyond the table (no entry there) or the entry is absent.
     fn entry(
         &self,
         revision: &Revision,
         cluster: u64,
         cache: &mut HashMap<u64, Vec<u64>>,
     ) -> Result<u64, i32> {
-        let raw = match revision.l1.get((cluster >> self.l1_shift) as usize) {
-            Some(raw) => raw,
-            None => return Ok(0),
-        };
-        let offset = match self.l1_mask {
-            Some(mask) => raw & mask,
-            None => *raw,
+        // Unlike the data path (`-ERANGE`), an out-of-range cluster is
+        // simply unallocated for the sparse walk.
+        let Some(offset) = self.l1_offset(revision, cluster) else {
+            return Ok(0);
         };
         if offset == 0 {
             return Ok(0);
@@ -277,7 +285,7 @@ impl QcowSource {
                     .ok_or(ENOMEM)?;
             }
         }
-        let mut clusters: Vec<(u64, u64, usize)> = Vec::new(); // (start, chunk, out position)
+        let mut clusters: Vec<(u64, u64, u64, usize)> = Vec::new(); // (start, intra, chunk, out position)
         clusters.try_reserve_exact(capacity).map_err(|_| ENOMEM)?;
         let mut position = 0usize;
         for &(offset, length) in extents {
@@ -285,7 +293,7 @@ impl QcowSource {
             while remaining > 0 {
                 let intra = cursor & (self.cluster_size - 1);
                 let chunk = remaining.min(self.cluster_size - intra);
-                clusters.push((cursor & !(self.cluster_size - 1), chunk, position));
+                clusters.push((cursor & !(self.cluster_size - 1), intra, chunk, position));
                 cursor += chunk;
                 remaining -= chunk;
                 position += chunk as usize;
@@ -298,7 +306,7 @@ impl QcowSource {
         // The L2 tables of the allocated clusters, one stream read each
         // level.
         let mut l2_offsets: Vec<u64> = Vec::new();
-        for &(cluster, _, _) in &clusters {
+        for &(cluster, _, _, _) in &clusters {
             let offset = self.l2_table_offset(revision, cluster)?;
             if offset != 0 && !l2_offsets.contains(&offset) {
                 l2_offsets.push(offset);
@@ -321,7 +329,7 @@ impl QcowSource {
 
         // 0 = zeroes, otherwise the data cluster offset.
         let mut plans: Vec<u64> = Vec::with_capacity(clusters.len());
-        for &(cluster, _, _) in &clusters {
+        for &(cluster, _, _, _) in &clusters {
             let offset = self.l2_table_offset(revision, cluster)?;
             if offset == 0 {
                 plans.push(0);
@@ -369,7 +377,7 @@ impl QcowSource {
             self.stream.read(&cluster_extents, &mut data)?;
         }
 
-        for (&(cluster, chunk, position), &offset) in clusters.iter().zip(plans.iter()) {
+        for (&(_, intra, chunk, position), &offset) in clusters.iter().zip(plans.iter()) {
             if offset == 0 {
                 continue;
             }
@@ -377,7 +385,7 @@ impl QcowSource {
                 .binary_search(&offset)
                 .expect("deduplicated offset")
                 * self.cluster_size as usize;
-            let intra = (cluster & (self.cluster_size - 1)) as usize;
+            let intra = intra as usize;
             let chunk = chunk as usize;
             out[position..position + chunk]
                 .copy_from_slice(&data[base + intra..base + intra + chunk]);
@@ -386,16 +394,10 @@ impl QcowSource {
     }
 
     /// The L2 table offset of one cluster, 0 when unallocated; `-ERANGE`
-    /// when the L1 index is beyond the table.
+    /// when the L1 index is beyond the table (the data path refuses it,
+    /// unlike the sparse walk).
     fn l2_table_offset(&self, revision: &Revision, cluster: u64) -> Result<u64, i32> {
-        let raw = *revision
-            .l1
-            .get((cluster >> self.l1_shift) as usize)
-            .ok_or(ERANGE)?;
-        Ok(match self.l1_mask {
-            Some(mask) => raw & mask,
-            None => raw,
-        })
+        self.l1_offset(revision, cluster).ok_or(ERANGE)
     }
 
     pub(crate) fn close(&mut self) -> i32 {
@@ -437,11 +439,11 @@ impl Geometry {
 fn open_v1(stream: Box<dyn SourceStream>) -> Result<QcowSource, i32> {
     let mut header = vec![0u8; V1_HEADER as usize];
     stream.read(&[(0, V1_HEADER)], &mut header)?;
-    let size = be64(&header[24..32]);
+    let size = be_u64(&header[24..32], 0);
     let cluster_bits = header[32];
     let l2_bits = header[33];
-    let crypt_method = be32(&header[36..40]);
-    let l1_table_offset = be64(&header[40..48]);
+    let crypt_method = be_u32(&header[36..40], 0);
+    let l1_table_offset = be_u64(&header[40..48], 0);
 
     if !(9..=21).contains(&cluster_bits) {
         return Err(EINVAL);
@@ -483,20 +485,20 @@ fn open_v1(stream: Box<dyn SourceStream>) -> Result<QcowSource, i32> {
 fn open_v23(stream: Box<dyn SourceStream>, v3: bool) -> Result<QcowSource, i32> {
     let mut header = vec![0u8; V23_HEADER as usize];
     stream.read(&[(0, V23_HEADER)], &mut header)?;
-    let backing_file_offset = be64(&header[8..16]);
-    let backing_file_size = be32(&header[16..20]);
-    let cluster_bits = be32(&header[20..24]);
-    let size = be64(&header[24..32]);
-    let crypt_method = be32(&header[32..36]);
-    let l1_size = be32(&header[36..40]);
-    let l1_table_offset = be64(&header[40..48]);
-    let nb_snapshots = be32(&header[60..64]);
-    let snapshots_offset = be64(&header[64..72]);
+    let backing_file_offset = be_u64(&header[8..16], 0);
+    let backing_file_size = be_u32(&header[16..20], 0);
+    let cluster_bits = be_u32(&header[20..24], 0);
+    let size = be_u64(&header[24..32], 0);
+    let crypt_method = be_u32(&header[32..36], 0);
+    let l1_size = be_u32(&header[36..40], 0);
+    let l1_table_offset = be_u64(&header[40..48], 0);
+    let nb_snapshots = be_u32(&header[60..64], 0);
+    let snapshots_offset = be_u64(&header[64..72], 0);
     let mut incompatible = 0u64;
     let mut compression_type = 0u8;
     if v3 {
-        incompatible = be64(&header[72..80]);
-        if be32(&header[100..104]) > 104 {
+        incompatible = be_u64(&header[72..80], 0);
+        if be_u32(&header[100..104], 0) > 104 {
             compression_type = header[104];
         }
     }
@@ -540,15 +542,15 @@ fn open_v23(stream: Box<dyn SourceStream>, v3: bool) -> Result<QcowSource, i32> 
             let mut snap_header = [0u8; SNAP_HEADER as usize];
             stream.read(&[(cursor, SNAP_HEADER)], &mut snap_header)?;
             cursor = cursor.saturating_add(SNAP_HEADER);
-            let snap_l1_offset = be64(&snap_header[0..8]);
-            let snap_l1_size = be32(&snap_header[8..12]);
-            let id_str_size = be16(&snap_header[12..14]) as u64;
-            let name_size = be16(&snap_header[14..16]) as u64;
+            let snap_l1_offset = be_u64(&snap_header[0..8], 0);
+            let snap_l1_size = be_u32(&snap_header[8..12], 0);
+            let id_str_size = be_u16(&snap_header[12..14], 0) as u64;
+            let name_size = be_u16(&snap_header[14..16], 0) as u64;
             let timestamp = SourceTimestamp {
-                sec: be32(&snap_header[16..20]),
-                nsec: be32(&snap_header[20..24]),
+                sec: be_u32(&snap_header[16..20], 0),
+                nsec: be_u32(&snap_header[20..24], 0),
             };
-            let extra_data_size = be32(&snap_header[36..40]) as u64;
+            let extra_data_size = be_u32(&snap_header[36..40], 0) as u64;
             let payload = extra_data_size + id_str_size + name_size;
             let (snap_size, name) = if payload == 0 {
                 // Quirk: no extra-data read and no L1 read; the size stays 0.
@@ -558,7 +560,7 @@ fn open_v23(stream: Box<dyn SourceStream>, v3: bool) -> Result<QcowSource, i32> 
                 stream.read(&[(cursor, payload)], &mut blob)?;
                 cursor = cursor.saturating_add(payload);
                 let snap_size = if extra_data_size >= 16 {
-                    be64(&blob[8..16])
+                    be_u64(&blob[8..16], 0)
                 } else {
                     size
                 };
@@ -635,18 +637,6 @@ fn bytes_to_u64s(bytes: Vec<u8>) -> Vec<u64> {
         .collect()
 }
 
-fn be16(bytes: &[u8]) -> u16 {
-    u16::from_be_bytes([bytes[0], bytes[1]])
-}
-
-fn be32(bytes: &[u8]) -> u32 {
-    u32::from_be_bytes(bytes.try_into().expect("4-byte slice"))
-}
-
-fn be64(bytes: &[u8]) -> u64 {
-    u64::from_be_bytes(bytes.try_into().expect("8-byte slice"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,7 +652,7 @@ mod tests {
     fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<Source, OpenError> {
         let dir = temp_dir(name);
         let path = write(&dir, "img.qcow", &bytes);
-        Source::open(&format!(
+        crate::migration_source::testutil::open(&format!(
             r#"{{"type":"qcow","stream":{{"type":"file","file_path":"{path}"}}}}"#
         ))
     }
@@ -1297,6 +1287,48 @@ mod tests {
         assert_eq!(&bytes[..100], &[0x5a; 100]);
         assert_eq!(&bytes[100..300], &[0x5a; 200]);
         assert!(bytes[300..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn qcow_unaligned_reads_return_the_requested_bytes() {
+        // A 64 KiB-cluster image whose two allocated clusters hold
+        // position-dependent data: an unaligned read must start at the
+        // requested offset, not at the cluster start.
+        const CLUSTER: usize = 64 * 1024;
+        let low: Vec<u8> = (0..CLUSTER).map(|index| (index % 251) as u8).collect();
+        let high: Vec<u8> = (0..CLUSTER).map(|index| (index % 241 + 7) as u8).collect();
+        let mut file = vec![0u8; 5 * CLUSTER];
+        be32_at(&mut file, 0, MAGIC);
+        be32_at(&mut file, 4, 2);
+        be32_at(&mut file, 20, 16); // cluster_bits: 64 KiB clusters
+        be64_at(&mut file, 24, 2 * CLUSTER as u64);
+        be32_at(&mut file, 36, 1);
+        be64_at(&mut file, 40, CLUSTER as u64); // L1 table
+        be64_at(&mut file, CLUSTER, 2 * CLUSTER as u64); // L1[0] -> L2 table
+        be64_at(&mut file, 2 * CLUSTER, 3 * CLUSTER as u64); // cluster 0 data
+        be64_at(&mut file, 2 * CLUSTER + 8, 4 * CLUSTER as u64); // cluster 1 data
+        file[3 * CLUSTER..4 * CLUSTER].copy_from_slice(&low);
+        file[4 * CLUSTER..5 * CLUSTER].copy_from_slice(&high);
+
+        let source = open_bytes(file, "qcow-unaligned").expect("prepare");
+        assert_eq!(source.image_size(CEPH_NOSNAP), Ok(2 * CLUSTER as u64));
+        assert_eq!(
+            source.read(CEPH_NOSNAP, &[(512, 1024)]).expect("unaligned"),
+            low[512..1536]
+        );
+        // Across the cluster boundary: the tail of the first cluster, then
+        // the head of the second.
+        let crossing = source
+            .read(CEPH_NOSNAP, &[(CLUSTER as u64 - 300, 600)])
+            .expect("crossing");
+        assert_eq!(&crossing[..300], &low[CLUSTER - 300..]);
+        assert_eq!(&crossing[300..], &high[..300]);
+        // Every extent of a multi-extent read keeps its own offset.
+        let multi = source
+            .read(CEPH_NOSNAP, &[(1000, 100), (CLUSTER as u64 + 2000, 100)])
+            .expect("multi extent");
+        assert_eq!(&multi[..100], &low[1000..1100]);
+        assert_eq!(&multi[100..], &high[2000..2100]);
     }
 
     #[test]

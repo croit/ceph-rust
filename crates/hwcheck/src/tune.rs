@@ -44,6 +44,8 @@ pub enum StepState {
     /// Already as wanted: skipped.
     Ok,
     Applied,
+    /// Not applied: the prior value its undo needs is unreadable, so `--revert` could not restore it.
+    Skipped(String),
     Failed(String),
     /// Not run: an earlier step of the action failed.
     NotRun,
@@ -55,11 +57,16 @@ impl StepState {
             StepState::Pending => "pending",
             StepState::Ok => "ok",
             StepState::Applied => "applied",
+            StepState::Skipped(_) => "skipped",
             StepState::Failed(_) => "failed",
             StepState::NotRun => "not-run",
         }
     }
 }
+
+/// Why a step (or one of its dimensions) was left unchanged: without the prior value there is no undo entry, so
+/// `--revert` could not restore it.
+const UNREADABLE: &str = "prior value unreadable, not applied (--revert could not restore it)";
 
 #[derive(Clone, Debug)]
 pub struct StepPlan {
@@ -190,16 +197,24 @@ pub fn plan<X: Runner>(
     p
 }
 
-/// State file (JSON): every applied step with the operations that restore the state read just before it.
-/// One file per `--state` path across runs: a later apply appends (its "prior" values are the earlier run's
-/// results, so `--revert` walking all entries newest first ends at the state before the first apply). Created on
-/// the first applied step; every save replaces the file atomically (temp + fsync + rename).
+/// State file (JSON): the undo record of the last `--apply` — every step that apply changed with the operations that
+/// restore the values read just before it. An apply always writes its own record, the empty one of an apply that
+/// changed nothing included, and replaces the previous one: it never appends (a record is the undo of exactly the
+/// apply that wrote it, so `--revert` cannot replay what an earlier apply or an earlier boot already undid). Every
+/// save replaces the file atomically (temp + fsync + rename).
 #[derive(Debug)]
 pub struct State {
     path: PathBuf,
     created: u64,
     entries: Vec<Value>,
+    /// The file held a previous apply's record, which this apply replaces.
+    replaced: bool,
 }
+
+/// Layout version of the state file. 2 binds every IRQ undo operation to the boot and the device it was recorded on
+/// (adr 0465 am. 1): a schema-1 file holds bare `/proc/irq/<n>/...` paths, which name another device after a reboot, so
+/// it is refused instead of replayed.
+pub const STATE_SCHEMA: u64 = 2;
 
 /// One entry of the state file: `(check, command, revert operations)`.
 fn entry(v: &Value) -> Option<(String, String, Vec<RevertOp>)> {
@@ -221,50 +236,79 @@ fn read(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&t).map_err(|e| err(e.to_string()))
 }
 
+/// The state file's layout must be the one this binary writes: an older layout is refused loudly, because its
+/// `/proc/irq/<n>` records are bound to no boot and no device, so replaying them would tune whatever holds that
+/// interrupt number now (apply would also append to records revert cannot use).
+fn check_schema(path: &Path, v: &Value) -> Result<(), String> {
+    let schema = v.get("schema").and_then(Value::as_u64).unwrap_or(0);
+    if schema == STATE_SCHEMA {
+        return Ok(());
+    }
+    Err(format!(
+        "refused: state file {} has schema {schema}, this host-tune writes schema {STATE_SCHEMA}; a record of that \
+         layout is bound to no boot and no IRQ owner device, so it is never replayed: delete this one, then `--apply` \
+         writes a fresh record",
+        path.display()
+    ))
+}
+
+/// One entry of the state file as a revert needs it: the raw JSON (a partial revert rewrites it), the check and command
+/// that label its rows, and its parsed undo operations.
+#[derive(Debug)]
+struct LoadedEntry {
+    raw: Value,
+    check: String,
+    cmd: String,
+    ops: Vec<RevertOp>,
+}
+
 impl State {
-    /// The state at `path`: its entries when the file exists, else empty (nothing is written yet).
+    /// The state at `path`: an existing record is validated first (an apply replaces it, so a file this build could not
+    /// read is never silently overwritten), then this apply starts a fresh record.
     pub fn open(path: &Path) -> Result<State, String> {
-        if !path.exists() {
-            return Ok(State {
-                path: path.into(),
-                created: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-                entries: Vec::new(),
-            });
-        }
-        trusted_state(path)?;
-        let bad = || format!("state file {}: unexpected layout", path.display());
-        let v = read(path)?;
-        let entries = v.get("entries").and_then(Value::as_array).ok_or_else(bad)?;
-        // never append to a file revert could not read
-        for e in entries {
-            entry(e).ok_or_else(bad)?;
+        let mut replaced = false;
+        if path.exists() {
+            trusted_state(path)?;
+            let bad = || format!("state file {}: unexpected layout", path.display());
+            let v = read(path)?;
+            check_schema(path, &v)?;
+            let entries = v.get("entries").and_then(Value::as_array).ok_or_else(bad)?;
+            for e in entries {
+                entry(e).ok_or_else(bad)?;
+            }
+            replaced = !entries.is_empty();
         }
         Ok(State {
             path: path.into(),
-            created: v.get("created").and_then(Value::as_u64).unwrap_or(0),
-            entries: entries.clone(),
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            entries: Vec::new(),
+            replaced,
         })
     }
     fn save(&self, entries: &[Value]) -> Result<(), String> {
-        let err = |e: std::io::Error| format!("state file {}: {e}", self.path.display());
         if let Some(d) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(d).map_err(|e| format!("state dir {}: {e}", d.display()))?;
         }
-        let v = json!({"schema": 1, "created": self.created, "entries": entries});
-        // root applies it later: only the applying uid may write, and only from a file only it can change
-        osddir::write_atomic_mode(&self.path, v.to_string().as_bytes(), 0o600).map_err(err)
+        State::write(&self.path, self.created, entries)
     }
-    /// Writes the state file (current entries, possibly none) before the first step changes the host: a state path
-    /// that cannot be written durably (read-only, no space, parent not creatable) refuses the whole apply while the
+    /// Replaces the state file with `entries` atomically (temp + fsync + rename, mode 0600).
+    fn write(path: &Path, created: u64, entries: &[Value]) -> Result<(), String> {
+        let v = json!({"schema": STATE_SCHEMA, "created": created, "entries": entries});
+        // root applies it later: only the applying uid may write, and only from a file only it can change
+        osddir::write_atomic_mode(path, v.to_string().as_bytes(), 0o600)
+            .map_err(|e| format!("state file {}: {e}", path.display()))
+    }
+    /// Writes this apply's fresh record (current entries, possibly none) before the first step changes the host: a state
+    /// path that cannot be written durably (read-only, no space, parent not creatable) refuses the whole apply while the
     /// host is still untouched. The undo values only exist once a step ran, so each step's entry is still saved right
     /// after it, and a failure there carries the undo operations in its error.
     pub fn preflight(&self) -> Result<(), String> {
         self.save(&self.entries)
     }
-    /// Appends one undo entry and persists it: the entry is kept only when the file holds it (the file is the only
-    /// revert source, so an in-memory entry that never reached it would be a lie).
+    /// Appends one undo entry of this apply and persists it: the entry is kept only when the file holds it (the file is
+    /// the only revert source, so an in-memory entry that never reached it would be a lie).
     fn record(
         &mut self,
         check: &str,
@@ -281,32 +325,59 @@ impl State {
         self.entries = entries;
         Ok(())
     }
-    fn load(path: &Path) -> Result<Vec<(String, String, Vec<RevertOp>)>, String> {
+    /// The file's entries with their parsed undo data, plus the record's creation time; the layout is checked like
+    /// [`open`](Self::open).
+    fn load(path: &Path) -> Result<(u64, Vec<LoadedEntry>), String> {
         let bad = || format!("state file {}: unexpected layout", path.display());
-        read(path)?
+        let v = read(path)?;
+        check_schema(path, &v)?;
+        let entries = v
             .get("entries")
             .and_then(Value::as_array)
             .ok_or_else(bad)?
             .iter()
-            .map(|e| entry(e).ok_or_else(bad))
-            .collect()
+            .map(|e| {
+                let (check, cmd, ops) = entry(e).ok_or_else(bad)?;
+                Ok(LoadedEntry {
+                    raw: e.clone(),
+                    check,
+                    cmd,
+                    ops,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok((
+            v.get("created").and_then(Value::as_u64).unwrap_or(0),
+            entries,
+        ))
     }
 }
 
 /// Runs every pending step (in order; a failing step stops its action), records the undo operations, then sets the
 /// verdicts: from `after` (the re-run hwcheck checks) where the check exists there, else by re-probing the steps.
-/// A state file that cannot be written refuses the apply before anything changes.
+/// Every apply writes its own record, also the empty one of an apply that changed nothing, so `--revert` undoes the
+/// last apply only. A state file that cannot be written refuses the apply before anything changes.
 pub fn apply<X: Runner>(
     h: &mut HostSys<X>,
     p: &mut Plan,
     st: &mut State,
     after: impl FnOnce() -> Vec<Check>,
 ) -> Result<(), String> {
-    if p.items
+    let pending = p
+        .items
         .iter()
         .flat_map(|i| &i.steps)
-        .any(|s| s.state == StepState::Pending)
-    {
+        .any(|s| s.state == StepState::Pending);
+    // A successful apply always replaces the undo record of the earlier one: with nothing pending it writes an
+    // empty record, so the `--revert` after it is a no-op instead of undoing an older apply.
+    if pending || st.replaced {
+        if st.replaced {
+            eprintln!(
+                "host-tune: state file {} held the undo record of an earlier apply; this apply replaces it (--revert \
+                 undoes the last apply only)",
+                st.path.display()
+            );
+        }
         st.preflight()?;
     }
     for it in &mut p.items {
@@ -316,7 +387,11 @@ pub fn apply<X: Runner>(
                 sp.state = StepState::NotRun;
             } else if sp.state == StepState::Pending {
                 let mut undo = Vec::new();
-                let result = sp.step.apply(h, &mut undo);
+                let mut skipped = Vec::new();
+                let result = sp.step.apply(h, &mut undo, &mut skipped);
+                for part in &skipped {
+                    eprintln!("WARNING host-tune: {part}: {UNREADABLE}");
+                }
                 if !undo.is_empty() {
                     let cmd = sp.step.commands().join("; ");
                     st.record(&it.check, &cmd, &sp.current, &undo)
@@ -329,6 +404,12 @@ pub fn apply<X: Runner>(
                         })?;
                 }
                 match result {
+                    // nothing ran and nothing could be recorded: reported as skipped, not as a failure. The reason
+                    // names the part that was left alone, so a skip (e.g. a NIC without HDS thresh) says why.
+                    Ok(()) if undo.is_empty() && !skipped.is_empty() => {
+                        sp.state =
+                            StepState::Skipped(format!("{}: {UNREADABLE}", skipped.join("; ")));
+                    }
                     Ok(()) => {
                         sp.state = StepState::Applied;
                     }
@@ -361,7 +442,125 @@ pub fn apply<X: Runner>(
 pub struct RevertRow {
     pub check: String,
     pub op: String,
-    pub error: Option<String>,
+    pub error: Option<RevertError>,
+}
+
+/// Why a recorded undo operation was not replayed, or why the replay failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevertError {
+    /// The operation ran and failed.
+    Failed(String),
+    /// Never applied: the record does not belong to this boot or to the device that holds the interrupt now.
+    Refused(Refusal),
+}
+
+impl std::fmt::Display for RevertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RevertError::Failed(e) => f.write_str(e),
+            RevertError::Refused(r) => f.write_str(&r.message()),
+        }
+    }
+}
+
+/// A refused undo record (typed, so a caller can act on it): its `/proc/irq/<n>/...` write belongs to another boot, to
+/// another device, or to no boot at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The record was applied on another boot: the IRQ number means a different interrupt now.
+    ForeignBoot {
+        entry: String,
+        recorded: String,
+        current: String,
+    },
+    /// The interrupt no longer belongs to the recorded device (a driver rebind, another card in the slot).
+    DeviceChanged {
+        entry: String,
+        irq: u32,
+        recorded: Option<String>,
+        current: Option<String>,
+    },
+    /// An IRQ record without the boot it was applied on (an older or edited state file).
+    Unbound { entry: String },
+    /// The boot id of this kernel is unreadable, so the record cannot be proven to belong to this boot.
+    BootIdUnreadable { entry: String },
+}
+
+impl Refusal {
+    /// The operator line: the state entry, both identities and what to do.
+    pub fn message(&self) -> String {
+        match self {
+            Refusal::ForeignBoot {
+                entry,
+                recorded,
+                current,
+            } => format!(
+                "refused: state entry {entry} was recorded on boot {recorded}, this boot is {current}: its \
+                 /proc/irq/<n> paths name other interrupts here, so nothing was written; re-apply the tuning on this \
+                 boot (`--apply` writes a new record)"
+            ),
+            Refusal::DeviceChanged {
+                entry,
+                irq,
+                recorded,
+                current,
+            } => format!(
+                "refused: state entry {entry} pinned IRQ {irq} of device {}, which this boot has as {}: nothing was \
+                 written",
+                recorded.as_deref().unwrap_or("no PCI device"),
+                current.as_deref().unwrap_or("no PCI device")
+            ),
+            Refusal::Unbound { entry } => format!(
+                "refused: state entry {entry} records an IRQ write without the boot it was applied on, so it cannot \
+                 be replayed safely; nothing was written"
+            ),
+            Refusal::BootIdUnreadable { entry } => format!(
+                "refused: state entry {entry} is bound to a boot, but /proc/sys/kernel/random/boot_id is unreadable \
+                 here, so it cannot be proven to belong to this boot; nothing was written"
+            ),
+        }
+    }
+}
+
+/// The refusal for `op` of the state entry `entry` on this boot, `None` when the operation may run. Only an IRQ write
+/// is bound: every other undo operation names a stable sysctl/sysfs path or a command.
+fn refusal<X: Runner>(
+    h: &HostSys<X>,
+    entry: &str,
+    op: &RevertOp,
+    boot: Option<&str>,
+) -> Option<Refusal> {
+    let (irq, guard) = match op {
+        RevertOp::Exec(_) => return None,
+        RevertOp::Write { path, guard, .. } => {
+            let irq = crate::action::irq_of(path)?;
+            let Some(guard) = guard.as_ref() else {
+                return Some(Refusal::Unbound {
+                    entry: entry.into(),
+                });
+            };
+            (irq, guard)
+        }
+    };
+    let Some(current) = boot else {
+        return Some(Refusal::BootIdUnreadable {
+            entry: entry.into(),
+        });
+    };
+    if current != guard.boot {
+        return Some(Refusal::ForeignBoot {
+            entry: entry.into(),
+            recorded: guard.boot.clone(),
+            current: current.to_string(),
+        });
+    }
+    let now = crate::action::irq_device(h, irq);
+    (now != guard.device).then(|| Refusal::DeviceChanged {
+        entry: entry.into(),
+        irq,
+        recorded: guard.device.clone(),
+        current: now,
+    })
 }
 
 /// A state file is applied as root: refuse one this uid does not own or that another user can change. The file is
@@ -395,21 +594,76 @@ fn trusted_state(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Restores from a state file: entries last to first.
-pub fn revert<X: Runner>(h: &mut HostSys<X>, state: &Path) -> Result<Vec<RevertRow>, String> {
+/// What a revert did: the replayed operations and what a later revert still has to handle.
+#[derive(Debug)]
+pub struct RevertOutcome {
+    pub rows: Vec<RevertRow>,
+    /// State entries kept in the file, each reduced to the operations that did NOT succeed (a refused or failed one):
+    /// the ones that ran are dropped, so their undo data is never replayed onto a newer value, and nothing that still
+    /// needs a revert is lost. `0`: every operation was replayed and the file is gone.
+    pub left: usize,
+}
+
+/// The raw state entry `e` reduced to its operations at `keep` (indices into `ops`): a partial revert keeps exactly the
+/// operations that did not run.
+fn entry_subset(e: &LoadedEntry, keep: &[usize]) -> Value {
+    let mut raw = e.raw.clone();
+    raw["revert"] = Value::Array(keep.iter().map(|&i| e.ops[i].to_json()).collect());
+    raw
+}
+
+/// Restores from a state file: entries last to first, then the file is removed (removed, not archived: a second revert
+/// finds no file and reports "nothing to revert"). `Ok(None)` means exactly that. An operation that is refused or fails
+/// stays in the file for a later revert; every operation that ran is dropped, so a repeated revert never runs one twice.
+pub fn revert<X: Runner>(
+    h: &mut HostSys<X>,
+    state: &Path,
+) -> Result<Option<RevertOutcome>, String> {
+    if !state.exists() {
+        return Ok(None);
+    }
     trusted_state(state)?;
+    let boot = crate::action::boot_id(h);
+    let (created, entries) = State::load(state)?;
     let mut rows = Vec::new();
-    for (check, _cmd, ops) in State::load(state)?.into_iter().rev() {
-        for op in ops {
-            let error = op.run(h).err();
+    let mut keep: Vec<Option<Value>> = vec![None; entries.len()];
+    for (i, e) in entries.iter().enumerate().rev() {
+        let label = format!("[{}] {}", e.check, e.cmd);
+        let mut failed = Vec::new();
+        for (j, op) in e.ops.iter().enumerate() {
+            let error = match refusal(h, &label, op, boot.as_deref()) {
+                Some(r) => Some(RevertError::Refused(r)),
+                None => op.run(h).err().map(RevertError::Failed),
+            };
+            if error.is_some() {
+                failed.push(j);
+            }
             rows.push(RevertRow {
-                check: check.clone(),
+                check: e.check.clone(),
                 op: op.describe(),
                 error,
             });
         }
+        if !failed.is_empty() {
+            keep[i] = Some(entry_subset(e, &failed));
+        }
     }
-    Ok(rows)
+    let left: Vec<Value> = keep.into_iter().flatten().collect();
+    if left.is_empty() {
+        std::fs::remove_file(state).map_err(|e| {
+            format!(
+                "state file {}: every operation was replayed, but the file could not be removed: {e}; delete it, or \
+                 a second --revert replays these operations again",
+                state.display()
+            )
+        })?;
+    } else {
+        State::write(state, created, &left)?;
+    }
+    Ok(Some(RevertOutcome {
+        rows,
+        left: left.len(),
+    }))
 }
 
 /// What a persistent setup needs (`--emit-persist`); the tool never installs it.
@@ -448,7 +702,7 @@ fn item_json(i: &Item) -> Value {
                 "commands": s.step.commands(), "current": s.current, "target": s.step.target(),
                 "state": s.state.name(), "reversible": s.step.revertable(),
             });
-            if let StepState::Failed(e) = &s.state {
+            if let StepState::Failed(e) | StepState::Skipped(e) = &s.state {
                 v["error"] = json!(e);
             }
             v
@@ -466,6 +720,7 @@ fn plan_json(p: &Plan, mode: &str, state: Option<&Path>, code: i32) -> Value {
         "summary": {
             "applicable": p.items.len(), "manual": p.manual.len(),
             "pending_steps": p.items.iter().flat_map(|i| &i.steps).filter(|s| s.state == StepState::Pending).count(),
+            "skipped_steps": p.items.iter().flat_map(|i| &i.steps).filter(|s| matches!(s.state, StepState::Skipped(_))).count(),
             "failed_steps": p.items.iter().flat_map(|i| &i.steps).filter(|s| matches!(s.state, StepState::Failed(_))).count(),
             "exit_code": code,
         },
@@ -473,7 +728,7 @@ fn plan_json(p: &Plan, mode: &str, state: Option<&Path>, code: i32) -> Value {
     })
 }
 
-fn plan_plain(p: &Plan, mode: &str, state: Option<&Path>) -> String {
+pub(crate) fn plan_plain(p: &Plan, mode: &str, state: Option<&Path>) -> String {
     use std::fmt::Write;
     let mut o = String::new();
     let _ = writeln!(o, "host-tune {mode}");
@@ -501,7 +756,7 @@ fn plan_plain(p: &Plan, mode: &str, state: Option<&Path>) -> String {
             for c in s.step.commands() {
                 let _ = writeln!(o, "           {c}");
             }
-            if let StepState::Failed(e) = &s.state {
+            if let StepState::Failed(e) | StepState::Skipped(e) = &s.state {
                 let _ = writeln!(o, "           error: {e}");
             }
             if !s.step.revertable() {
@@ -528,7 +783,7 @@ fn plan_plain(p: &Plan, mode: &str, state: Option<&Path>) -> String {
     o
 }
 
-const USAGE: &str = "usage: croit-flashstore-tool host-tune [--check ID]... [--iface IF] [--apply] [--state FILE] [--revert [STATEFILE]] [--emit-persist]\n         [--zcrx-queues K --host-queues M --osd-port P...] [--root DIR] [--conf FILE] [--format plain|json|json-pretty]\n  dry run by default; --apply changes the host (root), --revert restores a state file (default: the --state default /var/lib/croit-flashstore/host-tune.json); exit 0 ok, 1 failed/not ok, 2 usage, 3 privileges (docs/how-to/tune-host.md)";
+const USAGE: &str = "usage: croit-flashstore-tool host-tune [--check ID]... [--iface IF] [--apply] [--state FILE] [--revert [STATEFILE]] [--emit-persist]\n         [--zcrx-queues K --host-queues M --osd-port P...] [--root DIR] [--conf FILE] [--format plain|json|json-pretty]\n  dry run by default; --apply changes the host and REPLACES the state file with the undo record of this apply (root), --revert restores that record and then REMOVES the file (a second --revert: nothing to revert; default path /var/lib/croit-flashstore/host-tune.json); exit 0 ok, 1 failed/not ok, 2 usage, 3 privileges (docs/how-to/tune-host.md)";
 
 fn usage(msg: &str) -> i32 {
     eprintln!("host-tune: {msg}\n{USAGE}");
@@ -654,7 +909,7 @@ fn privileged() -> bool {
 }
 
 /// State file of `--apply` and `--revert` without `--state`: persistent (it must outlive a reboot, the boot unit
-/// applies changes later), one file whose entries every apply appends to.
+/// applies changes later). It always holds the undo record of the last apply, which that apply replaces.
 pub const DEFAULT_STATE: &str = "/var/lib/croit-flashstore/host-tune.json";
 
 /// CLI of `croit-flashstore-tool host-tune`: `args` are the flags after the subcommand.
@@ -693,25 +948,42 @@ fn run_with<X: Runner>(h: &mut HostSys<X>, a: &Args, format: Format, root: &Path
         if need_priv("--revert") {
             return EXIT_PRIV;
         }
-        let rows = match revert(h, sf) {
-            Ok(r) => r,
+        let out = match revert(h, sf) {
+            Ok(Some(o)) => o,
+            Ok(None) => {
+                if format.is_json() {
+                    let v = json!({
+                        "schema": 1, "mode": "revert", "state_file": sf.display().to_string(),
+                        "summary": {"operations": 0, "failed": 0, "left": 0, "exit_code": EXIT_OK},
+                        "operations": [],
+                        "detail": "nothing to revert: no state file",
+                    });
+                    println!("{}", format.doc(&v));
+                } else {
+                    println!(
+                        "host-tune: nothing to revert: no state file {}",
+                        sf.display()
+                    );
+                }
+                return EXIT_OK;
+            }
             Err(e) => {
                 eprintln!("host-tune: {e}");
                 return EXIT_FAILED;
             }
         };
-        let failed = rows.iter().filter(|r| r.error.is_some()).count();
+        let failed = out.rows.iter().filter(|r| r.error.is_some()).count();
         let code = i32::from(failed > 0);
         if format.is_json() {
             let v = json!({
                 "schema": 1, "mode": "revert", "state_file": sf.display().to_string(),
-                "summary": {"operations": rows.len(), "failed": failed, "exit_code": code},
-                "operations": rows.iter().map(|r| json!({"check": r.check, "operation": r.op, "error": r.error})).collect::<Vec<_>>(),
+                "summary": {"operations": out.rows.len(), "failed": failed, "left": out.left, "exit_code": code},
+                "operations": out.rows.iter().map(|r| json!({"check": r.check, "operation": r.op, "error": r.error.as_ref().map(ToString::to_string)})).collect::<Vec<_>>(),
             });
             println!("{}", format.doc(&v));
         } else {
             println!("host-tune revert {}", sf.display());
-            for r in &rows {
+            for r in &out.rows {
                 println!(
                     "  {:<6} [{}] {}{}",
                     if r.error.is_some() { "failed" } else { "ok" },
@@ -720,7 +992,17 @@ fn run_with<X: Runner>(h: &mut HostSys<X>, a: &Args, format: Format, root: &Path
                     r.error.as_ref().map_or(String::new(), |e| format!(": {e}"))
                 );
             }
-            println!("{} operations, {failed} failed", rows.len());
+            println!("{} operations, {failed} failed", out.rows.len());
+            if out.left > 0 {
+                println!(
+                    "{} state entr{} kept for a later --revert, holding only the operations that did not run (every \
+                     replayed operation is dropped)",
+                    out.left,
+                    if out.left == 1 { "y" } else { "ies" }
+                );
+            } else {
+                println!("state file removed: nothing left to revert");
+            }
         }
         return code;
     }

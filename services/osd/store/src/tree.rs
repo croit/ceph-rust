@@ -103,6 +103,9 @@ pub struct TreeCfg {
     pub shard: u32,
     /// Cache budget in pages (soft: dirty and in-flight pages are never evicted).
     pub cache_pages: usize,
+    /// Dirty pages above which the shard refuses new txns (`ShardCfg::dirty_hard_pages`): the most dirty pages the CLOCK
+    /// must step over, part of the page reserve loans leave ([`Tree::lending_floor`]).
+    pub dirty_hard: usize,
     /// Max pages one range operation may touch (probe).
     pub max_walk: usize,
     /// New and rebuilt interior pages use the compact format (adr 0021 am. 13); existing pages keep theirs.
@@ -113,7 +116,7 @@ pub struct TreeCfg {
 }
 
 /// A page the caller must read: `addr`, expected crc (from the parent) and level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Want {
     pub addr: u64,
     pub crc: u32,
@@ -123,6 +126,40 @@ pub struct Want {
     /// A leaf read for a range scan (its miss or its readahead): cached without a reference (adr 0021 S5, scan-resistant
     /// cache), so a long listing does not push the point-op working set out; a point access references it as usual.
     pub scan: bool,
+}
+
+/// The tree's want list: the wants in the order they were asked for, and the same wants as a set, so a probe that
+/// misses `n` pages costs `O(n)` and not `O(n^2)` (a cold range of tens of thousands of leaves, e.g. the fragments of
+/// a PG log's large values, held the core for minutes with a linear `contains` per miss).
+#[derive(Debug, Default)]
+struct WantQ {
+    v: Vec<Want>,
+    set: crate::fx::FxSet<Want>,
+}
+
+impl WantQ {
+    /// Queue `w` unless an equal want is queued already.
+    fn push_new(&mut self, w: Want) {
+        if self.set.insert(w) {
+            self.v.push(w);
+        }
+    }
+    /// Queue `w` (no duplicate check: the caller tracks its own, e.g. the drain's in-flight list).
+    fn push(&mut self, w: Want) {
+        self.set.insert(w);
+        self.v.push(w);
+    }
+    fn len(&self) -> usize {
+        self.v.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.v.is_empty()
+    }
+    /// Move every want to `out` (asking order kept); the list is empty afterwards.
+    fn take_into(&mut self, out: &mut Vec<Want>) {
+        out.append(&mut self.v);
+        self.set.clear();
+    }
 }
 
 /// The segment a freeze writes: sealed pages, and the page being filled `(fill, addr)`.
@@ -253,6 +290,19 @@ pub struct TreeStats {
     /// scan queue (before the CLOCK).
     pub scan_loads: u64,
     pub scan_evictions: u64,
+    /// Listing leaf misses (each one parks the listing until the leaf lands); `scan_late`: of those, the leaf was
+    /// already asked for by the cursor's read-ahead window (read ahead, not landed yet).
+    pub scan_misses: u64,
+    pub scan_late: u64,
+    /// Listing leaf reads submitted at the page right after one of the shard's last few listing leaf reads
+    /// (`Shard::pump_wants`, issue order = each read-ahead's key order; a few, as listings of several objects interleave):
+    /// the reads one device command could merge (adr 0816).
+    pub scan_reads_next: u64,
+    /// Listing leaf reads submitted at the page right before one of those (a range laid out in descending address order,
+    /// e.g. leaves a split created right to left), and those otherwise within 8 pages of one: what reverse-order or
+    /// gap-tolerant merging could reach (fix 5 layout diagnostic).
+    pub scan_reads_prev: u64,
+    pub scan_reads_near: u64,
     pub evictions: u64,
     /// CLOCK hand steps (eviction and aging, [`Tree::age`]): the hand's pace is the cache's eviction pressure.
     pub hand_steps: u64,
@@ -278,6 +328,9 @@ pub struct TreeStats {
     /// reached (`delta_room`); the rest: the ops alone exceed `entry_max`.
     pub declined_chain: u64,
     pub declined_room: u64,
+    /// Room declines at the RAM cap / delta page bound (both may apply).
+    pub declined_ram: u64,
+    pub declined_pages: u64,
     pub delta_folded: u64,
     /// Segment cleaning (relog): chains copied forward, segments freed by it.
     pub relog_chains: u64,
@@ -292,6 +345,9 @@ pub struct TreeStats {
     /// Background compaction (adr 0021 am. 33): leaves merged, candidates dropped (queue full).
     pub compacted: u64,
     pub compact_dropped: u64,
+    /// Pages the prefetch walks ([`Tree::prefetch_some`], [`Tree::prefetch_range`]) visited or asked for: a walk per
+    /// completed read over a whole range shows here as a multiple of the range's pages.
+    pub prefetch_visits: u64,
 }
 
 /// Result of [`Tree::shape`].
@@ -354,6 +410,20 @@ pub struct ScanCursor {
     /// it does not push the point-op working set out of the cache (adr 0021 S5). Point-style range reads (extent maps,
     /// refcount runs) keep their leaves referenced.
     pub cold: bool,
+    /// An omap listing (adr 0816): the leaves it walks whole feed the tree's mean entries and bytes per listing leaf
+    /// ([`Tree::listing_leaf`]) that size its read-ahead window. Object-name listings, checks and recompaction walk other
+    /// leaves and do not.
+    pub measure: bool,
+    /// Set by a leaf miss of a deep-window cursor (adr 0818): the leaves from the missed one through the window (`ra`)
+    /// in its level-1 parent that are not resident (queued or in flight, the missed one included); 0 = no such miss.
+    pub miss_cold: u32,
+    /// Read-ahead bound when the cursor's `end` is a temporary stop below the range's end (the pile overlay scan walks a
+    /// listing window by window, adr 0815 am. 1): `ra_topup` reads ahead up to this key instead. Empty: up to `end`.
+    pub ra_end: Vec<u8>,
+    /// Pile chunks the overlay scan's current window holds, by (pile run, chunk) (adr 0815 am. 18): a window that misses
+    /// keeps the chunks it already decoded, so each retry needs only the missing ones, whatever the shared chunk memo
+    /// evicted meanwhile. Released when the window completes.
+    pub pile_pins: Vec<((u64, usize), std::sync::Arc<crate::olsm::run::Chunk>)>,
 }
 
 impl ScanCursor {
@@ -365,6 +435,10 @@ impl ScanCursor {
             ra_win: 0,
             ra: 0,
             cold: false,
+            measure: false,
+            miss_cold: 0,
+            ra_end: Vec::new(),
+            pile_pins: Vec::new(),
         }
     }
 
@@ -377,6 +451,13 @@ impl ScanCursor {
     /// Same range as a listing (see `cold`).
     pub fn listing(mut self) -> ScanCursor {
         self.cold = true;
+        self
+    }
+
+    /// An omap listing: a listing (`cold`) whose walked leaves are measured (`measure`).
+    pub fn omap_listing(mut self) -> ScanCursor {
+        self.cold = true;
+        self.measure = true;
         self
     }
 }
@@ -676,7 +757,7 @@ pub struct Tree {
     /// Free slots whose page buffer was given back ([`Tree::drop_clean`], [`Tree::set_cap`]): `free[..released]`; the next
     /// page in such a slot allocates one.
     released: usize,
-    /// Page budget the CLOCK evicts to: `cache_pages` at mount, then what the device's page pool gives the shard
+    /// Page credits including loans: `cache_pages` at mount, then what the device's page pool gives the shard
     /// ([`crate::pagepool`]). `cfg.cache_pages` stays the shard's own share (txn budget, walk and readahead bounds).
     cap: usize,
     map: AddrMap,
@@ -694,7 +775,7 @@ pub struct Tree {
     spare_chunks: Vec<Vec<u8>>,
     /// Pages per arena chunk: the shard's largest device write ([`Tree::set_ckpt_chunk`]).
     chunk_pages: usize,
-    wants: Vec<Want>,
+    wants: WantQ,
     /// Pages the failed lookups since the last `miss_log_clear` missed (wake tokens, adr 0043 am. 9).
     mlog: crate::toks::Toks<8>,
     /// Residency leases (adr 0043 am. 18): page address -> leases pinning it. `shrink` never evicts a pinned page; empty
@@ -705,9 +786,18 @@ pub struct Tree {
     pub(crate) dependencies: crate::dependencies::Dependencies,
     bad: Vec<(u64, StoreError)>,
     hand: usize,
+    /// Release generation: bumped by every change that can make a cached page evictable (an install moves the protect
+    /// window, a page turns clean, a write completes, a lease ends).
+    rel: u64,
+    /// CLOCK steps without an eviction or a cleared reference, and the release generation they were taken at.
+    hand_idle: (u64, usize),
     /// Inside [`Tree::scan`] of a listing cursor: leaf accesses set no CLOCK reference, leaf misses and readahead are read
     /// as scan pages (`Want::scan`).
     scanning: bool,
+    /// Listing leaves as seen by [`Tree::scan`] (leaves walked whole by a listing cursor): moving averages of their
+    /// entries and entry bytes (key + raw value), times 16 (0 = none seen yet). Sizes a listing's read-ahead window.
+    list_ents16: u32,
+    list_bytes16: u32,
     /// Scan pages in load order `(slot, seq)`: `shrink` evicts these first (entries of pages gone since are skipped).
     scan_q: VecDeque<(u32, u64)>,
     seq: u64,
@@ -763,7 +853,21 @@ pub struct Tree {
     dead_frozen_gen: u64,
     /// Leaf deltas (adr 0021 am. 19).
     deltas: bool,
-    delta_cap: usize,
+    delta_base: usize,
+    /// Tree page credits held by chains; derived at mount and checkpoint start.
+    delta_lent: usize,
+    /// The loan the last relog converged to (`delta_lent` before this checkpoint's adjustment).
+    delta_lent_prev: usize,
+    /// The last page pool exchange left demand unmet that the loan held back ([`crate::pagepool`]).
+    page_short: bool,
+    /// Chain RAM the last freeze declined for the RAM cap, including cold leaves ([`ChainSet::entry_cost`]).
+    ram_short: usize,
+    /// Chain RAM the last freeze asked for: its chosen entries plus `ram_short`.
+    delta_demand: usize,
+    /// RAM of the chains the last freeze extended: in use, not idle.
+    delta_active: usize,
+    /// Lending was adjusted for this sliced checkpoint start.
+    delta_prepared: bool,
     meta_growable: usize,
     touch_max: usize,
     entry_max: usize,
@@ -789,7 +893,7 @@ pub struct Tree {
     pending_delta: usize,
     /// Number of the freeze in progress or last begun (wrapping, never 0; 0 = none yet).
     fz_no: u32,
-    /// Entry bytes of hot leaves (settled by the previous freeze too) the freeze in progress (until the next
+    /// Chain RAM ([`ChainSet::entry_cost`]) of hot leaves (settled by the previous freeze too) the freeze in progress (until the next
     /// `freeze_begin`: the last one) chose / declined for the RAM cap ([`Tree::delta_room`]): what the next
     /// checkpoint folds old chains for ([`Tree::delta_victims`]).
     hot_chosen: usize,
@@ -847,14 +951,18 @@ impl Tree {
             retired: Vec::new(),
             spare_chunks: Vec::new(),
             chunk_pages: 1,
-            wants: Vec::new(),
+            wants: WantQ::default(),
             mlog: Default::default(),
             pins: Default::default(),
             pin_log: None,
             dependencies: Default::default(),
             bad: Vec::new(),
             hand: 0,
+            rel: 0,
+            hand_idle: (0, 0),
             scanning: false,
+            list_ents16: 0,
+            list_bytes16: 0,
             scan_q: VecDeque::new(),
             seq: 0,
             meta,
@@ -892,7 +1000,14 @@ impl Tree {
             dead_gen: 0,
             dead_frozen_gen: 0,
             deltas: false,
-            delta_cap: 0,
+            delta_base: 0,
+            delta_lent: 0,
+            delta_lent_prev: 0,
+            page_short: false,
+            ram_short: 0,
+            delta_demand: 0,
+            delta_active: 0,
+            delta_prepared: false,
             meta_growable: 0,
             touch_max: 0,
             entry_max: 0,
@@ -948,7 +1063,7 @@ impl Tree {
     /// free slots, given back by a cache drop or a lower cap ([`Tree::set_cap`]). The data cache may use them meanwhile
     /// (adr 0633-data-cache-envelope).
     pub fn unallocated_bytes(&self) -> u64 {
-        self.cap.saturating_sub(self.held()) as u64 * self.cfg.psz as u64
+        self.page_cap().saturating_sub(self.held()) as u64 * self.cfg.psz as u64
     }
 
     /// Slab slots (cached pages and free slots): what one revolution of the CLOCK hand covers.
@@ -961,7 +1076,7 @@ impl Tree {
         self.slab.len() - self.released
     }
 
-    /// Page budget the CLOCK evicts to (see `Tree::cap`).
+    /// Page credits including loans (see `Tree::cap`).
     pub fn cap(&self) -> usize {
         self.cap
     }
@@ -971,7 +1086,7 @@ impl Tree {
     /// operations only.
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
-        let keep = buffer_mark(cap).max(self.resident);
+        let keep = buffer_mark(self.page_cap()).max(self.resident);
         while self.held() > keep && self.released < self.free.len() {
             let s = self.free[self.released] as usize;
             self.slab[s].buf = Box::default();
@@ -982,7 +1097,7 @@ impl Tree {
     /// Cached pages are over the bounded overshoot of the budget ([`buffer_mark`]): the shard shrinks even with page reads
     /// in flight.
     pub fn over_mark(&self) -> bool {
-        self.resident > buffer_mark(self.cap)
+        self.resident > buffer_mark(self.page_cap())
     }
 
     /// RAM held by this tree (operator memory accounting, `dump_mempools`): resident page images, delta tracking
@@ -1081,6 +1196,7 @@ impl Tree {
         p.dcrc = 0;
         self.seq += 1;
         p.seq = self.seq;
+        self.rel += 1;
         self.map.insert(addr, s);
         s
     }
@@ -1200,7 +1316,13 @@ impl Tree {
     pub fn set_delta(&mut self, on: bool, relog: bool, cap: usize, segs: Vec<SegDir>) {
         self.deltas = on;
         self.relog = relog;
-        self.delta_cap = cap;
+        self.delta_base = cap;
+        self.delta_lent = 0;
+        self.delta_lent_prev = 0;
+        self.ram_short = 0;
+        self.delta_demand = 0;
+        self.delta_active = 0;
+        self.delta_prepared = false;
         let psz = self.cfg.psz;
         // cap 0: chains of the store are still read and drained, but no new delta is written
         self.touch_max = if cap > 0 { psz / 4 } else { 0 };
@@ -1242,6 +1364,110 @@ impl Tree {
         self.chains.bytes()
     }
 
+    /// Live RAM cap of the leaf delta chains: base plus lent page credits.
+    pub fn delta_cap(&self) -> usize {
+        self.cap_with(self.delta_lent)
+    }
+
+    fn cap_with(&self, lent: usize) -> usize {
+        self.delta_base + lent * self.page_ram()
+    }
+
+    pub fn delta_chains(&self) -> usize {
+        self.chains.len()
+    }
+
+    pub fn delta_lent_pages(&self) -> usize {
+        self.delta_lent
+    }
+
+    /// RAM exchanged for one page credit: its buffer and slab slot.
+    fn page_ram(&self) -> usize {
+        self.cfg.psz + std::mem::size_of::<Page>()
+    }
+
+    /// Credits available to page buffers: the cap after the loan. `cap >= lent` holds: lending is bounded by the cap
+    /// and the page pool never gives below `floor + lent` ([`crate::pagepool`]); only tests set a cap directly.
+    fn page_cap(&self) -> usize {
+        debug_assert!(self.cap >= self.delta_lent, "cap below the loan");
+        self.cap.saturating_sub(self.delta_lent)
+    }
+
+    /// Page reserve new loans leave: the pages the CLOCK may be unable to evict, the protect window (the txn page budget,
+    /// [`Tree::evict_to`]) plus the dirty pages up to the hard mark. Below it the eviction target is unreachable and every
+    /// shrink walks the whole slab for nothing. `dirty_hard` is the admission mark, not an exact cap, so the bound is a
+    /// soft target. The pool may still take the page part below it (aging, debt repayment in `pagepool`), as without
+    /// loans; a shrink that then finds nothing evictable parks the hand instead of walking ([`Tree::evict_to`]).
+    fn lending_floor(&self) -> usize {
+        (self.txn_page_budget() + self.cfg.dirty_hard).max(crate::obj::MIN_CACHE_PAGES)
+    }
+
+    pub(crate) fn set_page_short(&mut self, short: bool) {
+        self.page_short = short;
+    }
+
+    /// Credits chains of `bytes` RAM need above the base.
+    fn lent_for(&self, bytes: usize) -> usize {
+        bytes
+            .saturating_sub(self.delta_base)
+            .div_ceil(self.page_ram())
+    }
+
+    /// Adjust once before the sliced fold, or at freeze begin if no fold ran: the chains held plus one more freeze of
+    /// the demand the last one measured, within the bound. Steady demand thus finds room without a decline; whatever
+    /// exceeds it returns without a fold.
+    fn prepare_delta(&mut self) {
+        if self.delta_prepared {
+            return;
+        }
+        self.delta_prepared = true;
+        if self.chains.is_empty() {
+            self.chains.clear(); // retire the empty hash table between operations, too
+        }
+        self.delta_lent_prev = self.delta_lent;
+        self.delta_lent = self
+            .lent_for(self.chains.bytes().saturating_add(self.delta_demand))
+            .min(self.cap.saturating_sub(self.lending_floor()));
+        self.set_cap(self.cap);
+    }
+
+    /// Mount, before the first checkpoint: drop the chains whose base page the durable image does not hold. The chains
+    /// come from the delta segments of every run before, so a chain whose base leaf was rewritten whole or freed then
+    /// is loaded again on every mount: [`Tree::drop_chain`] reached only RAM, and the entries stay in their segment while
+    /// a live chain holds it. Kept, such a chain holds `delta_cap` RAM, pins its segment and is relogged with every
+    /// checkpoint, although no leaf at its address applies it any more: the leaf image the chain was recorded against is
+    /// gone, and the address is either free or holds another page. Only stale chains go, by two facts of the image: a
+    /// live base page is a used page of the durable meta image ([`MetaAlloc::get`], the page-level map the mount
+    /// validates for every page the image itself lists; the block allocator cannot answer this, its base meta area lies
+    /// outside the data region and a cell's pages are one extent), and a page the image itself occupies (delta page,
+    /// elastic meta image page, detached-subtree root, never a leaf) cannot be the leaf its chain was recorded against.
+    /// A chain whose address holds a tree page now is dropped when that page is read ([`Tree::install`]).
+    pub fn drop_stale_chains(&mut self) {
+        if !self.deltas {
+            return;
+        }
+        let mut own: Vec<u64> = self.blob_cur.clone();
+        own.extend(self.dead.iter().map(|d| d.addr));
+        for s in &self.segs {
+            own.extend(s.pages.iter().map(|p| p.0));
+        }
+        own.sort_unstable();
+        let (geom, meta) = (&self.geom, &self.meta);
+        self.chains.retain(|a| {
+            own.binary_search(&a).is_err()
+                && geom
+                    .page_idx(a)
+                    .or_else(|| meta.cell_page_idx(a, geom.bpp))
+                    .is_some_and(|i| meta.get(i))
+        });
+        // Loaded chains borrow from an empty cache before any checkpoint can fold them.
+        self.delta_lent = self
+            .lent_for(self.chains.bytes())
+            .min(self.cap.saturating_sub(self.lending_floor()));
+        self.delta_lent_prev = self.delta_lent;
+        self.set_cap(self.cap);
+    }
+
     pub fn delta_segments(&self) -> usize {
         self.segs.len()
     }
@@ -1268,10 +1494,19 @@ impl Tree {
     /// [`Tree::set_meta_growable`]) so delta pages never starve ordinary tree pages. Segment cleaning (relog) copies the
     /// live chains of a segment forward, so its write amplification is about `bound / (bound - live)`, at most 4/3 while
     /// the RAM term binds. Counting only the pages a young elastic meta area holds made relog copy each live chain about
-    /// three times on ice-a (doc/perf/store-create-bytes-20261024.md, adr 0021 am. 66).
+    /// three times on lab-a (doc/perf/store-create-bytes-20261024.md, adr 0021 am. 66).
+    ///
+    /// The RAM term follows the loan. A smaller loan applies to room and the page-bound fold only after one relog
+    /// targeted it ([`Tree::delta_page_bound`] of the current loan), so a shrink never declines or folds before segment
+    /// cleaning had its chance.
     pub fn delta_max_pages(&self) -> usize {
+        self.delta_page_bound(self.delta_lent.max(self.delta_lent_prev))
+    }
+
+    /// Page bound at a loan of `lent` credits ([`Tree::delta_max_pages`]).
+    fn delta_page_bound(&self, lent: usize) -> usize {
         let meta = self.meta.len() as usize + self.meta_growable;
-        (4 * self.delta_cap / self.cfg.psz).min((meta / 16).max(4))
+        (4 * self.cap_with(lent) / self.cfg.psz).min((meta / 16).max(4))
     }
 
     /// Meta pages elastic growth can still add (shard, at each checkpoint start; 0 for a fixed meta area or while
@@ -1286,48 +1521,47 @@ impl Tree {
     /// behaves as without deltas.
     fn delta_room(&self, pending: usize) -> bool {
         let psz = self.cfg.psz;
-        self.chains.bytes() <= self.delta_cap
+        self.chains.bytes() <= self.delta_cap()
             && self.delta_pages() <= self.delta_max_pages()
             // the directory entries of this freeze's segment fit the meta image next to the reserved sections
             && self.meta.blob_len() + self.ext_reserve() + 12 * (pending / psz + 3)
                 <= crate::alloc::blob_max_len(psz)
     }
 
-    /// Chains to fold back into whole pages before the next freeze, oldest first, each one a leaf to load and write
-    /// (`(addr, crc, route key)`):
-    /// - the delta segments occupy more pages than allowed (chains of cold leaves pin old segments): [`MAX_FOLD`];
-    /// - the last freeze declined entries of hot leaves (settled by the freeze before too) for the RAM cap: chains until
-    ///   the cap has room for what that freeze chose and lacked for hot leaves once more.
-    ///   Segment cleaning (relog) keeps the page bound, so without this chains whose leaves went cold held the cap for
-    ///   good and every hot leaf was written whole (e9455 osd.0: ~0 delta entries vs 50-70k per shard and minute on its
-    ///   peers, 2.5x checkpoint pages, doc/perf/straggler-1s-20261101.md). Oldest first = cold first: a hot chain is
-    ///   young (it reaches `chain_max` and its leaf is written whole), a cold one only ages. A fold (a leaf load and a
-    ///   whole write) pays off only for room a leaf keeps using: a hot leaf's chain saves a whole write per checkpoint,
-    ///   while room for leaves dirty once in a while (a working set far beyond the cap) is folded again before their
-    ///   next change (`small_updates` over 200k keys: +50 % reads for -6 % writes when every decline counted).
-    ///   Returns the victims `[from, from + max)` of this checkpoint and how many it has (the sliced start folds them in
-    ///   windows, adr 0021 am. 80).
+    /// Fold oldest chains for the page bound, hot demand beyond the lending bound, or idle loans while pages are short.
+    /// The sliced checkpoint start keeps one victim list across retries.
     pub fn delta_victims(&mut self, from: usize, max: usize) -> (Vec<(u64, u32, Vec<u8>)>, usize) {
         if !self.deltas {
             return (Vec::new(), 0);
         }
-        let (want, cap) = if self.delta_pages() > self.delta_max_pages() {
-            (usize::MAX, MAX_FOLD)
-        } else if self.hot_short > 0 {
-            // demand = what the last freeze chose and lacked for hot leaves. The freeze about to start still sees today's
-            // room (folded chains leave at its end), the next one gets what the fold frees: room for both, at most one
-            // demand
-            let demand = self.hot_chosen + self.hot_short;
-            let room = self.delta_cap.saturating_sub(self.chains.bytes());
-            ((2 * demand).saturating_sub(room).min(demand), usize::MAX)
-        } else {
-            return (Vec::new(), 0);
-        };
-        // chosen once per checkpoint (its start is sliced and retried while the leaves load): the windows of one start
-        // index the same list whatever txns did between them (`State::delta_gc`)
-        let v = self
-            .victims
-            .get_or_insert_with(|| self.chains.victims(want, cap));
+        self.prepare_delta();
+        if self.victims.is_none() {
+            let (want, cap) = if self.delta_pages() > self.delta_max_pages() {
+                (usize::MAX, MAX_FOLD)
+            } else if self.ram_short == 0 && self.page_short && self.delta_lent > 0 {
+                // Idle chains only: the chains the last freeze extended are in use, and folding them would bring their
+                // demand back as declines and a regrown loan. The retained table is no chain RAM a fold frees.
+                (
+                    self.chains
+                        .chain_ram()
+                        .saturating_sub(self.delta_active)
+                        .min(self.chains.bytes().saturating_sub(self.delta_base)),
+                    MAX_FOLD,
+                )
+            } else if self.hot_short > 0 {
+                // The live cap includes this checkpoint's loan. Only demand that still lacks room drives a fold.
+                let demand = self.hot_chosen + self.hot_short;
+                (
+                    fold_want(self.chains.bytes(), self.delta_cap(), demand),
+                    usize::MAX,
+                )
+            } else {
+                (0, 0)
+            };
+            self.victims = Some(self.chains.victims(want, cap));
+        }
+        // Chosen once: txns and pool exchanges between sliced retries cannot change this checkpoint's list.
+        let v = self.victims.as_ref().expect("prepared delta victims");
         let end = from.saturating_add(max).min(v.len());
         (
             v.get(from..end).map_or_else(Vec::new, <[_]>::to_vec),
@@ -1424,9 +1658,7 @@ impl Tree {
             dead: false,
             scan,
         };
-        if !self.wants.contains(&w) {
-            self.wants.push(w);
-        }
+        self.wants.push_new(w);
         self.mlog.push(addr);
         if let Some(l) = &mut self.pin_log {
             l.push(addr);
@@ -1453,7 +1685,7 @@ impl Tree {
 
     /// Pages that must be read before the failed operation can succeed.
     pub fn take_wants(&mut self, out: &mut Vec<Want>) {
-        out.append(&mut self.wants);
+        self.wants.take_into(out);
     }
     /// Pages looked up and missed since the last [`Tree::miss_log_clear`].
     pub fn miss_log(&self) -> &crate::toks::Toks<8> {
@@ -1476,6 +1708,7 @@ impl Tree {
             *n -= 1;
             if *n == 0 {
                 self.pins.remove(&addr);
+                self.rel += 1;
             }
         }
     }
@@ -1547,10 +1780,19 @@ impl Tree {
             // first in line for eviction once out of the load protection window (`shrink`)
             self.slab[s as usize].flags &= !F_REF;
             self.stats.scan_loads += 1;
-            if self.scan_q.len() >= self.cap {
+            if self.scan_q.len() >= self.page_cap() {
                 self.scan_q.pop_front(); // only stale entries can be that old (the cache holds fewer pages)
             }
             self.scan_q.push_back((s, self.slab[s as usize].seq));
+        }
+        if self.deltas && self.chains.get(w.addr).is_some_and(|c| c.crc != w.crc) {
+            // A chain of another crc than the image read at this address is stale, never live: a chain belongs to the
+            // image it was recorded against, every whole write of a page takes a fresh address and frees the old one
+            // (`freeze_one`) and that free dropped the chain of the old image ([`Tree::drop_chain`]; a sliced freeze
+            // defers the drop to its end, and until then the old image is the one at the address). The address holds
+            // another image, so the chain's deltas can never be applied to it; kept, they are relogged forever. Also
+            // [`Tree::drop_stale_chains`], which covers a chain whose base address is still free at mount.
+            self.chains.remove(w.addr);
         }
         if self.deltas && w.level == 0 {
             // the deltas of earlier checkpoints bring the base image to its last durable state
@@ -1587,7 +1829,7 @@ impl Tree {
 
     /// Evict clean pages (CLOCK) until within budget. Call between operations only.
     pub fn shrink(&mut self) {
-        self.evict_to(self.cap, self.slab.len());
+        self.evict_to(self.page_cap(), self.slab.len());
     }
 
     /// Advance the CLOCK hand by up to `steps` slots as [`Tree::shrink`] does, stopping after `max` evictions: the pages
@@ -1598,7 +1840,9 @@ impl Tree {
     }
 
     /// Evict clean pages until at most `keep` are cached: listing leaves first, oldest first, then up to `steps` steps of
-    /// the CLOCK hand. Returns the pages evicted.
+    /// the CLOCK hand. Returns the pages evicted. A hand that went once around the slab without evicting or clearing a
+    /// reference found every page busy (dirty, in flight, pinned or in the protect window): it stays until the release
+    /// generation moves, so an unreachable target (soft budget, adr 0175) costs no walk per call.
     fn evict_to(&mut self, keep: usize, steps: usize) -> usize {
         let (n, before) = (self.slab.len(), self.resident);
         if n == 0 {
@@ -1625,8 +1869,11 @@ impl Tree {
                 self.stats.scan_evictions += 1;
             }
         }
+        if self.hand_idle.0 != self.rel {
+            self.hand_idle = (self.rel, 0);
+        }
         let mut budget = steps;
-        while self.resident > keep && budget > 0 {
+        while self.resident > keep && budget > 0 && self.hand_idle.1 < n {
             budget -= 1;
             self.hand = (self.hand + 1) % n;
             let pinned = self.is_pinned(self.slab[self.hand].addr);
@@ -1636,8 +1883,10 @@ impl Tree {
                 || p.seq + protect > self.seq
                 || pinned
             {
+                self.hand_idle.1 += 1;
                 continue;
             }
+            self.hand_idle.1 = 0;
             if p.flags & F_REF != 0 {
                 p.flags &= !F_REF;
                 continue;
@@ -2007,6 +2256,10 @@ impl Tree {
             } else {
                 let found = match self.find_leaf_fence(&cur.next) {
                     Err(StoreError::Miss) => {
+                        if cur.cold {
+                            self.stats.scan_misses += 1;
+                            self.stats.scan_late += u64::from(cur.ra_win > 0 && cur.ra > 0);
+                        }
                         // readahead: the next leaves of this scan are read in the same round (a cold scan would
                         // otherwise take one serial device read per leaf)
                         if cur.ra_win > 0 {
@@ -2015,6 +2268,7 @@ impl Tree {
                             if cur.ra == 0 {
                                 self.ra_topup(cur);
                             }
+                            cur.miss_cold = self.window_cold(cur.ra as usize);
                         } else {
                             self.readahead((max_entries.saturating_sub(ne) / 32).clamp(1, SCAN_RA));
                         }
@@ -2042,6 +2296,7 @@ impl Tree {
             let pl = key.len();
             let mut i = from;
             let mut stopped = false;
+            let nb0 = nb;
             while i < n {
                 if ne >= max_entries || nb >= max_bytes {
                     stopped = true;
@@ -2068,6 +2323,9 @@ impl Tree {
                 }
                 return Ok(ScanStatus::More);
             }
+            if cur.measure && from == 0 && n > 0 {
+                self.note_list_leaf(n, nb - nb0);
+            }
             if !has_fence {
                 cur.done = true;
                 return Ok(ScanStatus::Done);
@@ -2085,6 +2343,32 @@ impl Tree {
             stepped = self.step_leaf();
         }
         Ok(ScanStatus::Done)
+    }
+
+    /// A listing walked a whole leaf of `ents` entries and `bytes` entry bytes: moving averages (weight 1/8) in sixteenths.
+    fn note_list_leaf(&mut self, ents: usize, bytes: usize) {
+        fn avg(a: &mut u32, v: usize) {
+            let v = u32::try_from(v.saturating_mul(16)).unwrap_or(u32::MAX);
+            *a = if *a == 0 {
+                v
+            } else {
+                // a + (v - a) / 8 without signed arithmetic
+                (*a - *a / 8).saturating_add(v / 8)
+            };
+        }
+        avg(&mut self.list_ents16, ents);
+        avg(&mut self.list_bytes16, bytes);
+    }
+
+    /// Mean entries and entry bytes (key + raw value) of the leaves listings walked whole on this tree, rounded; `None`
+    /// before the first such leaf. A hint for sizing a listing's read-ahead window.
+    pub fn listing_leaf(&self) -> Option<(usize, usize)> {
+        (self.list_ents16 > 0).then(|| {
+            (
+                (self.list_ents16 as usize).div_ceil(16).max(1),
+                (self.list_bytes16 as usize).div_ceil(16).max(1),
+            )
+        })
     }
 
     /// The right sibling of the leaf the path ends in, without a descent: the next child of the same level-1 parent when it
@@ -2124,7 +2408,30 @@ impl Tree {
         if have >= win {
             return;
         }
-        cur.ra = (have + self.readahead_from(have, win - have, Some(&cur.end))) as u32;
+        let end: &[u8] = if cur.ra_end.is_empty() {
+            &cur.end
+        } else {
+            &cur.ra_end
+        };
+        cur.ra = (have + self.readahead_from(have, win - have, Some(end))) as u32;
+    }
+
+    /// At a leaf miss (the path ends at the missed leaf's level-1 parent): how many of the missed leaf and the `ra`
+    /// siblings after it in that parent are not resident (each will load or is dropped); at least 1. Leaves of the next
+    /// level-1 parent are not counted (the count may only fall short).
+    fn window_cold(&self, ra: usize) -> u32 {
+        let Some(&(ps, pi)) = self.path.last() else {
+            return 1;
+        };
+        let b = &self.slab[ps as usize].buf;
+        if self.slab[ps as usize].addr == NONE || page::level(b) != 1 {
+            return 1;
+        }
+        let hi = (pi as usize + 1 + ra).min(page::nslots(b));
+        let cold = (pi as usize..hi)
+            .filter(|&j| !self.map.contains_key(&page::int_child(b, j).0))
+            .count();
+        cold.max(1) as u32
     }
 
     /// Asks for the siblings `skip + 1 ..= skip + n` after the path's leaf (only those starting below `end`, when
@@ -2149,9 +2456,12 @@ impl Tree {
             (covered, at_end) =
                 self.ra_children(ps, pi as usize + 1 + skip, n, end, &mut ws, &mut kb);
         }
+        // the next level-1 parent: its children when the window crosses into it; the parent page itself already when the
+        // window is within one more window of this parent's end (resident by the time the window crosses, its leaves are
+        // asked for in that top-up instead of one round later)
         if let Some(end) = end
             && !at_end
-            && covered < n
+            && (covered < n || skip.saturating_add(n.saturating_mul(2)) >= rem)
             && let Some(&(gs, gi)) = self
                 .path
                 .len()
@@ -2188,9 +2498,7 @@ impl Tree {
                             dead: false,
                             scan: false, // interior: cached like any other
                         };
-                        if !ws.contains(&w) {
-                            ws.push(w);
-                        }
+                        ws.push_new(w);
                     }
                 }
             }
@@ -2209,7 +2517,7 @@ impl Tree {
         lo: usize,
         n: usize,
         end: Option<&[u8]>,
-        ws: &mut Vec<Want>,
+        ws: &mut WantQ,
         kb: &mut Vec<u8>,
     ) -> (usize, bool) {
         let b = &self.slab[ps as usize].buf;
@@ -2232,15 +2540,17 @@ impl Tree {
                 dead: false,
                 scan: self.scanning,
             };
-            if !self.map.contains_key(&addr) && !ws.contains(&w) {
-                ws.push(w);
+            if !self.map.contains_key(&addr) {
+                ws.push_new(w);
             }
         }
         (covered, false)
     }
 
-    /// Load the pages of `[a, b)` in parallel rounds (read path: an omap page's fragments); no-op when the range is
-    /// too big to be worth it. `Miss` = reads queued.
+    /// Load the pages of `[a, b)` in parallel rounds (read path: an omap page's fragments); `Ok` without loading the
+    /// rest when the range holds more than a quarter of the cache (resident and missing pages count alike, so a cold
+    /// range never queues more than that: the reads queued until the bound stay queued, a readahead of its start).
+    /// `Miss` = reads queued.
     pub fn prefetch_some(&mut self, a: &[u8], b: &[u8]) -> Result<()> {
         match self.probe_range_ex(a, b, self.cfg.cache_pages / 4, false) {
             Err(StoreError::TxnTooLarge) => Ok(()),
@@ -2880,6 +3190,7 @@ impl Tree {
     ) -> Result<()> {
         let (ends, skip) = mode;
         *visited += 1;
+        self.stats.prefetch_visits += !skip as u64;
         if *visited > limit {
             return Err(StoreError::TxnTooLarge);
         }
@@ -2906,7 +3217,17 @@ impl Tree {
         for (i, e) in kids {
             match self.child_slot(s, i) {
                 Ok(c) => self.probe_node(c, a, b, (e, skip), visited, miss, limit)?,
-                Err(StoreError::Miss) => *miss = true,
+                Err(StoreError::Miss) => {
+                    *miss = true;
+                    // a prefetch counts the pages it asks for too: a cold range must not queue more than `limit`
+                    if !skip {
+                        self.stats.prefetch_visits += 1;
+                        *visited += 1;
+                        if *visited > limit {
+                            return Err(StoreError::TxnTooLarge);
+                        }
+                    }
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -3828,6 +4149,11 @@ impl Tree {
             meta_used: 0,
             blob: None,
         };
+        self.prepare_delta();
+        self.delta_prepared = false;
+        self.ram_short = 0;
+        self.delta_demand = 0;
+        self.delta_active = 0;
         self.remap.clear();
         self.victims = None;
         self.pending_delta = 0;
@@ -3970,7 +4296,7 @@ impl Tree {
                     // relog down to the page bound minus what this freeze wrote (room for the next freeze)
                     let own = fz.seg.pages.len() + usize::from(fz.seg.fill.is_some());
                     let end = if self.deltas && self.relog {
-                        FzEnd::Relog(self.delta_max_pages().saturating_sub(own))
+                        FzEnd::Relog(self.delta_page_bound(self.delta_lent).saturating_sub(own))
                     } else {
                         FzEnd::Done
                     };
@@ -4223,6 +4549,7 @@ impl Tree {
             let p = &mut self.slab[s as usize];
             if p.addr == a {
                 p.flags &= !F_INFLIGHT;
+                self.rel += 1;
             }
         }
         crate::diag::lap(15, &mut dt);
@@ -4275,21 +4602,38 @@ impl Tree {
                     let chain_ok =
                         self.chains.chain_bytes(addr, crc) + 4 + ops.len() <= self.chain_max;
                     let fits = chain_ok && self.delta_room(self.pending_delta);
+                    // chain RAM this entry costs: a new chain also brings its fixed charge and route key
+                    let cost = if chain_ok {
+                        self.chains
+                            .entry_cost(addr, crc, route.len(), 4 + ops.len())
+                    } else {
+                        0
+                    };
                     if fits {
                         self.pending_delta += 4 + ops.len();
+                        self.delta_demand += cost;
                         if hot {
-                            self.hot_chosen += 4 + ops.len();
+                            self.hot_chosen += cost;
                         }
                         self.seg_push(&mut fz.fr, fz.lsn, &mut fz.seg, addr, crc, false, &ops);
-                        self.chains.add(addr, crc, self.delta_seq + 1, &route, &ops);
+                        self.delta_active +=
+                            self.chains.add(addr, crc, self.delta_seq + 1, &route, &ops);
                         fz.n_entries += 1;
                         self.stats.delta_entries += 1;
                     } else {
                         self.stats.delta_declined += 1;
                         if chain_ok {
                             self.stats.declined_room += 1;
-                            if hot && self.chains.bytes() > self.delta_cap {
-                                self.hot_short += 4 + ops.len(); // the RAM cap, not the page or image bound
+                            if self.chains.bytes() > self.delta_cap() {
+                                self.stats.declined_ram += 1;
+                                self.ram_short += cost;
+                                self.delta_demand += cost;
+                                if hot {
+                                    self.hot_short += cost;
+                                }
+                            }
+                            if self.delta_pages() > self.delta_max_pages() {
+                                self.stats.declined_pages += 1;
                             }
                         } else {
                             self.stats.declined_chain += 1;
@@ -4316,6 +4660,7 @@ impl Tree {
         let p = &mut self.slab[s as usize];
         p.flags &= !(F_DIRTY | F_MOD | F_NOTRK);
         self.ndirty -= 1;
+        self.rel += 1;
         self.touch_release(s);
         true
     }
@@ -4512,6 +4857,7 @@ impl Tree {
     pub fn page_written(&mut self, addr: u64) {
         if let Some(&s) = self.map.get(&addr) {
             self.slab[s as usize].flags &= !F_INFLIGHT;
+            self.rel += 1;
         }
     }
 
@@ -4641,6 +4987,64 @@ fn two_bufs(slab: &mut [Page], a: u32, b: u32) -> (&mut [u8], &mut [u8]) {
     }
 }
 
+/// Chain bytes a checkpoint folds for hot-leaf room ([`Tree::delta_victims`]): room for both the freeze about to start
+/// and the next one (`2 * demand`) less the room left under the RAM cap `cap`, at most one `demand`, plus the chains
+/// above the cap (held chains `bytes` can exceed it: a smaller `osd_memory_target` shrinks the cap), at most one more
+/// `demand` per checkpoint. The excess drains over several checkpoints: folding all of it in one made that checkpoint
+/// unbounded (every folded chain rewrites its leaf whole) and stalled store commits for seconds after a cold start.
+fn fold_want(bytes: usize, cap: usize, demand: usize) -> usize {
+    let excess = bytes.saturating_sub(cap).min(demand);
+    let room = cap.saturating_sub(bytes);
+    excess.saturating_add(demand.saturating_mul(2).saturating_sub(room).min(demand))
+}
+
+#[cfg(test)]
+mod fold_want_tests {
+    use super::fold_want;
+
+    /// Under the cap: room for two demands less what is left, at most one demand (unchanged rule).
+    #[test]
+    fn under_the_cap_folds_at_most_one_demand() {
+        assert_eq!(
+            fold_want(10, 100, 30),
+            0,
+            "room for both freezes: nothing to fold"
+        );
+        assert_eq!(
+            fold_want(80, 100, 30),
+            30,
+            "room 20 < 60: capped at one demand"
+        );
+        assert_eq!(fold_want(60, 100, 30), 20, "room 40: 60 - 40");
+    }
+
+    /// Over the cap: the excess is folded on top of one demand, at most one more demand per checkpoint (a bounded
+    /// checkpoint), so a large excess drains over several checkpoints.
+    #[test]
+    fn over_the_cap_folds_a_bounded_part_of_the_excess() {
+        assert_eq!(
+            fold_want(156, 100, 30),
+            30 + 30,
+            "excess 56 capped at one demand"
+        );
+        assert_eq!(
+            fold_want(110, 100, 30),
+            10 + 30,
+            "a small excess goes at once"
+        );
+        assert_eq!(
+            fold_want(100, 100, 30),
+            30,
+            "at the cap: one demand, no excess"
+        );
+        assert_eq!(
+            fold_want(usize::MAX, 0, usize::MAX / 2),
+            usize::MAX - 1,
+            "no overflow"
+        );
+    }
+}
+
 #[cfg(test)]
 mod slot_set_tests {
     use super::SlotSet;
@@ -4695,13 +5099,12 @@ mod hot_path_alloc_tests {
             data_blocks: 1000,
             ext: vec![],
             chunk_blocks: 0,
-            #[cfg(feature = "elastic")]
             lent: Vec::new(),
         }
     }
 
     /// One-leaf tree with real page addresses and leaf deltas on.
-    fn leaf_tree() -> Tree {
+    pub(super) fn leaf_tree() -> Tree {
         let psz = 4096;
         let geom = MetaGeom::new(&dir(), psz as u32).unwrap();
         let mut t = Tree::new(
@@ -4709,6 +5112,7 @@ mod hot_path_alloc_tests {
                 psz,
                 shard: 0,
                 cache_pages: 64,
+                dirty_hard: 64 * 3 / 8,
                 max_walk: 64,
                 compact_int: true,
                 bg_compact: false,
@@ -4745,6 +5149,329 @@ mod hot_path_alloc_tests {
 }
 
 #[cfg(test)]
+mod lending_tests {
+    use super::hot_path_alloc_tests::leaf_tree;
+    use super::*;
+
+    fn lending_tree() -> Tree {
+        let mut t = leaf_tree();
+        t.page_written(t.root_addr);
+        t.cfg.cache_pages = 16384;
+        t.cfg.dirty_hard = t.cfg.cache_pages * 3 / 8;
+        t.set_cap(t.cfg.cache_pages);
+        t.set_meta_growable(1 << 20);
+        t.delta_base = t.page_ram();
+        t
+    }
+
+    /// Base of chain addresses no page of a test tree takes (a freed or rewritten page would drop such a chain).
+    const IDLE: u64 = 1 << 62;
+
+    fn fill_chains(t: &mut Tree, n: u64) {
+        for a in 0..n {
+            t.chains.add(IDLE + a, 1, a, b"route", &[42; 100]);
+        }
+    }
+
+    #[test]
+    fn ram_declines_count_cold_leaves_and_drive_lending() {
+        let mut t = lending_tree();
+        fill_chains(&mut t, 100);
+        t.delta_base = 1;
+        let root = *t.map.get(&t.root_addr).unwrap();
+        t.slab[root as usize].fz_no = 0; // not settled by the previous freeze
+        t.put(b"k00", &[42; 100]).unwrap();
+        assert!(t.chains.get(t.root_addr).is_none(), "the leaf has no chain");
+        // A txn reserve as large as the cap leaves no credit to lend: the chains are over the RAM cap.
+        t.cfg.cache_pages = 2 * t.cap();
+        let fr = t.freeze(2).unwrap();
+        t.ckpt_complete(&fr.free_after);
+        assert_eq!(t.delta_lent, 0);
+        t.cfg.cache_pages = t.cap();
+        assert_eq!(t.stats.declined_ram, 1);
+        assert_eq!(t.stats.declined_pages, 0);
+        assert!(
+            t.ram_short > t.chains.entry_cost(u64::MAX, 0, 0, 4),
+            "a decline without a chain counts the new chain's fixed charge and route"
+        );
+        assert_eq!(t.delta_demand, t.ram_short);
+        assert_eq!(
+            t.hot_short, 0,
+            "cold demand must not become hot fold demand"
+        );
+        let want = t.lent_for(t.chains.bytes() + t.ram_short);
+        assert!(t.delta_victims(0, MAX_FOLD).0.is_empty());
+        assert_eq!(t.delta_lent, want);
+    }
+
+    #[test]
+    fn page_declines_are_separate_from_ram_declines() {
+        let mut t = leaf_tree();
+        // Fixed meta area: the segment page bound is four, while RAM has ample room.
+        for lsn in 2..9 {
+            t.put(b"k00", &[lsn as u8; 100]).unwrap();
+            let fr = t.freeze(lsn).unwrap();
+            t.ckpt_complete(&fr.free_after);
+        }
+        assert!(t.stats.declined_pages > 0);
+        assert_eq!(t.stats.declined_ram, 0);
+    }
+
+    #[test]
+    fn checkpoint_lending_is_paced_bounded_and_returned_without_a_fold() {
+        let mut t = lending_tree();
+        fill_chains(&mut t, 100);
+        let (cap, page_ram) = (t.cap(), t.page_ram());
+        let lent = (t.chains.bytes() + page_ram + 1 - t.delta_base).div_ceil(page_ram);
+        t.delta_demand = page_ram + 1;
+        assert!(t.delta_victims(0, MAX_FOLD).0.is_empty());
+        assert_eq!(
+            t.delta_lent, lent,
+            "the chains held plus one freeze of demand, rounded up once"
+        );
+        t.delta_victims(0, MAX_FOLD);
+        assert_eq!(t.delta_lent, lent, "a sliced retry cannot lend twice");
+        assert_eq!(t.delta_cap(), t.delta_base + lent * page_ram);
+        assert_eq!(t.page_cap() + t.delta_lent, cap);
+        assert_eq!(
+            t.unallocated_bytes(),
+            t.page_cap().saturating_sub(t.held()) as u64 * t.psz() as u64
+        );
+        // No dirty work is needed for freeze_begin to complete the checkpoint-start adjustment.
+        let fr = t.freeze(2).unwrap();
+        t.ckpt_complete(&fr.free_after);
+        assert_eq!(t.delta_demand, 0, "the freeze measured no demand");
+        t.delta_demand = usize::MAX;
+        t.delta_victims(0, MAX_FOLD);
+        assert_eq!(t.delta_lent, cap - t.lending_floor());
+        assert!(t.page_cap() >= t.txn_page_budget());
+        assert!(
+            t.delta_max_pages() > 4 * t.delta_base / t.psz(),
+            "segment RAM term uses the live cap"
+        );
+        let fr = t.freeze(3).unwrap();
+        t.ckpt_complete(&fr.free_after);
+        t.chains.clear();
+        assert_eq!(t.chains.bytes(), 0);
+        assert!(t.delta_victims(0, MAX_FOLD).0.is_empty());
+        assert_eq!(t.delta_lent, 0);
+        assert_eq!(t.page_cap(), cap);
+        assert_eq!(t.stats.delta_folded, 0);
+    }
+
+    #[test]
+    fn mount_over_base_borrows_without_folding() {
+        let mut t = lending_tree();
+        let (addr, crc) = (t.root_addr, t.root_crc);
+        let mut data = vec![0; t.psz()];
+        page::init(&mut data, page::DELTA, 0, 0, 0);
+        let mut fill = delta::PageFill::new(data);
+        fill.push(addr, crc, false, b"\0\0\x01\0\x03\0k00\x01\x01\0x");
+        let mut data = fill.finish();
+        let delta_addr = addr + t.geom.bpp;
+        let delta_crc = page::seal(&mut data, delta_addr, 2);
+        t.delta_base = 1;
+        t.load_delta_page(delta_addr, delta_crc, &data, 1).unwrap();
+        assert_eq!(t.resident_pages(), 1);
+        t.drop_clean();
+        assert_eq!(
+            t.resident_pages(),
+            0,
+            "mount starts with an empty page cache"
+        );
+        t.drop_stale_chains();
+        assert_eq!(t.chains.len(), 1);
+        assert_eq!(t.delta_lent, t.lent_for(t.chains.bytes()));
+        assert_eq!(t.delta_lent_prev, t.delta_lent);
+        assert!(t.delta_lent > 0 && t.chains.bytes() <= t.delta_cap());
+        assert!(t.delta_victims(0, MAX_FOLD).0.is_empty());
+        assert_eq!(t.stats.delta_folded, 0);
+    }
+
+    #[test]
+    fn give_back_folds_only_for_idle_chains_and_page_shortage() {
+        for short in [false, true] {
+            for ram_short in [0, 1] {
+                let mut t = lending_tree();
+                fill_chains(&mut t, 200);
+                t.delta_lent = t.lent_for(t.chains.bytes());
+                t.page_short = short;
+                t.ram_short = ram_short;
+                let (v, total) = t.delta_victims(0, MAX_FOLD);
+                if short && ram_short == 0 {
+                    assert_eq!(total, MAX_FOLD);
+                    assert_eq!(v.first().unwrap().0, IDLE, "oldest first");
+                    assert_eq!(v.last().unwrap().0, IDLE + (MAX_FOLD - 1) as u64);
+                    t.page_short = false;
+                    assert_eq!(t.delta_victims(1, 2).0, v[1..3]);
+                } else {
+                    assert_eq!(total, 0);
+                    assert!(v.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Lab regression (adr 0062 am. 8): a loan down to the txn budget left the CLOCK a target below its protect window
+    /// plus the dirty pages, and every shrink walked the whole slab without an eviction. The loan leaves both.
+    #[test]
+    fn a_loan_leaves_the_protect_window_and_dirty_marks_to_the_pages() {
+        let mut t = lending_tree();
+        t.set_cap(2 * t.cfg.cache_pages); // the pool gave this shard credits beyond its share
+        fill_chains(&mut t, 10);
+        t.delta_demand = usize::MAX;
+        t.delta_victims(0, MAX_FOLD);
+        assert!(t.delta_lent > 0);
+        assert_eq!(t.page_cap(), t.txn_page_budget() + t.cfg.dirty_hard);
+    }
+
+    /// Lab regression (adr 0062 am. 8): with every cached page busy (protect window, dirty, in flight, pinned) the shrink
+    /// target is unreachable; the hand went around the whole slab on every call (each `Shard::poll`). One revolution
+    /// without an eviction or a cleared reference parks it until a page can become evictable.
+    #[test]
+    fn an_unreachable_shrink_target_costs_no_walk_per_call() {
+        let mut t = leaf_tree();
+        for i in 0..1500u32 {
+            t.put(format!("x{i:05}").as_bytes(), &[7; 100]).unwrap();
+        }
+        let fr = t.freeze(2).unwrap();
+        t.ckpt_complete(&fr.free_after);
+        for &(a, _) in &fr.pages {
+            t.page_written(a);
+        }
+        assert_eq!(t.dirty_pages(), 0);
+        let protect = t.txn_page_budget();
+        assert!(
+            t.resident_pages() > protect,
+            "pages outside the window to evict"
+        );
+        // a lease holds the oldest page (outside the window) until the hand is parked
+        let oldest = (0..t.slab.len())
+            .filter(|&s| t.slab[s].addr != NONE)
+            .min_by_key(|&s| t.slab[s].seq)
+            .unwrap();
+        let held = t.slab[oldest].addr;
+        t.pin(held);
+        // a budget below the protect window: the newest `protect` installs cannot go
+        t.set_cap(4);
+        for _ in 0..4 {
+            t.shrink();
+        }
+        let (steps, res, ev) = (t.stats.hand_steps, t.resident_pages(), t.stats.evictions);
+        assert!(
+            res > 4 && res <= protect + 2,
+            "only the window and the leased page are left: {res}"
+        );
+        for _ in 0..10 {
+            t.shrink();
+        }
+        assert_eq!(
+            t.stats.hand_steps, steps,
+            "a parked hand walked the slab again"
+        );
+        assert_eq!(t.resident_pages(), res);
+        // the lease ends: the page can go, the hand moves again and evicts it
+        t.unpin(held);
+        t.shrink();
+        t.shrink();
+        assert!(t.stats.hand_steps > steps);
+        assert_eq!(t.stats.evictions, ev + 1);
+        assert!(!t.map.contains_key(&held));
+    }
+
+    #[test]
+    fn small_cache_cannot_lend_its_page_minimum() {
+        let mut t = leaf_tree();
+        fill_chains(&mut t, 10);
+        t.delta_demand = usize::MAX;
+        t.delta_victims(0, MAX_FOLD);
+        assert_eq!(t.delta_lent, 0);
+    }
+
+    /// Review finding: the page bound followed the live loan at once, so a smaller loan put the relogged segments over
+    /// it, folded MAX_FOLD chains and declined every delta of that freeze.
+    #[test]
+    fn a_shrinking_loan_keeps_its_page_bound_until_relog_targeted_the_smaller_one() {
+        let mut t = lending_tree();
+        t.relog = true;
+        t.delta_base = 1;
+        let page_ram = t.page_ram();
+        // A demand that, with the chains held, needs three credits while the segments fill towards their bound.
+        for lsn in 2..10 {
+            t.delta_demand = 3 * page_ram + 1 - t.chains.bytes();
+            assert!(t.delta_victims(0, MAX_FOLD).0.is_empty());
+            assert_eq!(t.delta_lent, 3);
+            t.put(b"k00", &[lsn as u8; 100]).unwrap();
+            let fr = t.freeze(lsn).unwrap();
+            t.ckpt_complete(&fr.free_after);
+        }
+        let (big, small) = (t.delta_page_bound(3), t.delta_page_bound(1));
+        assert!(small < big);
+        assert!(t.delta_pages() > small && t.delta_pages() <= big);
+        let entries = t.stats.delta_entries;
+        // The demand drops to one entry: the loan shrinks to one credit.
+        assert!(
+            t.delta_victims(0, MAX_FOLD).0.is_empty(),
+            "no page-bound fold"
+        );
+        assert_eq!((t.delta_lent, t.delta_lent_prev), (1, 3));
+        assert_eq!(t.delta_max_pages(), big, "room keeps the relogged bound");
+        t.put(b"k00", &[42; 100]).unwrap();
+        let fr = t.freeze(10).unwrap();
+        t.ckpt_complete(&fr.free_after);
+        assert_eq!(t.stats.delta_entries, entries + 1);
+        assert_eq!(t.stats.declined_room, 0, "no decline after the shrink");
+        assert!(t.delta_pages() <= small, "relog targeted the smaller bound");
+        // The next checkpoint applies the smaller bound; the segments already fit it.
+        assert!(t.delta_victims(0, MAX_FOLD).0.is_empty());
+        assert_eq!(t.delta_max_pages(), small);
+        assert_eq!(t.stats.delta_folded, 0);
+    }
+
+    /// Review finding: under steady page pressure every checkpoint without a RAM decline folded chains, and the declines
+    /// the zero headroom caused regrew the loan: fold and grow alternated.
+    #[test]
+    fn steady_page_pressure_neither_alternates_fold_and_grow() {
+        let mut t = lending_tree();
+        t.relog = true;
+        t.delta_base = 1;
+        // Idle chains, older than any segment, as a mount loads them.
+        for a in IDLE..IDLE + 100 {
+            t.chains.add(a, 1, 0, b"route", &[42; 100]);
+        }
+        t.delta_lent = t.lent_for(t.chains.bytes());
+        let (mut folds, mut grows) = (Vec::new(), Vec::new());
+        for lsn in 2..12 {
+            t.page_short = true;
+            let lent = t.delta_lent;
+            let (v, _) = t.delta_victims(0, MAX_FOLD);
+            grows.push(t.delta_lent > lent);
+            folds.push(v.len());
+            assert!(v.iter().all(|&(a, ..)| a >= IDLE), "only idle chains fold");
+            // the hot leaf changes every checkpoint
+            t.put(b"k00", &[lsn as u8; 100]).unwrap();
+            let fr = t.freeze(lsn).unwrap();
+            // a folded chain leaves with the freeze that rewrites its leaf whole
+            for &(a, ..) in &v {
+                t.chains.remove(a);
+            }
+            t.ckpt_complete(&fr.free_after);
+            assert_eq!(t.stats.declined_room, 0, "checkpoint {lsn}: a decline");
+        }
+        assert!(
+            (1..grows.len()).all(|i| !(folds[i - 1] > 0 && grows[i])),
+            "a fold regrew the loan: folds {folds:?}, grows {grows:?}"
+        );
+        assert_eq!(folds[..2], [MAX_FOLD, 100 - MAX_FOLD]);
+        assert!(
+            folds[2..].iter().all(|&n| n == 0),
+            "folds continue: {folds:?}"
+        );
+        assert!(t.delta_lent > 0, "the hot chain keeps its loan");
+    }
+}
+
+#[cfg(test)]
 mod corrupt_tree_tests {
     use super::*;
     use crate::layout::{MetaGeom, ShardDir};
@@ -4767,7 +5494,6 @@ mod corrupt_tree_tests {
             data_blocks: 1000,
             ext: vec![],
             chunk_blocks: 0,
-            #[cfg(feature = "elastic")]
             lent: Vec::new(),
         };
         let geom = MetaGeom::new(&dir, psz as u32).unwrap();
@@ -4776,6 +5502,7 @@ mod corrupt_tree_tests {
                 psz,
                 shard: 0,
                 cache_pages: 8192,
+                dirty_hard: 8192 * 3 / 8,
                 max_walk: 2048,
                 compact_int: true,
                 bg_compact: false,
@@ -5067,6 +5794,10 @@ mod record_probe_tests {
     /// Random multi-op records (puts that split, removals, range deletes overlapping each other, ends on separators) on a
     /// tree made cold before every record. Fails without the end rule ([`Ends`]).
     #[test]
+    #[cfg_attr(
+        not(feature = "soak"),
+        ignore = "T4: soak: cargo test -p store --features soak"
+    )]
     fn random_records_on_a_cold_tree_never_miss() {
         for lazy in [true, false] {
             let n = random_records(lazy, false);
@@ -5078,6 +5809,10 @@ mod record_probe_tests {
     /// As [`random_records_on_a_cold_tree_never_miss`], plus bursts of growing values that split leaves and interior pages
     /// before the record's later ops (a put stretch then a range delete: raw KV records only).
     #[test]
+    #[cfg_attr(
+        not(feature = "soak"),
+        ignore = "T4: soak: cargo test -p store --features soak"
+    )]
     fn random_records_with_put_bursts_never_miss() {
         for lazy in [true, false] {
             let n = random_records(lazy, true);
@@ -5171,5 +5906,110 @@ mod record_probe_tests {
         }
         verify(&mut st, &disk, &model);
         split_records
+    }
+
+    /// Leaves of the cold tree that a probe over everything asks for once the interior pages are resident (those are
+    /// loaded first); the wants are taken out.
+    fn cold_leaf_wants(t: &mut Tree, disk: &Disk) -> Vec<Want> {
+        loop {
+            match t.prefetch_range(b"", &[0xff]) {
+                Err(StoreError::Miss) => {
+                    let mut ws = Vec::new();
+                    t.take_wants(&mut ws);
+                    if ws.iter().all(|w| w.level == 0) {
+                        return ws;
+                    }
+                    for w in ws.iter().filter(|w| w.level > 0) {
+                        t.install(w, &disk[&w.addr]).unwrap();
+                    }
+                }
+                r => panic!("prefetch of a cold tree: {r:?}"),
+            }
+        }
+    }
+
+    /// Probes that run again before the reads land queue every missing page once, in the order of the first probe.
+    #[test]
+    fn repeated_cold_probes_queue_each_page_once() {
+        let (mut st, disk, _) = cold_state(false);
+        let t = &mut st.tree;
+        let first = cold_leaf_wants(t, &disk);
+        assert!(first.len() > 1000, "only {} leaves", first.len());
+        let addrs: std::collections::HashSet<u64> = first.iter().map(|w| w.addr).collect();
+        assert_eq!(addrs.len(), first.len(), "a leaf queued twice by one probe");
+        for _ in 0..3 {
+            assert!(matches!(
+                t.prefetch_range(b"", &[0xff]),
+                Err(StoreError::Miss)
+            ));
+            assert_eq!(t.wants_len(), first.len());
+        }
+        let mut again = Vec::new();
+        t.take_wants(&mut again);
+        assert_eq!(again, first);
+        assert!(!t.has_wants());
+        // taken out: the next probe asks again
+        assert!(matches!(
+            t.prefetch_range(b"", &[0xff]),
+            Err(StoreError::Miss)
+        ));
+        assert_eq!(t.wants_len(), first.len());
+    }
+
+    /// A prefetch of a cold range larger than its bound (a quarter of the cache) queues at most the bound and gives up
+    /// (`Ok`): it never asks for the whole range at once.
+    #[test]
+    fn a_cold_prefetch_queues_at_most_its_bound() {
+        let (mut st, disk, _) = cold_state(false);
+        let t = &mut st.tree;
+        let leaves = cold_leaf_wants(t, &disk).len();
+        t.cfg.cache_pages = 400;
+        let bound = t.cfg.cache_pages / 4;
+        assert!(leaves > 4 * bound, "only {leaves} leaves");
+        t.prefetch_some(b"", &[0xff]).unwrap();
+        let mut ws = Vec::new();
+        t.take_wants(&mut ws);
+        assert!(!ws.is_empty() && ws.len() <= bound, "{} wants", ws.len());
+        // a range within the bound loads completely
+        let (a, b) = (key(1000), key(1500));
+        loop {
+            match t.prefetch_some(&a, &b) {
+                Ok(()) => break,
+                Err(StoreError::Miss) => load(t, &disk),
+                Err(e) => panic!("prefetch: {e:?}"),
+            }
+        }
+        let mut out = Vec::new();
+        for i in 1000..1500 {
+            assert!(matches!(t.get(&key(i), &mut out), Ok(true)), "key {i}");
+        }
+    }
+
+    /// Queueing `n` missing pages costs O(n): 100 000 distinct pages, each missed twice, queue in well under the bound
+    /// (the linear duplicate check per miss this replaced made it ~5e9 comparisons: minutes, the boot-time stall of a
+    /// large PG log).
+    #[test]
+    fn many_missing_pages_queue_in_linear_time() {
+        let mut t = super::corrupt_tree_tests::tall_tree();
+        const M: u64 = 100_000;
+        let base = 1u64 << 40;
+        let t0 = std::time::Instant::now();
+        for _ in 0..2 {
+            for i in 0..M {
+                assert!(matches!(
+                    t.lookup(base + i, i as u32, 0),
+                    Err(StoreError::Miss)
+                ));
+            }
+        }
+        let took = t0.elapsed();
+        assert_eq!(t.wants_len(), M as usize);
+        let mut ws = Vec::new();
+        t.take_wants(&mut ws);
+        assert!(ws.iter().zip(base..).all(|(w, a)| w.addr == a));
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "queueing {M} missing pages took {took:?}"
+        );
     }
 }

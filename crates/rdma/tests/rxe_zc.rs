@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Zero-copy SEND on a real verbs device (soft-RoCE in lab/rdma-spike/rxe-teardown-test.sh): `Core::send_bytes` posts
+//! Zero-copy SEND on a real verbs device (soft-RoCE in internal/rdma-spike/rxe-teardown-test.sh): `Core::send_bytes` posts
 //! SGEs that point into a registered caller buffer (`ZcMem`) instead of copying into the send arena, and leases the buffer
 //! to the send queue until the covering WR retires (`rdma::tx`, Lease). A separate SEND owner counts lease retirement;
 //! the owned registration retains the underlying allocation until MR teardown.
@@ -28,7 +28,7 @@ fn cfg() -> CoreCfg {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn provider_type2_mw_probe_uses_a_real_allocation() {
     let dev = device();
     assert!(dev.probe_type2_mw().expect("type-2 MW probe"));
@@ -89,7 +89,7 @@ fn registered(dev: &Arc<Device>, len: usize) -> (Bytes, Arc<ZcMem>, Arc<AtomicUs
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn owned_registration_retains_backing_and_checks_exact_bounds() {
     let dev = device();
     let released = Arc::new(AtomicUsize::new(0));
@@ -132,7 +132,7 @@ fn owned_registration_retains_backing_and_checks_exact_bounds() {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn registration_is_bound_to_one_pd_and_cannot_be_replaced() {
     let dev = device();
     let foreign_pd = device();
@@ -197,7 +197,7 @@ fn pair(dev: &Arc<Device>) -> (Core, Core, u32, u32) {
 /// `Writable`): arrives byte-exact, no send slot is used, the buffer is released exactly once and only after the last
 /// byte arrived and the sender's completions retired it.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn zero_copy_send_arrives_byte_exact_and_releases_after_retirement() {
     const TOTAL: usize = 32 << 20;
     const SKIP: usize = 5; // unaligned start
@@ -282,7 +282,7 @@ fn zero_copy_send_arrives_byte_exact_and_releases_after_retirement() {
 /// Close / fault with zero-copy SENDs in flight: the leases leave the core with the detached QP and the buffer is
 /// released only when that QP is destroyed, once. Small chunks and unregistered memory take the copy path.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn detach_keeps_leases_until_the_qp_is_destroyed() {
     let dev = device();
     let (mut sc, mut rc, qs, qr) = pair(&dev);

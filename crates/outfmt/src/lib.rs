@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -61,6 +61,17 @@ impl Format {
             _ => self.doc(&Value::Array(rows.to_vec())),
         }
     }
+}
+
+/// Nearest-rank percentile of `sorted` (ascending sample), `q` in `0..=1`: rank `ceil(q * len)` clamped to
+/// `1..=len`, the definition the fio/benchrun latency reports use (a short sample's p99 is its maximum,
+/// `q = 0` is the smallest sample). `None` when the sample is empty.
+pub fn percentile(sorted: &[u64], q: f64) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = ((sorted.len() as f64 * q).ceil() as usize).clamp(1, sorted.len());
+    sorted.get(rank - 1).copied()
 }
 
 /// `--key=value` split into `--key value` (`--op=list` is accepted like `--op list`). Every command line of the daemon and
@@ -187,6 +198,27 @@ mod tests {
             extract(&s(&["--format=jsonl"]), true).unwrap().0,
             Format::Jsonl
         );
+    }
+
+    #[test]
+    fn percentile_is_nearest_rank() {
+        assert_eq!(percentile(&[], 0.5), None);
+        assert_eq!(percentile(&[7], 0.0), Some(7));
+        assert_eq!(percentile(&[7], 0.5), Some(7));
+        assert_eq!(percentile(&[7], 1.0), Some(7));
+        let v: Vec<u64> = (1..=100).collect();
+        assert_eq!(
+            (
+                percentile(&v, 0.0),
+                percentile(&v, 0.5),
+                percentile(&v, 0.99),
+                percentile(&v, 1.0)
+            ),
+            (Some(1), Some(50), Some(99), Some(100))
+        );
+        // nearest rank: ceil(len * q), so a short sample's p99 is its maximum
+        assert_eq!(percentile(&[1, 2], 0.99), Some(2));
+        assert_eq!(percentile(&[1, 2], 0.5), Some(1));
     }
 
     #[test]

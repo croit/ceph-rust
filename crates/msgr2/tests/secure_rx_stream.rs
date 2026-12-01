@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -7,7 +7,7 @@ use msgr2::{ConnSecret, Decoder, Encoder, Revision, Role};
 use std::time::Instant;
 
 #[test]
-#[ignore = "local receive/feed/authentication/ownership benchmark"]
+#[ignore = "T4: local receive/feed/authentication/ownership benchmark"]
 fn perf_secure_rx_stream() {
     let secret = ConnSecret::new(&[7; 64]).unwrap();
     for len in [1 << 20, 4 << 20] {

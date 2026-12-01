@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Single-core microbenchmarks of the msgr2 frame data path (review nt-wireperf, 2026-11-08): payload GB/s of one
@@ -62,7 +62,7 @@ fn cell(name: &str, bytes: usize, mut f: impl FnMut()) {
 
 /// NT-wireperf-01: a large front segment, partly fed, the rest received through a direct loan (copy + crc fused).
 #[test]
-#[ignore = "release microbenchmark"]
+#[ignore = "T4: release microbenchmark"]
 fn perf_rx_direct_front() {
     let segs = [payload(41, 1), payload(BIG, 2), Vec::new(), Vec::new()];
     let mut w = Vec::new();
@@ -86,7 +86,7 @@ fn perf_rx_direct_front() {
 
 /// NT-wireperf-02/03: a front rope (shared run inside the front) on the copying fallback (no reference sharing).
 #[test]
-#[ignore = "release microbenchmark"]
+#[ignore = "T4: release microbenchmark"]
 fn perf_tx_rope_fallback() {
     let rope = [(1, Bytes::from(payload(BIG, 3)))];
     let header = MsgHeader2::default().to_bytes();
@@ -118,7 +118,7 @@ fn perf_tx_rope_fallback() {
 
 /// NT-wireperf-03: a data segment in two parts (replicated/EC multipart) on the copying path.
 #[test]
-#[ignore = "release microbenchmark"]
+#[ignore = "T4: release microbenchmark"]
 fn perf_tx_parts() {
     let data = Bytes::from(payload(BIG / 2, 4));
     let more = [(Bytes::from(payload(BIG / 2, 5)), Default::default())];
@@ -150,7 +150,7 @@ fn perf_tx_parts() {
 
 /// NT-wireperf-03: contiguous messages through the copying emitter, large and small (small-frame overhead).
 #[test]
-#[ignore = "release microbenchmark"]
+#[ignore = "T4: release microbenchmark"]
 fn perf_tx_plain() {
     let (front, header) = (payload(200, 7), MsgHeader2::default().to_bytes());
     for size in [BIG, SMALL] {

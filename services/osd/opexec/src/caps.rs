@@ -175,7 +175,8 @@ pub fn needs<'a>(op: &MOSDOp, cls: &'a [ClsCap]) -> Need<'a> {
                 continue;
             }
         }
-        if classify::reads(o.op) {
+        // dedup linking: DEDUP / UNREF read and change the master (rw on the tier pool, adr 0774-dedup-linking)
+        if classify::reads(o.op) || o.op == code::DEDUP || o.op == code::UNREF {
             read = true;
         }
         if classify::modifies(o.op) {
@@ -368,6 +369,36 @@ impl Caps {
                 && g.net_ok(peer)
                 && g.m.pool.as_ref().is_none_or(|p| p.as_bytes() == pool)
                 && g.m.tag.as_ref().is_none_or(|t| tag_matches(t, apps))
+        })
+    }
+
+    /// May this session act on EVERY namespace and EVERY object key of `pool`? Asked where an operation covers the
+    /// whole pool instead of one object (the dedup listing scans the records of every namespace; pruning removes
+    /// across them), so a grant that matches one namespace, one key or one class is not enough: it must carry the
+    /// read flag (and the write flag when `write`) and must not be narrowed by a namespace or object-prefix selector.
+    /// `namespace=""` is the default namespace only and never qualifies; the every-namespace glob `namespace=""*`
+    /// does. Pool, `tag` and `network` selectors keep their meaning (`apps` = the pool's application metadata).
+    pub fn allows_whole_pool(
+        &self,
+        pool: &[u8],
+        apps: Option<&AppMeta>,
+        peer: Peer,
+        write: bool,
+    ) -> bool {
+        if self.allow_all {
+            return true;
+        }
+        self.grants.iter().any(|g| {
+            g.allow & R != 0
+                && (!write || g.allow & W != 0)
+                && g.net_ok(peer)
+                && g.m.pool.as_ref().is_none_or(|p| p.as_bytes() == pool)
+                && g.m.tag.as_ref().is_none_or(|t| tag_matches(t, apps))
+                && g.m
+                    .ns
+                    .as_ref()
+                    .is_none_or(|(ns, glob)| *glob && ns.is_empty())
+                && g.m.prefix.is_none()
         })
     }
 }
@@ -727,6 +758,41 @@ mod tests {
             classes: &[cls_with("lock", "list_locks", true, false, true)],
         };
         assert!(Caps::parse("allow rwx").unwrap().is_capable(&ctx, &on));
+    }
+
+    #[test]
+    fn pool_wide_rejects_namespace_and_key_restrictions() {
+        let mut apps = AppMeta::new();
+        apps.insert(
+            "rbd".into(),
+            BTreeMap::from([("data".into(), "yes".into())]),
+        );
+        let peer = Peer::V4([10, 1, 2, 3]);
+        let whole = |c: &Caps| c.allows_whole_pool(b"p", Some(&apps), peer, true);
+        for (text, expected) in [
+            ("allow *", true),
+            ("allow rw", true),
+            ("allow rw pool=p", true),
+            ("allow rw pool=other", false),
+            ("allow rw tag rbd data=yes", true),
+            ("allow rw tag rbd data=no", false),
+            ("allow rw pool=p network 10.0.0.0/8", true),
+            ("allow rw pool=p network 192.0.0.0/8", false),
+            ("allow rw pool=p namespace=\"\"", false),
+            ("allow rw pool=p namespace=\"\"*", true),
+            ("allow rw pool=p namespace=n", false),
+            ("allow rw pool=p object_prefix o", false),
+            ("profile rbd pool=p namespace=\"\"", false),
+            ("allow r pool=p; allow w pool=p", false),
+            ("allow r pool=p; allow rw pool=p namespace=\"\"", false),
+            ("allow rw pool=p namespace=\"\"; allow rw pool=p", true),
+        ] {
+            assert_eq!(whole(&Caps::parse(text).unwrap()), expected, "{text}");
+        }
+        // Empty object prefixes are currently rejected by the text parser; the shape itself is restricted too.
+        let mut empty_prefix = Caps::parse("allow rw pool=p").unwrap();
+        empty_prefix.grants[0].m.prefix = Some(Vec::new());
+        assert!(!whole(&empty_prefix));
     }
 
     #[test]
@@ -1110,7 +1176,7 @@ mod tests {
         assert!(!chk("allow rw network 10.0.0.0/8", &a, true, true, &[]));
     }
 
-    /// Accept/reject verdicts of a v21.2.0 mon (`lab/caps-oracle.sh`, `ceph auth add` with cap validation)
+    /// Accept/reject verdicts of a v21.2.0 mon (`internal/caps-oracle.sh`, `ceph auth add` with cap validation)
     /// for the rwx letter forms, class-read/class-write order and network edge cases. A text the mon accepts
     /// must parse (else the client's connection is refused); one it rejects never reaches an OSD, rejecting it
     /// too keeps the grammar honest.
@@ -1343,5 +1409,41 @@ mod tests {
                 .may_write_pool(b"data", None, Peer::Unknown),
             "a network-restricted grant with an unknown peer address stays closed"
         );
+    }
+
+    /// dedup-listing.md 4.1 step 5: the pool-wide question is "every namespace and every object key of the pool", not
+    /// "the literal empty namespace and key". `namespace=""` names the default namespace and never qualifies; the
+    /// every-namespace glob does. Pool, tag and network selectors keep their meaning, and pruning needs the write flag.
+    #[test]
+    fn allows_whole_pool_needs_every_namespace_and_every_key() {
+        let peer = Peer::V4([10, 9, 0, 3]);
+        let mut apps = AppMeta::new();
+        apps.insert("rbd".into(), Default::default());
+        let yes = |caps: &str, write: bool| {
+            Caps::parse(caps)
+                .unwrap_or_else(|e| panic!("{caps}: {e}"))
+                .allows_whole_pool(b"rbd", Some(&apps), peer, write)
+        };
+        // every namespace and key: no namespace or object-prefix selector, or the every-namespace glob
+        assert!(yes("allow *", true));
+        assert!(yes("allow r", false));
+        assert!(yes("allow rw", true));
+        assert!(yes("allow r pool=rbd", false));
+        assert!(yes("allow rw pool=rbd", true));
+        assert!(yes("allow r pool=rbd namespace=\"\"*", false));
+        assert!(yes("allow rw pool=rbd network 10.9.0.0/24", true));
+        assert!(yes("allow r tag rbd *=*", false));
+        // the default namespace, one namespace, one key, a class-only grant, another pool/tag/network, no write flag
+        assert!(!yes("allow r pool=rbd namespace=\"\"", false));
+        assert!(!yes("allow rw pool=rbd namespace=\"\"", true));
+        assert!(!yes("allow r namespace=ns1", false));
+        assert!(!yes("allow rw pool=rbd object_prefix rbd_data.", true));
+        assert!(!yes("allow class rbd get_size", false));
+        assert!(!yes("allow r pool=other", false));
+        assert!(!yes("allow r tag cephfs *=*", false));
+        assert!(!yes("allow rw network 192.168.0.0/16", true));
+        assert!(!yes("allow r pool=rbd", true));
+        // a pool-wide grant is not admin rights: a scoped grant still does not qualify as `allow *`
+        assert!(!Caps::parse("allow rw pool=rbd").unwrap().allows_admin());
     }
 }

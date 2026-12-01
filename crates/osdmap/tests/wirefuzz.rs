@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Wire-fuzz robustness tests for every osdmap decoder (AGENTS.md wire-fuzz goal, target 4).
@@ -28,11 +28,12 @@
 //! start from valid encodings (the crate's own encoders) and disturb them.
 //!
 //! Default case count is small (this crate's wirefuzz tests finish in < 20 s in debug);
-//! `WIREFUZZ_CASES` raises it for long runs (lab/wirefuzz-long.sh).
+//! `WIREFUZZ_CASES` raises it for long runs (internal/wirefuzz-long.sh).
 
 use denc::types::entity::{AF_INET, AF_INET6};
 use denc::types::{EntityAddr, EntityAddrVec, Fsid, PgT, UTime, Uuid};
 use denc::{Encode, from_slice};
+use osdmap::consts::release;
 use osdmap::pool::{
     OptVal, PeeringCrush, PgMergeMeta, PgPool, PoolOpts, PoolSnapInfo, ShardIdSet, TYPE_ERASURE,
     TYPE_REPLICATED, flags as pool_flags,
@@ -40,113 +41,16 @@ use osdmap::pool::{
 use osdmap::{Incremental, IntervalSet, MonInfo, MonMap, OsdInfo, OsdMap, OsdXInfo, PoolName};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Case count: 256 by default, `WIREFUZZ_CASES` raises it for long runs.
-fn cases() -> u32 {
-    std::env::var("WIREFUZZ_CASES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(256)
-}
-
-/// The proptest! blocks below all share this case-count config.
-fn cfg() -> ProptestConfig {
-    ProptestConfig::with_cases(cases())
-}
-
-/// Arbitrary bytes, biased short (decoders must fail fast, not grind).
-fn bytes() -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(any::<u8>(), 0..2048)
-}
-
-fn u8s(n: usize) -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(any::<u8>(), 0..n)
-}
+use wirefuzz_kit::{apply, bytes, cfg, mutation, u8s, utime};
 
 /// proptest 1.12: a `&'static str` regex is itself a string strategy.
 const STR_UNI_8: &str = r"[\p{L}\p{N}\p{P}\p{S}\p{Z}]{1,8}";
 const STR_ASCII_0_8: &str = r"[a-z]{0,8}";
 
-/// Extreme values written into a u32 length field.
-#[derive(Clone, Copy, Debug)]
-enum LenExtreme {
-    Zero,
-    Max,
-    IMin,
-    MinusOne,
-    PlusOne,
-}
-
-/// One local mutation of a valid encoding.
-#[derive(Clone, Copy, Debug)]
-enum Mutation {
-    Flip(usize, u8),
-    Delete(usize),
-    Insert(usize, u8),
-    Len(usize, LenExtreme),
-}
-
-fn mutation() -> impl Strategy<Value = Mutation> {
-    prop_oneof!(
-        (0usize..512, any::<u8>()).prop_map(|(p, b)| Mutation::Flip(p, b)),
-        (0usize..512).prop_map(Mutation::Delete),
-        (0usize..=512, any::<u8>()).prop_map(|(p, b)| Mutation::Insert(p, b)),
-        (0usize..512, 0..5usize).prop_map(|(p, i)| {
-            Mutation::Len(
-                p,
-                match i {
-                    0 => LenExtreme::Zero,
-                    1 => LenExtreme::Max,
-                    2 => LenExtreme::IMin,
-                    3 => LenExtreme::MinusOne,
-                    _ => LenExtreme::PlusOne,
-                },
-            )
-        })
-    )
-}
-
-fn apply(enc: &[u8], m: &Mutation) -> Vec<u8> {
-    let mut v = enc.to_vec();
-    match m {
-        Mutation::Flip(p, b) => {
-            if !v.is_empty() {
-                let i = *p % v.len();
-                v[i] = *b;
-            }
-        }
-        Mutation::Delete(p) => {
-            if *p < v.len() {
-                v.remove(*p);
-            }
-        }
-        Mutation::Insert(p, b) => v.insert((*p).min(v.len()), *b),
-        Mutation::Len(p, x) if v.len() >= 4 => {
-            let p = (*p).min(v.len() - 4);
-            let cur = u32::from_le_bytes(v[p..p + 4].try_into().unwrap());
-            let val = match x {
-                LenExtreme::Zero => 0,
-                LenExtreme::Max => u32::MAX,
-                LenExtreme::IMin => i32::MIN as u32,
-                LenExtreme::MinusOne => cur.wrapping_sub(1),
-                LenExtreme::PlusOne => cur.wrapping_add(1),
-            };
-            v[p..p + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        _ => {}
-    }
-    v
-}
-
 // ---- value strategies ------------------------------------------------------
 
 fn fsid() -> impl Strategy<Value = Fsid> {
     prop::array::uniform::<_, 16>(any::<u8>()).prop_map(Uuid)
-}
-
-fn utime() -> impl Strategy<Value = UTime> {
-    (any::<u32>(), any::<u32>()).prop_map(|(sec, nsec)| UTime::new(sec, nsec))
 }
 
 fn pgt() -> impl Strategy<Value = PgT> {
@@ -1133,7 +1037,26 @@ fn norm_osdmap(m: OsdMap) -> OsdMap {
     for p in m.pools.values_mut() {
         norm_pool_flags(p);
     }
+    // `OsdMap::decode_from` canonicalizes exact blocklist keys after the CRC check via
+    // crates/osdmap/src/map.rs `normalize_blocklist` / `blocklist_key`: the held map keys
+    // entries by endpoint, not by the wire address type. Mirror it exactly, including the
+    // duplicate collapse (`collect` into the same BTreeMap in the same iteration order).
+    let require_osd_release = m.require_osd_release;
+    m.blocklist = std::mem::take(&mut m.blocklist)
+        .into_iter()
+        .map(|(a, t)| (norm_blocklist_key(a, require_osd_release), t))
+        .collect();
     m
+}
+
+/// Same rule as crates/osdmap/src/map.rs `blocklist_key`; range keys are not touched.
+fn norm_blocklist_key(mut a: EntityAddr, require_osd_release: u8) -> EntityAddr {
+    a.ty = if require_osd_release != 0 && require_osd_release < release::NAUTILUS {
+        EntityAddr::TYPE_LEGACY
+    } else {
+        EntityAddr::TYPE_ANY
+    };
+    a
 }
 
 /// Roundtrip expectation for an incremental: the same pool fix-up on `new_pools`.

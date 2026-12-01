@@ -14,18 +14,22 @@
 use super::*;
 use crate::exec::{MOp, Src};
 use opwire::{CopyCursor, CopyData, copy_flag};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Pseudo connection id of the engine's own source reads (same-PG loopback); their replies never leave the engine.
 pub const COPY_CONN: u64 = u64::MAX - 1;
+/// Marks a pseudo connection id of a copy-from source read another engine of this OSD runs (`COPY_BIT` | wire tid, host
+/// `copy`): like [`COPY_CONN`] a request without a client session.
+pub const COPY_BIT: u64 = 1 << 61;
 /// Chunk size of one copy-get (`osd_copyfrom_max_chunk`; classic uses 8 MiB). 4 MiB = 1024 blocks: one staged chunk write can not exceed the
 /// data extents of one store txn (device queue depth - 34) even on a fully fragmented replica, which a bigger chunk could (adr 0057 am. 1).
-const COPY_CHUNK: u64 = 4 << 20;
+pub(super) const COPY_CHUNK: u64 = 4 << 20;
 /// Memory a running copy holds: at most one staged write plus one prefetched reply. Decode/encode
 /// happen only after the preceding write is durable, with the old wire/decoded buffers dropped before fetching.
-const COPY_RESERVE: u64 = 2 * COPY_CHUNK;
+pub(super) const COPY_RESERVE: u64 = 2 * COPY_CHUNK;
 /// Concurrent copies per PG; more wait in a queue.
 const MAX_COPIES: usize = 16;
 /// A copy that makes no progress for this long fails with ETIMEDOUT (an unreachable source OSD).
@@ -34,8 +38,11 @@ const COPY_TIMEOUT: Mono = 120_000_000_000;
 const MAX_EMPTY_STEPS: u8 = 8;
 /// Bytes all running copies of one OSD process may hold (one [`COPY_RESERVE`] each, see [`CopyBudget`]).
 pub const COPY_MEM_BUDGET: u64 = 1 << 30;
+/// Copies one OSD process runs at most (each holds one [`COPY_RESERVE`] of [`COPY_MEM_BUDGET`]); each has at most
+/// one source read in flight.
+pub const COPY_SLOTS: usize = (COPY_MEM_BUDGET / COPY_RESERVE) as usize;
 /// A copy waiting for budget tries again after this long (another PG or core may have released some).
-const BUDGET_RETRY: Mono = 20_000_000;
+pub(super) const BUDGET_RETRY: Mono = 20_000_000;
 
 /// Memory the copies of one OSD process hold (copy.md 4.6). Shared by every engine of every core (the copy path is
 /// cold: one atomic per copy). A copy reserves [`COPY_RESERVE`] before its first read; a copy that cannot get it
@@ -87,18 +94,21 @@ impl CopyBudget {
     }
 }
 
-/// Bytes one copy reserved; given back when the copy ends in any way (dropped).
-struct Hold {
+/// Bytes one copy (or one fetch of a linked object's data, linkserve.rs) reserved; given back when it ends in any way
+/// (dropped).
+pub(super) struct Hold {
     b: Arc<CopyBudget>,
     n: u64,
 }
 
 impl Hold {
     fn new(b: &Arc<CopyBudget>) -> Option<Hold> {
-        b.take(COPY_RESERVE).then(|| Hold {
-            b: b.clone(),
-            n: COPY_RESERVE,
-        })
+        Self::sized(b, COPY_RESERVE)
+    }
+
+    /// Reserve `n` bytes (any size passes while nothing else is reserved).
+    pub(super) fn sized(b: &Arc<CopyBudget>, n: u64) -> Option<Hold> {
+        b.take(n).then(|| Hold { b: b.clone(), n })
     }
 }
 
@@ -121,7 +131,8 @@ struct Stage {
 struct Chunk {
     /// User xattrs, only in the answer that delivers them.
     attrs: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
-    data: Vec<u8>,
+    /// Shared with the source reply and moved into the chunk write: never copied.
+    data: bytes::Bytes,
     data_off: u64,
     omap_header: Vec<u8>,
     omap: Vec<(Vec<u8>, Vec<u8>)>,
@@ -176,6 +187,30 @@ impl CopyState {
     pub(super) fn ready_pending(&self) -> bool {
         self.pending.is_some() && self.stage.as_ref().is_none_or(|s| s.tid == 0)
     }
+
+    /// The copy waits for the store: a chunk write its size check refused while its pages load ([`Self::blocked`]), or
+    /// a received chunk its staging write has not been admitted for yet ([`Self::ready_pending`]). Both resume only on
+    /// a store wake ([`Engine::copy_poll`]).
+    pub(super) fn copy_waits_store(&self) -> bool {
+        self.blocked.is_some() || self.ready_pending()
+    }
+
+    /// The step the copy is in right now, for the stall warning ([`copy_expire_line`]): the field that holds its
+    /// progress decides it, so the wait it is stuck in reads out of one place. A staging write adds its store tid.
+    fn step_name(&self) -> Cow<'static, str> {
+        if self.blocked.is_some() {
+            "blocked write".into()
+        } else if let Some(s) = self.stage.as_ref().filter(|s| s.tid != 0) {
+            format!("stage tid {}", s.tid).into()
+        } else if self.ready_pending() {
+            "pending answer".into()
+        } else if self.step != 0 {
+            "source read".into()
+        } else {
+            // not reachable across a tick: every exit of a copy step fetches, stages or fails
+            "no step".into()
+        }
+    }
 }
 
 /// Index of the copy op of a message: at most one per message.
@@ -193,7 +228,32 @@ fn copy_op(op: &MOSDOp) -> Result<Option<usize>, i32> {
     Ok(first)
 }
 
+/// May the client that sent `req` read the copy's source object? The source read is a client read of the source, so it
+/// takes the ordinary read check (osdcaps.md s4) of the original message: the same
+/// [`Caps::allows_op`](crate::caps::Caps::allows_op) with the source pool's name and application metadata, its
+/// namespace, its locator key (else name) and the transport peer of the request. A request without caps (engine
+/// internal, test) passes.
+fn copy_source_allowed<E: Env>(env: &E, req: &ClientReq, inp: &opwire::CopyFromIn) -> bool {
+    let Some(caps) = &req.caps else {
+        return true;
+    };
+    let op = MOSDOp {
+        oid: inp.src_oid.clone(),
+        oloc: inp.src_oloc.clone(),
+        ops: vec![OsdOp::read(0, 0)],
+        ..Default::default()
+    };
+    caps.allows_op(&op, &[], &req.peer_addr, || {
+        env.pool_caps_info_of(inp.src_oloc.pool)
+    })
+}
+
 impl Engine {
+    /// A copy of this PG waits for the store ([`CopyState::copy_waits_store`]): only a store wake resumes it.
+    pub(super) fn copy_waits_store(&self) -> bool {
+        self.copies.values().any(CopyState::copy_waits_store)
+    }
+
     /// Resolve local self-copy validation with the map's actual source hash, never the destination's hash.
     pub(super) fn copy_self_op<E: Env>(
         &self,
@@ -236,20 +296,18 @@ impl Engine {
             None
         };
         let Some(hold) = hold else {
-            self.copy_wait(env, req, false);
+            self.copy_wait(env, req);
             return;
         };
         self.copy_begin(env, req, hold);
     }
 
-    /// Park a copy (over the per-PG cap or out of budget): the destination stays blocked; `front` = it ran already.
-    fn copy_wait<E: Env>(&mut self, env: &E, req: ClientReq, front: bool) {
-        self.objs.entry(head_of(&req.op)).or_default().copying = true;
-        if front {
-            self.copy_queue.push_front(req);
-        } else {
-            self.copy_queue.push_back(req);
-        }
+    /// Park a new copy (over the per-PG cap or out of budget): the destination stays blocked until a running copy ends.
+    fn copy_wait<E: Env>(&mut self, env: &mut E, req: ClientReq) {
+        let head = head_of(&req.op);
+        self.objs.entry(head.clone()).or_default().copying = true;
+        self.busy_queued_probes(env, &head);
+        self.copy_queue.push_back(req);
         if self.copies.len() < MAX_COPIES {
             // waiting for budget other PGs hold: no local copy end will wake it, the timer does
             self.c.copy_waits += 1;
@@ -280,6 +338,13 @@ impl Engine {
             Ok(inp) => inp,
             Err(e) => return self.copy_reject(env, &req, -e),
         };
+        // The source is read with THIS client's authority: authorize the read of the source object before anything is
+        // fetched, whichever way the fetch goes (same-PG loopback, another PG of this OSD, another OSD). Destination
+        // authorization stays in `precheck`; a source the client may not read fails here, with no fetch and no change.
+        if !copy_source_allowed(env, &req, &inp) {
+            self.c.errors += 1;
+            return self.copy_reject(env, &req, -errno::EPERM);
+        }
         let Some((src_spg, src_hash)) = env.locate(&inp.src_oid, &inp.src_oloc) else {
             return self.copy_reject(env, &req, -errno::ENOENT);
         };
@@ -335,8 +400,7 @@ impl Engine {
 
     /// Ask the source for the next chunk.
     fn copy_fetch<E: Env>(&mut self, env: &mut E, id: u64) {
-        self.copy_step += 1;
-        let step = (1 << 62) | self.copy_step;
+        let step = self.call_step(client::CallKind::Copy);
         let Some(c) = self.copies.get_mut(&id) else {
             return;
         };
@@ -372,23 +436,10 @@ impl Engine {
         let local = c.src_spg == env.spg();
         if local {
             // same PG: the read goes through the normal path (gate, per-object ordering behind in-flight writes)
-            let req = ClientReq {
-                placement_read: None,
-                conn: COPY_CONN,
-                caps: None,
-                tid: step,
-                op: Box::new(op),
-                who: EntityName {
-                    ty: EntityName::OSD,
-                    num: env.whoami(),
-                },
-                addr: EntityAddr::default(),
-                peer_addr: EntityAddr::default(),
-                features: 0,
-            };
+            let req = ClientReq::internal(COPY_CONN, step, EntityName::osd(env.whoami()), op);
             self.on_op(env, req);
         } else {
-            self.out.push(Out::CopyRead {
+            self.out.push(Out::ClientOp {
                 origin: self.spg,
                 step,
                 spg: c.src_spg,
@@ -397,22 +448,31 @@ impl Engine {
         }
     }
 
-    /// Answer of a source read that went out as [`Out::CopyRead`]: the reply, or an errno (positive) when it could
-    /// not be delivered at all.
-    pub fn on_copy_reply<E: Env>(&mut self, env: &mut E, step: u64, rep: Result<MOSDOpReply, i32>) {
-        self.copy_step_done(env, step, rep);
-        self.copy_poll(env);
+    /// Hand the replies of same-PG source reads to their copy and of DEDUP / link run ops to their run (each run kind's
+    /// [`RunInbox`]); every public entry point ends here.
+    pub(super) fn copy_poll<E: Env>(&mut self, env: &mut E) {
+        self.copy_poll_inner(env);
+        if self.dedup_poll(env) {
+            self.copy_poll_inner(env);
+        }
+        if self.link_poll(env) {
+            self.copy_poll_inner(env);
+        }
     }
 
-    /// Divert the replies of same-PG source reads to their copy; every public entry point ends here.
-    pub(super) fn copy_poll<E: Env>(&mut self, env: &mut E) {
+    fn copy_poll_inner<E: Env>(&mut self, env: &mut E) {
         if !self.temp_garbage.is_empty() || !self.copies.is_empty() {
             env.settle(); // copies read the store: a held-back local txn applies first
         }
         for t in std::mem::take(&mut self.temp_garbage) {
             self.copy_discard(env, t);
         }
-        if self.copies.is_empty() || self.in_copy_poll {
+        if self.copies.is_empty() {
+            // answers of source reads whose copy ended: nobody takes them
+            self.copy_in = RunInbox::default();
+            return;
+        }
+        if self.in_copy_poll {
             return;
         }
         self.in_copy_poll = true;
@@ -428,7 +488,9 @@ impl Engine {
         }
         // A received chunk can also wait for this shard's earlier FIFO writes, before preflight/logging.
         // Retain its encoded reply (the existing two-chunk ownership bound) and retry after the store wake.
-        for _ in 0..8 {
+        // Every pass takes one pending answer (the copy stages its write or ends), so a working store drains the whole
+        // set; a cold log leaves the rest parked for the wake.
+        while env.warm_log() {
             let Some(id) = self
                 .copies
                 .iter()
@@ -436,26 +498,14 @@ impl Engine {
             else {
                 break;
             };
-            if !env.warm_log() {
-                break;
-            }
             let c = self.copies.get_mut(&id).unwrap();
             let (step, reply) = c.pending.take().unwrap();
             c.step = step;
             self.copy_step_done(env, step, reply);
         }
         loop {
-            let mut got: Vec<(u64, Box<MOSDOpReply>)> = Vec::new();
-            let mut i = 0;
-            while i < self.out.len() {
-                if matches!(&self.out[i], Out::Reply { conn, .. } if *conn == COPY_CONN) {
-                    if let Out::Reply { tid, reply, .. } = self.out.remove(i) {
-                        got.push((tid, reply));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            // a dropped source read leaves its copy waiting (reset / teardown end it)
+            let RunInbox { got, .. } = std::mem::take(&mut self.copy_in);
             if got.is_empty() {
                 break;
             }
@@ -466,7 +516,13 @@ impl Engine {
         self.in_copy_poll = false;
     }
 
-    fn copy_step_done<E: Env>(&mut self, env: &mut E, step: u64, rep: Result<MOSDOpReply, i32>) {
+    /// Answer of source read `step` (same-PG loopback, or [`Engine::on_client_reply`] for [`client::CallKind::Copy`]).
+    pub(super) fn copy_step_done<E: Env>(
+        &mut self,
+        env: &mut E,
+        step: u64,
+        rep: Result<MOSDOpReply, i32>,
+    ) {
         let Some(id) = self
             .copies
             .iter()
@@ -481,24 +537,28 @@ impl Engine {
             c.pending = Some((step, rep));
             return;
         }
-        let rep = match rep {
+        let mut rep = match rep {
             Ok(r) => r,
             Err(e) => return self.copy_fail(env, id, -e.abs()),
         };
         if rep.result < 0 {
             return self.copy_fail(env, id, rep.result);
         }
-        let Some(last) = rep.ops.last() else {
+        let Some(last) = rep.ops.last_mut() else {
             return self.copy_fail(env, id, -errno::EIO);
         };
         if last.rval < 0 {
             return self.copy_fail(env, id, last.rval);
         }
-        let Ok(d) = denc::from_slice::<CopyData>(&last.outdata) else {
+        // an in-process source answer (same PG, or another PG of this OSD) carries the store read buffers as reply
+        // pieces: one buffer per chunk (a no-op on the wire, where the op's output arrives as one segment)
+        last.flatten_outdata();
+        let outdata = last.outdata.clone();
+        let user_version = rep.user_version;
+        let Ok(d) = CopyData::from_shared(&outdata) else {
             return self.copy_fail(env, id, -errno::EIO);
         };
-        let user_version = rep.user_version;
-        drop(rep); // decoded CopyData owns its bytes; do not retain another chunk through staging
+        drop(rep); // the chunk shares the reply's output buffer (its slices keep it alive): no decode copy
         let Some(c) = self.copies.get_mut(&id) else {
             return;
         };
@@ -549,7 +609,7 @@ impl Engine {
         }
         let mut ch = Chunk {
             attrs: None,
-            data: Vec::new(),
+            data: bytes::Bytes::new(),
             data_off: old.data_offset,
             omap_header: Vec::new(),
             omap: Vec::new(),
@@ -561,19 +621,28 @@ impl Engine {
             if d.data.len() as u64 != new.data_offset - old.data_offset {
                 return Err(errno::EIO);
             }
-            c.data_crc = crc::crc32c(c.data_crc, &d.data);
+            // the source's digest flags ride on every chunk and cannot change mid-copy (`uv` is asserted): only a
+            // source that carries a digest pays for the pass
+            if c.src_flags & opwire::COPY_FLAG_DATA_DIGEST != 0 {
+                c.data_crc = crc::crc32c(c.data_crc, &d.data);
+            }
             c.data_got += d.data.len() as u64;
             ch.data = d.data;
         }
         if !old.omap_complete {
+            let want_crc = c.src_flags & opwire::COPY_FLAG_OMAP_DIGEST != 0;
             if !d.omap_header.is_empty() {
-                c.omap_crc = crc::crc32c(c.omap_crc, &d.omap_header);
+                if want_crc {
+                    c.omap_crc = crc::crc32c(c.omap_crc, &d.omap_header);
+                }
                 c.omap_seen = true;
                 ch.omap_header = d.omap_header;
             }
             if !d.omap_data.is_empty() {
-                // the digest covers the key/value pairs without the leading count
-                c.omap_crc = crc::crc32c(c.omap_crc, &d.omap_data[4.min(d.omap_data.len())..]);
+                if want_crc {
+                    // the digest covers the key/value pairs without the leading count
+                    c.omap_crc = crc::crc32c(c.omap_crc, &d.omap_data[4.min(d.omap_data.len())..]);
+                }
                 ch.omap = opwire::parse_omap_section(&d.omap_data).map_err(|_| errno::EIO)?;
                 c.omap_seen |= !ch.omap.is_empty();
             }
@@ -618,11 +687,11 @@ impl Engine {
         ch.data_off -= c.partial.len() as u64;
         if !c.partial.is_empty() {
             c.partial.extend_from_slice(&ch.data);
-            ch.data = std::mem::take(&mut c.partial);
+            ch.data = std::mem::take(&mut c.partial).into();
         }
         if !c.cursor.data_complete {
             let keep = ch.data.len() % stripe as usize;
-            c.partial = ch.data.split_off(ch.data.len() - keep);
+            c.partial = ch.data.split_off(ch.data.len() - keep).to_vec();
         }
         let first = c.stage.is_none();
         let temp = match &c.stage {
@@ -825,6 +894,13 @@ impl Engine {
         };
         self.c.errors += 1;
         self.reply_plain(env, &c.req, result);
+        if c.step != 0 {
+            // a source read in flight (a timed-out copy): nobody waits for its answer
+            self.out.push(Out::CallCancel {
+                origin: self.spg,
+                step: c.step,
+            });
+        }
         if let Some(s) = c.stage.take() {
             self.stage_tids.remove(&s.tid);
             self.copy_discard(env, s.temp);
@@ -878,18 +954,14 @@ impl Engine {
 
     /// Fail copies that made no progress for `COPY_TIMEOUT` (`tick`).
     pub(super) fn copy_expire<E: Env>(&mut self, env: &mut E, now: Mono) {
-        let dead: Vec<u64> = self
+        let dead: Vec<(u64, String)> = self
             .copies
             .iter()
             .filter(|(_, c)| now >= c.deadline)
-            .map(|(id, _)| *id)
+            .map(|(id, c)| (*id, copy_expire_line(env.spg(), *id, c)))
             .collect();
-        for id in dead {
-            eprintln!(
-                "WARNING TIMEOUT copy no progress exceeded {}s (pg {:?}, copy {id})",
-                COPY_TIMEOUT / 1_000_000_000,
-                env.spg()
-            );
+        for (id, line) in dead {
+            eprintln!("{line}");
             self.copy_fail(env, id, -errno::ETIMEDOUT);
         }
     }
@@ -913,5 +985,148 @@ impl Engine {
             .map(|c| &c.req)
             .chain(self.copy_queue.iter())
             .collect()
+    }
+}
+
+/// The stall warning of copy `id` of PG `pg` ([`Engine::copy_expire`]): the step the copy is stuck in and the source
+/// it reads. The part up to the opening parenthesis is what scripts and logs grep ([`COPY_TIMEOUT`]); everything the
+/// diagnosis needs follows inside it.
+fn copy_expire_line(pg: SpgT, id: u64, c: &CopyState) -> String {
+    format!(
+        "WARNING TIMEOUT copy no progress exceeded {}s (pg {pg}, copy {id}, step {}, source {} {})",
+        COPY_TIMEOUT / 1_000_000_000,
+        c.step_name(),
+        c.src_spg,
+        oid_show(&c.src_oid)
+    )
+}
+
+/// Bytes of an object name a one-line diagnostic shows (a longer name is cut, see [`oid_show`]).
+const OID_SHOW: usize = 64;
+
+/// An object name in a one-line diagnostic: lossy UTF-8, at most [`OID_SHOW`] bytes, a cut name marked with `...`.
+pub fn oid_show(oid: &[u8]) -> String {
+    if oid.len() > OID_SHOW {
+        format!("{}...", String::from_utf8_lossy(&oid[..OID_SHOW]))
+    } else {
+        String::from_utf8_lossy(oid).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod copy_stall_tests {
+    use super::*;
+
+    /// A copy at rest: no source read, no staging write, nothing pending.
+    fn copy_state(spg: SpgT, oid: &[u8]) -> CopyState {
+        CopyState {
+            req: ClientReq {
+                placement_read: None,
+                conn: COPY_CONN,
+                caps: None,
+                tid: 1,
+                op: Box::new(MOSDOp::default()),
+                who: EntityName::osd(0),
+                addr: EntityAddr::default(),
+                peer_addr: EntityAddr::default(),
+                features: 0,
+            },
+            head: Hobject::MIN(),
+            src_spg: spg,
+            src_hash: 0,
+            src_oid: oid.to_vec(),
+            src_oloc: ObjectLocator::default(),
+            src_snap: 0,
+            flags: 0,
+            fadvise: 0,
+            truncate: None,
+            cursor: CopyCursor::default(),
+            step: 0,
+            deadline: 0,
+            uv: 0,
+            acc: CopySrc::default(),
+            src_flags: 0,
+            src_data_digest: u32::MAX,
+            src_omap_digest: u32::MAX,
+            data_crc: u32::MAX,
+            omap_crc: u32::MAX,
+            data_got: 0,
+            partial: Vec::new(),
+            omap_seen: false,
+            empty: 0,
+            stage: None,
+            pending: None,
+            blocked: None,
+            hold: Hold::new(&CopyBudget::new(COPY_MEM_BUDGET)).expect("a fresh budget"),
+        }
+    }
+
+    #[test]
+    fn copy_expire_line_names_step_and_source() {
+        let pg = SpgT {
+            pgid: denc::types::PgT::new(1, 0),
+            ..Default::default()
+        };
+        let src = SpgT {
+            pgid: denc::types::PgT::new(2, 1),
+            ..Default::default()
+        };
+        let mut c = copy_state(src, b"rbd_data.abc");
+        c.step = (1 << 62) | 9; // a source read went out, its answer is not in
+        let line = copy_expire_line(pg, 7, &c);
+        assert!(
+            line.starts_with("WARNING TIMEOUT copy no progress exceeded 120s (pg "),
+            "{line}"
+        );
+        assert_eq!(
+            line,
+            "WARNING TIMEOUT copy no progress exceeded 120s (pg 1.0, copy 7, step source read, source 2.1 rbd_data.abc)"
+        );
+    }
+
+    #[test]
+    fn copy_expire_line_names_stage_tid_and_cuts_a_long_oid() {
+        let mut c = copy_state(SpgT::default(), &[b'a'; OID_SHOW + 6]);
+        c.stage = Some(Stage {
+            temp: Hobject::MIN(),
+            tid: 42,
+            last: false,
+        });
+        let line = copy_expire_line(SpgT::default(), 3, &c);
+        assert!(
+            line.contains(", copy 3, step stage tid 42, source 0.0 aaaaaaaaaa"),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(&format!("{}...)", "a".repeat(OID_SHOW))),
+            "{line}"
+        );
+
+        // a name of exactly the shown length is not marked
+        let c = copy_state(SpgT::default(), &[b'b'; OID_SHOW]);
+        assert!(
+            copy_expire_line(SpgT::default(), 3, &c)
+                .ends_with(&format!("{})", "b".repeat(OID_SHOW)))
+        );
+    }
+
+    #[test]
+    fn copy_step_name_covers_the_waits() {
+        let mut c = copy_state(SpgT::default(), b"o");
+        assert_eq!(c.step_name(), "no step");
+        c.step = 5;
+        assert_eq!(c.step_name(), "source read");
+        c.pending = Some((5, Err(-errno::EAGAIN)));
+        assert_eq!(c.step_name(), "pending answer");
+        c.blocked = Some((WriteReq::default(), Hobject::MIN(), false));
+        assert_eq!(c.step_name(), "blocked write");
+        // a staging write outranks the answer it holds back
+        c.stage = Some(Stage {
+            temp: Hobject::MIN(),
+            tid: 8,
+            last: false,
+        });
+        c.blocked = None;
+        assert_eq!(c.step_name(), "stage tid 8");
     }
 }

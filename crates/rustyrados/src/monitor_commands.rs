@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -15,7 +15,10 @@ use std::{
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 pub struct MonitorCommandRequest {
     pub commands: Vec<String>,
-    pub input: Vec<u8>,
+    /// One exact shared input buffer: a hand-off and a resend clone the reference, not the bytes.
+    /// Exact means the buffer owns its bytes and nothing else (`Bytes::copy_from_slice` or a `Vec`
+    /// whose length is its capacity): admission charges its length as the retained input.
+    pub input: bytes::Bytes,
 }
 impl fmt::Debug for MonitorCommandRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,7 +100,7 @@ pub struct MonitorCommandCompletion {
 pub struct MonitorCommandDispatch {
     pub token: MonitorCommandToken,
     pub commands: Vec<String>,
-    pub input: Vec<u8>,
+    pub input: bytes::Bytes,
 }
 impl fmt::Debug for MonitorCommandDispatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -122,7 +125,9 @@ struct Entry {
     started: u64,
     charge: u64,
     stage: Stage,
-    possibly_sent: bool,
+    /// Reached a monitor hand-off at least once: sticky, so a deferred resend or a lost session
+    /// still reports the command as possibly sent.
+    ever_sent: bool,
     abandoned: Option<u64>,
     outcome: Option<MonitorCommandOutcome>,
 }
@@ -202,7 +207,7 @@ impl MonitorCommandQueue {
     }
     fn retained_size(request: &MonitorCommandRequest) -> Option<u64> {
         let initial = (std::mem::size_of::<MonitorCommandRequest>() as u64)
-            .checked_add(request.input.capacity() as u64)?
+            .checked_add(request.input.len() as u64)?
             .checked_add(
                 (request.commands.capacity() as u64)
                     .checked_mul(std::mem::size_of::<String>() as u64)?,
@@ -289,7 +294,7 @@ impl MonitorCommandQueue {
             started: self.now,
             charge,
             stage: Stage::Queued,
-            possibly_sent: false,
+            ever_sent: false,
             abandoned: None,
             outcome: None,
         });
@@ -315,7 +320,7 @@ impl MonitorCommandQueue {
                 "WARNING TIMEOUT monitor command exceeded {}s (deadline_us={} possibly_sent={})",
                 time::budget_seconds(entry.deadline.saturating_sub(entry.started)),
                 entry.deadline,
-                entry.possibly_sent
+                entry.ever_sent
             );
         }
         if let Stage::InFlight(tid) = entry.stage {
@@ -324,7 +329,7 @@ impl MonitorCommandQueue {
         entry.stage = Stage::Done;
         entry.outcome = Some(MonitorCommandOutcome::Failed {
             error,
-            possibly_sent: entry.possibly_sent,
+            possibly_sent: entry.ever_sent,
         });
     }
     pub fn progress(&mut self, now: u64, work: usize) -> Result<(), MonitorCommandError> {
@@ -365,11 +370,12 @@ impl MonitorCommandQueue {
                 continue;
             }
             entry.stage = Stage::Dispatching;
-            entry.possibly_sent = true;
+            // The entry keeps its request: a refused hand-off (no session) returns it to Queued,
+            // and a resend after a lost session needs the same bytes.
             return Some(MonitorCommandDispatch {
                 token: entry.token,
                 commands: entry.request.commands.clone(),
-                input: std::mem::take(&mut entry.request.input),
+                input: entry.request.input.clone(),
             });
         }
         None
@@ -386,8 +392,25 @@ impl MonitorCommandQueue {
         if tid == 0 || self.owns_tid(tid) {
             return Err(MonitorCommandError::Protocol);
         }
-        self.entry(token)?.stage = Stage::InFlight(tid);
-        self.retire_handoff_input(token)
+        // The request stays owned: a lost session resends it, so its input credit stays held
+        // until the command completes.
+        let entry = self.entry(token)?;
+        entry.stage = Stage::InFlight(tid);
+        entry.ever_sent = true;
+        Ok(())
+    }
+    /// The session refused the hand-off before anything left: the command is still queued. Its
+    /// sticky `ever_sent` fact stays: an earlier hand-off may still have reached the mon.
+    pub fn handoff_deferred(
+        &mut self,
+        token: MonitorCommandToken,
+    ) -> Result<(), MonitorCommandError> {
+        let entry = self.entry(token)?;
+        if entry.stage != Stage::Dispatching {
+            return Err(MonitorCommandError::Protocol);
+        }
+        entry.stage = Stage::Queued;
+        Ok(())
     }
     fn retire_handoff_input(
         &mut self,
@@ -411,14 +434,16 @@ impl MonitorCommandQueue {
         &mut self,
         token: MonitorCommandToken,
         error: MonitorCommandError,
-        possibly_sent: bool,
     ) -> Result<(), MonitorCommandError> {
         let entry = self.entry(token)?;
         if entry.stage != Stage::Dispatching {
             return Err(MonitorCommandError::Protocol);
         }
-        entry.possibly_sent = possibly_sent;
+        // A refused hand-off may still have left: report it conservatively as possibly sent.
+        entry.ever_sent = true;
         Self::fail(entry, error);
+        // The hand-off owned the payload; the terminal outcome keeps no copy of it.
+        entry.request.input = bytes::Bytes::new();
         self.retire_handoff_input(token)
     }
     pub fn owns_tid(&self, tid: u64) -> bool {
@@ -490,6 +515,9 @@ impl MonitorCommandQueue {
         entry.outcome = Some(MonitorCommandOutcome::Reply(reply));
         Ok(())
     }
+    /// The session that carried `tid` is gone: stock MonClient resends pending commands, so the
+    /// entry returns to Queued with a fresh correlation on the next session. A reply for the old
+    /// tid answers nothing (`owns_tid` no longer matches) and is ignored.
     pub fn on_lost(&mut self, tid: u64) -> Result<(), MonitorCommandError> {
         let entry = self
             .entries
@@ -497,8 +525,7 @@ impl MonitorCommandQueue {
             .flatten()
             .find(|entry| entry.stage == Stage::InFlight(tid))
             .ok_or(MonitorCommandError::Stale)?;
-        entry.stage = Stage::Dispatching;
-        Self::fail(entry, MonitorCommandError::MonitorLost);
+        entry.stage = Stage::Queued;
         Ok(())
     }
     pub fn cancel(&mut self, token: MonitorCommandToken) -> Result<(), MonitorCommandError> {
@@ -512,6 +539,15 @@ impl MonitorCommandQueue {
     pub fn fail_pending(&mut self, error: MonitorCommandError) {
         for entry in self.entries.iter_mut().flatten() {
             Self::fail(entry, error);
+        }
+    }
+    /// Resend what the lost session was handed; unsent entries were already queued. Both keep
+    /// their original absolute deadline and `possibly_sent` fact.
+    pub fn resend_inflight(&mut self) {
+        for entry in self.entries.iter_mut().flatten() {
+            if matches!(entry.stage, Stage::Dispatching | Stage::InFlight(_)) {
+                entry.stage = Stage::Queued;
+            }
         }
     }
     pub fn stop(&mut self, error: MonitorCommandError) {
@@ -563,14 +599,18 @@ impl MonitorCommandQueue {
             .filter_map(|entry| time::timer(entry.deadline))
             .min()
     }
-    pub fn can_wait(&self) -> bool {
+    /// A queued entry may sleep while no monitor session can hand it off (`monitor_ready` false):
+    /// the dispatch runs as soon as the monitor is back, and the entry's own deadline still bounds
+    /// the sleep.
+    pub fn can_wait(&self, monitor_ready: bool) -> bool {
         if self.occupied == 0 {
             return true;
         }
-        self.entries
-            .iter()
-            .flatten()
-            .all(|entry| matches!(entry.stage, Stage::InFlight(_)) && entry.deadline > self.now)
+        self.entries.iter().flatten().all(|entry| {
+            entry.deadline > self.now
+                && (matches!(entry.stage, Stage::InFlight(_))
+                    || (!monitor_ready && matches!(entry.stage, Stage::Queued)))
+        })
     }
     pub fn charged_bytes(&self) -> u64 {
         self.charged
@@ -594,7 +634,7 @@ mod tests {
         .unwrap();
         let request = || MonitorCommandRequest {
             commands: vec!["status".into()],
-            input: vec![],
+            input: bytes::Bytes::new(),
         };
         let end = time::deadline_after(5, 1u64 << 32).unwrap();
         let finite = q.submit(request(), end).unwrap();
@@ -619,7 +659,7 @@ mod tests {
         assert_eq!(q.poll_into(&mut out), 0);
         assert_eq!(q.next_dispatch(2).unwrap().token, unlimited);
         q.mark_dispatched(unlimited, 1).unwrap();
-        assert!(q.can_wait());
+        assert!(q.can_wait(true));
         assert_eq!(q.next_deadline_us(), None);
         assert_eq!(
             q.submit(request(), MAX_TIME + 1).unwrap_err().reason,
@@ -637,7 +677,7 @@ mod tests {
                     .submit(
                         MonitorCommandRequest {
                             commands: vec!["status".into()],
-                            input: vec![],
+                            input: bytes::Bytes::new(),
                         },
                         100,
                     )
@@ -669,7 +709,7 @@ mod tests {
             .submit(
                 MonitorCommandRequest {
                     commands: vec![],
-                    input: vec![],
+                    input: bytes::Bytes::new(),
                 },
                 100,
             )
@@ -703,7 +743,7 @@ mod tests {
             .submit(
                 MonitorCommandRequest {
                     commands: vec!["read-only-own-fixture".into()],
-                    input: vec![7; 32 << 20],
+                    input: vec![7; 32 << 20].into(),
                 },
                 100,
             )
@@ -719,7 +759,7 @@ mod tests {
                     version: 1,
                     result: 0,
                     status: String::new(),
-                    data: dispatch.input,
+                    data: dispatch.input.to_vec(),
                 },
             )
             .unwrap();
@@ -733,7 +773,7 @@ mod tests {
         }
     }
     #[test]
-    fn compatible_successful_handoff_retires_input_credit_but_keeps_echo() {
+    fn compatible_handoff_retains_input_credit_for_resend_and_keeps_echo() {
         let mut queue = MonitorCommandQueue::new_compatible(
             crate::CommandCompatibleProfile::new(2, 4096).unwrap(),
         )
@@ -742,30 +782,30 @@ mod tests {
             .submit(
                 MonitorCommandRequest {
                     commands: vec!["echo".into()],
-                    input: vec![7; 3000],
+                    input: vec![7; 3000].into(),
                 },
                 100,
             )
             .unwrap();
         let charged = queue.charged_bytes();
-        let dispatch = queue.next_dispatch(2).unwrap();
+        queue.next_dispatch(2).unwrap();
         assert_eq!(queue.charged_bytes(), charged); // not accepted yet
-        let reject = queue
-            .submit(
-                MonitorCommandRequest {
-                    commands: vec![],
-                    input: vec![9; 3000],
-                },
-                100,
-            )
-            .unwrap_err();
-        assert_eq!(reject.reason, MonitorCommandError::NoCredit);
-        queue.mark_dispatched(token, 1).unwrap();
+        let second = || MonitorCommandRequest {
+            commands: vec![],
+            input: vec![9; 3000].into(),
+        };
         assert_eq!(
-            queue.charged_bytes(),
-            charged - dispatch.input.capacity() as u64
+            queue.submit(second(), 100).unwrap_err().reason,
+            MonitorCommandError::NoCredit
         );
-        queue.submit(reject.request, 100).unwrap();
+        queue.mark_dispatched(token, 1).unwrap();
+        // A resend needs the request, so the input credit stays held until the command completes.
+        assert_eq!(queue.charged_bytes(), charged);
+        assert_eq!(
+            queue.submit(second(), 100).unwrap_err().reason,
+            MonitorCommandError::NoCredit
+        );
+        // Echo mismatch fails the request; its completion releases the retained request bytes.
         assert_eq!(
             queue.on_reply(
                 1,
@@ -779,19 +819,28 @@ mod tests {
             ),
             Err(MonitorCommandError::Protocol)
         );
+        assert!(matches!(
+            take(&mut queue).outcome,
+            MonitorCommandOutcome::Failed {
+                error: MonitorCommandError::Protocol,
+                ..
+            }
+        ));
+        assert_eq!(queue.charged_bytes(), 0);
+        let token = queue.submit(second(), 100).unwrap();
         let dispatch = queue.next_dispatch(2).unwrap();
         let held = queue.charged_bytes();
-        let input_capacity = dispatch.input.capacity();
+        let input_capacity = dispatch.input.len();
         drop(dispatch.input);
         queue
-            .handoff_failed(dispatch.token, MonitorCommandError::Transport, true)
+            .handoff_failed(token, MonitorCommandError::Transport)
             .unwrap();
         assert_eq!(queue.charged_bytes(), held - input_capacity as u64);
     }
     fn request() -> MonitorCommandRequest {
         MonitorCommandRequest {
             commands: vec!["secret-command".into(), "".into(), "second".into()],
-            input: vec![0, 255, 1],
+            input: vec![0, 255, 1].into(),
         }
     }
     fn queue() -> MonitorCommandQueue {
@@ -823,7 +872,7 @@ mod tests {
         q.progress(50, 2).unwrap();
         assert_eq!(q.progress(49, 2), Err(MonitorCommandError::Clock));
         assert_eq!(q.next_deadline_us(), None);
-        assert!(q.can_wait());
+        assert!(q.can_wait(true));
         assert!(q.next_dispatch(2).is_none());
         let a = q.submit(request(), 100).unwrap();
         let b = q.submit(request(), 100).unwrap();
@@ -831,7 +880,7 @@ mod tests {
         q.cancel(a).unwrap();
         q.cancel(b).unwrap();
         assert_eq!(q.outstanding(), 2); // terminal entries still own credit
-        assert!(!q.can_wait());
+        assert!(!q.can_wait(true));
         let mut held = [None];
         assert_eq!(q.poll_into(&mut held), 1);
         assert_eq!(q.poll_into(&mut held), 0);
@@ -839,7 +888,7 @@ mod tests {
         take(&mut q);
         assert_eq!(q.outstanding(), 0);
         assert_eq!(q.poll_into(&mut [None]), 0);
-        assert!(q.can_wait());
+        assert!(q.can_wait(true));
         q.progress(90, 2).unwrap();
         assert_eq!(
             q.submit(request(), 89).unwrap_err().reason,
@@ -859,11 +908,11 @@ mod tests {
         let token = q.submit(request(), 100).unwrap();
         let charge = q.charged_bytes();
         assert!(charge > 128);
-        assert!(!q.can_wait());
+        assert!(!q.can_wait(true));
         assert_eq!(q.next_deadline_us(), Some(100));
         let dispatch = q.next_dispatch(2).unwrap();
         assert_eq!(dispatch.commands, ["secret-command", "", "second"]);
-        assert_eq!(dispatch.input, [0, 255, 1]);
+        assert_eq!(dispatch.input.as_ref(), [0, 255, 1]);
         for text in [
             format!("{:?}", request()),
             format!("{dispatch:?}"),
@@ -873,14 +922,14 @@ mod tests {
             assert!(!text.contains("secret-"));
         }
         q.mark_dispatched(token, 9).unwrap();
-        assert!(q.can_wait());
+        assert!(q.can_wait(true));
         assert_eq!(
             q.on_reply(8, dispatch.commands.clone(), reply()),
             Err(MonitorCommandError::Stale)
         );
         assert_eq!(q.charged_bytes(), charge);
         q.on_reply(9, dispatch.commands, reply()).unwrap();
-        assert!(!q.can_wait());
+        assert!(!q.can_wait(true));
         let done = take(&mut q);
         assert_eq!(done.token, token);
         let MonitorCommandOutcome::Reply(reply) = done.outcome else {
@@ -891,7 +940,7 @@ mod tests {
         assert_eq!(reply.data, [0, 255]);
         assert_eq!(q.charged_bytes(), 0);
         assert_eq!(q.outstanding(), 0);
-        assert!(q.can_wait());
+        assert!(q.can_wait(true));
         assert_eq!(q.cancel(token), Err(MonitorCommandError::Stale));
         let fresh = q.submit(request(), 100).unwrap();
         assert_ne!(fresh, token);
@@ -907,10 +956,10 @@ mod tests {
         let charge = q.charged_bytes();
         let rejected = q.submit(request(), 100).unwrap_err();
         assert_eq!(rejected.reason, MonitorCommandError::NoCredit);
-        assert_eq!(rejected.request.input, [0, 255, 1]);
+        assert_eq!(rejected.request.input.as_ref(), [0, 255, 1]);
         assert_eq!(q.charged_bytes(), charge);
         let mut large = request();
-        large.input = vec![1; 513];
+        large.input = vec![1; 513].into();
         assert_eq!(
             q.submit(large, 100).unwrap_err().reason,
             MonitorCommandError::RequestTooLarge
@@ -945,13 +994,15 @@ mod tests {
     }
     #[test]
     fn spare_capacities_are_charged_and_oversize_retained_replies_rejected() {
-        for kind in 0..3 {
+        // The input is one exact shared buffer (no spare capacity to charge); the vector and the
+        // command strings still retain their spare capacities.
+        for reserve_vector in [true, false] {
             let mut q = queue();
             let mut r = request();
-            match kind {
-                0 => r.input.reserve(4096),
-                1 => r.commands.reserve(4096),
-                _ => r.commands[0].reserve(4096),
+            if reserve_vector {
+                r.commands.reserve(4096);
+            } else {
+                r.commands[0].reserve(4096);
             }
             let rejected = q.submit(r, 100).unwrap_err();
             assert_eq!(rejected.reason, MonitorCommandError::NoCredit);
@@ -1019,9 +1070,26 @@ mod tests {
         failed(take(&mut q), MonitorCommandError::Deadline, true);
         let token = q.submit(request(), 100).unwrap();
         q.next_dispatch(2).unwrap();
-        q.handoff_failed(token, MonitorCommandError::NotReady, false)
+        q.handoff_failed(token, MonitorCommandError::NotReady)
             .unwrap();
-        failed(take(&mut q), MonitorCommandError::NotReady, false);
+        failed(take(&mut q), MonitorCommandError::NotReady, true);
+    }
+    /// RADOS-6: a command that reached a session once reports possibly_sent through a lost session,
+    /// a deferred resend and its deadline.
+    #[test]
+    fn possibly_sent_survives_a_lost_session_a_deferred_resend_and_the_deadline() {
+        let mut q = queue();
+        let token = q.submit(request(), 100).unwrap();
+        q.next_dispatch(2).unwrap();
+        q.mark_dispatched(token, 1).unwrap();
+        q.on_lost(1).unwrap();
+        let again = q.next_dispatch(2).unwrap();
+        assert_eq!(again.token, token);
+        // No session: the resend is deferred and the entry returns to Queued.
+        q.handoff_deferred(token).unwrap();
+        assert_eq!(q.poll_into(&mut [None]), 0);
+        q.progress(100, 2).unwrap();
+        failed(take(&mut q), MonitorCommandError::Deadline, true);
     }
     #[test]
     fn echo_caps_duplicate_tids_and_loss_never_publish_unverified_results() {
@@ -1030,6 +1098,8 @@ mod tests {
             let token = q.submit(request(), 100).unwrap();
             let d = q.next_dispatch(2).unwrap();
             q.mark_dispatched(token, 1).unwrap();
+            let expected_commands = d.commands.clone();
+            let expected_input = d.input.clone();
             let (error, result) = match mode {
                 0 => (
                     MonitorCommandError::Protocol,
@@ -1040,18 +1110,24 @@ mod tests {
                     r.data = vec![0; 129];
                     (
                         MonitorCommandError::ReplyTooLarge,
-                        q.on_reply(1, d.commands, r),
+                        q.on_reply(1, d.commands.clone(), r),
                     )
                 }
+                // A lost session resends the handed-off command instead of failing it.
                 _ => (MonitorCommandError::MonitorLost, q.on_lost(1)),
             };
             if mode < 2 {
                 assert_eq!(result, Err(error));
+                assert_eq!(q.take_abandoned_tid(), None);
+                failed(take(&mut q), error, true);
             } else {
                 result.unwrap();
+                assert_eq!(q.poll_into(&mut [None]), 0);
+                let again = q.next_dispatch(2).unwrap();
+                assert_eq!(again.token, token);
+                assert_eq!(again.commands, expected_commands);
+                assert_eq!(again.input, expected_input);
             }
-            assert_eq!(q.take_abandoned_tid(), None);
-            failed(take(&mut q), error, true);
         }
         let mut q = queue();
         let a = q.submit(request(), 100).unwrap();
@@ -1061,8 +1137,7 @@ mod tests {
         q.next_dispatch(2).unwrap();
         assert_eq!(q.mark_dispatched(b, 7), Err(MonitorCommandError::Protocol));
         assert_eq!(q.mark_dispatched(b, 0), Err(MonitorCommandError::Protocol));
-        q.handoff_failed(b, MonitorCommandError::Protocol, true)
-            .unwrap();
+        q.handoff_failed(b, MonitorCommandError::Protocol).unwrap();
         failed(take(&mut q), MonitorCommandError::Protocol, true);
     }
     #[test]

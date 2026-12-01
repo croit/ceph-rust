@@ -217,7 +217,7 @@ pub fn reserve<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
     }
     let r = Reservation {
         size: op.size,
-        timestamp: c.now(),
+        timestamp: c.now().to_wire(),
         entries: op.entries,
     };
     let overhead = entry_overhead(op.entries);

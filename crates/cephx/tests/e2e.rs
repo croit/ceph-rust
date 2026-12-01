@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -17,6 +17,7 @@ use cephx::{
     Authorizer, AuthorizerVerifier, CryptoKey, Error, KeyType, MonAuthClient, MonAuthConfig,
     MonReply, UTime, Usage, Verdict,
 };
+use denc::types::Time;
 use denc::{Decode, Decoder, Encode, Encoder};
 
 const T0: u64 = 1_700_000_000;
@@ -24,7 +25,7 @@ const AUTH_TTL: u32 = 72 * 3600;
 const SVC_TTL: u32 = 3600;
 
 fn ut(s: u64) -> UTime {
-    UTime::new(s as u32, 0)
+    Time::new(s as i64, 0).to_wire()
 }
 
 /// Client wall time (the fake mon counts whole seconds).
@@ -638,13 +639,9 @@ fn ticket_hardening_checks() {
 #[test]
 fn none_variants() {
     let name = EntityName::parse("osd.4").unwrap();
-    let mut c = NoneMonClient::new(name.clone(), 0);
-    let p = c.start();
+    let p = mon_auth_payload(&name, 0);
     let (m, n, g) = parse_none_payload(&p).unwrap();
     assert_eq!((m, n.to_string(), g), (AUTH_MODE_MON, "osd.4".into(), 0));
-    c.on_done(0x1234, &[]);
-    assert!(c.is_done());
-    assert_eq!(c.global_id(), 0x1234);
     let az = NoneAuthorizer::new(&name, 0x1234);
     let peer = verify_none(az.payload()).unwrap();
     assert_eq!(

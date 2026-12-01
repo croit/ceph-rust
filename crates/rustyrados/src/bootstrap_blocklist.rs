@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -530,6 +530,10 @@ mod tests {
         t
     }
     fn ack(b: &mut Bootstrap, tid: u64, version: u64, result: i32) {
+        ack_for(b, tid as u32, tid, version, result);
+    }
+    /// Ack a mutation whose request address nonce differs from the handoff TID (a resend).
+    fn ack_for(b: &mut Bootstrap, nonce: u32, tid: u64, version: u64, result: i32) {
         let command = b
             .blocklists
             .as_mut()
@@ -541,7 +545,6 @@ mod tests {
             command.is_none(),
             "fixture marks every submitted mutation handed before ack"
         );
-        let nonce = tid as u32;
         let json = format!(
             "{{\"prefix\":\"osd blocklist\",\"blocklistop\":\"add\",\"addr\":\"{}\",\"expire\":60.0}}",
             req(nonce).address
@@ -625,7 +628,16 @@ mod tests {
             b.monitor_event(MonEvent::CommandOnceLost { tid: 9 })
                 .is_none()
         );
-        assert_eq!(take(&mut b).token, token);
+        // The lost correlation is resent instead of failing the command.
+        assert_eq!(b.poll_blocklist_into(&mut [None]), 0);
+        let dispatch = b
+            .blocklists
+            .as_mut()
+            .unwrap()
+            .queue
+            .next_command(4)
+            .unwrap();
+        assert_eq!(dispatch.token, token);
     }
 
     #[test]
@@ -1112,7 +1124,7 @@ mod tests {
     }
     #[cfg(feature = "lab")]
     #[test]
-    fn withheld_ack_does_not_infer_commit_from_map_or_replay_after_loss() {
+    fn withheld_ack_does_not_infer_commit_from_map_and_the_add_is_resent_after_loss() {
         let mut b = fixture();
         assert!(!b.lab_blocklist_withhold_ack());
         b.state = BootstrapState::New;
@@ -1136,26 +1148,46 @@ mod tests {
         b.blocklist_progress(4);
         assert_eq!(b.poll_blocklist_into(&mut [None]), 0);
         assert!(!b.lab_blocklist_stats().unwrap().observer_waiting);
+        // Without an ack the installed map supplies no commit; the lost hand-off is resent on
+        // the next session and only its fresh reply completes the add.
         b.monitor_event(MonEvent::SessionLost("fixture actual-typed loss".into()));
-        let done = take(&mut b);
-        assert_eq!(done.token, token);
-        assert!(done.ack.is_none());
-        assert!(matches!(
-            done.outcome,
-            BlocklistOutcome::Failed {
-                error: E::MonitorLost,
-                certainty: BlocklistCertainty::Unknown,
-                committed_epoch: None
-            }
-        ));
-        ack(&mut b, 1, 6, 0);
         assert_eq!(b.poll_blocklist_into(&mut [None]), 0);
         b.state = BootstrapState::Ready;
-        let next = handed(&mut b, 2, 2, 1000);
-        ack(&mut b, 2, 7, 0);
+        let dispatch = b
+            .blocklists
+            .as_mut()
+            .unwrap()
+            .queue
+            .next_command(4)
+            .unwrap();
+        assert_eq!(dispatch.token, token);
+        b.blocklists
+            .as_mut()
+            .unwrap()
+            .queue
+            .mark_handed(token, 2)
+            .unwrap();
+        ack_for(&mut b, 1, 2, 6, 0);
         b.blocklist_progress(4);
         query(&mut b, 100);
-        version(&mut b, 100, 7);
+        version(&mut b, 100, 6);
+        b.blocklist_progress(4);
+        let done = take(&mut b);
+        assert_eq!(done.token, token);
+        assert!(matches!(
+            done.outcome,
+            BlocklistOutcome::Observed {
+                committed_epoch: 6,
+                ..
+            }
+        ));
+        assert_eq!(b.lab_blocklist_stats().unwrap().withheld_acks, 1);
+        b.state = BootstrapState::Ready;
+        let next = handed(&mut b, 2, 3, 1000);
+        ack_for(&mut b, 2, 3, 7, 0);
+        b.blocklist_progress(4);
+        query(&mut b, 101);
+        version(&mut b, 101, 7);
         epoch(&mut b, 7, &[2]);
         b.blocklist_progress(4);
         let good = take(&mut b);

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -568,6 +568,119 @@ fn zero_copy_encode_is_byte_identical() {
         d.feed(&flat);
         let fr = d.poll_owned().unwrap().unwrap();
         assert_eq!(fr.segs.get(3).map_or(0, |s| s.len()), n);
+    }
+}
+
+/// One-block runs stay shared: a `ZC_MIN` (one 4 KiB block) data segment goes out by reference with wire bytes
+/// identical to the copying emitter, a whole-known-crc hint is joined instead of recomputed, and one byte below the
+/// threshold is still copied into the frame.
+#[test]
+fn a_one_block_data_run_goes_by_reference_unchanged() {
+    let (h, f, m) = ([1u8; 53], [2u8; 40], [3u8; 5]);
+    for (n, shared) in [(msgr2::ZC_MIN, true), (msgr2::ZC_MIN - 1, false)] {
+        let data: bytes::Bytes = mk(n, 9).into();
+        let mut copy = Encoder::new(Revision::V21);
+        let mut plain = Vec::new();
+        copy.encode_message(&h, &f, &m, &data, &mut plain).unwrap();
+        let mut zc = Encoder::new(Revision::V21);
+        let (mut out, mut chunks) = (Vec::new(), Vec::new());
+        let hint = crc::CrcHint::new(&data, crc::crc32c(!0, &data));
+        zc.encode_message_zc(&h, &f, &m, &data, &hint, &mut out, &mut chunks)
+            .unwrap();
+        let mut flat: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        flat.extend_from_slice(&out);
+        assert_eq!(
+            flat, plain,
+            "n={n}: the wire bytes are the copying emitter's"
+        );
+        assert_eq!(!chunks.is_empty(), shared, "n={n}: run kept by reference");
+        if shared {
+            assert_eq!(chunks[1].as_ptr(), data.as_ptr(), "n={n}: data not copied");
+        }
+        let mut d = Decoder::new(Revision::V21);
+        d.feed(&flat);
+        assert_eq!(d.poll_owned().unwrap().unwrap().segs[3].as_ref(), &data[..]);
+    }
+}
+
+/// The copy emitter (`encode_message`) and the zero-copy rope path (`encode_message_rope`) lay out the same CRC
+/// v2.1 frame: byte-identical for segment sizes 0, small, above one copy block and above `ZC_MIN`, with a
+/// late-status epilogue and without one (header only). The copy emitter's aborted variant differs from the rope
+/// frame only in the late-status byte, which no crc covers.
+#[test]
+fn copy_and_rope_emitters_lay_out_identical_frames() {
+    let h = mk(53, 1);
+    let front = mk(40, 2);
+    let middle = mk(5, 3);
+    let cases: [(&[u8], &[u8], usize); 7] = [
+        (&[], &[], 0), // header only: no late-status epilogue
+        (&front, &middle, 0),
+        (&front, &middle, 1),
+        (&front, &middle, 100),
+        (&front, &middle, 4096),
+        (&front, &middle, 8192),
+        (&front, &middle, 65_537),
+    ];
+    for (front, middle, n) in cases {
+        let data: bytes::Bytes = mk(n, 4).into();
+        let mut copy = Encoder::new(Revision::V21);
+        let mut plain = Vec::new();
+        copy.encode_message(&h, front, middle, &data, &mut plain)
+            .unwrap();
+        let mut rope = Encoder::new(Revision::V21);
+        let (mut out, mut chunks) = (Vec::new(), Vec::new());
+        rope.encode_message_rope(
+            &h,
+            front,
+            &[],
+            &Default::default(),
+            middle,
+            &data,
+            &Default::default(),
+            &mut out,
+            &mut chunks,
+        )
+        .unwrap();
+        let mut wire: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        wire.extend_from_slice(&out);
+        assert_eq!(wire, plain, "n={n}");
+
+        let segs = [
+            Seg {
+                data: &h,
+                align: ALIGN_MESSAGE[0],
+            },
+            Seg {
+                data: front,
+                align: ALIGN_MESSAGE[1],
+            },
+            Seg {
+                data: middle,
+                align: ALIGN_MESSAGE[2],
+            },
+            Seg {
+                data: &data,
+                align: ALIGN_MESSAGE[3],
+            },
+        ];
+        let mut aborted = Vec::new();
+        let result = copy.encode_ex(17, 0, true, &segs, &mut aborted);
+        if plain.len() == PREAMBLE_LEN + h.len() + 4 {
+            // one segment: there is no late status to abort
+            assert!(matches!(result, Err(Error::CannotAbort)), "n={n}");
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(aborted.len(), plain.len(), "n={n}");
+        let diff: Vec<usize> = (0..plain.len())
+            .filter(|&i| plain[i] != aborted[i])
+            .collect();
+        assert_eq!(diff.len(), 1, "n={n}: abort changes one byte");
+        assert_eq!(
+            (aborted[diff[0]], plain[diff[0]]),
+            (LATE_ABORTED, LATE_COMPLETE),
+            "n={n}"
+        );
     }
 }
 

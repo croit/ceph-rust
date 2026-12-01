@@ -127,6 +127,7 @@ pub(super) fn accept_none(mc: &mut Mc, core: usize, port: u16) -> u64 {
         id,
         Link {
             pull: None,
+            rx_loan: 0,
             pending_input: None,
             held: Default::default(),
             conn,
@@ -142,6 +143,7 @@ pub(super) fn accept_none(mc: &mut Mc, core: usize, port: u16) -> u64 {
             pre: None,
             placement: Default::default(),
             preauth_charged: 0,
+            dedup_refused: false,
         },
     );
     o.pump();
@@ -583,7 +585,7 @@ fn single_core_osd_has_no_placement() {
 /// without and with 300 idle links on the core:
 /// `cargo test --release -p osd --lib bench_rx_chunk -- --ignored --nocapture`.
 #[test]
-#[ignore = "bench"]
+#[ignore = "T4: bench"]
 fn bench_rx_chunk() {
     use crate::osd::Listener;
     for idle in [0usize, 300] {
@@ -1023,7 +1025,7 @@ fn a_frame_for_a_peer_goes_on_its_session_carrier_before_connected_is_seen() {
     mc.osds[owner].links.get_mut(&l1).unwrap().peer = None;
     let up_from = mc.osds[owner].map.as_ref().unwrap().osd_info[1].up_from;
     mc.osds[owner].peer_transmit(
-        Some((up_from, peer_addrs.clone())),
+        Some((up_from, Arc::new(peer_addrs.clone()))),
         crate::flow::Tx {
             to: 1,
             epoch: mc.epoch,
@@ -1099,10 +1101,10 @@ fn a_full_client_pool_does_not_hold_back_a_peer_frame_once_the_peer_pool_has_spa
     let limit = |i: usize| mc.osds[0].cl.ingress.pool_stats()[i].limit as usize;
     let (lim0, lim1) = (limit(0), limit(1));
     let client_full = gates[0]
-        .admit(lim0, false, &mut None)
+        .admit(lim0, false, &mut None, mc.t.as_nanos() as u64)
         .expect("client pool lease");
     let peer_full = gates[1]
-        .admit(lim1, false, &mut None)
+        .admit(lim1, false, &mut None, mc.t.as_nanos() as u64)
         .expect("peer pool lease");
     // the client frame parks first, the peer frame behind it
     cc.send_message(ping(81));
@@ -1122,6 +1124,74 @@ fn a_full_client_pool_does_not_hold_back_a_peer_frame_once_the_peer_pool_has_spa
     drop(client_full);
     mc.osds[0].resume_inputs(mc.t);
     assert!(!mc.osds[0].links[&lc].conn.awaiting_credit());
+}
+
+/// OSD-7 (rev6): a handed-off cluster link kept the landing core's frame gate, and neither relay feed path queued the
+/// link for the frame-gate retry. A header refused by a full peer pool left a waiter that no core retried: the link
+/// stalled until its peer (or idle) timeout. The owner must gate the link with its own parker, queue it on its own
+/// pool and pick the granted reservation up from `resume_frames`.
+#[test]
+fn a_handed_off_link_resumes_a_refused_header_on_its_owners_pool() {
+    let mut mc = Mc::new(4);
+    let owner = mc.osds[0].cl.spec.peer_core(1);
+    let landing = 3;
+    assert_eq!(owner, 1);
+    let owner_wake = std::sync::Arc::new(CountWake::default());
+    mc.osds[owner].set_core_waker(owner_wake.clone());
+    let landing_wake = std::sync::Arc::new(CountWake::default());
+    mc.osds[landing].set_core_waker(landing_wake.clone());
+    // the landing core accepts with its own gate, as `Osd::on_accept` does; the reconnect is handed over
+    let gate = mc.osds[landing]
+        .cl
+        .frame_gates
+        .clone()
+        .expect("frame windows")[1]
+        .clone();
+    let mut peer = Peer::new(&mc);
+    let mut c = peer.dial(mc.t);
+    let zid = accept_none(&mut mc, landing, 40060);
+    mc.osds[landing]
+        .links
+        .get_mut(&zid)
+        .unwrap()
+        .conn
+        .set_frame_gate(Some(gate));
+    relay(&mut mc, &mut c, landing, zid);
+    let hid = *mc.osds[owner].pipes.h.keys().next().unwrap();
+    // another link holds the whole peer pool: the frame the landing core relays is refused at its header
+    let gates = mc.osds[owner]
+        .cl
+        .frame_gates
+        .clone()
+        .expect("frame windows");
+    let lim = mc.osds[0].cl.ingress.pool_stats()[1].limit as usize;
+    let full = gates[1]
+        .admit(lim, false, &mut None, mc.t.as_nanos() as u64)
+        .expect("peer pool lease");
+    let seq = in_seq(&mc, owner, &peer);
+    c.send_message(ping(1));
+    mc.osds[landing].on_bytes(zid, &c.poll_output(), mc.t);
+    mc.settle();
+    assert!(mc.osds[owner].links[&hid].conn.awaiting_credit());
+    assert_eq!(
+        mc.osds[owner].cl.frame_wait[1]
+            .into_iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [hid],
+        "the handed-off link is queued on the owner's peer pool"
+    );
+    // the release wakes the owner (its gate, its parker), not the landing core that holds no link of the relay
+    drop(full);
+    assert_eq!(owner_wake.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(landing_wake.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    mc.osds[owner].resume_inputs(mc.t);
+    assert!(!mc.osds[owner].links[&hid].conn.awaiting_credit());
+    assert_eq!(
+        in_seq(&mc, owner, &peer),
+        seq.map(|s| s + 1),
+        "the frame was delivered"
+    );
 }
 
 // ---- Block 1: the per-connection attempt owner at public ingress (ADR 0471) ----
@@ -1165,6 +1235,7 @@ fn placement_link(mc: &mut Mc, port: u16) -> u64 {
         id,
         Link {
             pull: None,
+            rx_loan: 0,
             pending_input: None,
             held: Default::default(),
             conn,
@@ -1183,6 +1254,7 @@ fn placement_link(mc: &mut Mc, port: u16) -> u64 {
             pre: None,
             placement: Default::default(),
             preauth_charged: 0,
+            dedup_refused: false,
         },
     );
     o.pump();
@@ -1887,6 +1959,68 @@ fn a_placement_descriptor_is_admitted_and_the_attempt_vacates_on_the_reply() {
     );
 }
 
+#[test]
+fn a_cross_core_placed_reply_restarts_the_connection_cores_dedup_quiet_period() {
+    use peering::PgStoreOps;
+
+    let mut mc = Mc::new_placement(2);
+    for osd in &mut mc.osds {
+        osd.conf
+            .set(
+                crate::config::Level::Override,
+                "flashstore_deep_scrub_reformat",
+                "1=collect_csum",
+            )
+            .unwrap();
+    }
+    mc.up();
+    let name_on = |core| {
+        (0..64)
+            .map(|i| format!("placement-quiet-{i}"))
+            .find(|name| {
+                let pg = mc.op(1, name, vec![OsdOp::stat()]).pgid.pgid;
+                mc.owner(pg.pool, pg.seed) == core
+            })
+            .unwrap()
+    };
+    let local = name_on(0);
+    let remote = name_on(1);
+    let link = placement_link(&mut mc, 40108);
+    let mut client = placement_client(&mc);
+    let generation = placement_ready(&mut mc, &mut client, link);
+    let size = 1 << 20;
+    let write = mc.op(1, &remote, vec![OsdOp::write(0, vec![7; size])]);
+    assert_eq!(mc.call(0, link, 50, write)[0].1.result, 0);
+
+    mc.osds[0].pg.set.set_dedup_write_quiet_us(100_000);
+    let write = mc.op(1, &local, vec![OsdOp::writefull(vec![8; 8192])]);
+    assert_eq!(mc.call(0, link, 51, write)[0].1.result, 0);
+    assert_eq!(mc.osds[0].pg.store.dedup_skipped().wrec.depth, 1);
+
+    mc.delay = Some(|_, m| matches!(m, XMsg::ClientReply { tid: 71, .. }));
+    let read = mc.op(1, &remote, vec![OsdOp::read(0, size as u64)]);
+    client.send_message(op_with_descriptor(read, generation, 71, 0));
+    feed(&mut mc, &mut client, link);
+    mc.settle();
+    assert_eq!(mc.delayed.len(), 1);
+    let (from, dst, reply) = mc.delayed.pop().unwrap();
+    assert_eq!((from, dst), (1, 0));
+
+    let quiet = Duration::from_millis(1);
+    let now = mc.t + quiet;
+    let osd = &mut mc.osds[0];
+    osd.pg.set.set_dedup_write_quiet_us(1_000);
+    assert_eq!(osd.dedup_write_deadline(now), None);
+    osd.on_xmsg_send_first(1, reply, now);
+    assert_eq!(osd.dedup_write_deadline(now), Some(now + quiet));
+    assert!(!osd.poll_dedup_write(now));
+    assert_eq!(osd.pg.store.dedup_skipped().wrec.hashed_bytes, 0);
+    assert!(
+        std::iter::from_fn(|| osd.poll_io())
+            .any(|cmd| matches!(cmd, IoCmd::PlaceReadReply { conn, tid: 71, .. } if conn == link))
+    );
+}
+
 /// No RDMA upgrade on the link: `placement_ready()` is false, so a descriptor middle is a
 /// protocol violation and the link is closed (the middle is never a classic payload).
 #[test]
@@ -2366,4 +2500,39 @@ fn after_the_rebind_no_frame_of_the_old_identity_follows_the_reset() {
     mc.settle();
     log.extend(relay(&mut mc, &mut c, link, l));
     assert_eq!(tids(&log), [1000, 1005], "no frame of the old identity");
+}
+
+/// A frame for another core's link carries the sending core's target addresses shared, not copied: one vector per OSD
+/// identity instead of one per frame (latency review 2026-11-18, quick win 3). A new map that keeps osd.1's incarnation
+/// and addresses keeps that vector; a changed address gets a new one, so the link core's identity checks still see it.
+#[test]
+fn forwarded_frames_share_the_target_addresses() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    let a1 = addr(PEER_IP, 6801, 556);
+    let e = mc.epoch + 1;
+    let mut m = mc.map(e, 10);
+    m.osd_state[1] |= osd_state::UP;
+    m.cluster_addrs[1] = a1.clone();
+    mc.deliver(m.clone());
+    let core = 1;
+    assert_eq!(mc.osds[core].osdmap().unwrap().epoch, e);
+    let (up_from, t1) = mc.osds[core].fwd_target(1).unwrap();
+    let (_, t2) = mc.osds[core].fwd_target(1).unwrap();
+    assert_eq!((up_from, &*t1), (1, &a1));
+    assert!(Arc::ptr_eq(&t1, &t2), "one vector for every frame");
+    // same identity in the next map: still the same vector
+    m.epoch = e + 1;
+    mc.deliver(m.clone());
+    assert_eq!(mc.osds[core].osdmap().unwrap().epoch, e + 1);
+    let (_, t3) = mc.osds[core].fwd_target(1).unwrap();
+    assert!(Arc::ptr_eq(&t1, &t3), "unchanged identity keeps the vector");
+    // a changed address: a new vector with the new address
+    let a2 = addr(PEER_IP, 6802, 557);
+    m.epoch = e + 2;
+    m.cluster_addrs[1] = a2.clone();
+    mc.deliver(m);
+    let (_, t4) = mc.osds[core].fwd_target(1).unwrap();
+    assert!(!Arc::ptr_eq(&t1, &t4));
+    assert_eq!(*t4, a2);
 }

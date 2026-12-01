@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 
@@ -8,6 +8,31 @@
 //! It never panics, even when stderr is closed or returns EPIPE, which would
 //! abort a `panic = "abort"` client library loaded into a foreign host
 //! (QEMU, tools). Output is byte-identical to `eprintln!`.
+
+mod rate;
+pub use rate::Rate;
+
+/// Nanoseconds of `CLOCK_MONOTONIC`: the clock the owner loops book their
+/// sleeps in. `None` when the platform call fails or the platform has no such
+/// clock.
+pub fn monotonic_ns() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: `time` is a live, writable `timespec` and the clock is valid.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+            return None;
+        }
+        u64::try_from(time.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(time.tv_nsec).ok()?)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
 
 /// Emit one diagnostic line to stderr, ignoring a failed write.
 ///

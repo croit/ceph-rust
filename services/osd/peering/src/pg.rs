@@ -10,10 +10,10 @@
 use crate::held::{Held, HeldMsg, Probe, Step, WaitOn};
 use crate::map::MapHandle;
 use crate::plog::{
-    IndexedLog, MergeError, MissingSet, merge_log, merge_log_ec, recompute_last_complete,
+    IndexedLog, MergeError, MissingSet, Trimmed, merge_log, merge_log_ec, recompute_last_complete,
     rewind_divergent_log, rewind_divergent_log_ec,
 };
-use crate::store::{PersistedPg, PgStoreOps, StoreOp, StoreTxn, with_lease};
+use crate::store::{PersistedPg, PgStoreOps, StoreOp, StoreReadError, StoreTxn, with_lease};
 use crate::types::*;
 use denc::types::{Eversion, Hobject, PgShard, ShardId, SpgT, Timespan};
 use pgwire::state as pgs;
@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) use crate::primary::Prim;
+use crate::recovery::PushAckLedger;
 pub(crate) use crate::recovery::RecoveryState;
 
 /// Top-level machine state (peering.md 5.2).
@@ -263,12 +264,20 @@ pub struct PgCounters {
     pub work_ops: u64,
     pub work_bytes: u64,
     /// Listed in the PG map's per-iteration `ran` list (so the list holds each PG at most once).
-    pub(crate) ran: bool,
+    pub ran: bool,
     pub discards: BTreeMap<&'static str, u64>,
     pub errors: BTreeMap<&'static str, u64>,
     pub intervals: u64,
     /// Peering messages sent again (`redrive_peering`: the peer's cluster session faulted or was reset).
     pub redrives: u64,
+    /// Recovery pushes built and sent by the log-based recovery pass (`MOSDPGPush`, one per object and target; EC: one
+    /// per shard chunk sent). A re-created PG instance counts from 0: the OSD perf counter takes the delta.
+    pub recovery_pushes: u64,
+    /// Backfill pushes built and sent by the backfill pump (one per object and target; EC link punches included).
+    pub backfill_pushes: u64,
+    /// Times a recovery or backfill pass held an object because a client write of it was still in flight
+    /// (`write_in_flight`): the backfill-of-hot-objects cell proves the overlap ran with this.
+    pub recovery_waiting_for_write: u64,
 }
 
 /// Why a write submission was refused.
@@ -280,8 +289,10 @@ pub enum WriteErr {
     /// Refused with this errno (positive) before any log entry exists: the store can never apply the transaction
     /// (size limits), or the object's local state is unreadable (EIO).
     TooBig(i32),
-    /// The store's size pre-flight ([`crate::PgStoreOps::check_write`]) needs metadata pages that are loading: nothing was
-    /// logged, sent or applied; submit the write again after the store's wake (adr 0021 S8).
+    /// The store's size pre-flight ([`crate::PgStoreOps::check_write`]) needs metadata pages that are loading, the
+    /// stored object_info of the write's prior version does (`Pg::write_entry_prior`), or (EC) a read of the old object
+    /// state needs a store load (adr 0756 step 8): nothing was logged, sent or applied; submit the write again after the
+    /// store's wake (adr 0021 S8).
     Blocked,
 }
 
@@ -306,6 +317,10 @@ pub struct Pg {
     pub(crate) dmg: BTreeSet<Hobject>,
     /// Damaged objects repaired from a peer.
     pub(crate) shards_repaired: u64,
+    /// Log trims that had to send the full dup list ([`StoreOp::LogDups`]) and the dup records that wrote, since the PG
+    /// instance started (OSD perf counters `pglog_dups_rewrites` / `pglog_dups_records`).
+    pub(crate) dups_rewrites: u64,
+    pub(crate) dups_rewrite_records: u64,
     pub(crate) past: PastIntervals,
     /// Set while the past-interval bounds check (peering.md 3.8) stops this PG: no peering, no activation, no outbound
     /// message and no client service until a later interval passes the check again.
@@ -321,14 +336,18 @@ pub struct Pg {
     /// `_loghead` lags the log since a `LogAppendFast`: written (`LogSetHead`) with the next `info`.
     pub(crate) head_stale: bool,
     pub(crate) past_dirty: bool,
+    /// The deletion in progress is of a PG whose pool is gone ([`StoreOp::RemovePg`]).
+    pub(crate) delete_pool_gone: bool,
     pub(crate) created_in_store: bool,
     /// Why this PG refuses to peer: an EC pool outside the support gate or an EC role this OSD may not lead.
     pub(crate) refuse: Option<&'static str>,
     /// EC primary role switches (`ec_primary`, `ec_opt_primary`) as they were when this primary interval started: a
     /// runtime change applies from the next interval on (writes of the current one keep flowing, `ec_lead_switch_off`).
     pub(crate) ec_lead_cfg: bool,
-    /// Last write tid handed out (unique over the life of this PG instance).
+    /// Last write tid handed out, continued on a reload on the same core.
     pub(crate) write_tid: u64,
+    /// Outstanding chunk identities can outlive recovery state and this PG instance.
+    pub(crate) push_acks: PushAckLedger,
     pub(crate) persisted_epoch: u32,
     /// A split decided in this advance step still has to add its transaction: `start_peering_interval` must not
     /// flush in between (the interval bookkeeping and the split commit as one txn).
@@ -339,6 +358,8 @@ pub struct Pg {
     pub(crate) st: St,
     /// Transitions of `st` not yet folded into the set's timing table (`dump_pg_recovery_stats`).
     pub(crate) st_track: crate::recstats::StTrack,
+    /// Open `recoverystate_perf` visits of the state bits (spec ops-observability 2c).
+    pub(crate) rs_track: crate::rsperf::RsTrack,
     pub(crate) state: u64,
     pub(crate) last_peering_reset: u32,
     pub(crate) send_notify: bool,
@@ -346,6 +367,11 @@ pub struct Pg {
     pub(crate) lease: Lease,
     pub(crate) prim: Prim,
     pub(crate) rec: RecoveryState,
+    /// Primary: a recovery read waits for store loads (adr 0756 form R).
+    pub(crate) rd_wait: crate::recovery::ReadWait,
+    /// Bit `1 << Work` set while the PG has an entry in its core's op QoS queue (`PgSet::qos_wait`): the O(1)
+    /// duplicate check, and a stale entry of a removed PG of the same id is dropped.
+    pub(crate) qos_queued: u8,
     pub(crate) bf: crate::backfill::BackfillState,
     pub(crate) rep_res: RepRes,
     /// Replica: shard bytes the held backfill reservation expects (`Pg::backfill_held`); 0 = none.
@@ -354,6 +380,10 @@ pub struct Pg {
     pub(crate) local_full: LocalFull,
     pub(crate) scrub: crate::scrub::ScrubReplica,
     pub(crate) sp: crate::scrubp::ScrubPrim,
+    /// A scrub / snap trim store read waits for loads (adr 0756 step 9).
+    pub(crate) scrub_wait: crate::scrub::ScrubStoreWait,
+    /// The `scrub_purged_snaps` walk's mapper scan waits for loads (adr 0756 step 10).
+    pub(crate) purged_wait: crate::scrub::PurgedStoreWait,
     /// Snap trimmer state (primary).
     pub(crate) trim: crate::snaptrim::Trim,
     /// Peering phase timer (`Config::peer_trace_ns`, lab diagnostic).
@@ -365,7 +395,10 @@ pub struct Pg {
     // output
     pub(crate) out: Vec<Action>,
     pub(crate) txn: Vec<StoreOp>,
+    /// Rule P candidate set L (optimized EC, adr 0777-ec-dedup-source-linking 5), see `linkp`.
+    pub(crate) lp: crate::linkp::LinkCands,
     pub(crate) pending: BTreeMap<u64, Pending>,
+    /// Next token in this PG's exclusive process-wide range. Reserved before `mark_applying` can use it.
     next_token: u64,
     /// Object-state generation (adr 0160 D5): changes whenever a txn not produced by the replicated client write path
     /// may change an object of this PG: when it is queued AND when it commits (a state read in between saw the store
@@ -374,6 +407,11 @@ pub struct Pg {
     obj_gen: u64,
     /// Tokens of queued txns that change objects and are not the client write path's (see `obj_gen`).
     obj_tokens: Vec<u64>,
+    /// Deferred dedup record candidates (doc/spec/dedup-collection.md 13): staged by the write or pull whose txn the next
+    /// `flush` makes, kept by the txn's token until it is durable, then ready for the set ([`Pg::take_dedup_cands`]).
+    cand_stage: Vec<crate::store::DedupCand>,
+    cands: BTreeMap<u64, (u32, Vec<crate::store::DedupCand>)>,
+    cands_ready: Vec<(u32, crate::store::DedupCand)>,
     /// Non-client object transactions queued so far (recovery, backfill, repair); see `recovery_fenced`.
     pub(crate) recovery_writes: u64,
     /// Value of `recovery_writes` covered by the latest committed recovery fence.
@@ -388,16 +426,23 @@ pub struct Pg {
     barrier: Option<u64>,
     blocked: Vec<Action>,
     pub(crate) temps: BTreeSet<Hobject>,
+    /// Objects whose multi-chunk push / pull in progress began with the link attr (it travels in the first chunk only):
+    /// the completing chunk punches the object ([`Pg::link_push_done`]). Cleared with `temps`.
+    pub(crate) link_pushes: BTreeSet<Hobject>,
     /// EC L0 push target: running shard crc of the pushes in flight (adr 0039 am. 4), per object.
     pub(crate) push_verify: BTreeMap<Hobject, crate::recovery::PushVerify>,
     /// EC: run the stash GC after the activation that was just processed (needs the store).
     pub(crate) ec_gc_pending: bool,
+    /// EC: the activation's stash GC listing in flight (adr 0040, adr 0756 step 13 form R): `Some` while it waits for
+    /// store loads, the PG is then in the store-wait set.
+    pub(crate) ec_stash: Option<crate::ecpg::EcStashGc>,
     /// EC primary role: geometry + code of the pool (rebuilt when the pool's EC facts change).
     pub(crate) ecb: Option<(Arc<pgwire::EcPoolInfo>, Arc<ecback::Backend>)>,
     /// EC primary role: write pipeline, reads, recovery (module `ecprim`).
     pub(crate) ep: crate::ecprim::EcPrim,
     /// OSDs known to run croit-flashstore-osd (`PgSet::set_flashstore_peers`; refreshed at `PgSet::with_pg`): EC RMW warm reads go only to
-    /// them (adr 0043 am. 5). Stale or empty = no warm read (latency only).
+    /// them (adr 0043 am. 5); replicated push refusals use the croit-only reply semantics of replication.md 6.7.
+    /// Unknown peers always use classic semantics.
     pub(crate) nv_peers: Arc<std::collections::BTreeSet<i32>>,
     /// LAB (wprof on only): first arrival of shard sub-reads (0, tid) / sub-writes (1, tid), for `wprof::lat` slots 6/7.
     pub(crate) lat_in: BTreeMap<(u8, u64), u64>,
@@ -442,6 +487,22 @@ fn next_obj_gen() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+// Batch the cold reservations: ordinary flushes use only the PG-local counter, without a shared atomic.
+const COMMIT_TOKEN_RANGE_SIZE: u64 = 1 << 20;
+
+/// Reserve an exclusive range for a PG. Every constructor uses this, including split children and runtime loads;
+/// ranges are never returned, so a completion for a retired PG cannot match its replacement's pending table.
+fn reserve_commit_tokens() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Start above zero and require the end of the range to fit, reserving u64::MAX for non-PG persistence.
+    static NEXT: AtomicU64 = AtomicU64::new(COMMIT_TOKEN_RANGE_SIZE);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |start| {
+        start.checked_add(COMMIT_TOKEN_RANGE_SIZE)
+    })
+    .expect("PG commit token space exhausted")
+}
+
 impl Pg {
     pub(crate) fn blank(cfg: Arc<Config>, spg: SpgT, map: MapHandle, info: PgInfo) -> Pg {
         // PG construction is cold. One process-wide sequence distinguishes worker lifetimes even when
@@ -476,6 +537,8 @@ impl Pg {
             missing: MissingSet::new(true),
             dmg: BTreeSet::new(),
             shards_repaired: 0,
+            dups_rewrites: 0,
+            dups_rewrite_records: 0,
             past: PastIntervals::default(),
             bounds_stop: None,
             bounds_warned: None,
@@ -483,15 +546,18 @@ impl Pg {
             info_adv: false,
             head_stale: false,
             past_dirty: false,
+            delete_pool_gone: false,
             created_in_store: false,
             refuse: None,
             ec_lead_cfg: false,
             write_tid: 0,
+            push_acks: PushAckLedger::default(),
             persisted_epoch: 0,
             hold_flush: false,
             merge_not_ready: false,
             st: St::Reset,
             st_track: Default::default(),
+            rs_track: Default::default(),
             state: 0,
             last_peering_reset: map.epoch(),
             send_notify: false,
@@ -499,22 +565,30 @@ impl Pg {
             lease: Lease::default(),
             prim: Prim::default(),
             rec: RecoveryState::default(),
+            rd_wait: Default::default(),
+            qos_queued: 0,
             bf: Default::default(),
             rep_res: RepRes::NotRecovering,
             bf_space: 0,
             local_full: Default::default(),
             scrub: Default::default(),
             sp: Default::default(),
+            scrub_wait: Default::default(),
+            purged_wait: Default::default(),
             trim: Default::default(),
             ptrace: Default::default(),
             notes: vec![],
             ec_rewound_at: 0,
             out: vec![],
             txn: vec![],
+            lp: Default::default(),
             pending: BTreeMap::new(),
-            next_token: 1,
+            next_token: reserve_commit_tokens(),
             obj_gen: next_obj_gen(),
             obj_tokens: Vec::new(),
+            cand_stage: Vec::new(),
+            cands: BTreeMap::new(),
+            cands_ready: Vec::new(),
             recovery_writes: 0,
             recovery_fenced: 0,
             applying: BTreeMap::new(),
@@ -522,8 +596,10 @@ impl Pg {
             barrier: None,
             blocked: vec![],
             temps: BTreeSet::new(),
+            link_pushes: BTreeSet::new(),
             push_verify: BTreeMap::new(),
             ec_gc_pending: false,
+            ec_stash: None,
             ecb: None,
             ep: Default::default(),
             nv_peers: Default::default(),
@@ -598,6 +674,9 @@ impl Pg {
         pg.st_track.push(St::Reset, now);
         pg.log = IndexedLog::new(p.log);
         pg.missing = MissingSet::from_wire(p.missing);
+        // rule P: L is rebuilt from the entries above the persisted crt (= the crt in memory before the restart)
+        pg.lp_join_above_crt();
+        pg.lp_pass();
         if pg.map.flags().recovery_deletes && !pg.missing.may_include_deletes() {
             pg.missing.set_may_include_deletes(true);
         }
@@ -639,8 +718,36 @@ impl Pg {
     pub fn info(&self) -> &PgInfo {
         &self.info
     }
+    /// Apply the logical stat delta of a committed write to the PG's `num_bytes` and `num_object_clones` (spec
+    /// replication.md 5.4 "Stats of clones": a head counts `oi.size`, a clone only `clone_size - |clone_overlap|`, each
+    /// clone once). `info_dirty` keeps the `pg_info` carrying the new sums in the same store transaction as the object
+    /// change, so a crash or a replay can never drift; a write whose sums do not change writes no extra `pg_info` (the
+    /// lazy-info paths stay as they are).
+    ///
+    /// A delta of an object the running scrub already counted goes to the scrub's drift as well ([`Pg::sp_note_stat`]),
+    /// so the scrub's recount stays exact against writes that proceed behind its chunks.
+    pub(crate) fn add_pg_stat(
+        &mut self,
+        entries: &[crate::WriteEntry],
+        d: replwire::snap::StatDelta,
+    ) {
+        if d == Default::default() {
+            return;
+        }
+        if let Some(e) = entries.first() {
+            self.sp_note_stat(&e.soid, d);
+        }
+        let sum = &mut self.info.stats.stats.sum;
+        sum.num_bytes = sum.num_bytes.saturating_add(d.bytes);
+        sum.num_object_clones = sum.num_object_clones.saturating_add(d.clones);
+        self.info_dirty = true;
+    }
     pub fn log(&self) -> &IndexedLog {
         &self.log
+    }
+    /// Log trims that sent the full dup list and the dup records those wrote, since this PG instance started.
+    pub fn dups_rewrites(&self) -> (u64, u64) {
+        (self.dups_rewrites, self.dups_rewrite_records)
     }
     pub fn missing(&self) -> &MissingSet {
         &self.missing
@@ -681,6 +788,31 @@ impl Pg {
     pub(crate) fn fold_rec_stats(&mut self, rs: &mut crate::recstats::RecStats) {
         self.st_track.fold(rs);
     }
+
+    /// The state bits this PG reports to `recoverystate_perf`: its own for a primary, classic's `replicaactive` for an
+    /// active replica (nothing for a replica that is not active).
+    fn rs_bits(&self) -> u64 {
+        if self.is_primary() {
+            self.state
+        } else if self.state & pgs::ACTIVE != 0 {
+            crate::rsperf::REPLICA_ACTIVE
+        } else {
+            0
+        }
+    }
+
+    /// Fold the state-bit transitions since the last call into the set's `recoverystate_perf` table, at `now` = the time
+    /// of the event that moved the PG (no clock read).
+    pub(crate) fn fold_rs(&mut self, rs: &mut crate::rsperf::RsPerf, now: Mono) {
+        let bits = self.rs_bits();
+        self.rs_track.fold(rs, bits, now);
+    }
+
+    /// This PG is going away: close its open visits at its last event time.
+    pub(crate) fn close_rs(&mut self, rs: &mut crate::rsperf::RsPerf) {
+        let now = self.now;
+        self.rs_track.fold(rs, 0, now);
+    }
     pub fn machine_state(&self) -> St {
         self.st
     }
@@ -714,6 +846,10 @@ impl Pg {
             .as_ref()
             .map(|(info, _)| u64::from(info.stripe_width))
     }
+    /// `(k, m)` of the code of an EC PG this OSD can lead.
+    pub fn ec_km(&self) -> Option<(u32, u32)> {
+        self.ecb.as_ref().map(|(info, _)| (info.k, info.m))
+    }
     pub fn up(&self) -> &[i32] {
         &self.up
     }
@@ -730,11 +866,28 @@ impl Pg {
     pub fn last_peering_reset(&self) -> u32 {
         self.last_peering_reset
     }
+    /// Did a map since `at` show OSD `osd` down, or down and up again (the instance a message went to is gone with that
+    /// message)? `None` = no send epoch recorded: only the down test. The one predicate behind every reply we wait for
+    /// from a peer that may have left the interval: stray / missing probes, replicated pulls, EC sub-reads (classic
+    /// `check_recovery_sources`, spec missing-loc.md 5).
+    pub(crate) fn src_gone(&self, osd: i32, at: Option<u32>) -> bool {
+        !self.map.is_up(osd) || at.is_some_and(|e| self.map.up_from(osd) > e)
+    }
     pub fn pg_committed_to(&self) -> Eversion {
         self.pg_committed_to
     }
     pub fn counters(&self) -> &PgCounters {
         &self.counters
+    }
+    /// Temp objects this PG tracks (tests: a message that fails validation leaves them untouched).
+    #[cfg(feature = "test-knobs")]
+    pub fn temps(&self) -> &BTreeSet<Hobject> {
+        &self.temps
+    }
+    /// Store ops queued but not flushed yet (tests: same).
+    #[cfg(feature = "test-knobs")]
+    pub fn pending_txn(&self) -> &[StoreOp] {
+        &self.txn
     }
     pub fn is_active(&self) -> bool {
         self.state & pgs::ACTIVE != 0
@@ -812,8 +965,13 @@ impl Pg {
                 d = Some(d.map_or(t, |x: Mono| x.min(t)));
             }
         };
-        if self.is_primary() && !self.is_deleting() && self.cfg.stats_interval > 0 {
-            upd(self.last_stats_pub + self.cfg.stats_interval);
+        if self.is_primary() && !self.is_deleting() {
+            let p = self
+                .cfg
+                .stats_publish_period(self.state & pgs::SCRUBBING != 0);
+            if p > 0 {
+                upd(self.last_stats_pub + p);
+            }
         }
         if self.is_primary() && matches!(self.st, St::Primary(PSt::Active(_))) {
             upd(self.lease.next_send);
@@ -838,6 +996,14 @@ impl Pg {
     /// Drain the produced actions.
     pub fn take_actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.out)
+    }
+
+    /// Drain the produced actions into `into`, which must be empty: the buffer the caller brings becomes this PG's next
+    /// output buffer, so a core that recycles one action vector allocates nothing per event (same contents, same
+    /// order). [`Self::take_actions`] leaves the PG with nothing to fill.
+    pub fn take_actions_into(&mut self, into: &mut Vec<Action>) {
+        debug_assert!(into.is_empty());
+        std::mem::swap(&mut self.out, into);
     }
 
     pub(crate) fn discard(&mut self, why: &'static str) {
@@ -915,18 +1081,36 @@ impl Pg {
         self.send(to, Body::Repl(m.into()), tid);
     }
 
+    /// Persist the ordinary backfill reset before sending any PG messages.
+    pub(crate) fn mark_wal_tail_loss(&mut self) {
+        if self.info.last_backfill != Hobject::MIN() {
+            self.info.last_backfill = Hobject::MIN();
+            self.barrier =
+                self.queue_store_ops(vec![StoreOp::PutInfo(Box::new(self.info.clone()))]);
+        }
+    }
+
+    /// Queue `ops` as the PG's next store txn and flush it: a direct-write hook that must use the PG's own token (the lab
+    /// EC corruption hook), queued like every other PG txn and drained with the PG's actions (adr 0756 Decision 8).
+    pub fn queue_store_ops(&mut self, ops: Vec<StoreOp>) -> Option<u64> {
+        self.txn.extend(ops);
+        self.flush(Pending::Plain)
+    }
+
     /// Queue the pending ops + dirty state into one store transaction with a continuation.
     pub(crate) fn flush(&mut self, kind: Pending) -> Option<u64> {
         let own = std::mem::take(&mut self.own_txn);
         if self.st == St::ToDelete && !matches!(kind, Pending::Delete) {
             // the PG is being removed: nothing may be written for it any more
             self.txn.clear();
+            self.cand_stage.clear();
             self.info_dirty = false;
             self.info_adv = false;
             self.head_stale = false;
             self.past_dirty = false;
             return None;
         }
+        self.lp_pass();
         let mut ops = std::mem::take(&mut self.txn);
         self.missing.take_ops(&mut ops);
         let client_write = matches!(
@@ -947,6 +1131,7 @@ impl Pg {
                         | StoreOp::LogRewind { .. }
                         | StoreOp::LogReplace(_)
                         | StoreOp::LogSetHead(_)
+                        | StoreOp::LogSetHeadKeep(_)
                 )
             };
             let fast = ops
@@ -968,7 +1153,9 @@ impl Pg {
             self.past_dirty = false;
         }
         if matches!(kind, Pending::Delete) {
-            ops = vec![StoreOp::RemovePg];
+            ops = vec![StoreOp::RemovePg {
+                pool_gone: self.delete_pool_gone,
+            }];
         } else if !ops.is_empty() && self.persisted_epoch != self.map.epoch() {
             self.persisted_epoch = self.map.epoch();
             ops.push(StoreOp::PutEpoch(self.persisted_epoch));
@@ -978,7 +1165,14 @@ impl Pg {
         }
         let token = self.next_token;
         self.next_token += 1;
+        if self.next_token.is_multiple_of(COMMIT_TOKEN_RANGE_SIZE) {
+            self.next_token = reserve_commit_tokens();
+        }
         self.pending.insert(token, kind);
+        if !self.cand_stage.is_empty() {
+            let c = std::mem::take(&mut self.cand_stage);
+            self.cands.insert(token, (self.last_peering_reset, c));
+        }
         if !client_write && ops.iter().any(StoreOp::touches_objects) {
             self.recovery_writes += 1;
         }
@@ -999,6 +1193,20 @@ impl Pg {
         self.applying.insert(oid.clone(), self.next_token);
     }
 
+    /// A whole object this PG wrote or pulled goes with the next flush: its candidate for a deferred dedup record.
+    pub(crate) fn stage_dedup_cand(&mut self, c: crate::store::DedupCand) {
+        self.txn.push(StoreOp::CacheWrite {
+            soid: c.soid.clone(),
+            id: c.data.id,
+        });
+        self.cand_stage.push(c);
+    }
+
+    /// The candidates whose txns are durable now, with the interval they were made in.
+    pub(crate) fn take_dedup_cands(&mut self) -> Vec<(u32, crate::store::DedupCand)> {
+        std::mem::take(&mut self.cands_ready)
+    }
+
     /// Object-state generation of this PG (adr 0160 D5, see the field).
     pub fn obj_gen(&self) -> u64 {
         self.obj_gen
@@ -1010,9 +1218,12 @@ impl Pg {
         self.own_txn = !self.txn.iter().any(StoreOp::touches_objects);
     }
 
-    /// Store commit callback.
+    /// Store commit callback. A token with no pending continuation can belong to a retired PG.
     pub fn on_commit(&mut self, now: Mono, token: u64, store: &impl PgStoreOps) {
-        self.on_commit_inner(now, token);
+        let Some(pending) = self.pending.remove(&token) else {
+            return;
+        };
+        self.on_commit_inner(now, token, pending);
         if self.held.due() && store.admission_ready_for(self.spg) {
             self.replay(now, store);
         }
@@ -1024,7 +1235,7 @@ impl Pg {
         self.held.pause();
     }
 
-    fn on_commit_inner(&mut self, now: Mono, token: u64) {
+    fn on_commit_inner(&mut self, now: Mono, token: u64, pending: Pending) {
         self.now = now;
         if let Some(i) = self.obj_tokens.iter().position(|t| *t == token) {
             self.obj_tokens.swap_remove(i);
@@ -1033,11 +1244,14 @@ impl Pg {
         if !self.applying.is_empty() {
             self.applying.retain(|_, t| *t != token);
         }
-        let Some(p) = self.pending.remove(&token) else {
-            self.error("commit for unknown token");
-            return;
-        };
-        match p {
+        if !self.cands.is_empty()
+            && let Some((interval, c)) = self.cands.remove(&token)
+            && interval == self.last_peering_reset
+        {
+            self.cands_ready
+                .extend(c.into_iter().map(|c| (interval, c)));
+        }
+        match pending {
             Pending::Plain | Pending::EcRollForward => {}
             Pending::RecoveryComplete { interval, writes } => {
                 // commits are ordered: every recovery txn queued before this fence is durable now
@@ -1455,6 +1669,7 @@ impl Pg {
         self.counters.intervals += 1;
         let epoch = self.map.epoch();
         self.last_peering_reset = epoch;
+        self.push_acks.retire_before(epoch);
         // repops of the old interval: their primary aborted them; the head's lease goes with `release_leases` (the caller
         // has the store)
         self.held.clear();
@@ -1463,8 +1678,14 @@ impl Pg {
         self.blocked.clear();
         // backend on_change: abort in-flight writes and recoveries of the old interval
         self.abort_interval_work();
+        // diagnostics of the ended interval: in-flight sub-write bookkeeping of this PG (its replies are aborted or
+        // discarded, none of them may show up as a fresh sample)
+        self.out.push(Action::IntervalChanged {
+            pgid: self.spg.pgid,
+        });
         self.on_leave_primary_or_replica();
         self.push_verify.clear();
+        self.link_pushes.clear();
         for t in std::mem::take(&mut self.temps) {
             self.txn.push(StoreOp::RemoveObject(t));
         }
@@ -1503,6 +1724,7 @@ impl Pg {
         let Some(lastmap) = self.lastmap.clone() else {
             return;
         };
+        let rec = self.recoverable_pred();
         let inp = IntervalInput {
             pgid: self.spg.pgid,
             same_interval_since: self.info.history.same_interval_since,
@@ -1511,6 +1733,7 @@ impl Pg {
             new: &new,
             lastmap: &*lastmap,
             newmap: &*newmap,
+            recoverable: &rec,
         };
         let chk = check_new_interval(&mut self.past, &inp);
         // pg_num / pg_num_pending changes start a new interval even when nothing is recorded in past_intervals
@@ -1611,7 +1834,7 @@ impl Pg {
             // healthy PG takes when it sees its pool gone still runs (ActMap in Reset, not leading: Stray ->
             // DeleteStart), writing only the removal: a stopped copy must stay deletable and a pending one stays down.
             if matches!(self.st, St::Reset) && !self.is_primary() && !self.pool_exists() {
-                self.delete_start();
+                self.delete_start(true);
             }
             return;
         }
@@ -1624,9 +1847,11 @@ impl Pg {
                 if self.is_primary() {
                     self.primary_start();
                 } else {
+                    // a replica now: the role refusal of an interval this OSD led ends with that role
+                    self.clear_role_refusal();
                     self.set_st(St::Stray);
                     if !self.pool_exists() {
-                        self.delete_start();
+                        self.delete_start(true);
                     }
                 }
             }
@@ -1749,7 +1974,9 @@ impl Pg {
     pub fn handle_msg(&mut self, now: Mono, m: Inbound, store: &impl PgStoreOps) {
         self.handle_msg_inner(now, m, store);
         if std::mem::take(&mut self.ec_gc_pending) {
-            self.ec_stash_gc(store);
+            // the activation's stash GC (adr 0040): a form R listing, run by this event's `after_event` and again
+            // after each store wake until it is complete (adr 0756 step 13)
+            self.ec_stash = Some(Default::default());
         }
         self.after_event(store);
     }
@@ -1762,7 +1989,8 @@ impl Pg {
     }
 
     /// Run one message (`held::Step::eval`): the discard rules of peering.md 7.3, then dispatch by state. `Some` = a repop /
-    /// sub-write / sub-read waits for `WaitOn` (nothing applied, logged or answered); the caller holds it.
+    /// sub-write / sub-read, or a pull / push / scan whose store read needs loads ([`held_reads`]), waits for `WaitOn`
+    /// (nothing applied, logged or answered); the caller holds it.
     fn dispatch(
         &mut self,
         m: Inbound,
@@ -1772,23 +2000,23 @@ impl Pg {
         let (map_epoch, min_epoch, data_path) = gating_of(&m.body);
         let floor = stale_floor(&m.body, map_epoch, min_epoch);
         if self.last_peering_reset > map_epoch || self.last_peering_reset > floor {
+            self.push_acks.drain_inbound(&*self.map, &m);
             self.discard("old peering message");
             return None;
         }
-        if self.bounds_stop.is_some() {
-            // stopped PG (peering.md 3.8): no query answer, no peering driven from a peer. A removal runs the same
-            // staleness/epoch/interval gate as on a healthy PG (above): a stale one is discarded, it must not delete a
-            // copy that rejoined the acting set since.
-            if matches!(&*m.body, Body::Peering(PeeringMsg::MOSDPGRemove(_))) {
-                self.on_remove(m.from, map_epoch);
+        let stopped = self.bounds_stop.is_some();
+        if stopped || (self.refuse.is_some() && matches!(self.st, St::Primary(_))) {
+            self.push_acks.drain_inbound(&*self.map, &m);
+            if stopped {
+                // A bounds-stopped PG still accepts removals through the epoch gate above (peering.md 3.8).
+                if matches!(&*m.body, Body::Peering(PeeringMsg::MOSDPGRemove(_))) {
+                    self.on_remove(m.from, map_epoch);
+                } else {
+                    self.discard("past interval bounds stop");
+                }
             } else {
-                self.discard("past interval bounds stop");
+                self.discard("message for a refused primary");
             }
-            return None;
-        }
-        if self.refuse.is_some() && matches!(self.st, St::Primary(_)) {
-            // a PG led here that this OSD cannot lead (EC primary role): frozen, peers' messages must not drive it
-            self.discard("message for a refused primary");
             return None;
         }
         if data_path && (!self.map.is_up(m.from) || self.map.up_from(m.from) > map_epoch) {
@@ -1799,6 +2027,19 @@ impl Pg {
         let tid = m.tid;
         let prio = m.prio;
         let ingress = m.ingress;
+        // the message again, as the held head that waits for `on`
+        let waits = move |body: Body, on: WaitOn| {
+            Some((
+                Inbound {
+                    ingress,
+                    from,
+                    tid,
+                    prio,
+                    body: Box::new(body),
+                },
+                on,
+            ))
+        };
         match *m.body {
             Body::Peering(p) => match p {
                 PeeringMsg::MOSDPGNotify2(x) => self.on_notify(from, x),
@@ -1821,39 +2062,43 @@ impl Pg {
             Body::Repl(r) => match r {
                 ReplMsg::RepOp(x) => {
                     let (x, on) = self.on_repop(from, tid, x, store, probe)?;
-                    let body = Box::new(Body::Repl(ReplMsg::RepOp(x)));
-                    return Some((
-                        Inbound {
-                            ingress,
-                            from,
-                            tid,
-                            prio,
-                            body,
-                        },
-                        on,
-                    ));
+                    return waits(Body::Repl(ReplMsg::RepOp(x)), on);
                 }
                 ReplMsg::RepOpReply(x) => self.on_repop_reply(from, tid, x),
                 ReplMsg::UpdateLogMissing(x) => self.on_update_log_missing(from, tid, x),
                 ReplMsg::UpdateLogMissingReply(x) => self.on_update_log_missing_reply(from, x),
                 ReplMsg::Pct(x) => self.on_pct(from, x.pg_committed_to),
-                ReplMsg::Push(x) => self.on_push(from, tid, prio, x, store),
-                ReplMsg::PushReply(x) => self.on_push_reply(from, prio, x, store),
-                ReplMsg::Pull(x) => self.on_pull(from, tid, prio, x, store),
+                ReplMsg::Push(x) => {
+                    let (x, on) = self.on_push(from, tid, prio, x, store, probe)?;
+                    return waits(Body::Repl(ReplMsg::Push(x)), on);
+                }
+                ReplMsg::PushReply(x) => self.on_push_reply(from, tid, prio, x, store),
+                ReplMsg::Pull(x) => {
+                    let (x, on) = self.on_pull(from, tid, prio, x, store, probe)?;
+                    return waits(Body::Repl(ReplMsg::Pull(x)), on);
+                }
                 ReplMsg::RecoveryDelete(x) => {
                     self.on_recovery_delete(from, tid, prio, x.objects.clone(), x.min_epoch)
                 }
                 ReplMsg::RecoveryDeleteReply(x) => {
                     self.on_recovery_delete_reply(from, x.from.shard, x.objects.clone())
                 }
-                ReplMsg::Scan(x) => self.on_scan(from, x, store),
-                ReplMsg::Backfill(x) => self.on_backfill(from, x),
-                ReplMsg::BackfillRemove(x) => self.on_backfill_remove(from, x),
+                ReplMsg::Scan(x) => {
+                    let (x, on) = self.on_scan(from, x, store, probe)?;
+                    return waits(Body::Repl(ReplMsg::Scan(x)), on);
+                }
+                ReplMsg::Backfill(x) => self.on_backfill(from, x, store),
+                ReplMsg::BackfillRemove(x) => {
+                    let (x, on) = self.on_backfill_remove(from, x, store, probe)?;
+                    return waits(Body::Repl(ReplMsg::BackfillRemove(x)), on);
+                }
                 ReplMsg::BackfillReserve(x) => self.on_backfill_reserve(from, x, store),
                 ReplMsg::RecoveryReserve(x) => self.on_recovery_reserve(from, x),
                 ReplMsg::ScrubReserve(x) => self.on_scrub_reserve(from, x),
                 ReplMsg::RepScrub(x) => self.on_rep_scrub(from, x),
                 ReplMsg::RepScrubMap(x) => self.sp_on_map(from, x),
+                ReplMsg::DedupEcFp(x) => self.sp_on_ecfp(from, x, store),
+                ReplMsg::DedupMismatch(x) => self.sp_on_dedup_mismatch(from, x),
                 ReplMsg::Scrub2(_) => {
                     self.discard("scrub2 reaches pg through PgSet::scrub_command")
                 }
@@ -1864,31 +2109,11 @@ impl Pg {
             Body::Ec(e) => match e {
                 ecwire::EcMsg::Write(x) => {
                     let (x, on) = self.on_ec_write(from, tid, x, store, probe)?;
-                    let body = Box::new(Body::Ec(ecwire::EcMsg::Write(x)));
-                    return Some((
-                        Inbound {
-                            ingress,
-                            from,
-                            tid,
-                            prio,
-                            body,
-                        },
-                        on,
-                    ));
+                    return waits(Body::Ec(ecwire::EcMsg::Write(x)), on);
                 }
                 ecwire::EcMsg::Read(x) => {
                     let (x, on) = self.on_ec_read(from, x, store, probe)?;
-                    let body = Box::new(Body::Ec(ecwire::EcMsg::Read(x)));
-                    return Some((
-                        Inbound {
-                            ingress,
-                            from,
-                            tid,
-                            prio,
-                            body,
-                        },
-                        on,
-                    ));
+                    return waits(Body::Ec(ecwire::EcMsg::Read(x)), on);
                 }
                 ecwire::EcMsg::WriteReply(x) => self.on_ec_write_reply(from, x),
                 ecwire::EcMsg::ReadReply(x) => self.on_ec_read_reply(from, x, store),
@@ -2033,6 +2258,7 @@ impl Pg {
             // mode O: partial writes that skipped us first raise our last_update (spec 8)
             self.ec_apply_own_pwlc(&m.info);
             let mut info = self.info.clone();
+            let mut live = Vec::new();
             let merged = match self.ec_ctx() {
                 Some(ctx) => merge_log_ec(
                     &mut self.log,
@@ -2042,6 +2268,7 @@ impl Pg {
                     &m.info,
                     &m.log,
                     ctx,
+                    &mut live,
                 ),
                 None => merge_log(
                     &mut self.log,
@@ -2056,6 +2283,7 @@ impl Pg {
                 Ok(_) => {
                     self.info = info;
                     self.info_dirty = true;
+                    self.lp_join_live(live);
                 }
                 Err(MergeError::NoOverlap) => {
                     self.fatal("merge_log: no overlap");
@@ -2091,6 +2319,7 @@ impl Pg {
                 let mut ops = Vec::new();
                 if self.info.last_update > m.info.last_update {
                     let mut info = self.info.clone();
+                    let mut live = Vec::new();
                     let rewound = match self.ec_ctx() {
                         Some(ctx) => rewind_divergent_log_ec(
                             &mut self.log,
@@ -2099,6 +2328,7 @@ impl Pg {
                             &mut ops,
                             m.info.last_update,
                             ctx,
+                            &mut live,
                         ),
                         None => rewind_divergent_log(
                             &mut self.log,
@@ -2113,6 +2343,7 @@ impl Pg {
                         return;
                     }
                     self.info = info;
+                    self.lp_join_live(live);
                     self.ec_note_rewind(&ops);
                     self.txn.extend(ops);
                 }
@@ -2139,6 +2370,7 @@ impl Pg {
                 }
                 self.info.stats = m.info.stats.clone();
                 self.info.hit_set = m.info.hit_set.clone();
+                self.ec_reconcile_missing();
                 self.info_dirty = true;
                 if let Some(l) = m.lease {
                     self.proc_lease(&l);
@@ -2332,10 +2564,9 @@ impl Pg {
 
     fn on_trim(&mut self, from: i32, m: MOSDPGTrim) {
         match self.st {
-            St::Primary(PSt::Active(_)) => {
-                self.prim.peer_lcod.insert(self.pshard(from), m.trim_to);
-                self.calc_min_lcod();
-            }
+            // A replica reporting its durable `last_complete_ondisk`. Nothing to record: the primary trims by
+            // `pg_committed_to` (v21 PGLOG_HARDLIMIT, spec peering.md 8.2), never by a peer's lcod.
+            St::Primary(PSt::Active(_)) => {}
             St::ReplicaActive => {
                 if from != self.acting_primary {
                     return;
@@ -2362,18 +2593,27 @@ impl Pg {
         }
         let cfg = self.cfg.clone();
         let t = self.log.trim_ex(to, &cfg);
+        self.push_log_trim(to, t);
+        self.info.log_tail = self.log.tail();
+        self.info_dirty = true;
+    }
+
+    /// Queue the store ops of a log trim (`to`), replicated and EC trims alike: the trim marker and, when the trim
+    /// rewrote the tracked dup records ([`Trimmed::dups_rewrite`]), the full list.
+    pub(crate) fn push_log_trim(&mut self, to: Eversion, t: Trimmed) {
         self.txn.push(StoreOp::LogTrim {
             to,
             dups_from: t.dups_from,
+            skipped: t.skipped,
             tail_up: true,
         });
         if t.dups_rewrite {
+            self.dups_rewrites += 1;
+            self.dups_rewrite_records += self.log.log.dups.len() as u64;
             self.txn.push(StoreOp::LogDups(
                 self.log.log.dups.iter().cloned().collect(),
             ));
         }
-        self.info.log_tail = self.log.tail();
-        self.info_dirty = true;
     }
 
     fn on_pct(&mut self, from: i32, pct: Eversion) {
@@ -2518,8 +2758,8 @@ impl Pg {
     /// wake and by the timer. `true` = something was replayed.
     pub fn retry_repops(&mut self, now: Mono, store: &impl PgStoreOps) -> bool {
         if self.held.is_idle() {
-            // the EC primary waits for its own shard's blocks: pump again (`after_event`)
-            if !self.ep.store_wait {
+            // the EC primary waits for its own shard's blocks, a recovery read for its loads: pump again (`after_event`)
+            if !self.store_wait() {
                 return false;
             }
             self.now = now;
@@ -2621,12 +2861,31 @@ impl Pg {
 
     /// Drop every message held for the store (the PG stops serving them: merge quiesce, move to another core).
     pub(crate) fn drop_held(&mut self) {
+        // These replies already reached the core. Drain them in arrival order before discarding the queue.
+        for m in self.held.messages() {
+            self.push_acks.drain_inbound(&*self.map, m);
+        }
         self.held.clear();
+    }
+
+    /// Work outside the held queue waits for store loads (an EC own-shard read, a recovery read, a scrub / snap trim
+    /// read, the activation's EC stash listing): a store wake runs `after_event` again ([`Pg::retry_repops`]).
+    pub(crate) fn store_wait(&self) -> bool {
+        self.ep.store_wait
+            || self.rd_waiting()
+            || self.scrub_waiting()
+            || self.purged_waiting()
+            || self.ec_stash.is_some()
     }
 
     /// Release every residency lease of this PG (interval change, merge quiesce): the waiting ops are gone.
     pub(crate) fn release_leases(&mut self, store: &impl PgStoreOps) {
         self.held.forget_lease();
+        self.rd_wait = Default::default();
+        self.scrub_wait = Default::default();
+        self.purged_wait = Default::default();
+        self.ec_stash_end(store);
+
         if std::mem::take(&mut self.leases) != 0 {
             store.lease_release_pg(self.spg);
         }
@@ -2897,14 +3156,15 @@ impl Pg {
             self.discard("remove for a mapped copy");
             return;
         }
-        self.delete_start();
+        self.delete_start(false);
     }
 
     /// `DeleteStart` (peering.md 7.5): the PG leaves through one removal transaction, nothing else. A PG stopped by the
     /// past-interval bounds check (3.8) never peers and is no live member, so a removal (pool deleted, MOSDPGRemove) is
     /// the one transition it still takes; it writes only the removal and never repairs the pair. A PG whose removal is
-    /// already pending (`ToDelete`) takes no second one, stopped or not.
-    pub(crate) fn delete_start(&mut self) {
+    /// already pending (`ToDelete`) takes no second one, stopped or not. `pool_gone` = its pool was deleted (not a stray
+    /// copy): the removal releases its links.
+    pub(crate) fn delete_start(&mut self, pool_gone: bool) {
         if self.st == St::ToDelete
             || (!matches!(self.st, St::Stray | St::ReplicaActive) && self.bounds_stop.is_none())
         {
@@ -2914,7 +3174,9 @@ impl Pg {
         self.set_st(St::ToDelete);
         self.on_leave_primary_or_replica();
         self.txn.clear();
-        self.txn.push(StoreOp::RemovePg);
+        self.cand_stage.clear();
+        self.delete_pool_gone = pool_gone;
+        self.txn.push(StoreOp::RemovePg { pool_gone });
         self.info_dirty = false;
         self.past_dirty = false;
         self.missing = MissingSet::new(true);
@@ -2999,6 +3261,8 @@ impl HeldMsg for Inbound {
         match &*self.body {
             Body::Repl(ReplMsg::RepOp(r)) => r.logbl.len() + r.txn_middle.len() + r.txn_data.len(),
             Body::Ec(ecwire::EcMsg::Write(w)) => w.op.txn_middle.len() + w.op.txn_data.len(),
+            // a recovery chunk (up to `osd_recovery_max_chunk` each), held as a cold head or behind one
+            Body::Repl(ReplMsg::Push(p)) => p.pushes.iter().map(|op| op.data.len()).sum(),
             _ => 0,
         }
     }
@@ -3028,6 +3292,33 @@ pub(crate) fn held_behind(b: &Body) -> bool {
         Body::Ec(ecwire::EcMsg::Write(_) | ecwire::EcMsg::Read(_)) => true,
         Body::Ec(_) => false,
     }
+}
+
+/// Run the store reads of a held data-path message (`on_pull`, `on_push`, `on_scan`; adr 0756 step 3) without waiting
+/// for the device, under the residency lease of the held head (`Probe::lease`, 0 at the first run: the held queue opens
+/// it at the first `WaitOn::Reads`). `Err(StoreReadError::Later)`: a read submitted its loads; the caller returns
+/// `WaitOn::Reads` with nothing applied, answered or marked, and the held queue runs the message again after the store
+/// wake, in arrival order (later data-path messages of the PG queue behind it). Never forced (OQ 208). Without
+/// `session` the reads see every txn queued before them, so an answer covers every repop acknowledged before it; on a
+/// replica the PG's writes after the first run are repops queued behind this head: no stream of them can refuse it.
+/// `session` (the primary's pull reply, whose client writes do not queue behind it): a re-run under the lease is one run
+/// of its read session ([`PgStoreOps::lease_session`]), so a stream of client writes cannot starve it; the reads are
+/// the head SnapSet of a clone (it keeps the clone's entry until a snap trim, only in a clean PG) and our copy of an
+/// object missing here (client writes to it wait as degraded), like [`Pg::rec_read`].
+pub(crate) fn held_reads<R>(
+    store: &impl PgStoreOps,
+    probe: &Probe,
+    session: bool,
+    f: impl FnOnce() -> Result<R, StoreReadError>,
+) -> Result<R, StoreReadError> {
+    let lease = probe.lease;
+    store.reads_later(lease, || {
+        if session {
+            store.lease_session(lease, f)
+        } else {
+            f()
+        }
+    })
 }
 
 /// `(map_epoch, min_epoch, data_path)` of any PG message (peering.md 4.1, replication.md 3).
@@ -3062,6 +3353,8 @@ pub fn gating_of(b: &Body) -> (u32, u32, bool) {
             ReplMsg::ScrubReserve(m) => (m.map_epoch, m.map_epoch, true),
             ReplMsg::RepScrub(m) => (m.map_epoch, m.min_epoch, true),
             ReplMsg::RepScrubMap(m) => (m.map_epoch, m.map_epoch, true),
+            ReplMsg::DedupEcFp(m) => (m.map_epoch, m.map_epoch, true),
+            ReplMsg::DedupMismatch(m) => (m.map_epoch, m.map_epoch, true),
             ReplMsg::Scrub2(m) => (m.epoch, m.epoch, false),
             ReplMsg::ForceRecovery(_) => (0, 0, false),
         },
@@ -3529,15 +3822,13 @@ mod local_shard_tests {
     }
 
     #[test]
-    fn local_write_reply_advances_the_exact_peer_lcod() {
+    fn local_write_reply_removes_the_exact_shard_from_waiting() {
         let mut pg = pg(0);
         pg.st = St::Primary(PSt::Active(ASt::NotRecovering));
         let local = peer(0, 2);
         let remote = peer(1, 1);
         let v = Eversion::new(5, 10);
-        pg.info.last_complete = v;
         pg.prim.acting_recovery_backfill = [pg.me, local, remote].into_iter().collect();
-        pg.prim.peer_lcod.insert(remote, v);
         pg.prim.repops.insert(
             7,
             crate::primary::RepOp {
@@ -3560,9 +3851,6 @@ mod local_shard_tests {
             ..Default::default()
         };
         pg.on_ec_write_reply(0, reply.clone());
-        assert_eq!(pg.prim.peer_lcod.get(&local), Some(&v));
-        assert!(!pg.prim.peer_lcod.contains_key(&pg.me));
-        assert_eq!(pg.prim.min_lcod, v);
         pg.prim.repops.get_mut(&7).unwrap().waiting.insert(local);
         pg.on_ec_write_reply(1, reply.clone());
         assert!(
@@ -3777,6 +4065,57 @@ mod obj_gen_tests {
             "a replaced PG never repeats a generation"
         );
     }
+
+    #[test]
+    fn retired_commit_cannot_complete_replacement_object_txn() {
+        let mut old = pg();
+        let (_, old_token) = flush(&mut old, vec![obj_op()], Pending::Plain, false);
+        drop(old);
+
+        let mut replacement = pg();
+        let oid = Hobject::new(b"o", SnapId::NOSNAP, 7, 1, b"");
+        replacement.mark_applying(&oid);
+        let (generation, token) = flush(&mut replacement, vec![obj_op()], Pending::Plain, false);
+        assert_eq!(commit(&mut replacement, old_token), generation);
+        assert!(replacement.pending.contains_key(&token));
+        assert_eq!(replacement.applying.get(&oid), Some(&token));
+
+        assert_ne!(commit(&mut replacement, token), generation);
+        assert!(replacement.pending.is_empty());
+        assert!(replacement.applying.is_empty());
+    }
+
+    #[test]
+    fn commit_token_range_rollover_preserves_applying_and_skips_other_pgs() {
+        let mut first = pg();
+        let mut other = pg();
+        let other_start = other.next_token;
+        // Exercise the boundary without a million transactions; this token still belongs to first's range.
+        first.next_token += COMMIT_TOKEN_RANGE_SIZE - 1;
+        let before = Hobject::new(b"before", SnapId::NOSNAP, 7, 1, b"");
+        first.mark_applying(&before);
+        let (_, last) = flush(&mut first, vec![obj_op()], Pending::Plain, false);
+        assert_eq!(first.applying.get(&before), Some(&last));
+        assert!(first.next_token >= other_start + COMMIT_TOKEN_RANGE_SIZE);
+
+        let after = Hobject::new(b"after", SnapId::NOSNAP, 8, 1, b"");
+        first.mark_applying(&after);
+        let (_, next) = flush(&mut first, vec![obj_op()], Pending::Plain, false);
+        let (_, other_token) = flush(&mut other, vec![obj_op()], Pending::Plain, false);
+        assert!(last < other_token && other_token < next);
+        assert_eq!(first.applying.get(&after), Some(&next));
+
+        let generation = first.obj_gen();
+        assert_eq!(commit(&mut first, other_token), generation);
+        assert_eq!(first.applying.len(), 2);
+        commit(&mut first, last);
+        assert!(!first.applying.contains_key(&before));
+        assert_eq!(first.applying.get(&after), Some(&next));
+        commit(&mut first, next);
+        assert!(first.applying.is_empty());
+        assert!(first.pending.is_empty());
+        assert!(other.pending.contains_key(&other_token));
+    }
 }
 
 #[cfg(test)]
@@ -3842,5 +4181,83 @@ mod stale_floor_tests {
         for b in &bodies {
             assert_eq!(stale_floor(b, MAP, MIN), MIN, "{}", b.msg_type());
         }
+    }
+}
+
+#[cfg(test)]
+mod stats_period_tests {
+    //! scrub.md 12.1.9: the stats re-publish period of an unchanged primary PG follows its scrub state.
+    use super::*;
+    use crate::map::synth::SynthMap;
+    use denc::types::PgT;
+    use std::rc::Rc;
+
+    fn primary(cfg: Config) -> Pg {
+        let spg = SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId(0),
+        };
+        let mut map = SynthMap::new(5)
+            .with_osd(0, 1)
+            .with_osd(1, 1)
+            .with_osd(2, 1);
+        map.pools.insert(
+            1,
+            PoolParams {
+                size: 3,
+                min_size: 2,
+                pg_num: 1,
+                pg_num_pending: 1,
+                ..Default::default()
+            },
+        );
+        let mut pg = Pg::blank(Arc::new(cfg), spg, Rc::new(map), PgInfo::new(spg));
+        pg.acting = vec![0, 1, 2];
+        pg.up = vec![0, 1, 2];
+        pg.acting_primary = 0;
+        pg.up_primary = 0;
+        pg.st = St::Primary(PSt::Active(ASt::Recovering));
+        pg.last_stats_pub = SEC;
+        pg
+    }
+
+    /// The timer of an unchanged primary PG: `osd_stats_update_period_not_scrubbing` while it does not scrub,
+    /// `osd_stats_update_period_scrubbing` while it does, and a runtime change re-arms it at once.
+    #[test]
+    fn stats_deadline_follows_the_scrub_state() {
+        let mut cfg = Config::new(0);
+        cfg.stats_interval = 3600 * SEC;
+        cfg.stats_period_scrubbing = 15 * SEC;
+        cfg.stats_period_idle = 120 * SEC;
+        let mut pg = primary(cfg);
+        assert_eq!(pg.next_deadline(), Some(SEC + 120 * SEC), "idle PG");
+        pg.state = pgs::SCRUBBING;
+        assert_eq!(pg.next_deadline(), Some(SEC + 15 * SEC), "scrubbing PG");
+        let mut cfg = (*pg.cfg).clone();
+        cfg.stats_period_scrubbing = 2 * SEC;
+        pg.cfg = Arc::new(cfg);
+        assert_eq!(
+            pg.next_deadline(),
+            Some(SEC + 2 * SEC),
+            "a runtime change re-arms the timer"
+        );
+    }
+
+    /// The "any given PG at least this often" bound still caps the selected period, and 0 anywhere means no idle
+    /// re-publish timer (every PG event publishes).
+    #[test]
+    fn stats_period_is_capped_and_zero_disables_the_idle_timer() {
+        let mut cfg = Config::new(0);
+        cfg.stats_interval = 5 * SEC;
+        cfg.stats_period_scrubbing = 15 * SEC;
+        cfg.stats_period_idle = 120 * SEC;
+        assert_eq!(cfg.stats_publish_period(false), 5 * SEC);
+        assert_eq!(cfg.stats_publish_period(true), 5 * SEC);
+        cfg.stats_interval = 3600 * SEC;
+        assert_eq!(cfg.stats_publish_period(false), 120 * SEC);
+        cfg.stats_period_scrubbing = 0;
+        assert_eq!(cfg.stats_publish_period(true), 0);
+        cfg.stats_interval = 0;
+        assert_eq!(cfg.stats_publish_period(false), 0);
     }
 }

@@ -133,14 +133,7 @@ impl Geo {
 
     /// Shard size WITHOUT 4096 rounding (bytes of real data in the column).
     pub fn shard_data_len(&self, n: u64, raw: usize) -> u64 {
-        let s = self.s();
-        let rem = n % s;
-        let r = if raw as u64 >= self.k { 0 } else { raw as u64 };
-        let mut z = (n - rem) / self.k;
-        if rem > r * self.c {
-            z += (rem - r * self.c).min(self.c);
-        }
-        z
+        ec::geom::opt_shard_data_len(n, self.s(), self.c, self.k as u32, raw as u32)
     }
 
     /// Logical range `[off, end)` -> per raw data shard extents at shard offsets (`out[raw]`, len k).

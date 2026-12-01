@@ -17,8 +17,8 @@ Pick one:
    ceph osd pool set <pool> crush_rule <rule-without-croit-flashstore-osd>
    ```
    Data moves to classic OSDs and PGs become clean.
-2. Do not create a pool with `allow_ec_optimizations` or an unsupported plugin if croit-flashstore-osd OSDs are in its CRUSH root.
-3. Never set `allow_ec_optimizations` on an existing pool with croit-flashstore-osd shards. The flag is sticky: every croit-flashstore-osd shard then counts as lost, even though the data stays on disk.
+2. With croit-flashstore-osd OSDs in the pool's CRUSH root, create a pool with `allow_ec_optimizations` only for a profile that croit-flashstore-osd serves: plugin `isa` (`reed_sol_van` or `cauchy`) or jerasure `reed_sol_van`, chunk size a multiple of 4096, default `nonprimary_shards` mapping. Any other plugin, technique or chunk size is rejected and croit-flashstore-osd declines the pool.
+3. Do not set `allow_ec_optimizations` on an existing pool with croit-flashstore-osd shards when its profile is not one of those. The flag is sticky: from that moment every croit-flashstore-osd shard of the pool counts as lost, even though the data stays on disk.
 4. As an interim step while croit-flashstore-osd is an acting primary, set primary-affinity to 0:
    ```
    ceph osd primary-affinity osd.N 0

@@ -1,15 +1,20 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
-//! Dedup info listing (croit fork `wip-ifed-dedup`, doc/spec/dedup-listing.md 3; adr 0593-dedup-deep-scrub-reformat):
+//! Dedup info listing (upstream reference `wip-ifed-dedup`, doc/spec/dedup-listing.md 3; adr 0593-dedup-deep-scrub-reformat):
 //! `MOSDDedupList` (137) asks one OSD for the records of a digest shard of a pool, `MOSDDedupListReply` (138) answers with
-//! up to `max` records sorted by digest and an opaque cursor. Both v1 / compat 1, front segment only. Served only by OSDs
-//! advertising [`FEATURE_OSD_DEDUP_LIST`].
+//! up to `max` records of any digest algorithm, sorted by digest, and an opaque cursor; every entry names its algorithm.
+//! Both messages v1 / compat 1, front segment only. The request is the fork's; the result is croit-flashstore-osd's own v1 (the fork's
+//! entry plus `digest_alg`, no compatibility).
+//! Served only by OSDs advertising [`FEATURE_OSD_DEDUP_LIST`].
 
 use crate::meta;
 use crate::msg::{Message, Segments, front_with};
 use denc::types::Uuid;
 use denc::{Decode, Decoder, Encode, Result};
+
+/// `digest_alg` of [`DedupListEntry`]: SHA-256 (32-byte digests). Same code as the OSD's records (store `DigestAlg`).
+pub const DEDUP_DIGEST_SHA256: u8 = denc::dedup::SHA256.code;
 
 /// `CEPH_FEATURE_OSD_DEDUP_LIST`: bit 51, incarnation 2 (the fork reuses the retired OSD_BITWISE_HOBJ_SORT bit).
 pub const FEATURE_OSD_DEDUP_LIST: u64 = 1 << 51;
@@ -63,16 +68,20 @@ impl Message for MOSDDedupList {
     }
 }
 
-/// One record: raw digest, creation time (recording OSD's wall clock, ns since the epoch), object hash in bitwise-key form
-/// (bit-reversed; the client reverses it again).
+/// One record: raw digest and its algorithm (`DEDUP_DIGEST_*`; digests of different algorithms never compare), last-scrub
+/// time (recording OSD's wall clock, ns since the epoch), object hash in bitwise-key form (bit-reversed; the client
+/// reverses it again).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DedupListEntry {
     pub digest: Vec<u8>,
+    pub digest_alg: u8,
     pub timestamp: u64,
     pub oid_hash: u32,
+    pub onode_id: u64,
+    pub incarnation: u64,
 }
 
-/// `osd_dedup_list_result_t` (v1 / compat 1): `completed` = nothing more in the shard after `next`; `now` = the OSD's wall
+/// `osd_dedup_list_result_t` (v2 / compat 2: a v1 decoder refuses the object-keyed entries): `completed` = nothing more in the shard after `next`; `now` = the OSD's wall
 /// clock at the request (ns), 0 on error.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DedupListResult {
@@ -84,15 +93,18 @@ pub struct DedupListResult {
 
 impl Encode for DedupListResult {
     fn encode<B: denc::BufMut>(&self, e: &mut denc::Encoder<B>) -> Result<()> {
-        e.versioned(1, 1, |e| {
+        e.versioned(2, 2, |e| {
             e.bool(self.completed)?;
             e.bytes(&self.next)?;
             e.u64(self.now)?;
             e.count(self.entries.len())?;
             for x in &self.entries {
                 e.bytes(&x.digest)?;
+                e.u8(x.digest_alg)?;
                 e.u64(x.timestamp)?;
                 e.u32(x.oid_hash)?;
+                e.u64(x.onode_id)?;
+                e.u64(x.incarnation)?;
             }
             Ok(())
         })
@@ -101,7 +113,7 @@ impl Encode for DedupListResult {
 
 impl<'a> Decode<'a> for DedupListResult {
     fn decode(d: &mut Decoder<'a>) -> Result<Self> {
-        d.versioned(1, |d, _v| {
+        d.versioned_min(2, 2, |d, _v| {
             let completed = d.bool()?;
             let next = d.bytes()?.to_vec();
             let now = d.u64()?;
@@ -117,8 +129,11 @@ impl<'a> Decode<'a> for DedupListResult {
             for _ in 0..n {
                 entries.push(DedupListEntry {
                     digest: d.bytes()?.to_vec(),
+                    digest_alg: d.u8()?,
                     timestamp: d.u64()?,
                     oid_hash: d.u32()?,
+                    onode_id: d.u64()?,
+                    incarnation: d.u64()?,
                 });
             }
             Ok(DedupListResult {
@@ -221,7 +236,10 @@ mod tests {
                 next: vec![1, 2],
                 now: 1_700_000_000_000_000_000,
                 entries: vec![DedupListEntry {
-                    digest: vec![0xaa; 16],
+                    onode_id: 0,
+                    incarnation: 0,
+                    digest: vec![0xaa; 32],
+                    digest_alg: DEDUP_DIGEST_SHA256,
                     timestamp: 1_699_999_999_000_000_000,
                     oid_hash: 0x1234_5678,
                 }],
@@ -229,12 +247,16 @@ mod tests {
         };
         let b = front(&m);
         let want = hex(&format!(
-            "00000000 01 01 33000000 00 02000000 0102 00002a36fe9c9717 01000000 10000000 {} 00368ffafd9c9717 78563412",
-            "aa".repeat(16)
+            "00000000 02 02 54000000 00 02000000 0102 00002a36fe9c9717 01000000 20000000 {} 01 00368ffafd9c9717 78563412 0000000000000000 0000000000000000",
+            "aa".repeat(32)
         ));
         assert_eq!(b, want);
-        assert_eq!(b.len(), 61);
+        assert_eq!(b.len(), 94);
         assert_eq!(MOSDDedupListReply::decode(1, &b, &[], &[]).unwrap(), m);
+        // a v1 result (time-keyed entries) is refused, never misread
+        let mut v1 = b.clone();
+        v1[4..6].copy_from_slice(&[1, 1]);
+        assert!(MOSDDedupListReply::decode(1, &v1, &[], &[]).is_err());
         // the client view of the hash: bit-reversed back
         assert_eq!(0x1234_5678u32.reverse_bits(), 0x1E6A_2C48);
         // error reply with the default result
@@ -245,20 +267,20 @@ mod tests {
         let b = front(&e);
         assert_eq!(
             b,
-            hex("ffffffff 01 01 11000000 00 00000000 0000000000000000 00000000")
+            hex("ffffffff 02 02 11000000 00 00000000 0000000000000000 00000000")
         );
         assert_eq!(b.len(), 27);
         // a newer result version: unknown trailing fields are skipped
-        let mut v2 = front(&m);
-        v2[4] = 2; // struct_v 2
-        let body_len = u32::from_le_bytes(v2[6..10].try_into().unwrap());
-        v2[6..10].copy_from_slice(&(body_len + 3).to_le_bytes());
-        v2.extend_from_slice(&[7, 7, 7]);
-        assert_eq!(MOSDDedupListReply::decode(1, &v2, &[], &[]).unwrap(), m);
-        // compat 2 is refused
-        let mut c2 = front(&m);
-        c2[5] = 2;
-        assert!(MOSDDedupListReply::decode(1, &c2, &[], &[]).is_err());
+        let mut v3 = front(&m);
+        v3[4] = 3; // struct_v 3
+        let body_len = u32::from_le_bytes(v3[6..10].try_into().unwrap());
+        v3[6..10].copy_from_slice(&(body_len + 3).to_le_bytes());
+        v3.extend_from_slice(&[7, 7, 7]);
+        assert_eq!(MOSDDedupListReply::decode(1, &v3, &[], &[]).unwrap(), m);
+        // compat 3 is refused
+        let mut c3 = front(&m);
+        c3[5] = 3;
+        assert!(MOSDDedupListReply::decode(1, &c3, &[], &[]).is_err());
     }
 
     #[test]

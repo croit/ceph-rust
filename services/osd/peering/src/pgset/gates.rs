@@ -311,7 +311,27 @@ impl PgSet {
         });
         self.parked_src.retain(|k, _| k.1 != spg);
         self.trace.push(format!("removed {spg}"));
-        self.pgs.remove(&spg);
+        if let Some(mut pg) = self.pgs.remove(&spg) {
+            if pg.write_tid != 0
+                && self
+                    .cur
+                    .as_ref()
+                    .is_some_and(|map| map.pool(spg.pgid.pool).is_some())
+            {
+                pg.drop_held();
+                let mut acks = std::mem::take(&mut pg.push_acks);
+                acks.keep_classic();
+                self.unloaded_push_acks.insert(
+                    spg,
+                    UnloadedPushAcks {
+                        write_tid: pg.write_tid,
+                        acks,
+                    },
+                );
+            }
+            // the PG disappears: its open state visits end now (classic ends them with the PG)
+            pg.close_rs(&mut self.rs_stats);
+        }
         self.note_merge(spg);
         self.out.push(Action::PgRemoved { spg });
     }
@@ -415,6 +435,7 @@ impl PgSet {
 mod tests {
     use super::*;
     use crate::map::synth::SynthMap;
+    use crate::store::MemStore;
     use pgwire::{MOSDPGQuery2, PgQuery};
 
     fn query(epoch: u32, pool: u64, seed: u32) -> Inbound {
@@ -471,6 +492,71 @@ mod tests {
         assert!(
             set.spoke.is_empty(),
             "irrelevant speech must not accumulate"
+        );
+    }
+
+    /// A merge readiness report is still emitted while the registry holds it, even from a pass of a PG that takes no
+    /// part in a pending merge (`collect_pg` skips `note_merge` only with an empty registry and no pending merge).
+    #[test]
+    fn a_registered_merge_is_still_reported_and_an_idle_registry_notes_nothing() {
+        let ready = MergeStatus::Ready {
+            last_update: Eversion::default(),
+            last_epoch_started: 4,
+            last_epoch_clean: 4,
+        };
+        let mut set = PgSet::new(Config::new(0));
+        set.merge_reg.insert(
+            PgT::new(1, 0),
+            MergeReg {
+                src: ready,
+                tgt: ready,
+            },
+        );
+        let store = MemStore::new();
+        // an unrelated PG that holds no merge of its own: the registered merge still gets its report
+        set.collect_pg(
+            SpgT {
+                pgid: PgT::new(1, 9),
+                shard: ShardId::NO_SHARD,
+            },
+            0,
+            &store,
+        );
+        let reports: Vec<&MergeReport> = set
+            .out
+            .iter()
+            .filter_map(|a| match a {
+                Action::ReadyToMerge(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 1, "{:?}", set.out);
+        assert_eq!(
+            (
+                reports[0].source,
+                reports[0].ready,
+                reports[0].last_epoch_clean
+            ),
+            (PgT::new(1, 0), true, 4)
+        );
+        // nothing registered and no pending merge: nothing to note, nothing reported
+        let mut idle = PgSet::new(Config::new(0));
+        idle.collect_pg(
+            SpgT {
+                pgid: PgT::new(1, 0),
+                shard: ShardId::NO_SHARD,
+            },
+            0,
+            &store,
+        );
+        assert!(idle.merge_reg.is_empty());
+        assert!(
+            !idle
+                .out
+                .iter()
+                .any(|a| matches!(a, Action::ReadyToMerge(_))),
+            "{:?}",
+            idle.out
         );
     }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Mapping of the unstriped RBD image byte stream to data objects.
@@ -183,6 +183,15 @@ impl ImageLayout {
     /// Number of objects in one stripe set.
     pub fn stripe_count(&self) -> u64 {
         self.stripe_count
+    }
+
+    /// Byte size of one object-set turn, `stripe_count * object_size`. This is
+    /// the reference `ImageCtx::get_stripe_period()` and the alignment of a
+    /// client-side encryption data offset. It differs from the copy period
+    /// (`stripe_unit * stripe_count`) when the stripe unit is smaller than the
+    /// object size.
+    pub fn stripe_period(&self) -> u64 {
+        self.object_set_bytes
     }
 
     /// Byte-exact prefix used before the dot and fixed object-number suffix.

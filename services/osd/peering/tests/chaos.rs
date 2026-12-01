@@ -325,7 +325,7 @@ fn chaos_size1() {
 
 /// Reproduce one run: CHAOS_SEED=.. CHAOS_OSDS=.. CHAOS_SIZE=.. CHAOS_MIN=.. CHAOS_STEPS=..
 #[test]
-#[ignore]
+#[ignore = "T4: manual single-seed chaos reproduction"]
 fn chaos_one() {
     let g = |k: &str, d: u64| {
         std::env::var(k)
@@ -344,7 +344,7 @@ fn chaos_one() {
 
 /// Wide sweep: CHAOS_FROM/CHAOS_TO seeds with the given shape (ignored by default).
 #[test]
-#[ignore]
+#[ignore = "T4: wide chaos seed sweep"]
 fn chaos_sweep() {
     let g = |k: &str, d: u64| {
         std::env::var(k)
@@ -364,7 +364,7 @@ fn chaos_sweep() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "T4: helper entry point for manual chaos seed replay"]
 fn chaos_probe() {
     // helper to inspect a failing run: re-run and print the missing objects and who has them
     let g = |k: &str, d: u64| {

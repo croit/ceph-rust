@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -210,8 +210,8 @@ fn refresh_rebuilds_compound_from_immutable_snapshot_context_instead_of_mutated_
             access: Access::Write,
             context: RequestContext {
                 snap_sequence: 59,
-                snapshots: vec![57, 50],
-                mtime: denc::types::UTime::new(123, 456),
+                snapshots: vec![57, 50].into(),
+                mtime: denc::types::Time::new(123, 456),
                 ..Default::default()
             },
             operations: vec![opwire::OsdOp::append(b"once".to_vec())],
@@ -229,7 +229,7 @@ fn refresh_rebuilds_compound_from_immutable_snapshot_context_instead_of_mutated_
     expected.osdmap_epoch = 2;
     d.message.ops.clear();
     d.message.snap_seq = 1;
-    d.message.snaps.clear();
+    d.message.snaps = std::sync::Arc::default();
     d.message.client_inc = 88;
     d.message.flags = 0;
     q.refresh_unaccepted(&mut d, fresh).unwrap();

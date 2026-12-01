@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::hash::{crush_hash32_2, hash_key};
 use crate::map::OsdMap;
 use crate::pool::{PgPool, flags};
-use denc::types::{PgT, ShardId};
+use denc::types::{PgT, ShardId, SpgT};
 
 /// Acting-primary destination for an ordinary client transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +132,16 @@ impl OsdMap {
     ) -> Result<PgT> {
         let raw = self.object_to_raw_pg(pool_id, name, key, nspace, hash)?;
         Ok(self.pools[&pool_id].raw_pg_to_pg(raw))
+    }
+
+    /// The PG of an object with placement hash `hash` in replicated pool `pool_id` (`NO_SHARD`). `None` when the pool
+    /// does not exist or is erasure coded (a shard of an EC PG is no single answer here).
+    pub fn hash_to_spg(&self, pool_id: i64, hash: u32) -> Option<SpgT> {
+        let pool = self.pools.get(&pool_id).filter(|p| !p.is_erasure())?;
+        Some(SpgT {
+            pgid: pool.raw_pg_to_pg(PgT::new(pool_id as u64, hash)),
+            shard: ShardId::NO_SHARD,
+        })
     }
 
     fn remove_nonexistent(&self, pool: &PgPool, raw: &mut Vec<i32>) {

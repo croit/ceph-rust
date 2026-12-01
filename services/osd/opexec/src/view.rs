@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 pub type Kv = (Vec<u8>, Vec<u8>);
 /// An omap listing encoded for its reply ([`ObjView::ov_omap_list`]): buffer, entries, more.
 pub type OmapList = (Vec<u8>, u32, bool);
+/// The attrs an object state is loaded from ([`ObjView::ov_state_attrs`]): `_`, `snapset` and the dedup link attr.
+pub type StateAttrs = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// READ pieces plus optional source-verified seed-0 CRCs on the returned
 /// 4 KiB grid. The optional vector belongs only to placement candidates;
@@ -27,7 +29,9 @@ pub struct VerifiedRead {
 
 /// Why an op waits in the PG gate (op trace stage `pg_gate`, doc/ops/op-trace.md) and why a store probe refused
 /// ([`ObjView::ov_refusal`]; perf `probe_refused_*`). `1..=5` are store refusals, recorded by the store at the probe
-/// that refused; [`STORE`] = cold without a recorded refusal. Code 2 is unused (was the shard write gate, adr 0082 am. 2).
+/// that refused; [`STORE`] = cold without a recorded refusal. [`CHECK_PAGE`] and [`CHECK_PARKED`] are recorded by the
+/// store's write check (`PgStoreOps::check_write`) and are no probe counter. Code 2 is unused (was the shard write
+/// gate, adr 0082 am. 2).
 pub mod gate_why {
     pub const STORE: u8 = 0;
     /// The PG's store shard has no admission headroom (parked transactions at their limit).
@@ -38,6 +42,10 @@ pub mod gate_why {
     pub const LOG: u8 = 4;
     /// A data block a partial write / read needs is being read.
     pub const DATA: u8 = 5;
+    /// The store's write check waits for a cold page of the transaction's records.
+    pub const CHECK_PAGE: u8 = 6;
+    /// The store's write check waits for the parked transactions of the PG's shard to drain.
+    pub const CHECK_PARKED: u8 = 7;
     /// Warm, but earlier ops wait in the gate and it may not pass them.
     pub const BEHIND: u8 = 8;
     /// The PG is not active or not readable.
@@ -52,6 +60,8 @@ pub mod gate_why {
             OBJ => "obj_page",
             LOG => "log_page",
             DATA => "data",
+            CHECK_PAGE => "check_page",
+            CHECK_PARKED => "check_parked",
             BEHIND => "behind",
             INACTIVE => "inactive",
             EC => "ec",
@@ -59,6 +69,27 @@ pub mod gate_why {
         }
     }
 }
+
+/// What a dedup record was taken of (adr 0593 data version): onode id, tracking generation of the collection, data
+/// version of the object. Two equal states = the object's data did not change in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataState {
+    pub id: u64,
+    pub dv_gen: u64,
+    pub dv: u64,
+}
+
+/// A dedup record as the executor sees it: the object, object info version and store data state when hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupRecord {
+    pub incarnation: u64,
+    /// Object info version captured by deep scrub; zero is a stale development record.
+    pub version: denc::types::Eversion,
+    pub state: DataState,
+    pub oid: denc::types::Ghobject,
+}
+
+pub use peering::store::{DedupTicket, DedupWriteCfg};
 
 pub trait ObjView {
     /// Stored size; `Ok(None)` = the object is absent in the store.
@@ -132,6 +163,18 @@ pub trait ObjView {
             self.ov_getattr(spg, soid, a)?,
             self.ov_getattr(spg, soid, b)?,
         ))
+    }
+    /// The attrs of an object state: object info `_`, `snapset` and the dedup link attr (doc/spec/dedup-linking.md 8;
+    /// `Err(ENOENT)` = object absent). The store view reads the link attr only when the onode carries the link flag (no
+    /// extra lookup for other objects). Default: the pair plus a lookup of the link attr.
+    fn ov_state_attrs(&self, spg: SpgT, soid: &Hobject) -> Result<StateAttrs, i32> {
+        let (a, b) = self.ov_getattr_pair(spg, soid, b"_", b"snapset")?;
+        let l = if a.is_some() {
+            self.ov_getattr(spg, soid, opwire::dedup_link::LINK_ATTR)?
+        } else {
+            None
+        };
+        Ok((a, b, l))
     }
     /// All raw attributes (store keys). `Err(ENOENT)` = object absent.
     fn ov_getattrs(&self, spg: SpgT, soid: &Hobject) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, i32>;
@@ -215,40 +258,54 @@ pub trait ObjView {
         begin: &Hobject,
         max: usize,
     ) -> Result<(Vec<Hobject>, Hobject), i32>;
-    /// Longest omap key / attribute store key the store accepts (client-ops.md rule 9a: longer = ENAMETOOLONG,
+    /// Longest attribute store key the store accepts (client-ops.md rule 9a: longer = ENAMETOOLONG,
     /// decided before any log entry). `usize::MAX` = no store limit (test views).
     fn ov_max_item_key(&self) -> usize {
         usize::MAX
     }
-    /// Run the reads of one op non-blocking (adr 0021 am. 11): a store page miss submits the load and fails the read
-    /// (reported as an error) instead of spinning the PG core. The caller drops the op result when
-    /// [`ObjView::ov_take_blocked`] says a read was refused and re-runs the op after the load. Default: reads never
-    /// refuse (in-memory views).
-    fn ov_nonblock(&self, _on: bool) {}
+    /// Longest OMAP user key accepted before logging a mutation.
+    fn ov_max_omap_key(&self) -> usize {
+        self.ov_max_item_key()
+    }
+    /// Run the reads that follow non-blocking until [`ObjView::ov_nb_end`] (adr 0021 am. 11, adr 0756 form R): a store
+    /// miss submits the load and fails the read (reported as an error) instead of waiting with the PG core. The caller
+    /// drops the op result when [`ObjView::ov_take_blocked`] says a read was refused and re-runs the op after the load.
+    /// The executor has no blocking form: every store read of a client op runs inside this bracket (adr 0756 step 6).
+    /// Default: reads never refuse (in-memory views).
+    fn ov_nb_begin(&self) {}
+    /// End the non-blocking bracket of [`ObjView::ov_nb_begin`].
+    fn ov_nb_end(&self) {}
     /// Start/end a request's resumable data reads. End with `keep` only when the request parked.
     fn ov_read_session(&self, _session: Option<(u64, u64)>, _keep: bool) {}
+    /// Own a retained request session. The last owner releases it even if the engine is dropped without teardown.
+    /// In-memory views retain no device reads and need no owner.
+    fn ov_read_session_owner(&self, _key: (u64, u64)) -> Option<std::rc::Rc<ReadSessionOwner>> {
+        None
+    }
+    /// Release the read session of request `key` that left the refusal cycle without a run (dropped, parked elsewhere, an
+    /// interval change, teardown): its rolling read slot and its retained reads go back at once.
+    fn ov_read_session_release(&self, _key: (u64, u64)) {}
     /// The run of the request [`ObjView::ov_read_session`] started lists without CPU slice (adr 0021 S8, adr 0522): it
     /// holds later ops of its object. Ends with the session. Default: listings never slice.
     fn ov_list_whole(&self) {}
-    /// A read was refused since the last call (see [`ObjView::ov_nonblock`]).
+    /// A read was refused since the last call (see [`ObjView::ov_nb_begin`]).
     fn ov_take_blocked(&self) -> bool {
         false
     }
-    /// A refused read needs another request on this executor to release local
-    /// ownership, not independently progressing IO. It MUST yield even when
-    /// blocking fallback was selected. Clear at cause_begin and when taken.
-    /// This is not scan progress; default views never report a local wait.
-    fn ov_take_local_wait(&self) -> bool {
-        false
-    }
     /// A refused run still made progress since the last call, e.g. a listing slice or an admitted data wait: the engine
-    /// does not count that run against its try bound.
+    /// runs it again on its next wake (its re-run repeats nothing).
     fn ov_take_progress(&self) -> bool {
         false
     }
-    /// Page loads submitted by refused reads are still in flight.
+    /// Tree page reads that will deliver a wake are queued or in flight.
     fn ov_loads_pending(&self) -> bool {
         false
+    }
+    /// May the refused request `_key` run again at this wake (adr 0818)? False while its omap listing, parked on a cold
+    /// leaf, waits for more of the read-ahead its pass requested; the engine sits such a wake out (bounded by
+    /// `MAX_SCAN_WAKES` and by a wake with no load pending).
+    fn ov_listing_ready(&self, _key: (u64, u64)) -> bool {
+        true
     }
     /// Start collecting what the next store probe (`warm*`, a refused run) waits for (adr 0043 am. 9).
     fn ov_cause_begin(&self) {}
@@ -257,7 +314,8 @@ pub trait ObjView {
         peering::wake::Cause::default()
     }
     /// The [`gate_why`] store refusal of the last refused probe since [`ObjView::ov_cause_begin`] ([`gate_why::STORE`]:
-    /// none recorded). Diagnostics only (op trace).
+    /// none recorded), or of the refused write (a refusals code of the store's write check): diagnostics only (op
+    /// trace, the refused-op timeout line).
     fn ov_refusal(&self) -> u8 {
         gate_why::STORE
     }
@@ -268,6 +326,26 @@ pub trait ObjView {
     /// Does the name need the store's long-name index (beyond the plain name key limit)?
     fn ov_name_long(&self, _spg: SpgT, _soid: &Hobject) -> bool {
         false
+    }
+    /// Dedup linking (doc/spec/dedup-linking.md 6): the dedup record `key` (adr 0593 record key) in `spg`'s store shard,
+    /// `Ok(None)` = no such record (or one that does not decode: records are hints). Read like the object reads (non-blocking runs refuse a cold
+    /// page, [`ObjView::ov_take_blocked`]). Default: the view keeps no dedup records.
+    fn ov_dedup_record(&self, _spg: SpgT, _key: &[u8]) -> Result<Option<DedupRecord>, i32> {
+        Ok(None)
+    }
+    /// Dedup linking: the data state of `soid` while its collection tracks data versions (adr 0593), `Ok(None)` while it does not (the data version then proves nothing). `Err(ENOENT)` =
+    /// object absent. Default: no tracking.
+    fn ov_data_state(&self, _spg: SpgT, _soid: &Hobject) -> Result<Option<DataState>, i32> {
+        Ok(None)
+    }
+    /// Deferred write-time dedup records (doc/spec/dedup-collection.md 13): `Some` when a whole-object write to this
+    /// replicated PG (led here) is to be offered as a candidate. Default: no.
+    fn ov_dedup_write_cfg(&self, _spg: SpgT) -> Option<DedupWriteCfg> {
+        None
+    }
+    /// Admit the object by size, returning a payload-free cache ticket; `None` = refused.
+    fn ov_dedup_admit(&self, _bytes: &[u8]) -> Option<DedupTicket> {
+        None
     }
     /// May a WRITE create / keep this name: every replica and recovery target of the PG must store it too (a long name
     /// is only accepted when all of them have `FEAT_LONG_NAME`; adr 0021 am. 30). `false` = ENAMETOOLONG.
@@ -497,6 +575,27 @@ impl ObjView for peering::MemStore {
             .map_err(|_| errno::EIO)?;
         let next = l.next.clone();
         Ok((l.names(), next))
+    }
+}
+
+/// Cleanup shared by a refused entry and its active run; taking an entry for retry must not release its reads.
+pub struct ReadSessionOwner(Option<Box<dyn FnOnce()>>);
+
+impl ReadSessionOwner {
+    pub fn new(release: impl FnOnce() + 'static) -> Self {
+        Self(Some(Box::new(release)))
+    }
+}
+impl std::fmt::Debug for ReadSessionOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadSessionOwner")
+    }
+}
+impl Drop for ReadSessionOwner {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
     }
 }
 

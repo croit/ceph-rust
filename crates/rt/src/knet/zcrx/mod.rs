@@ -207,20 +207,54 @@ const PAGE: usize = 4096;
 /// Largest refill ring the kernel accepts (larger requests are refused without `IORING_SETUP_CLAMP`).
 const REFILL_MAX: u32 = 32768;
 
+/// The device side of a plan: the queues the probe found (`ifindex` 0, no queue, no page pool chunk without a NIC)
+/// and the device-less test flag.
+#[derive(Default)]
+struct Hw {
+    /// Interface index (`0` = no device).
+    ifindex: u32,
+    /// Owned receive queues `(queue, napi id)`, ascending; core `i` takes entry `i`.
+    queues: Vec<(u32, u32)>,
+    /// Area chunks the NIC's page pool keeps out of the kernel's free list.
+    pool_chunks: u32,
+    /// Device-less test mode (see [`Plan::nodev`]).
+    nodev: bool,
+}
+
 impl Plan {
-    fn refused(iface: &str, port: u16, r: Reason, detail: String) -> Plan {
+    /// The one plan literal; the four constructors below pass only their mode values. `entries` follows from the
+    /// sizing (one refill entry per area chunk).
+    fn with(
+        off: Option<Reason>,
+        iface: &str,
+        port: u16,
+        hw: Hw,
+        sizing: Sizing,
+        detail: String,
+    ) -> Plan {
         Plan {
             iface: iface.into(),
-            ifindex: 0,
+            ifindex: hw.ifindex,
             port,
-            queues: Vec::new(),
-            sizing: Sizing { area: 0, budget: 0 },
-            entries: 0,
-            pool_chunks: 0,
-            off: Some(r),
+            queues: hw.queues,
+            sizing,
+            entries: (sizing.area / PAGE) as u32,
+            pool_chunks: hw.pool_chunks,
+            off,
             detail,
-            nodev: false,
+            nodev: hw.nodev,
         }
+    }
+
+    fn refused(iface: &str, port: u16, r: Reason, detail: String) -> Plan {
+        Plan::with(
+            Some(r),
+            iface,
+            port,
+            Hw::default(),
+            Sizing { area: 0, budget: 0 },
+            detail,
+        )
     }
 
     /// The plan without `--knet-zcrx`: copy receive, nothing probed ([`Reason::DefaultOff`]).
@@ -234,18 +268,17 @@ impl Plan {
             return Plan::refused("-", port, r, String::new());
         }
         let sizing = book::sizing(0, rmem, PAGE, REFILL_MAX as usize);
-        Plan {
-            iface: "-".into(),
-            ifindex: 0,
+        Plan::with(
+            None,
+            "-",
             port,
-            queues: Vec::new(),
-            entries: (sizing.area / PAGE) as u32,
-            pool_chunks: 0,
+            Hw {
+                nodev: true,
+                ..Hw::default()
+            },
             sizing,
-            off: None,
-            detail: "nodev (test mode: kernel copies into the area)".into(),
-            nodev: true,
-        }
+            "nodev (test mode: kernel copies into the area)".into(),
+        )
     }
 
     /// Probe kernel and NIC for the public address `ip:port`. Never fails: a refusal is a plan with `off`.
@@ -338,18 +371,19 @@ impl Plan {
             }
         };
         let sizing = book::sizing(rings.rx as usize * PAGE, rmem, PAGE, REFILL_MAX as usize);
-        Plan {
-            iface,
-            ifindex,
+        Plan::with(
+            None,
+            &iface,
             port,
-            queues,
-            entries: (sizing.area / PAGE) as u32,
-            pool_chunks: rings.rx,
+            Hw {
+                ifindex,
+                queues,
+                pool_chunks: rings.rx,
+                nodev: false,
+            },
             sizing,
-            off: None,
-            detail: format!("driver {drv}"),
-            nodev: false,
-        }
+            format!("driver {drv}"),
+        )
     }
 
     /// Core of the queue whose NAPI instance is `napi` (accept-time placement).
@@ -404,15 +438,17 @@ pub struct ZStats {
     pub refill_batches: u64,
     /// Reaps that left the kernel without free chunks or completion space (every armed receive restarted).
     pub starved: u64,
-    /// Kernel enters of this core's ring to make room in a full submission queue.
-    pub sq_enters: u64,
+    /// Entries queued because the SQ was full (submitted as completions free slots) and enters that answered a
+    /// retryable error.
+    pub sq_queued: u64,
+    pub sq_retry: u64,
 }
 
 impl ZStats {
     /// `key=value` counters (core exit line).
     pub fn line(&self) -> String {
         format!(
-            "zcrx_cqes={} zcrx_bytes={} zcrx_copied={} zcrx_leased={} zcrx_converted={} zcrx_held_max={} zcrx_conns={} zcrx_rearm_short={} zcrx_kernel_copy_frags={} zcrx_refill={}/{} zcrx_starved={} zcrx_sq_enters={}",
+            "zcrx_cqes={} zcrx_bytes={} zcrx_copied={} zcrx_leased={} zcrx_converted={} zcrx_held_max={} zcrx_conns={} zcrx_rearm_short={} zcrx_kernel_copy_frags={} zcrx_refill={}/{} zcrx_starved={} zcrx_sq_queued={} zcrx_sq_retry={}",
             self.cqes,
             self.bytes,
             self.copied,
@@ -425,7 +461,8 @@ impl ZStats {
             self.refill_entries,
             self.refill_batches,
             self.starved,
-            self.sq_enters
+            self.sq_queued,
+            self.sq_retry
         )
     }
 }
@@ -449,6 +486,11 @@ pub struct ZCore {
     nodev: bool,
     pub(super) book: Book,
     refill: Refill,
+    /// Entries this ring's SQ did not take (full), in submission order (see [`super::SqOverflow`]).
+    overflow: super::SqOverflow<squeue::Entry>,
+    /// Dropped-completion counter of this ring as of the last reap (see
+    /// [`uring_access::cq::check_cq_overflow`]).
+    cq_dropped: u32,
     /// Returned fragments waiting for room in the refill ring.
     backlog: Vec<(u64, u32)>,
     /// Fragments completed to this core and not yet back in the refill ring.
@@ -511,6 +553,8 @@ impl ZCore {
             nodev: rxq.is_none(),
             book: Book::new(plan.sizing.budget),
             refill: Refill::default(),
+            overflow: super::SqOverflow::new(),
+            cq_dropped: 0,
             backlog: Vec::new(),
             out: 0,
             starve_at: plan.entries.saturating_sub(plan.pool_chunks),
@@ -527,14 +571,8 @@ impl ZCore {
     }
 
     fn push(&mut self, e: squeue::Entry) {
-        // one bounded path with the knet ring (`WARNING TIMEOUT` + panic): a ring that refuses entries must never
-        // spin a core silently
-        super::push_sqe_bounded(
-            &mut self.ring,
-            &mut self.stats.sq_enters,
-            e,
-            super::SQ_STALL,
-        );
+        // no spin: an entry the SQ refuses waits in this ring's backlog and goes out as completions free SQ slots
+        self.overflow.push(&mut self.ring, e);
     }
 
     /// Multishot zero-copy receive on the socket of `slot`.
@@ -556,14 +594,17 @@ impl ZCore {
 
     /// Hand queued requests to the kernel (before an idle sleep: nothing else submits this ring then).
     pub(super) fn submit(&mut self) {
+        self.overflow.flush(&mut self.ring);
         if !self.ring.submission().is_empty() {
-            let _ = self.ring.submit();
+            let r = self.ring.submit();
+            self.overflow.entered("zcrx", r);
         }
     }
 
     /// Submit, run the deferred task work, collect completions into `batch`.
     pub(super) fn reap(&mut self) {
         self.batch.clear();
+        self.overflow.flush(&mut self.ring);
         let sq = self.ring.submission();
         let need = !sq.is_empty() || sq.taskrun() || sq.cq_overflow();
         drop(sq);
@@ -571,12 +612,13 @@ impl ZCore {
             // DEFER_TASKRUN: task work (the receive itself) runs only inside an enter with GETEVENTS
             // SAFETY: plain enter without arguments.
             let n = self.ring.submission().len() as u32;
-            let _ = unsafe {
+            let r = unsafe {
                 self.ring.submitter().enter::<libc::sigset_t>(
                     n, 0, 1, // IORING_ENTER_GETEVENTS
                     None,
                 )
             };
+            self.overflow.entered("zcrx", r);
             self.ring.submission().sync();
         }
         for c in self.ring.completion() {
@@ -593,6 +635,9 @@ impl ZCore {
             });
         }
         self.stats.cqes += self.batch.len() as u64;
+        // a dropped zcrx completion would leave `Conn::inflight`/`zarmed` high: the connection's receive never re-arms
+        let now = self.ring.completion().overflow();
+        uring_access::cq::check_cq_overflow(&mut self.cq_dropped, now, "zcrx");
         if self.out >= self.starve_at || self.batch.len() >= self.cq_entries as usize {
             self.starved = true;
             self.stats.starved += 1;
@@ -661,6 +706,8 @@ impl ZCore {
             converted: self.book.converted,
             refill_entries: self.refill.entries,
             refill_batches: self.refill.batches,
+            sq_queued: self.overflow.queued,
+            sq_retry: self.overflow.retry_errs,
             ..self.stats
         }
     }

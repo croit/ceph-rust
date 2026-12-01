@@ -101,6 +101,7 @@ fn zero_reclaims(optimized: bool) {
         olds = post.into_iter().map(|(h, p)| (h, p.into())).collect();
         for (sh, txn) in txns.into_iter().enumerate() {
             ad.try_submit(
+                &store::Mounting::for_tests(),
                 s(sh as i8),
                 &StoreTxn {
                     ops: vec![StoreOp::ApplyTxn {

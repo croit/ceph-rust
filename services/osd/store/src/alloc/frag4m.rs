@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Data-run placement on a filled, aged shard (doc/perf/frag4m-20261102.md): the tsrv2 `fill4m-ab.sh` sequence on one
+//! Data-run placement on a filled, aged shard (doc/perf/frag4m-20261102.md): the reference_host `fill4m-ab.sh` sequence on one
 //! shard's allocator. Fill to 96 % of the device with 4 MiB objects (borrowed chunks granted by the lend rule, the pool
 //! drained at the end), 3 random 4K overwrites per 256 KiB piece, 4 MiB overwrites (`w4m`), 64K / 32K random overwrites,
 //! 4 MiB overwrites again (`w4m.2`). Every write is copy-on-write: new runs first, the old blocks held until the next
@@ -278,7 +278,7 @@ fn run(base: u64, total: u64, chunk: u64, buckets: u64, seed: u64) -> Vec<(Strin
     }
     s.ckpt();
     out.push(("4K age".to_string(), s.line("4K age")));
-    // volumes as fractions of the data (tsrv2 fill-stall run: w4m 0.60, w64k 0.29, w32k 0.16, w64k.r 0.16, w32k.r 0.10,
+    // volumes as fractions of the data (reference_host fill-stall run: w4m 0.60, w64k 0.29, w32k 0.16, w64k.r 0.16, w32k.r 0.10,
     // w4m.2 0.27)
     let phases: [(&str, u32, u64); 6] = [
         ("w4m", OBJ, 600),
@@ -306,11 +306,11 @@ fn run(base: u64, total: u64, chunk: u64, buckets: u64, seed: u64) -> Vec<(Strin
     out
 }
 
-/// tsrv2 shard scaled down (FRAG_BASE_CHUNKS, FRAG_CHUNKS, FRAG_CHUNK_BLOCKS, FRAG_BUCKETS, FRAG_SEED). Run:
-/// `lab/alloc-frag4m.sh`.
+/// reference_host shard scaled down (FRAG_BASE_CHUNKS, FRAG_CHUNKS, FRAG_CHUNK_BLOCKS, FRAG_BUCKETS, FRAG_SEED). Run:
+/// `internal/alloc-frag4m.sh`.
 #[test]
-#[ignore = "measurement"]
-fn tsrv2_frag4m() {
+#[ignore = "T4: measurement"]
+fn reference_host_frag4m() {
     run(
         env("FRAG_BASE_CHUNKS", 16),
         env("FRAG_CHUNKS", 64),

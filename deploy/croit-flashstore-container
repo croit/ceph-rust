@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 croit GmbH
+# SPDX-FileContributor: Martin Verges, croit GmbH
+# SPDX-FileContributor: Igor Fedotov, croit GmbH
+# SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
+# Run one croit-flashstore-osd as an OCI container (adr 0760, adr 0052; docs/how-to/run-in-containers.md). Container mode of
+# croit-flashstore-osd@ID.service (drop-in container.conf) execs it; it also serves plain podman/docker hosts without systemd.
+#   usage: croit-flashstore-container ID [extra `croit-flashstore-osd run` flags...]
+#          croit-flashstore-container identity ID
+#   identity prints the daemon's resolved run identity "uid:gid" on stdout and exits 0 before any runtime call (no image or
+#   device needed): the one resolution the --user line and FLASHSTORE_RUN_AS below use (croit-flashstore-conf-snapshot).
+# env (the unit reads /etc/default/croit-flashstore-osd, then /etc/default/croit-flashstore-osd-ID, which wins):
+#   IMAGE        image reference (required). It must be present locally: a start never pulls (`podman pull IMAGE` first).
+#   DEVICES      device nodes the store opens, passed with --device. Kernel tier: the namespace (/dev/nvmeXnY), plus its
+#                generic node (/dev/ngXnY) with flashstore_store_backend = kernel-cmd. RDMA: /dev/infiniband/uverbsN.
+#   VFIO_GROUPS  vfio group nodes of the NVMe for the SPDK tier ("/dev/vfio/12"); adds /dev/vfio/vfio, PCI sysfs (ro) and the
+#                shared claim-lock dirs. DEVICES or VFIO_GROUPS must name the store device.
+#   CPUSET, MEMS --cpuset-cpus / --cpuset-mems. Unset: no cpuset, the daemon places its cores itself (adr 0063), as the
+#                native unit without CPUAffinity. Never a CPU quota (--cpus throttles the polling cores).
+#   OSD_DIR      the prepared OSD dir, mounted at its own path (default /var/lib/ceph/osd/$CLUSTER-$id; must be the OSD's
+#                osd_data). The daemon runs as its owner (adr 0760 am. 1): host prep hands that dir (0750) and the keyring
+#                (0600) to the daemon user, and container root without CAP_DAC_OVERRIDE/CAP_DAC_READ_SEARCH cannot read
+#                them (adr 0056). The host gids of the device nodes and (SPDK tier) of /run/croit-flashstore-osd are added
+#                as supplementary groups (--group-add), so the store devices stay reachable without any DAC capability.
+#   OSD_CONF     the host file mounted read-only at /etc/ceph/$CLUSTER.conf, the conf the daemon reads (default: the
+#                unit's root snapshot /run/croit-flashstore-$id/ceph.conf, container.conf's ExecStartPre). Without that
+#                file (a hand start, no systemd) /etc/ceph is mounted read-only as a whole.
+#   OSD_UID, OSD_GID  run as these ids: instead of the OSD dir's owner by default, instead of the host user ceph with
+#                NONROOT=1.
+#   NONROOT=1    start as root and let the entry drop to OSD_UID:OSD_GID (default: host user ceph) with ambient IPC_LOCK +
+#                SYS_NICE (adr 0056): the path for tiers that need those caps effective, since a runtime gives a non-root
+#                --user no ambient caps. Device nodes and directories must belong to that uid/gid (croit-flashstore-prep@ID
+#                does it for vfio); the entry's --clear-groups drops supplementary groups.
+#   CLUSTER (ceph), NODE_NAME (hostname -s; container hostname = CRUSH host), NETWORK (host), STOP_TIMEOUT (60),
+#   HUGE_DIR (/dev/hugepages), RUNTIME (podman | docker; default podman when installed),
+#   HOLD (FLASHSTORE_HOLD_EXIT of the entry, for restart policies without systemd, e.g. "0 2 3 65 78"),
+#   RESTART (docker restart policy; default --rm), DETACH=1 (-d), EXTRA (more runtime arguments, word-split).
+# Under systemd (NOTIFY_SOCKET set, Type=notify) the runtime must be podman: --sdnotify=container passes the daemon's
+# READY=1/WATCHDOG=1 through and WATCHDOG_USEC is forwarded.
+# Host side stays on the host (croit-flashstore-prep@ID): hugepages, driver bind, vfio/dir ownership, IOMMU.
+# seccomp: the runtime's default profile returns ENOSYS for io_uring_setup/enter/register, which the kernel tier and knet
+# need (adr 0760 am. 2); the package ships that profile plus exactly those three syscalls and the runner passes it with
+# --security-opt seccomp=... (podman and docker). Never seccomp=unconfined.
+# Exit: the container's, i.e. the daemon's (adr 0045); 3 = refused before the runtime starts (configuration, one runner per
+# OSD id), so the unit's RestartPreventExitStatus keeps it from looping.
+set -euo pipefail
+die() { echo "croit-flashstore-container: $*" >&2; exit 3; }
+CLUSTER=${CLUSTER:-ceph}
+# "uid:gid" of a path on the host (GNU stat, then BSD stat; this runner also has to work on a macOS dev host)
+owner() { stat -c '%u:%g' "$1" 2>/dev/null || stat -f '%u:%g' "$1" 2>/dev/null; }
+# The daemon's host uid/gid into osd_uid/osd_gid: OSD_UID/OSD_GID when set, else the NONROOT=1 host user ceph (the entry's
+# setpriv drop, adr 0056) or the owner of the prepared OSD dir (adr 0760 am. 1). One resolution for --user, FLASHSTORE_RUN_AS
+# and the identity mode; anything unresolvable is a refusal (die, exit 3), never a fallback.
+resolve_identity() {
+  if [ "${NONROOT:-0}" = 1 ]; then
+    osd_uid=${OSD_UID:-$(id -u ceph 2>/dev/null)} || die "NONROOT=1: no host user ceph; set OSD_UID and OSD_GID"
+    osd_gid=${OSD_GID:-$(id -g ceph 2>/dev/null)} || die "NONROOT=1: no host user ceph; set OSD_UID and OSD_GID"
+  else
+    [ -d "$osd_dir" ] || die "no OSD dir $osd_dir: prepare the OSD first (croit-flashstore-prep@$id creates and owns it); set OSD_DIR when osd_data is not the default"
+    own=$(owner "$osd_dir") || die "cannot read the owner of $osd_dir"
+    osd_uid=${OSD_UID:-${own%%:*}}
+    osd_gid=${OSD_GID:-${own##*:}}
+    case $osd_uid in '' | *[!0-9]*) die "OSD_UID=$osd_uid is not a numeric uid" ;; esac
+    case $osd_gid in '' | *[!0-9]*) die "OSD_GID=$osd_gid is not a numeric gid" ;; esac
+  fi
+}
+# identity mode: print the resolved identity and stop before any runtime, image or device is touched
+mode=${1:-}
+[ "$mode" = identity ] && shift
+id=${1:-}
+case $mode in
+  identity) case $id in '' | *[!0-9]*) die "usage: croit-flashstore-container identity OSD_ID" ;; esac ;;
+  *) case $id in '' | *[!0-9]*) die "usage: croit-flashstore-container OSD_ID [croit-flashstore-osd run flags]" ;; esac ;;
+esac
+shift
+osd_dir=${OSD_DIR:-/var/lib/ceph/osd/$CLUSTER-$id}
+if [ "$mode" = identity ]; then
+  resolve_identity
+  echo "$osd_uid:$osd_gid"
+  exit 0
+fi
+NAME=croit-flashstore-$id
+RUNTIME=${RUNTIME:-$(command -v podman || command -v docker || true)}
+[ -n "$RUNTIME" ] || die "neither podman nor docker found (set RUNTIME)"
+rt=$(basename "$RUNTIME")
+case $rt in podman | docker) ;; *) die "RUNTIME=$RUNTIME: podman or docker" ;; esac
+[ -n "${IMAGE:-}" ] || die "set IMAGE (/etc/default/croit-flashstore-osd or /etc/default/croit-flashstore-osd-$id)"
+
+# One runner per OSD id. systemd already runs at most one croit-flashstore-osd@ID (native or container); the legacy lab unit
+# croit-flashstore-ctr@ID and a hand start next to the unit are the remaining ways to a second runner.
+if command -v systemctl >/dev/null 2>&1; then
+  legacy=croit-flashstore-ctr@$id.service
+  if systemctl is-active --quiet "$legacy" || systemctl is-enabled --quiet "$legacy" 2>/dev/null; then
+    die "$legacy (legacy container unit) is enabled or running: one runner per OSD id; migrate it first: systemctl disable --now $legacy (docs/how-to/run-in-containers.md)"
+  fi
+  if [ -z "${NOTIFY_SOCKET:-}" ] && systemctl is-active --quiet "croit-flashstore-osd@$id.service"; then
+    die "croit-flashstore-osd@$id.service is active: one runner per OSD id (stop it, or let the unit run the container)"
+  fi
+fi
+# --replace (podman) REMOVES an existing container of this name, a running one included: a hand start, the legacy unit or a
+# second copy of this script would stop a live OSD without its shutdown sequence (mark-down, drain). Only a container that
+# is not running (the unit's own restart after it stopped the container) may be replaced. The name is the exact
+# --name above: another OSD id's container never blocks. A runtime that cannot answer (no such container) has nothing to
+# replace.
+if [ "$rt" = podman ]; then
+  name_running=$("$RUNTIME" container inspect --format '{{.State.Running}}' "$NAME" 2>/dev/null || true)
+  if [ "$name_running" = true ]; then
+    die "$NAME is running: --replace would stop a live OSD; stop it first ($rt stop $NAME) or restart it through systemctl restart croit-flashstore-osd@$id.service (one runner per OSD id, adr 0760)"
+  fi
+fi
+if [ -n "${NOTIFY_SOCKET:-}" ] && [ "$rt" != podman ]; then
+  die "a Type=notify unit needs podman (--sdnotify=container); RUNTIME=$RUNTIME"
+fi
+"$RUNTIME" image inspect "$IMAGE" >/dev/null 2>&1 \
+  || die "image $IMAGE is not present locally: $rt pull $IMAGE (a start never pulls, adr 0760)"
+[ -n "${DEVICES:-}" ] || [ -n "${VFIO_GROUPS:-}" ] \
+  || die "no store device: set DEVICES (kernel tier: /dev/nvmeXnY ...) or VFIO_GROUPS (SPDK tier: /dev/vfio/N ...)"
+
+NODE_NAME=${NODE_NAME:-$(hostname -s)}
+HUGE_DIR=${HUGE_DIR:-/dev/hugepages}
+# The installed seccomp profile of the package (adr 0760 am. 2): the runtime default plus io_uring_setup/enter/register.
+# The OSD needs io_uring (kernel tier and knet), and the runtime default profile returns ENOSYS for it.
+SECCOMP=/usr/share/croit-flashstore-osd/seccomp.json
+# The conf the daemon reads, mounted at /etc/ceph/$CLUSTER.conf: the unit's root snapshot (container.conf's ExecStartPre
+# copies /etc/ceph/$CLUSTER.conf there, because on Proxmox it is a symlink into /etc/pve that the daemon user cannot
+# read). A hand start without the snapshot mounts the host's /etc/ceph read-only, as before.
+conf=${OSD_CONF:-/run/croit-flashstore-$id/ceph.conf}
+if [ -f "$conf" ]; then conf_mount=(-v "$conf:/etc/ceph/$CLUSTER.conf:ro")
+else conf_mount=(-v /etc/ceph:/etc/ceph:ro); fi
+args=(run --name "$NAME" --hostname "$NODE_NAME" --pull=never --network "${NETWORK:-host}"
+  --ulimit memlock=-1 --ulimit nofile=1048576:1048576 --ulimit core=0
+  --stop-timeout "${STOP_TIMEOUT:-60}"
+  --cap-drop ALL --cap-add IPC_LOCK --cap-add SYS_NICE
+  --security-opt no-new-privileges --security-opt "seccomp=$SECCOMP" --read-only --tmpfs /run --tmpfs /tmp
+  -e "CLUSTER=$CLUSTER" -e "NODE_NAME=$NODE_NAME" -e "FLASHSTORE_ID=$id"
+  -v "$osd_dir:$osd_dir"
+  "${conf_mount[@]}"
+  -v /var/run/ceph:/var/run/ceph
+  -v /var/log/ceph:/var/log/ceph
+  -v /var/lib/ceph/crash:/var/lib/ceph/crash
+  -v "$HUGE_DIR:$HUGE_DIR")
+[ -n "${CPUSET:-}" ] && args+=(--cpuset-cpus "$CPUSET")
+[ -n "${MEMS:-}" ] && args+=(--cpuset-mems "$MEMS")
+for d in ${DEVICES:-}; do args+=(--device "$d"); done
+if [ -n "${VFIO_GROUPS:-}" ]; then
+  # SPDK tier: vfio, no --privileged. The claim files in /run/croit-flashstore-osd (adr 0649) and SPDK's own lock in /var/tmp
+  # are the host's, so the container, host-side croit-flashstore-tool and other containers exclude each other.
+  args+=(--device /dev/vfio/vfio -v /sys/bus/pci/devices:/sys/bus/pci/devices:ro
+    -v /var/tmp:/var/tmp -v /run/croit-flashstore-osd:/run/croit-flashstore-osd)
+  for g in $VFIO_GROUPS; do args+=(--device "$g"); done
+fi
+if [ "${NONROOT:-0}" = 1 ]; then
+  # adr 0056: runtimes give a non-root --user no ambient caps, so the entry starts as root and drops itself (setpriv);
+  # SETUID/SETGID (the id change) and SETPCAP (setpriv shrinks the bounding set) leave the bounding set with that drop.
+  resolve_identity
+  args+=(--cap-add SETUID --cap-add SETGID --cap-add SETPCAP -e "FLASHSTORE_RUN_AS=$osd_uid:$osd_gid" -e XDG_RUNTIME_DIR=/tmp)
+else
+  # adr 0760 am. 1: the daemon runs as the owner of the prepared OSD dir, the user the host prep handed it to (adr 0056).
+  # Root inside the container cannot read a 0750 dir / 0600 keyring without CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, and
+  # the container never gets either.
+  resolve_identity
+  args+=(--user "$osd_uid:$osd_gid")
+  # Device nodes keep the host's group (root:disk for the kernel tier, root:ceph 0660 for the vfio groups prep hands over)
+  # and the SPDK tier's claim dir is root:ceph 1770 (adr 0649): pass those host gids as supplementary groups. A node that is
+  # missing here is the runtime's error (--device names it); the daemon's own gid needs no --group-add.
+  seen=" $osd_gid "
+  for p in ${DEVICES:-} ${VFIO_GROUPS:-} ${VFIO_GROUPS:+/dev/vfio/vfio} ${VFIO_GROUPS:+/run/croit-flashstore-osd}; do
+    [ -e "$p" ] || continue
+    g=$(owner "$p") || continue
+    g=${g##*:}
+    case $seen in *" $g "*) continue ;; esac
+    seen="$seen$g "
+    args+=(--group-add "$g")
+  done
+fi
+[ -n "${HOLD:-}" ] && args+=(-e "FLASHSTORE_HOLD_EXIT=$HOLD")
+args+=(--log-driver journald --log-opt "tag=$NAME")
+if [ "$rt" = podman ]; then
+  args+=(--replace)
+  if [ -n "${NOTIFY_SOCKET:-}" ]; then
+    # READY=1 and WATCHDOG=1 come from the daemon inside (the unit has NotifyAccess=all)
+    args+=(--sdnotify=container)
+    [ -n "${WATCHDOG_USEC:-}" ] && args+=(-e WATCHDOG_USEC)
+  fi
+else
+  if [ -n "${RESTART:-}" ]; then args+=(--restart "$RESTART"); else args+=(--rm); fi
+fi
+[ "${DETACH:-0}" = 1 ] && args+=(-d)
+# shellcheck disable=SC2206
+args+=(${EXTRA:-})
+exec "$RUNTIME" "${args[@]}" "$IMAGE" run --id "$id" -f "$@"

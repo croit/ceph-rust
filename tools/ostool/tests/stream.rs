@@ -83,14 +83,16 @@ fn big_object(r: &Rig, s: denc::types::SpgT, name: &str, n: usize) {
     t.touch(cid, &g);
     t.setattr(cid, &g, b"_", &oi);
     t.setattr(cid, &g, b"snapset", &ss);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let data = pattern(1 << 20, 5);
     for off in (0..n).step_by(1 << 20) {
         let n = (n - off).min(1 << 20);
         let mut t = OTxn::new();
         t.sys = true;
         t.write(cid, &g, off as u64, &data[..n]);
-        r.ad.with_store(|st| st.commit(&t)).unwrap();
+        r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+            .unwrap();
     }
 }
 
@@ -113,7 +115,8 @@ fn many_objects(r: &Rig, s: denc::types::SpgT, n: usize) {
             t.setattr(cid, g, b"_", oi);
             t.setattr(cid, g, b"snapset", &ss);
         }
-        r.ad.with_store(|st| st.commit(&t)).unwrap();
+        r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+            .unwrap();
     }
 }
 

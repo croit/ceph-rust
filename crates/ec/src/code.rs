@@ -14,7 +14,7 @@ use crate::gf::{Codec, DecodeError, Kind};
 use crate::lrc::LrcCodec;
 use crate::placed::Placed;
 use crate::profile::{EcProfile, Plugin};
-use crate::shec::ShecCodec;
+use crate::shec::{ShecCodec, ShecWideCodec};
 use crate::wide::{WideCodec, WideKind};
 use std::collections::BTreeMap;
 
@@ -28,9 +28,12 @@ pub enum Code {
     Bit(BitCodec),
     /// shec: shingled non-MDS GF(2^8) code (spec ec-shec.md).
     Shec(ShecCodec),
+    /// shec at w=16 / w=32: the same shingled code over GF(2^16) / GF(2^32) (spec ec-parity.md 6).
+    ShecWide(ShecWideCodec),
     /// Layered locally repairable code (lrc plugin): non-MDS, own read planner. Chunk indices are still RAW.
     Lrc(Box<LrcCodec>),
-    /// Coupled-layer MSR code (clay plugin, GF(2^8) MDS scalars only); per-stripe codewords, see [`ClayCodec::set_chunk`].
+    /// Coupled-layer MSR code (clay plugin; GF(2^8) scalars, incl. the shingled shec sub-code); per-stripe codewords,
+    /// see [`ClayCodec::set_chunk`].
     Clay(Box<ClayCodec>),
     /// Classic legacy index placement of a non-identity mapping around isa / jerasure / clay (spec ec-parity.md 3.4).
     Placed(Box<Placed>),
@@ -44,7 +47,8 @@ impl Code {
     }
 
     /// The classic legacy index sequence for the completed `mapping` (raw r on shard `mapping[r]`, spec ec-parity.md
-    /// 3.4): identity keeps the code, anything else wraps it in [`Placed`]. `None` when `mapping` is no permutation.
+    /// 3.4): identity keeps the code. Other data-preserving permutations wrap it in [`Placed`]. Invalid or
+    /// data-rewriting mappings return `None`.
     pub fn placed(self, mapping: &[u32]) -> Option<Code> {
         if mapping.iter().enumerate().all(|(r, s)| r as u32 == *s) && mapping.len() == self.n() {
             return Some(self);
@@ -88,7 +92,14 @@ impl Code {
                                 .to_string()
                         })
                 }
-                ("single" | "multiple", w) => bad(&format!("w={w} not supported (only 8)")),
+                ("single" | "multiple", w) => {
+                    ShecWideCodec::try_new(k, m, p.c as usize, t == "single", w)
+                        .map(Code::ShecWide)
+                        .ok_or_else(|| {
+                            "shec: parameters rejected (need k>=m>=c>=1, k<=12, k+m<=20)"
+                                .to_string()
+                        })
+                }
                 _ => bad("not supported"),
             },
             (Plugin::Isa, "reed_sol_van") => Ok(Code::Rs(
@@ -125,6 +136,7 @@ impl Code {
             Code::Wide(c) => c.k(),
             Code::Bit(c) => c.k(),
             Code::Shec(c) => c.k(),
+            Code::ShecWide(c) => c.k(),
             Code::Lrc(c) => c.k(),
             Code::Clay(c) => c.k(),
             Code::Placed(p) => p.inner().k(),
@@ -137,6 +149,7 @@ impl Code {
             Code::Wide(c) => c.m(),
             Code::Bit(c) => c.m(),
             Code::Shec(c) => c.m(),
+            Code::ShecWide(c) => c.m(),
             Code::Lrc(c) => c.m(),
             Code::Clay(c) => c.m(),
             Code::Placed(p) => p.inner().m(),
@@ -161,7 +174,8 @@ impl Code {
             Code::Rs(_) => 1,
             Code::Wide(c) => c.unit(),
             Code::Bit(c) => c.unit(),
-            Code::Shec(_) => 1,
+            Code::Shec(c) => c.unit(),
+            Code::ShecWide(c) => c.unit(),
             Code::Lrc(c) => c.unit(),
             Code::Clay(c) => c.unit(),
             Code::Placed(p) => p.inner().unit(),
@@ -186,40 +200,14 @@ impl Code {
         }
     }
 
-    /// The encode also changes data chunks (classic literal sequences: a mapping that places client data on a parity
-    /// index, an lrc layer coding into a data position; spec ec-parity.md 3.4, 14.2): use [`encode_all`](Self::encode_all).
-    pub fn rewrites_data(&self) -> bool {
-        match self {
-            Code::Placed(p) => p.rewrites_data(),
-            Code::Lrc(c) => c.rewrites_data(),
-            _ => false,
-        }
-    }
-
-    /// Every raw chunk (`out.len() == n`, data then parity) of the client chunks `data`. Same as copying `data` and
-    /// [`encode`](Self::encode) unless [`rewrites_data`](Self::rewrites_data).
-    pub fn encode_all(&self, data: &[&[u8]], out: &mut [&mut [u8]]) {
-        match self {
-            Code::Placed(p) => p.encode_all(data, out),
-            Code::Lrc(c) => c.encode_all(data, out),
-            _ => {
-                let (d, p) = out.split_at_mut(self.k());
-                for (o, i) in d.iter_mut().zip(data) {
-                    o.copy_from_slice(i);
-                }
-                self.encode(data, p);
-            }
-        }
-    }
-
-    /// parity[r] from the k data chunks; all regions the same length (a multiple of [`unit`](Self::unit)). Data chunks
-    /// are unchanged only when ![`rewrites_data`](Self::rewrites_data).
+    /// parity[r] from the k data chunks. All regions have the same length (a multiple of [`unit`](Self::unit)).
     pub fn encode(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) {
         match self {
             Code::Rs(c) => c.encode(data, parity),
             Code::Wide(c) => c.encode(data, parity),
             Code::Bit(c) => c.encode(data, parity),
-            Code::Shec(c) => c.encode(data, parity),
+            Code::Shec(c) => expect_encoded(c.encode(data, parity)),
+            Code::ShecWide(c) => expect_encoded(c.encode(data, parity)),
             Code::Lrc(c) => c.encode(data, parity),
             Code::Clay(c) => c.encode(data, parity),
             Code::Placed(p) => p.encode(data, parity),
@@ -239,6 +227,7 @@ impl Code {
             Code::Wide(c) => c.decode_into(have, want, out),
             Code::Bit(c) => c.decode_into(have, want, out),
             Code::Shec(c) => c.decode_into(have, want, out),
+            Code::ShecWide(c) => c.decode_into(have, want, out),
             Code::Lrc(c) => c.decode_into(have, want, out),
             Code::Clay(c) => c.decode_into(have, want, out),
             Code::Placed(p) => p.decode_into(have, want, out),
@@ -308,6 +297,9 @@ impl Code {
         if let Code::Shec(s) = self {
             return s.min_set(want, avail);
         }
+        if let Code::ShecWide(s) = self {
+            return s.min_set(want, avail);
+        }
         let k = self.k();
         if let Code::Bit(b) = self
             && !b.is_mds()
@@ -327,6 +319,17 @@ impl Code {
         order.truncate(k);
         Some(order)
     }
+}
+
+/// Encode is infallible for a caller that honours the geometry contract: every region is the same length and a
+/// multiple of [`Code::unit`] (the OSD checks the chunk size at pool setup, spec ec-parity.md 7). A violation is a bug
+/// in the caller, never an input the shard role can see.
+fn expect_encoded(r: Result<(), DecodeError>) {
+    assert_eq!(
+        r,
+        Ok(()),
+        "encode: every region must be the same length and a multiple of the code unit"
+    );
 }
 
 /// Non-MDS code: first k-subset of `avail` (wanted chunks first, then ascending) that decodes.

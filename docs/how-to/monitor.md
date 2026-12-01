@@ -51,6 +51,8 @@ It reports p50, p99, p99.9 and max for each stage. `trace_reset` clears the samp
 | `dev_completions` | Device commands completed. |
 | `dev_read_bytes`, `dev_write_bytes` | Bytes of completed device reads and writes. |
 | `dev_qpairs` | Device queues (store shards) of the core. |
+| `slow_io_count`, `slow_io_max_ns` | Device commands at or above `flashstore_slow_io_ms` and the worst latency among them, in ns. |
+| `slow_io_last_op`, `slow_io_last_lba`, `slow_io_last_ns` | The newest slow command: operation (0 write, 1 read, 2 deallocate, 3 write zeroes), first LBA, latency in ns. |
 
 Read `perf dump` twice and compute the utilization of a core as `Δdev_busy_ns / (Δt × dev_qpairs)`, and the device throughput as `Δdev_read_bytes / Δt` and `Δdev_write_bytes / Δt`. Sum the cores for the OSD. These counters count from daemon start; `perf reset` does not change them. Values of other cores are refreshed every second, so use intervals of 10 s or more.
 
@@ -81,6 +83,36 @@ Each core's `perf dump` logger `flashstore_core_<core>` also counts:
 | `long_1ms`, `long_10ms`, `long_100ms` | Work loop passes that took at least 1, 10 or 100 ms. During such a pass the core reads none of its sockets. |
 
 Compute per interval as above. A core whose `Δbusy_ns / Δt` is near 1 while other cores are lower limits the OSD. Rising `rx_pause_ms` or `long_100ms` during a load usually shows up as high tail latency at the clients. The counters stay at 0 with other network tiers.
+
+### PG state timings (`recoverystate_perf`)
+
+`perf dump recoverystate_perf` shows the time a PG spent in each state, one sample per completed visit, timed by the state machine's transitions. Primary PGs: `peering`, `active`, `clean`, `recovering`, `backfilling`, `incomplete`, `down`, `activating`, `recovery_wait`, `recovery_toofull`, `backfill_wait`, `backfill_toofull`, `remapped`, `recovery_unfound`, `backfill_unfound`, `snaptrim`, `snaptrim_wait`, `snaptrim_error`, `creating`, `deep`, `inconsistent`, `repair`; `replicaactive` covers a replica PG that is active. Each value is a time average: `avgcount` (visits), `sum` and `avgtime` in seconds, and `max_inc` (longest single visit). A state a PG is still in has no sample yet. States without a classic counter (`undersized`, `degraded`, `scrubbing`, `peered`, `premerge`, `forced_recovery`, `forced_backfill`, `failed_repair`, `wait`) are not reported. The logger has priority 0, so the monitor does not ship it; read it on the host or with `ceph tell`.
+
+### Op scheduler (QoS)
+
+Client, recovery and background best-effort work share each core as the scheduler class allows (`osd_op_queue`, `osd_mclock_profile`; see [reference: configuration](../reference/configuration.md)). The `perf dump` logger `osd` reports, summed over the cores:
+
+| Counter | Meaning |
+|---|---|
+| `mclock_client_queue_len`, `mclock_recovery_queue_len`, `mclock_best_effort_queue_len` | Units of the class waiting for admission now. A client op waits only at a client limit (`custom` profile); recovery dispatches and scrub chunks wait for their class's share. |
+| `qos_<class>_ops` | Units of the class started since the reset. |
+| `qos_<class>_bytes` | Cost of those units (`mclock_scheduler`: payload bytes at the cost floor; `wpq`: the configured cost). |
+| `qos_<class>_by_res`, `qos_<class>_by_weight` | Started below the class's reservation rate / in the weight phase. Their sum is `qos_<class>_ops`. |
+| `qos_<class>_held_limit`, `qos_<class>_held_weight` | Admissions held at the class's limit / behind a class ahead in the weight phase. |
+| `qos_strict_ops` | Units at or above `osd_op_queue_cut_off`: never held, never charged. |
+
+`<class>` is `client`, `recovery` or `best_effort`. `ceph daemon osd.N dump_op_pq_state` shows the same numbers per core together with the class settings.
+
+### Snap trimming
+
+The `perf dump` logger `osd` reports the trimmer's engine counters, summed over the cores:
+
+| Counter | Meaning |
+|---|---|
+| `snaptrim_steps` | Trim steps committed (logged and acked by every replica). |
+| `snaptrim_errors` | Trim steps refused or failed, plus an unreadable SnapMapper and a failed pre-slot seek. The PG stops the run until the next map epoch (`snaptrim_error` state, spec snaptrim.md 7.3). |
+| `snaptrim_clones_removed` | Clone objects deleted by committed steps (a step that only shrinks a clone's snap set deletes none). |
+| `snaptrim_snaps_purged_empty` | Queued snap ids retired in one pass because this PG has no clone of them (no Trim slot, no QoS charge; spec snaptrim.md 7.3). |
 
 ## 3. Check operations in flight
 

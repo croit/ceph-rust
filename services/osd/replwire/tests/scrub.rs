@@ -545,3 +545,37 @@ fn force_recovery_v2_and_v1_vectors() {
     );
     assert!(MOSDForceRecovery::decode(2, &v1, &[], &[]).is_err());
 }
+
+/// Dedup linking (doc/spec/dedup-linking.md 9): the link attr and the master attrs are visible to scrub (compared
+/// across replicas), other system attrs stay hidden; an object carrying the link attr encodes as a plain attr entry
+/// (valid ScrubMap::object for any peer) and round-trips.
+#[test]
+fn dedup_attrs_visible_and_encoded() {
+    for n in DEDUP_ATTRS {
+        assert!(attr_visible(n), "{}", String::from_utf8_lossy(n));
+    }
+    assert!(!attr_visible(b"dedup_other"));
+    assert!(!attr_visible(b"hinfo_key"));
+    let mut o = sample_obj();
+    o.digest_present = false;
+    o.digest = 0;
+    o.attrs
+        .insert(b"dedup_link".to_vec(), vec![1, 1, 7, 0, 0, 0]);
+    let b = o.encode_to_vec().unwrap();
+    let plain = sample_obj().encode_to_vec().unwrap();
+    // one more attr entry: name (u32 len + 10) + value (u32 len + 6)
+    assert_eq!(b.len(), plain.len() + 4 + 10 + 4 + 6);
+    assert_eq!(denc::from_slice::<ScrubObject>(&b).unwrap(), o);
+}
+
+/// Fixed pre-quarantine golden: never allocate upstream's next ScrubMap object version.
+#[test]
+fn scrub_object_v10_matches_pre_quarantine_golden() {
+    let golden = std::fs::read(scrub_data("ours/ScrubMap__object.a.bin")).unwrap();
+    assert_eq!(golden[0..2], [10, 7]);
+    assert_eq!(sample_obj().encode_to_vec().unwrap(), golden);
+    assert_eq!(
+        denc::from_slice::<ScrubObject>(&golden).unwrap(),
+        sample_obj()
+    );
+}

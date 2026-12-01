@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -8,6 +8,7 @@
 
 use crate::consts::op as code;
 use crate::osdop::OsdOp;
+use bytes::Bytes;
 use denc::types::{OsdReqId, UTime};
 use denc::{BufMut, Decode, Decoder, Encode, Encoder, Error, Result};
 use std::collections::BTreeMap;
@@ -107,9 +108,11 @@ pub struct CopyData {
     pub mtime: UTime,
     /// User xattrs (names without the store's `_` prefix).
     pub attrs: BTreeMap<Vec<u8>, Vec<u8>>,
-    pub data: Vec<u8>,
+    /// The chunk's payload: owned, spliced by reference on the source's side ([`CopyData::encode_parts`]) and a slice of
+    /// the reply buffer on the destination's ([`CopyData::from_shared`]): a received chunk is never copied.
+    pub data: Bytes,
     /// `u32 n` then `n` x (key bytes, value bytes), each length-prefixed. Empty = no keys in this chunk.
-    pub omap_data: Vec<u8>,
+    pub omap_data: Bytes,
     pub cursor: CopyCursor,
     pub omap_header: Vec<u8>,
     /// Snaps the (clone) object belongs to.
@@ -131,8 +134,8 @@ impl Default for CopyData {
             size: u64::MAX,
             mtime: UTime::default(),
             attrs: BTreeMap::new(),
-            data: Vec::new(),
-            omap_data: Vec::new(),
+            data: Bytes::new(),
+            omap_data: Bytes::new(),
             cursor: CopyCursor::default(),
             omap_header: Vec::new(),
             snaps: Vec::new(),
@@ -150,11 +153,22 @@ impl Default for CopyData {
 
 impl Encode for CopyData {
     fn encode<B: BufMut>(&self, e: &mut Encoder<B>) -> Result<()> {
+        self.encode_with(e, |e| e.bytes(&self.data))
+    }
+}
+
+impl CopyData {
+    /// The wire form; `payload` writes the data section's body (length prefix included).
+    fn encode_with<B: BufMut>(
+        &self,
+        e: &mut Encoder<B>,
+        payload: impl FnOnce(&mut Encoder<B>) -> Result<()>,
+    ) -> Result<()> {
         e.versioned(8, 5, |e| {
             e.u64(self.size)?;
             self.mtime.encode(e)?;
             self.attrs.encode(e)?;
-            e.bytes(&self.data)?;
+            payload(e)?;
             e.bytes(&self.omap_data)?;
             self.cursor.encode(e)?;
             e.bytes(&self.omap_header)?;
@@ -169,9 +183,34 @@ impl Encode for CopyData {
             self.reqid_return_codes.encode(e)
         })
     }
-}
-impl<'a> Decode<'a> for CopyData {
-    fn decode(d: &mut Decoder<'a>) -> Result<Self> {
+
+    /// Encode with the data section taken from `parts` (their concatenation) and spliced by reference: the payload stays
+    /// in the read buffers, no byte copied. Take the value with [`denc::encode_exact_rope`] / [`Encoder::into_rope`].
+    pub fn encode_parts<B: BufMut>(&self, e: &mut Encoder<B>, parts: &[Bytes]) -> Result<()> {
+        let n: usize = parts.iter().map(Bytes::len).sum();
+        self.encode_with(e, |e| {
+            e.count(n)?;
+            for p in parts {
+                e.splice(p.clone());
+            }
+            Ok(())
+        })
+    }
+
+    /// Decode one chunk out of the reply's output buffer: `data` and `omap_data` are slices of `buf`, not copies.
+    pub fn from_shared(buf: &Bytes) -> Result<Self> {
+        let mut d = Decoder::new(buf);
+        let x = Self::decode_with(&mut d, |b| buf.slice_ref(b))?;
+        if d.remaining() != 0 {
+            return Err(Error::TrailingBytes(d.remaining()));
+        }
+        Ok(x)
+    }
+
+    fn decode_with<'a>(
+        d: &mut Decoder<'a>,
+        mut share: impl FnMut(&'a [u8]) -> Bytes,
+    ) -> Result<Self> {
         // v < 5 (pre-luminous layout) is not produced by any supported peer; struct_compat is accepted up to the
         // version this decoder reads (8), as every Ceph decoder does
         d.versioned_min(5, 8, |d, v| {
@@ -179,8 +218,8 @@ impl<'a> Decode<'a> for CopyData {
                 size: d.u64()?,
                 mtime: UTime::decode(d)?,
                 attrs: BTreeMap::decode(d)?,
-                data: d.bytes()?.to_vec(),
-                omap_data: d.bytes()?.to_vec(),
+                data: share(d.bytes()?),
+                omap_data: share(d.bytes()?),
                 cursor: CopyCursor::decode(d)?,
                 omap_header: d.bytes()?.to_vec(),
                 snaps: Vec::<u64>::decode(d)?,
@@ -202,6 +241,11 @@ impl<'a> Decode<'a> for CopyData {
             }
             Ok(x)
         })
+    }
+}
+impl<'a> Decode<'a> for CopyData {
+    fn decode(d: &mut Decoder<'a>) -> Result<Self> {
+        Self::decode_with(d, Bytes::copy_from_slice)
     }
 }
 

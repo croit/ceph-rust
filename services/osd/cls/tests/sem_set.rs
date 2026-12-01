@@ -82,7 +82,7 @@ fn increment_decrement_lifecycle() {
     assert_eq!(dec(&mut s, &["a"], 0).ret, 0);
     let a = stored(&s, "a").unwrap();
     assert_eq!(a.value, 1);
-    assert_eq!(a.last_decrement, s.env.now);
+    assert_eq!(a.last_decrement, s.env.now.to_wire());
     // value 1 -> removed
     assert_eq!(dec(&mut s, &["a", "b"], 0).ret, 0);
     assert!(stored(&s, "a").is_none() && stored(&s, "b").is_none());

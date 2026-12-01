@@ -25,7 +25,7 @@ fn transcript(f: &oprobe::harness::ScriptFile) -> String {
         let mut op = mkop(&oid, m.ops.clone());
         op.snapid = m.snapid;
         op.snap_seq = m.snap_seq;
-        op.snaps = m.snaps.clone();
+        op.snaps = m.snaps.clone().into();
         op.flags |= m.flags;
         let mut outs = run(&mut pg, &mut eng, 1, 100 + i as u64, client(4100), op);
         match reply_of(&mut outs, 1, 100 + i as u64) {

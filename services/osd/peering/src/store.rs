@@ -7,24 +7,35 @@
 //! [`PgStoreOps`] trait the NVMe store implements, and an in-memory implementation ([`MemStore`])
 //! used by tests and dev tools (adr 0008: info + log + missing + data change commit atomically).
 
-use denc::types::{CollT, Eversion, Hobject, PgT, SpgT};
+use denc::types::{CollT, Eversion, Ghobject, Hobject, PgT, SpgT};
 use pgwire::{LogDup, LogEntry, MissingItem, PastIntervals, PgInfo, PgLog, PgMissing};
 use replwire::{
     ObjectInfo, ObjectRecoveryInfo, ObjectRecoveryProgress, PushOp, SnapSet, Transaction, TxnOp,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One mutation of a PG's local durable state. A [`StoreTxn`] applies all-or-nothing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StoreOp {
+    /// Cache the device runs of this candidate at submit; local hint, never replicated.
+    CacheWrite {
+        soid: Hobject,
+        id: u64,
+    },
     /// Create the PG collection + pgmeta (idempotent).
     CreatePg,
-    /// Remove every object, the pgmeta and the collection of the PG.
-    RemovePg,
+    /// Remove every object, the pgmeta and the collection of the PG. `pool_gone`: the PG's pool was deleted (its
+    /// objects exist nowhere else): the removal releases their dedup links (UNREF queue, doc/spec/dedup-linking.md 8).
+    /// A stray PG (the objects live elsewhere) or a merge source removes with `false`.
+    RemovePg {
+        pool_gone: bool,
+    },
     /// Last map epoch this PG processed (boot-time map selection).
     PutEpoch(u32),
     /// Full `pg_info_t` (incl. history, stats).
     PutInfo(Box<PgInfo>),
+    /// Clear local WAL tail incidents with the committed backfill finish.
+    WalTailLossComplete,
     PutPastIntervals(Box<PastIntervals>),
     /// Append entries to the log (ascending, newer than head). Head := last entry version.
     LogAppend(Vec<LogEntry>),
@@ -33,11 +44,14 @@ pub enum StoreOp {
     /// and `meta::load` derive a stale head from the newest entry).
     LogAppendFast(Vec<EncLogEntry>),
     /// Trim the log to `to`: tail := max(tail, to); the entries `<= to` become dup records (their own and one per extra
-    /// request id, [`LogEntry::dups`]) and every dup record below `dups_from` is dropped (`None`: all). The persisted form
-    /// is up to the store: the PG sends no dup records, a store keeps the trimmed entries as the dup source.
+    /// request id, [`LogEntry::dups`]) and every dup record below `dups_from` is dropped (`None`: all). `skipped` = the
+    /// version range of the trimmed entries that did NOT become dup records ([`crate::plog::Trimmed::skipped`]): not a
+    /// dup, so a store that keeps trimmed entries as its dup source drops that key range. The persisted form is up to the
+    /// store: the PG sends no dup records, a store keeps the trimmed entries as the dup source.
     LogTrim {
         to: Eversion,
         dups_from: Option<Eversion>,
+        skipped: Option<(Eversion, Eversion)>,
         /// `to` is above the persisted tail (a PG trims forward only): the store sets the tail without reading it.
         tail_up: bool,
     },
@@ -48,6 +62,9 @@ pub enum StoreOp {
     /// Set the log head (and the rollback bounds) without touching entries: the head may be newer than the last
     /// entry (after a PG split the head is the parent's, the entries only those of the child).
     LogSetHead(Eversion),
+    /// EC: set the log head only; `can_rollback_to` / `rollback_info_trimmed_to` stay as persisted (the persisted crt
+    /// equals the PG's in-memory one, adr 0777-ec-dedup-source-linking 5).
+    LogSetHeadKeep(Eversion),
     /// Replace the whole log (claim / backfill reset).
     LogReplace(Box<PgLog>),
     /// Replace the dup list.
@@ -58,9 +75,15 @@ pub enum StoreOp {
     MissingClear {
         may_include_deletes: bool,
     },
-    /// Apply an object-store transaction (replwire wire form: v9 in `data` with empty `middle`,
+    /// Apply a primary client write or replica repop (debt-eligible client OMAP operations).
+    /// Object-store transaction (replwire wire form: v9 in `data` with empty `middle`,
     /// or v10 `middle`+`data`). Collection ids inside refer to this PG.
     ApplyTxn {
+        middle: bytes::Bytes,
+        data: bytes::Bytes,
+    },
+    /// Recovery/backfill/repair materialisation: exempt from new-client debt admission.
+    RecoveryTxn {
         middle: bytes::Bytes,
         data: bytes::Bytes,
     },
@@ -78,6 +101,11 @@ pub enum StoreOp {
     },
     /// Remove one object (head or clone or temp) if present. A clone also leaves the SnapMapper.
     RemoveObject(Hobject),
+    /// Free the data of the PG's live object (EC: this shard's) when it holds the dedup link attr
+    /// (`denc::dedup::LINK_ATTR`), decided on the state the txn left so far: every data block goes, the size stays, the
+    /// store marks it punched (adr 0777-ec-dedup-source-linking 5, 6; store `TOp::LinkPunch`). Otherwise (no object, no
+    /// link attr) nothing.
+    LinkPunch(Hobject),
     /// SnapMapper mutations (spec snaptrim 4), applied in the same txn as the object change they belong to.
     SnapMap(Vec<crate::snaps::MapOp>),
     /// PG split, executed FIRST (whatever its position in the txn): carve every child out of this PG's
@@ -120,15 +148,18 @@ impl StoreOp {
     pub fn touches_objects(&self) -> bool {
         !matches!(
             self,
-            StoreOp::CreatePg
+            StoreOp::CacheWrite { .. }
+                | StoreOp::CreatePg
                 | StoreOp::PutEpoch(_)
                 | StoreOp::PutInfo(_)
+                | StoreOp::WalTailLossComplete
                 | StoreOp::PutPastIntervals(_)
                 | StoreOp::LogAppend(_)
                 | StoreOp::LogAppendFast(_)
                 | StoreOp::LogTrim { .. }
                 | StoreOp::LogRewind { .. }
                 | StoreOp::LogSetHead(_)
+                | StoreOp::LogSetHeadKeep(_)
                 | StoreOp::LogReplace(_)
                 | StoreOp::LogDups(_)
                 | StoreOp::Missing(_)
@@ -140,6 +171,97 @@ impl StoreOp {
                 | StoreOp::LogHeadIs(..)
         )
     }
+}
+
+/// Deferred write-time dedup records of a PG (doc/spec/dedup-collection.md 13): present when the pool collects and the
+/// store takes candidates; the size window of collection. Zero filtering belongs to the background job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DedupWriteCfg {
+    /// `flashstore_dedup_min_object_size`.
+    pub min: u64,
+    /// The linkable cap.
+    pub max: u64,
+}
+
+/// Admission ticket for a whole-object write. Contains no payload and pins no ingress or cache memory.
+#[derive(Debug, Clone)]
+pub struct DedupTicket {
+    pub id: u64,
+    pub len: u64,
+    reservation: Option<std::sync::Arc<DedupReservation>>,
+}
+
+impl DedupTicket {
+    pub fn new(len: u64) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            len,
+            reservation: None,
+        }
+    }
+
+    pub fn reserve(len: u64, unhash: &std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut ticket = Self::new(len);
+        unhash.fetch_add(len, Relaxed);
+        ticket.reservation = Some(std::sync::Arc::new(DedupReservation {
+            unhash: unhash.clone(),
+            remaining: len.into(),
+        }));
+        ticket
+    }
+
+    pub fn hashed(&self, len: u64) {
+        if let Some(r) = &self.reservation {
+            r.release(len);
+        }
+    }
+}
+
+impl PartialEq for DedupTicket {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.len == other.len
+    }
+}
+
+impl Eq for DedupTicket {}
+
+/// A write may be abandoned before its durable handoff. The last owner releases its remaining charge.
+#[derive(Debug)]
+struct DedupReservation {
+    unhash: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    remaining: std::sync::atomic::AtomicU64,
+}
+
+impl DedupReservation {
+    fn release(&self, len: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let remaining = self.remaining.fetch_sub(len, Relaxed);
+        let total = self.unhash.fetch_sub(len, Relaxed);
+        debug_assert!(remaining >= len && total >= len);
+    }
+}
+
+impl Drop for DedupReservation {
+    fn drop(&mut self) {
+        let remaining = *self.remaining.get_mut();
+        if remaining != 0 {
+            self.release(remaining);
+        }
+    }
+}
+
+/// Largest admitted object, also limited to one eighth of the configured written-cache ceiling.
+pub const DEDUP_COPY_MAX: u64 = 4 << 20;
+
+/// A candidate for a deferred dedup record (doc/spec/dedup-collection.md 13): the whole object a primary wrote or pulled,
+/// its `oi.version` and its cache admission ticket. The record is made only if the object still is this version when cached bytes are hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupCand {
+    pub soid: Hobject,
+    pub ev: Eversion,
+    pub data: DedupTicket,
 }
 
 /// Mutation of one shard object of an EC PG at a generation (`generation == u64::MAX` = the live object, otherwise a stash).
@@ -223,6 +345,9 @@ pub struct PersistedPg {
     pub past_intervals: PastIntervals,
     /// Last map epoch the PG processed.
     pub epoch: u32,
+    /// The stored `info`'s `num_bytes` is the PG's logical count (head sizes + clone unique bytes, adr 0781). Absent
+    /// in state written by a build that never maintained the counter.
+    pub bytes_counted: bool,
 }
 
 /// A log entry as the store writes it: its version (the key) and its encoding (`denc` of the `LogEntry`, the value).
@@ -276,6 +401,14 @@ impl PersistedPg {
         if self.missing.missing.is_empty() && self.info.last_complete < self.info.last_update {
             self.info.last_complete = self.info.last_update;
         }
+        // A stored info without the counted marker (a build before adr 0781) carries a `num_bytes` that was never the
+        // logical count (the store's onode-size sum, a full clone each): marked invalid so the next scrub recounts it.
+        // The marker rides on every info write, so the flag is raised once per stored state and then persisted with the
+        // value instead of being re-derived on every load.
+        if !self.bytes_counted {
+            self.info.stats.stats_invalid = true;
+            self.bytes_counted = true;
+        }
     }
 }
 
@@ -289,6 +422,10 @@ pub enum StoreReadError {
     VersionMismatch,
     /// The store failed to read (EIO, checksum, ...).
     Io,
+    /// Not an error: the read needs store loads, submitted now (a cold page or block, a parked txn or unacked data of the
+    /// object). Only inside [`PgStoreOps::reads_later`]: the caller keeps its work and runs it again after a store wake
+    /// (adr 0756 form R). Never damage, never absent.
+    Later,
 }
 
 /// Result of [`PgStoreOps::list_objects`]: absent, corrupt and unreadable are distinct (never conflate them: a
@@ -362,6 +499,24 @@ pub(crate) fn with_lease<R>(store: &impl PgStoreOps, lease: u64, f: impl FnOnce(
     r
 }
 
+/// Run the EC store reads of `f` in form R (adr 0756 step 8): without waiting for the device under residency lease
+/// `lease` ([`PgStoreOps::reads_later`]), as one run of the lease's read session when `session`
+/// ([`PgStoreOps::lease_session`]; a lease of 0 has none), refused as a whole ([`PgStoreOps::reads_refusable`]).
+pub(crate) fn run_reads<S: PgStoreOps, R>(
+    store: &S,
+    lease: u64,
+    session: bool,
+    f: impl FnOnce() -> R,
+) -> Result<R, StoreReadError> {
+    store.reads_later(lease, || {
+        if session {
+            store.lease_session(lease, || store.reads_refusable(f))
+        } else {
+            store.reads_refusable(f)
+        }
+    })
+}
+
 pub trait PgStoreOps {
     /// Receiver-side pre-write (adr 0477): write `piece` (whole 4 KiB blocks of a large write payload for `spg` that is
     /// still arriving, memory nobody writes again) to free blocks now. A later txn of `spg` whose data run starts at the
@@ -394,10 +549,39 @@ pub trait PgStoreOps {
     /// The frame of a pre-written piece is gone (crc failure, connection loss, op dropped or done): return the piece's
     /// blocks unless a txn claimed them. Stale tickets are ignored.
     fn pre_release(&self, _t: PreTicket) {}
+    /// The loaded PG has an unresolved WAL tail incident.
+    fn wal_tail_loss_pending(&self, _spg: SpgT) -> bool {
+        false
+    }
     fn list_pgs(&self) -> Vec<SpgT>;
+    /// [`Self::list_pgs`] as queued work for a runtime caller (adr 0756 step 13): run inside
+    /// [`Self::reads_later`], `Later` = a store load of the collection index was submitted, call again after a store
+    /// wake. Boot keeps the blocking form.
+    fn list_pgs_later(&self) -> Result<Vec<SpgT>, StoreReadError> {
+        Ok(self.list_pgs())
+    }
     fn load_pg(&self, spg: SpgT) -> Option<PersistedPg>;
-    /// Apply a PG transaction atomically. Called by the driver when it executes `Persist`.
-    fn submit(&mut self, spg: SpgT, txn: &StoreTxn);
+    /// [`Self::load_pg`] as queued work for a runtime caller (adr 0756 step 13): the PG set queues the load of a PG it
+    /// adopts on a map change (a migration import, a dedup guard release, a pool served again); `Later` = a metadata
+    /// page load was submitted, the PG stays in its loading state and its messages wait until a store wake runs the
+    /// load again. Boot and mount keep the blocking form.
+    fn load_pg_later(&self, spg: SpgT) -> Result<Option<PersistedPg>, StoreReadError> {
+        Ok(self.load_pg(spg))
+    }
+    /// [`Self::list_temps`] as queued work (adr 0756 step 13), same contract as [`Self::load_pg_later`].
+    fn list_temps_later(&self, spg: SpgT) -> Result<Vec<Hobject>, StoreReadError> {
+        Ok(self.list_temps(spg))
+    }
+    /// Fully decode a duplicate boot candidate without poisoning the store on a bad copy.
+    /// The caller retains the result and arbitrates only after every candidate core has replied.
+    fn boot_load_pg(&self, spg: SpgT) -> Result<Option<PersistedPg>, String> {
+        Ok(self.load_pg(spg))
+    }
+    /// Metadata completeness and epoch of a stored PG. This does not validate its log.
+    /// A store can read only the completeness keys; boot must fully load duplicate candidates before deletion.
+    fn pg_epoch(&self, spg: SpgT) -> Option<u32> {
+        self.load_pg(spg).map(|p| p.epoch)
+    }
     /// Size + object_info + snapset of an object for building recovery pushes. Errors are typed: `NoObject` (absent),
     /// `Corrupt` (present, damaged oi/snapset), `Io` (read failed).
     fn recovery_info_checked(
@@ -410,10 +594,12 @@ pub trait PgStoreOps {
     fn recovery_info(&self, spg: SpgT, soid: &Hobject) -> Option<ObjectRecoveryInfo> {
         self.recovery_info_checked(spg, soid).ok()
     }
-    /// Does the object hold MORE than `limit` omap keys? (`None` = unknown / unreadable.) Omap keys are not counted
-    /// (adr 0610): the store answers by a bounded cursor scan of at most `limit + 1` keys. Backfill uses it to give
-    /// heavy objects (a push of more than one chunk) a batch of their own.
-    fn omap_keys_over(&self, spg: SpgT, soid: &Hobject, limit: u64) -> Option<bool>;
+    /// Does the object hold MORE than `limit` omap keys? (`Err` = unknown: absent, unreadable, or
+    /// [`StoreReadError::Later`] inside [`PgStoreOps::reads_later`].) Omap keys are not counted (adr 0610): the store
+    /// answers by a bounded cursor scan of at most `limit + 1` keys. Backfill uses it to give heavy objects (a push of
+    /// more than one chunk) a batch of their own.
+    fn omap_keys_over(&self, spg: SpgT, soid: &Hobject, limit: u64)
+    -> Result<bool, StoreReadError>;
     /// Next push chunk of `ri` after `before` (spec replication.md 6.3). `ri.size` is final.
     fn build_push(
         &self,
@@ -442,6 +628,33 @@ pub trait PgStoreOps {
     /// Version (oi.version) of an object. Typed: `NoObject` = absent (a new object), `Corrupt` / `Io` = unknown
     /// (never treat as absent: a write must not log prior version 0'0 for an object that exists).
     fn object_version(&self, spg: SpgT, soid: &Hobject) -> Result<Eversion, StoreReadError>;
+    /// Local copy placement of an object, for the lab `object_blocks` command (adr 0787-lab-object-blocks, TEST ONLY):
+    /// its size and either the inline-data marker or its data extents with the device identity and block addresses.
+    /// `Ok(None)` = no such object on this OSD. [`StoreReadError::Later`] = a metadata page was loaded (its read is
+    /// submitted): ask again after a store wake; the call itself never waits. Default: `Ok(None)` (stores without
+    /// extents).
+    #[cfg(feature = "lab-object-blocks")]
+    fn object_blocks(
+        &self,
+        _spg: SpgT,
+        _soid: &Hobject,
+    ) -> Result<Option<ObjectBlocks>, StoreReadError> {
+        Ok(None)
+    }
+    /// Logical bytes of the punched dedup links among `object_stats` bytes (their data lives in a master: nothing allocated here;
+    /// pool statfs `allocated` excludes them, `data_stored` and PG stats keep them). Default: none.
+    fn link_bytes(&self, _spg: SpgT) -> u64 {
+        0
+    }
+    /// Objects of the PG that are dedup links, punched or not (the PG holds links while non-zero). Default: none.
+    fn link_objs(&self, _spg: SpgT) -> u64 {
+        0
+    }
+    /// May any PG of this store hold links (`false`: [`Self::link_objs`] is 0 for every PG; a cheap check before a
+    /// sweep). Default: no links.
+    fn may_hold_links(&self) -> bool {
+        false
+    }
     /// `(num_objects, num_bytes)` for stats.
     fn object_stats(&self, _spg: SpgT) -> (u64, u64) {
         (0, 0)
@@ -454,7 +667,9 @@ pub trait PgStoreOps {
     fn reset_scrub(&self, _spg: SpgT) {}
 
     /// One slice of the replica scrub map over `[start, end)` (spec scrub.md 3): at most `max_objects` objects, and
-    /// (deep) stop after about `max_bytes` of object data (at least one object per slice). `next` continues.
+    /// (deep) stop after about `max_bytes` of object data (at least one object per slice). `next` continues. A form R
+    /// read (adr 0756 step 9): [`StoreReadError::Later`] = refused for a store load (the caller keeps its chunk cursor
+    /// and runs the slice again after a store wake); a slice never answers a refusal as `part.error` / `stat_error`.
     fn build_scrub_map(
         &self,
         spg: SpgT,
@@ -463,7 +678,7 @@ pub trait PgStoreOps {
         deep: bool,
         max_objects: usize,
         max_bytes: u64,
-    ) -> crate::scrub::ScrubPart;
+    ) -> Result<crate::scrub::ScrubPart, StoreReadError>;
     /// EC sub-read: bytes `[off, off+len)` of the LIVE shard object (short read at EOF, empty past EOF) and the stored
     /// object size. `Err` = negative errno (-2 absent, -5 I/O).
     fn ec_read(
@@ -531,10 +746,20 @@ pub trait PgStoreOps {
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), i32> {
         Err(-95)
     }
-    /// EC: every stash object `(hobject, generation)` of the PG (generation != NO_GEN); input of the stash GC at
-    /// activation (adr 0040).
-    fn ec_list_stash(&self, _spg: SpgT) -> Vec<(Hobject, u64)> {
-        Vec::new()
+    /// EC: one batch of the stash objects `(hobject, generation)` of the PG (generation != NO_GEN), the input of the
+    /// stash GC at activation (adr 0040): from where `cur` stopped, at most `batch` objects, and whether the listing
+    /// ended (adr 0756 step 13, form R like [`Self::mig_pgs`]). [`StoreReadError::Later`] = refused for a store load,
+    /// `cur` keeps its place and the batch runs again after a store wake (under the residency lease of the run,
+    /// [`Self::reads_later`], the pages it missed stay); a store error ends the listing with what the batch read, as
+    /// the blocking listing did (only stash objects no log entry accounts for are removed, so a short listing deletes
+    /// less, never more). Default: no stash.
+    fn ec_list_stash(
+        &self,
+        _spg: SpgT,
+        _cur: &mut StashCursor,
+        _batch: usize,
+    ) -> Result<(Vec<(Hobject, u64)>, bool), StoreReadError> {
+        Ok((Vec::new(), true))
     }
     /// Scrub map slice of an EC shard (adr 0039): like `build_scrub_map` with the shard digest rules of ec.md 7.7.
     /// `mode` = L0 (hinfo hash check), L1 (digest 0) or O (whole-file crc), `chunk` = chunk size.
@@ -549,15 +774,12 @@ pub trait PgStoreOps {
         max_bytes: u64,
         _mode: replwire::ecscrub::EcScrubMode,
         _chunk: u32,
-    ) -> crate::scrub::ScrubPart {
+    ) -> Result<crate::scrub::ScrubPart, StoreReadError> {
         self.build_scrub_map(spg, start, end, deep, max_objects, max_bytes)
     }
-    /// Asynchronous commit (adr 0008 / M2.4): apply or park `txn` (fence reads until applied) and report durability
-    /// through [`PgStoreOps::poll_commits`] under `token`. Default: synchronous `submit`, durable at once.
-    fn queue(&mut self, spg: SpgT, txn: &StoreTxn, _token: u64) -> Queued {
-        self.submit(spg, txn);
-        Queued::Durable
-    }
+    /// Apply a PG transaction atomically, non-blocking (adr 0008 / M2.4, adr 0756 Decision 8): apply or park `txn`
+    /// (fence reads until applied) and report durability through [`PgStoreOps::poll_commits`] under `token`.
+    fn queue(&mut self, spg: SpgT, txn: &StoreTxn, token: u64) -> Queued;
     /// Append `(pg, token)` of every queued txn that became durable since the last call (in order per PG).
     fn poll_commits(&mut self, _out: &mut Vec<(SpgT, u64)>) {}
     /// End of the driver loop's pass (receive, cross-core pump, timers): the store may now group-commit what the pass
@@ -583,12 +805,12 @@ pub trait PgStoreOps {
     fn comp_perf(&self) -> CompPerf {
         CompPerf::default()
     }
-    /// One non-blocking step of the queued PG deletions (queues the next deletion txn, never waits); true = this call
-    /// queued a txn (progress). False: nothing to do now (none pending, one in flight, a cold page loading, paused): the
-    /// driver goes on with the store's own I/O.
+    /// One non-blocking step of the queued PG deletions (queues the next deletion txn, never waits): the objects of the
+    /// txn this call queued (progress; the closing txn of a PG counts 1). 0: nothing to do now (none pending, one in
+    /// flight, a cold page loading, paused): the driver goes on with the store's own I/O.
     /// `bound_ns` caps the CPU time of the step while client work waits on the core (`u64::MAX`: no client work).
-    fn step_removals(&self, _bound_ns: u64) -> bool {
-        false
+    fn step_removals(&self, _bound_ns: u64) -> u64 {
+        0
     }
     /// Admission preflight for a client write of about `bytes` payload at PG `spg` (ADR 0021 amendment 6): false = the
     /// store has no room beyond its reserves, the op must not start (no log entry, no repop).
@@ -602,11 +824,16 @@ pub trait PgStoreOps {
     fn apply_room(&self, _spg: SpgT, _bytes: u64, _entries: u64) -> bool {
         true
     }
-    /// Clean shutdown (review M2): make everything durable in the store's checkpoint so the next mount replays nothing
-    /// (a replay re-dirties every logged page and its first checkpoint freezes them all). Blocking; only after the OSD
-    /// stopped serving. `Err` = the reason it could not (logged; the next mount replays as after a crash).
-    fn checkpoint_on_exit(&self) -> Result<(), String> {
+    /// Ask for this core's exit checkpoint (adr 0756 step 12): the store targets the newest record submitted now and its
+    /// own polls ([`Self::exit_checkpoint`]) drive the checkpoint. Never waits. `Err` = it can never finish (read-only
+    /// mount, failed store): the core reports the checkpoint skipped. Once per shutdown.
+    fn request_exit_checkpoint(&mut self) -> Result<(), String> {
         Ok(())
+    }
+    /// One step of the exit checkpoint requested by [`Self::request_exit_checkpoint`]: start what is due and answer
+    /// `true` once every shard checkpointed its target and none is active. Device progress only: no load, no wait.
+    fn exit_checkpoint(&mut self) -> Result<bool, String> {
+        Ok(true)
     }
     /// Size pre-flight of the transaction a client write ships (`middle`/`data` = the wire form): `Err(TooBig(errno))` = the
     /// store could never apply it (record larger than the WAL ring allows, more tree pages than the txn budget, ...): the
@@ -660,6 +887,56 @@ pub trait PgStoreOps {
     }
     /// The lease of the `warm*` probes that follow (0 = none).
     fn lease_use(&self, _lease: u64) {}
+    /// [`PgStoreOps::lease_open`] for a client op of the PG executor that waits for its loads (adr 0756 step 6): the
+    /// store bounds what client leases pin ([`PgStoreOps::lease_use_client`]). Default: none.
+    fn lease_open_client(&self, _spg: SpgT) -> u64 {
+        0
+    }
+    /// The client lease of the probes and non-blocking reads that follow (0 = none). `first`: the oldest lease of its PG
+    /// engine, which pins past the store's client lease budget; any other refused room under the budget pins nothing and
+    /// waits for a client lease release (its cause names that wake). Default: [`PgStoreOps::lease_use`].
+    fn lease_use_client(&self, lease: u64, _first: bool) {
+        self.lease_use(lease)
+    }
+    /// Run the store reads of `f` without waiting for the device (adr 0756 form R): a read that needs a store load
+    /// submits it and returns [`StoreReadError::Later`]; the caller keeps its work item and runs it again after a store
+    /// wake ([`PgStoreOps::take_wake_set`]). Under residency lease `lease` ([`PgStoreOps::lease_open`]; 0 = the lease
+    /// in use, if any: an EC run inside a client op's probes, adr 0756 step 8) the tree pages and prefetch runs a refused
+    /// read loaded stay resident until the lease is released, so every re-run gets further (no retry bound, no blocking
+    /// fallback). Reads outside such a scope wait for the device (mount, tools and the call sites the ADR's plan has not
+    /// converted yet). Default: runs `f` (a store that never waits).
+    fn reads_later<R>(&self, _lease: u64, f: impl FnOnce() -> R) -> R
+    where
+        Self: Sized,
+    {
+        f()
+    }
+    /// Run the store reads of `f` as one refusable run (adr 0756 step 8): any of them that needs a store load submits it
+    /// and the run answers [`StoreReadError::Later`], whatever `f` made of that read's error (the EC reads answer
+    /// errnos), so nothing of a refused run may be kept. The residency lease in use stays ([`PgStoreOps::reads_later`],
+    /// [`PgStoreOps::lease_use_client`]). Default: runs `f` (a store that never waits).
+    fn reads_refusable<R>(&self, f: impl FnOnce() -> R) -> Result<R, StoreReadError>
+    where
+        Self: Sized,
+    {
+        Ok(f())
+    }
+    /// Run the reads of `f` (inside [`PgStoreOps::reads_later`]) as one run of the read session of residency lease
+    /// `lease` (adr 0756 step 2; 0 = no session, `f` runs as is): its listings and object reads wait only for the writes
+    /// queued before the session's first wait, so writes queued while it waits for loads cannot starve it. A read may
+    /// thus miss a write queued later: only for a caller that accounts for its uncommitted writes itself. A run answered
+    /// [`StoreReadError::Later`] keeps the session for its re-run; any other answer ends it. Never inside another read
+    /// session (the executor's sessions bracket its own runs). Default: runs `f`.
+    fn lease_session<R>(
+        &self,
+        _lease: u64,
+        f: impl FnOnce() -> Result<R, StoreReadError>,
+    ) -> Result<R, StoreReadError>
+    where
+        Self: Sized,
+    {
+        f()
+    }
     fn lease_release(&self, _lease: u64) {}
     fn lease_release_pg(&self, _spg: SpgT) {}
     /// No device IO in flight and nothing queued: a driver may sleep until the next timer / network event instead of
@@ -688,27 +965,94 @@ pub trait PgStoreOps {
     /// Inline compression options of a pool as the osdmap carries them (adr 0059 am. 1); called on every map for every pool.
     /// Default: the store does not compress (the options are ignored).
     fn set_pool_compression(&self, _pool: u64, _o: &PoolCompOpts) {}
-    /// Content digest algorithm of dedup info collection (`flashstore_dedup_digest`: `md5` or `sha256`). `false` = unknown name
-    /// (the previous one stays). Default: ignored.
-    fn set_dedup_digest(&self, _alg: &str) -> bool {
-        true
-    }
     /// Dedup info collection records all-zero objects too (`flashstore_dedup_zero_objects`). Default: ignored.
     fn set_dedup_zero_objects(&self, _on: bool) {}
     /// Deep scrub reads: object data in reads of `stride` bytes (`osd_deep_scrub_stride`), omap in pages of `keys` keys
     /// (`osd_deep_scrub_keys`). The digests do not depend on either. Default: ignored (the store reads as it likes).
     fn set_deep_scrub_reads(&self, _stride: u64, _keys: u64) {}
+    /// Scrub store ops at or above `ns` are slow (`bluestore_log_scrub_op_age`, 0 = off). Default: ignored (the store
+    /// keeps no scrub-op timing).
+    fn set_scrub_op_age(&self, _ns: u64) {}
+    /// Device commands at or above `ms` latency are slow (`flashstore_slow_io_ms`, 0 = off, adr 0785). Default: ignored
+    /// (the store keeps no device timing).
+    fn set_slow_io_ms(&self, _ms: u64) {}
+    /// The core loop's clock for the pass that starts now (the store's devices stamp this pass's commands with it).
+    /// Default: ignored.
+    fn note_pass(&self, _now: u64) {}
+    /// Slow device commands since the last call and the worst latency seen: `(count, ns)`, drained by the OSD's
+    /// `FLASHSTORE_SLOW_IO` alert path. Default: none.
+    fn take_slow_io(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// The store has headroom for background work that adds to its deferred work (merge debt of an LSM; adr 0524 am. 8):
+    /// an idle core may then run its PG deletion beyond the best-effort limit. Default: calm.
+    fn bg_calm(&self) -> bool {
+        true
+    }
+    /// Slow scrub store ops since the last call: `(count, worst age ns)`, drained by the OSD's slow-op path. Default:
+    /// none.
+    fn take_slow_scrub_ops(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// Dedup info collection skips objects smaller than `bytes` (`flashstore_dedup_min_object_size`). Default: ignored.
+    fn set_dedup_min_object(&self, _bytes: u64) {}
+    /// Deferred write-time records (doc/spec/dedup-collection.md 13): `Some` when a whole object of this replicated PG,
+    /// written or pulled by its primary, is to be cached for its record ([`Self::dedup_admit`]). Default: no.
+    fn dedup_write_cfg(&self, _spg: SpgT) -> Option<DedupWriteCfg> {
+        None
+    }
+    /// Admit an eligible whole object (no payload retained). `None` = too large or busy; deep scrub covers it.
+    fn dedup_admit(&self, _bytes: &[u8]) -> Option<DedupTicket> {
+        None
+    }
+    /// A candidate whose write is durable, in peering interval `interval` of `spg`. Bounded queue, never blocks;
+    /// a full queue or cold identity metadata drops the candidate (without pinning cache bytes). Default: dropped.
+    fn dedup_cand_push(&self, _spg: SpgT, _interval: u32, _cand: DedupCand) {}
+    /// Are deferred write records waiting on this core?
+    fn dedup_write_pending(&self) -> bool {
+        false
+    }
+
+    /// One slice of the deferred hashing job of this core, only when the core has spare capacity: `client_busy` = the
+    /// client activity or QoS blocks the job (then nothing runs), `live(spg, interval)` = the PG is
+    /// still primary and active in that interval here. Returns whether it made progress. Default: nothing queued.
+    fn dedup_write_run(&self, _client_busy: bool, _live: &dyn Fn(SpgT, u32) -> bool) -> bool {
+        false
+    }
+    /// Optional per-core byte ceiling for written data-cache entries (also capped at one quarter of cache capacity).
+    /// `u64::MAX` = cache fraction alone, 0 = disabled. Default: ignored.
+    fn set_dedup_write_budget(&self, _bytes: u64) {}
+    /// Maximum bytes hashed per deferred record slice.
+    fn set_dedup_write_slice(&self, _bytes: usize) {}
+    /// `flashstore_dedup_write_records`: take candidates for deferred records (off: the queue is emptied).
+    fn set_dedup_write_records(&self, _on: bool) {}
     /// This core's part of a dedup info listing (adr 0593-dedup-deep-scrub-reformat, dedup-collection.md 6); prunes on the
     /// way. `None`: the store keeps no dedup info; `Some(Err)`: the store failed to read its records.
     fn dedup_list(&self, _r: &DedupListReq) -> Option<Result<DedupListPart, String>> {
         None
     }
-    /// This core's dedup records of `pool`: (approximate bytes, entries). `None`: no dedup info.
-    fn dedup_stats(&self, _pool: i64) -> Option<(u64, u64)> {
+    /// One step of this core's `bluestore dedup stats` scan (adr 0756 step 10, form R): reads the records of `pool`
+    /// after the scan's cursor, in non-blocking mode under the scan's residency leases, and advances the cursor.
+    /// `Ok(true)` = the range is done, `Ok(false)` = more follows; a store load the step needs answers
+    /// [`StoreReadError::Later`] (the scan keeps its cursor and runs again after the store wake), any other error = the
+    /// store failed to read its index. Default: done at once, no records (the store keeps no dedup info).
+    fn dedup_stats_step(&self, _pool: i64, _s: &mut DedupStats) -> Result<bool, StoreReadError> {
+        Ok(true)
+    }
+    /// End a [`PgStoreOps::dedup_stats_step`] scan: release its residency leases.
+    fn dedup_stats_end(&self, _s: &mut DedupStats) {}
+    /// Queue this core's `bluestore dedup clear` of `pool` as queued del-range txns (adr 0756 step 10, form Q, one per
+    /// dedup shard): the store takes them without waiting and the command answers when the last one is durable
+    /// ([`PgStoreOps::dedup_clear_poll`]). `None`: the store keeps no dedup info (the command answers at once).
+    fn dedup_clear_start(&self, _pool: i64) -> Option<u64> {
         None
     }
-    /// Remove this core's dedup records of `pool`. `None`: no dedup info.
-    fn dedup_clear(&self, _pool: i64) -> Option<Result<(), String>> {
+    /// OSD-wide collection skips since mount. Stores without collection report zero.
+    fn dedup_skipped(&self) -> DedupSkipped {
+        DedupSkipped::default()
+    }
+    /// Outcomes of [`PgStoreOps::dedup_clear_start`] completed since the last call, in completion order.
+    fn dedup_clear_poll(&self) -> Option<(u64, Result<(), String>)> {
         None
     }
     /// Current unix nanoseconds from the clock that timestamps collected dedup records.
@@ -718,15 +1062,104 @@ pub trait PgStoreOps {
     fn dedup_wall_ns(&self) -> Option<u64> {
         None
     }
+    /// A deletion of this record key is staged but not durable. Source fences wait for it before answering.
+    fn dedup_record_pending(&self, _spg: SpgT, _key: &[u8]) -> bool {
+        false
+    }
+    /// Delete the named incarnation and its matching pointer now (dedup-linking.md 6), durable later, never parked.
+    /// `false` = cannot stage now. A newer record is preserved. Default: no dedup info, nothing to delete.
+    fn dedup_record_del(&self, _spg: SpgT, _key: &[u8], _incarnation: u64) -> bool {
+        true
+    }
+    /// UNREF index puts (dedup linking, doc/spec/dedup-linking.md 8) this store made visible since mount (monotonic): a
+    /// change tells the OSD's UNREF drain that new records may exist. Default: the store keeps no such records.
+    fn unref_added(&self) -> u64 {
+        0
+    }
+    /// Up to `max` UNREF queue records of this store after key `after` (`None`: from the first), in key order, without
+    /// waiting for a tree page. Fewer than `max` = the queue ends there. Default: none.
+    fn unref_scan(
+        &self,
+        _after: Option<&[u8]>,
+        _max: usize,
+    ) -> Result<Vec<UnrefRec>, UnrefScanErr> {
+        Ok(Vec::new())
+    }
+    /// Delete UNREF queue record or pending index record `key` of device shard `shard` now (staged, durable later; a
+    /// crash before then leaves the record: the UNREF drain sends its UNREF again (idempotent), the pending resolver
+    /// looks at the master again). `false` = not possible right now (the shard has parked txns): the caller retries
+    /// later. Default: nothing to delete.
+    fn dedup_kv_del(&self, _shard: u32, _key: &[u8]) -> bool {
+        true
+    }
+    /// Pending index puts (dedup linking, doc/spec/dedup-linking.md 7) this store made visible since mount (monotonic): a
+    /// change tells the OSD's pending resolver that new masters with pending keys may exist. Default: none.
+    fn pend_added(&self) -> u64 {
+        0
+    }
+    /// Up to `max` pending index records of this store after key `after` (`None`: from the first), in key order, without
+    /// waiting for a tree page. Fewer than `max` = the records end there. Default: none.
+    fn pend_scan(&self, _after: Option<&[u8]>, _max: usize) -> Result<Vec<PendRec>, UnrefScanErr> {
+        Ok(Vec::new())
+    }
+    /// Delete the pending index record of `oid` unless the object holds its pending key list in `spg`'s collection (a
+    /// missing object or collection: deleted), decided and staged at once. `Some(true)` = the record is gone, `Some(false)`
+    /// = kept (the master lists pending keys), `None` = not decided right now (parked txns, a loading tree page): retry
+    /// later. Default: no records.
+    fn pend_del(&self, _spg: SpgT, _oid: &Hobject) -> Option<bool> {
+        Some(true)
+    }
     /// Whose scrub map of `spg` the next `build_scrub_map*` calls build: the PG primary's own (`true`) or a replica's map for
     /// the primary. Dedup info is collected only from the primary's own reads (adr 0593-dedup-deep-scrub-reformat). Default:
     /// ignored.
     fn scrub_role(&self, _spg: SpgT, _primary: bool) {}
+    /// Does `pool`'s dedup info collection run on this store (`collect_csum`, doc/spec/dedup-collection.md 12.1)? Default:
+    /// no.
+    fn dedup_ec_enabled(&self, _pool: u64) -> bool {
+        false
+    }
+    /// The role of `spg` for the EC source fingerprints of its next scrub slices (12.3): `None` hashes nothing. Set before
+    /// every `build_scrub_map_ec` call of a chunk; `reset_scrub` forgets what the chunk collected. Default: ignored.
+    fn scrub_ec_fp(&self, _spg: SpgT, _role: Option<crate::ecfp::EcFpRole>) {}
+    /// The fingerprints of the data shard streams `spg`'s chunk build collected so far (12.3), by object. The store keeps
+    /// the acting primary's per-object data state for [`PgStoreOps::dedup_record_ec`] until the next `reset_scrub`.
+    fn scrub_ec_fp_take(&self, _spg: SpgT) -> Vec<replwire::EcFpEntry> {
+        Vec::new()
+    }
+    /// Is an EC object of logical size `size` collected at all (12.5 step 1: not empty, at least
+    /// `flashstore_dedup_min_object_size`, at most the linkable cap)? `count`: the skips of the last two are counted (once
+    /// per object, by the primary's combination; the shards' check is silent). Default: no.
+    fn dedup_ec_eligible(&self, _size: u64, _count: bool) -> bool {
+        false
+    }
+    /// Publish the fingerprint `f` of head object `oid` of the acting primary's `spg` with the object's `oi.version`
+    /// (12.5 step 5): refused when every stream is all zero (`all_zero`) and zero objects are not collected, staged as a
+    /// `DedupRecord` against the data state the chunk's own read captured, never parked (dropped when it cannot be
+    /// staged now or the object changed). Default: ignored.
+    fn dedup_record_ec(
+        &self,
+        _spg: SpgT,
+        _oid: &Hobject,
+        _f: &[u8; 32],
+        _all_zero: bool,
+        _version: Eversion,
+    ) {
+    }
+    /// Count an EC fingerprint event the PG decided (`bluestore dedup stats`). Default: ignored.
+    fn dedup_ec_event(&self, _e: EcFpEvent) {}
     /// Deep-scrub reformat engine list of a pool (adr 0593-dedup-deep-scrub-reformat, grammar of dedup-reformat.md 2; empty =
     /// none); called on every map for every pool. Returns the unknown engine names for the caller to log. Default: no
     /// engines (the list is ignored).
     fn set_pool_reformat(&self, _pool: u64, _engines: &str) -> Vec<String> {
         Vec::new()
+    }
+    /// Dedup tier pools of the current map (pools some user pool maps to: pool option 20 / `flashstore_dedup_tier`,
+    /// doc/spec/dedup-linking.md 7); called on every map and config change. A deep scrub checks the masters of these
+    /// pools (digest vs name, count vs keys, spec 9). Default: ignored.
+    fn set_dedup_tiers(&self, _pools: BTreeSet<u64>) {}
+    /// Is `pool` a dedup tier pool ([`Self::set_dedup_tiers`])? Default: no.
+    fn is_dedup_tier(&self, _pool: u64) -> bool {
+        false
     }
     /// May client writes leave `_info` / `_loghead` behind the log (`StoreOp::LogAppendFast`, rebuilt by
     /// `PersistedPg::normalize` at load)? Only a store an older build refuses to mount (`FEAT_LAZY_PGINFO`). Default: no.
@@ -781,6 +1214,10 @@ pub trait PgStoreOps {
     fn store_counters(&self) -> Vec<(&'static str, bool, u64)> {
         Vec::new()
     }
+    /// Resident native omap inventory as a JSON array of owned shards; unsupported engines return an empty array.
+    fn olsm_inventory(&self, _detail: bool) -> String {
+        "[]".into()
+    }
     /// Operator `store census` (adr 0533): extent census of the last complete idle sweep of the shards
     /// this handle owns as `(name, value)`; `request` = walk every collection in the next sweep. Default: none.
     fn store_census(&mut self, _request: bool) -> Vec<(&'static str, u64)> {
@@ -821,41 +1258,94 @@ pub trait PgStoreOps {
     fn shard_of_pg(&self, _pgid: PgT) -> Option<u32> {
         None
     }
-    /// Migration (adr 0031): next ops of the export of `spg`, `true` = last batch.
+    /// Migration (adr 0031): next ops of the export of `spg`, about `budget` bytes, `true` = last batch. A form R read
+    /// (adr 0756 step 7): [`MigError::Later`] = refused for a store load or a txn of the PG still queued, `cur` is
+    /// unchanged and the caller runs it again once [`PgStoreOps::progress`] moved; the residency lease in `cur` keeps what
+    /// the refused runs loaded (release it with [`PgStoreOps::lease_release`] when the export is dropped).
     fn mig_export(
         &self,
         _spg: SpgT,
         _cur: &mut ExportCursor,
         _budget: usize,
-    ) -> Result<(Vec<MigOp>, bool), String> {
-        Err("migration unsupported by this store".into())
+    ) -> Result<(Vec<MigOp>, bool), MigError> {
+        Err(MigError::Failed(
+            "migration unsupported by this store".into(),
+        ))
     }
-    /// Apply exported ops (the PG was `place`d here).
-    fn mig_import(&self, _spg: SpgT, _ops: Vec<MigOp>) -> Result<(), MigImportError> {
+    /// Queue a batch of exported ops for import (the PG was `place`d here), as ONE atomic txn (adr 0756 step 7): returns
+    /// at once. The batches of one PG instance apply in queue order, one store txn in flight, behind a queued deletion of
+    /// the PG; the outcome of each arrives through [`PgStoreOps::mig_poll`] under `token`, `Ok` once the batch is
+    /// durable (so the last batch's `Ok` makes the whole copy durable). `Err` = refused now (nothing queued).
+    fn mig_import(&self, _spg: SpgT, _ops: Vec<MigOp>, _token: u64) -> Result<(), MigImportError> {
         Err(MigImportError::Failed(
             "migration unsupported by this store".into(),
         ))
     }
-    /// How often `spg` was migrated into this store (the higher generation wins a duplicate).
-    fn mig_gen(&self, _spg: SpgT) -> u64 {
-        0
+    /// Append `(pg instance, token, outcome)` of every import batch ([`PgStoreOps::mig_import`]) that became durable or
+    /// was refused since the last call, in completion order.
+    fn mig_poll(&self, _out: &mut Vec<(SpgT, u64, Result<(), MigImportError>)>) {}
+    /// How often `spg` was migrated into this store (the higher generation wins a duplicate); a read error is an error.
+    fn mig_gen(&self, _spg: SpgT) -> Result<u64, String> {
+        Ok(0)
     }
     /// Is the PG complete in this store (has its state)?
     fn mig_complete(&self, _spg: SpgT) -> bool {
         false
     }
-    /// Delete the PG's collections (after the destination acknowledged its copy).
+    /// One batch of the held-instance listing of a migration round (adr 0756 step 13, form R): the PG instances this
+    /// store holds completely ([`Self::list_pgs`] taken together with [`Self::mig_complete`]), from where `cur` left
+    /// off, at most `batch` of the store's PG collections per run, and whether the listing ended. A form R read like
+    /// [`Self::mig_export`]: [`MigError::Later`] = refused for a store load, `cur` keeps its confirmed collections
+    /// (the batch resumes at the first unconfirmed one, its results so far kept in `cur`) and the residency leases it
+    /// opened stay (one per store shard, released when a batch completes; see [`Self::mig_pgs_release`]).
+    /// Default: this store's own reads, taken in one batch.
+    fn mig_pgs(&self, cur: &mut PgListCursor, batch: usize) -> Result<(Vec<SpgT>, bool), MigError> {
+        if cur.colls.is_empty() {
+            cur.colls = self.list_pgs();
+        }
+        let end = (cur.at + batch.max(1)).min(cur.colls.len());
+        let out: Vec<SpgT> = cur.colls[cur.at.min(end)..end]
+            .iter()
+            .copied()
+            .filter(|s| self.mig_complete(*s))
+            .collect();
+        cur.at = end;
+        Ok((out, cur.at == cur.colls.len()))
+    }
+    /// Release the residency leases a held-instance listing's refused batch holds ([`Self::mig_pgs`]: its no-progress
+    /// bound fired - the pins are dropped once, the episode's next refused batch re-takes them - or the core is going
+    /// down): the listing's cursor and results stay - it is NOT re-opened, it
+    /// resumes at its first unconfirmed collection. Default: nothing to release.
+    fn mig_pgs_release(&self, _cur: &mut PgListCursor) {}
+    /// The last refusal reason every store shard recorded, as `Vec<(shard, reason)>` (a store's `wb_why` step: a tree
+    /// page miss, an omap run block miss, backpressure, a foreign read credit): what a form R read that made no
+    /// progress waits on. Default: none.
+    fn refusal_reasons(&self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+    /// Delete the PG's collections (after the destination acknowledged its copy, or an undone import): queued, never
+    /// inline - the REMOVE marker is queued before this returns, the objects go in the store's `step_removals` slices.
+    /// Import batches of `spg` not yet applied are dropped.
     fn mig_remove(&self, _spg: SpgT) -> Result<(), String> {
         Err("migration unsupported by this store".into())
     }
-    /// Wait until everything queued so far is durable.
-    fn mig_sync(&self) -> Result<(), String> {
-        Ok(())
-    }
     /// Migration headroom (adr 0031 am. 4, 5): bytes a copy of `spg` needs at its destination, from the stored
-    /// collection itself (data, objects, exact omap bytes). Default: no capacity accounting.
-    fn mig_bytes(&self, _spg: SpgT) -> Result<u64, String> {
-        Ok(0)
+    /// collection itself (data, objects, exact omap bytes), summed in steps of about `budget` bytes of omap read. A form R
+    /// read like [`PgStoreOps::mig_export`]: `Ok(None)` = more to scan (call again), `Ok(Some(bytes))` = done.
+    /// Default: no capacity accounting.
+    fn mig_size(
+        &self,
+        _spg: SpgT,
+        _cur: &mut SizeCursor,
+        _budget: usize,
+    ) -> Result<Option<u64>, MigError> {
+        Ok(Some(0))
+    }
+    /// Fingerprint of store progress (adr 0756 step 4): a background item refused with [`MigError::Later`] runs again
+    /// only once this changed (no busy loop; no lost wake: whatever a refusal waits for moves it). Default: constant (a
+    /// store that never refuses).
+    fn progress(&self) -> StoreProgress {
+        StoreProgress::default()
     }
     /// Reserve `bytes` on device shard `shard` for PG `pgid` moving in; false = no room now, nothing held.
     fn mig_reserve(&self, _pgid: PgT, _shard: u32, _bytes: u64) -> bool {
@@ -870,7 +1360,8 @@ pub trait PgStoreOps {
     /// Elastic pool: `bytes` the deferred moves into device shard `shard` need (0 = none); the shard borrows for them.
     fn mig_want(&self, _shard: u32, _bytes: u64) {}
     /// SnapMapper (spec snaptrim 4): up to `max` clones mapped to `snap`, ascending key order. Reads see queued txns.
-    /// `Ok(empty)` = the index has no clone of `snap`; an unreadable / undecodable index is `Err` (never "empty").
+    /// `Ok(empty)` = the index has no clone of `snap`; an unreadable / undecodable index is `Err` (never "empty"). A
+    /// form R read inside a [`PgStoreOps::reads_later`] scope: [`StoreReadError::Later`] = refused for a store load.
     fn snapmap_next(
         &self,
         _spg: SpgT,
@@ -879,18 +1370,19 @@ pub trait PgStoreOps {
     ) -> Result<Vec<Hobject>, StoreReadError> {
         Ok(Vec::new())
     }
-    /// Snaps mapped to `clone` (ascending).
-    fn snapmap_get(&self, _spg: SpgT, _clone: &Hobject) -> Option<Vec<u64>> {
-        None
+    /// SnapMapper, pre-slot batch (spec snaptrim 7.3, adr 0037 am. 3): the smallest snap `>= snap` with any clone
+    /// mapped to it in this PG, `None` = no mapped snap at or above `snap`. One ordered-prefix seek (the forward keys
+    /// are ordered by snap id), not a scan. An unreadable / undecodable index is `Err`, never `None`: the caller purges
+    /// every snap below the answer. A form R read like [`PgStoreOps::snapmap_next`].
+    fn snapmap_seek_snap(&self, _spg: SpgT, _snap: u64) -> Result<Option<u64>, StoreReadError> {
+        Ok(None)
     }
     /// Snapshot mapping for rollback bookkeeping. Read/corruption errors must not become an absent old mapping.
     fn snapmap_get_checked(
         &self,
         spg: SpgT,
         clone: &Hobject,
-    ) -> Result<Option<Vec<u64>>, StoreReadError> {
-        Ok(self.snapmap_get(spg, clone))
-    }
+    ) -> Result<Option<Vec<u64>>, StoreReadError>;
     /// Walk the forward index (`snap`, clone) from key `from` (inclusive; start with [`crate::snaps::fwd_prefix`]): up to
     /// `max` entries as their snaps (one per entry, ascending) and, when entries remain, the key to continue from.
     /// Cost = entries read, whatever the id range. An unreadable / undecodable index is `Err`.
@@ -903,19 +1395,22 @@ pub trait PgStoreOps {
         Ok((Vec::new(), None))
     }
     /// Scrub of the mapper over the clones in `[start, end)` against the SnapSets of their heads (spec snaptrim 8.2):
-    /// the repairing mutations plus operator messages. Read-only; the caller submits the mutations.
+    /// the repairing mutations plus operator messages. Read-only; the caller submits the mutations. A form R read
+    /// (adr 0756 step 9): [`StoreReadError::Later`] = refused for a store load (nothing derived from the run), never a
+    /// [`SNAPMAP_READ_ERR`] finding.
     fn snapmap_check(
         &self,
         _spg: SpgT,
         _start: &Hobject,
         _end: &Hobject,
-    ) -> (Vec<crate::snaps::MapOp>, Vec<String>) {
-        (Vec::new(), Vec::new())
+    ) -> Result<(Vec<crate::snaps::MapOp>, Vec<String>), StoreReadError> {
+        Ok((Vec::new(), Vec::new()))
     }
     /// Deep scrub, first chunk: operator messages for mapper keys that name no clone (one walk of the whole mapper;
-    /// such a key belongs to no chunk of [`PgStoreOps::snapmap_check`]).
-    fn snapmap_key_scan(&self, _spg: SpgT) -> Vec<String> {
-        Vec::new()
+    /// such a key belongs to no chunk of [`PgStoreOps::snapmap_check`]). A form R read like
+    /// [`PgStoreOps::snapmap_check`].
+    fn snapmap_key_scan(&self, _spg: SpgT) -> Result<Vec<String>, StoreReadError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1056,6 +1551,9 @@ pub enum Queued {
 
 // ---- in-memory implementation ----------------------------------------------------------------
 
+/// The dedup link attr (doc/spec/dedup-linking.md 4): [`MemStore`] pushes an object holding it without data.
+pub(crate) use denc::dedup::LINK_ATTR as MEM_LINK_ATTR;
+
 /// In-memory object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemObj {
@@ -1073,6 +1571,8 @@ pub struct MemPg {
     pub stash: BTreeMap<(Hobject, u64), MemObj>,
     /// Debug: object removals `(name, how)`.
     pub removals: Vec<(Vec<u8>, &'static str)>,
+    /// Debug: objects a `StoreOp::LinkPunch` punched (the link attr was present), in order.
+    pub punches: Vec<Hobject>,
     /// SnapMapper index of the PG.
     pub snapmap: crate::snaps::MemMap,
 }
@@ -1080,12 +1580,21 @@ pub struct MemPg {
 /// Plain in-memory store. `submit` applies immediately (the simulator decides when).
 #[derive(Debug, Clone, Default)]
 pub struct MemStore {
+    /// Simulated unresolved cuts, cleared with the same transaction as backfill completion.
+    #[cfg(feature = "test-knobs")]
+    pub wal_tail_loss: BTreeSet<SpgT>,
     #[cfg(feature = "test-knobs")]
     pub admission_paused: std::cell::Cell<bool>,
     pub pgs: BTreeMap<SpgT, MemPg>,
     /// Debug: mutations addressed to a PG that does not exist.
     pub orphan_writes: u64,
     pub orphan_ops: Vec<String>,
+    /// Tests: [`PgStoreOps::dedup_write_cfg`] of every PG, its written-cache ceiling, and the candidates queued.
+    pub dedup_write: Option<DedupWriteCfg>,
+    pub dedup_budget: Option<u64>,
+    pub dedup_cands: std::cell::RefCell<Vec<(SpgT, u32, DedupCand)>>,
+    /// Tests: the `client_busy` of every [`PgStoreOps::dedup_write_run`] call.
+    pub dedup_runs: std::cell::RefCell<Vec<bool>>,
     /// Malformed transactions rejected (nothing applied).
     pub bad_txns: u64,
     pub last_bad_txn: Option<String>,
@@ -1096,6 +1605,52 @@ pub struct MemStore {
     /// Fault injection: the next recovery push build fails without failing the store.
     #[cfg(any(test, feature = "test-knobs"))]
     pub push_error: std::cell::RefCell<Option<StoreReadError>>,
+    /// Fault injection: the next recovery push build of this object that continues an earlier chunk
+    /// (`before.first == false`: a payload or omap continuation) fails. [`Self::push_error`] fails the next build of
+    /// any object, so it cannot target a later chunk of a multi-chunk push.
+    #[cfg(any(test, feature = "test-knobs"))]
+    pub push_continue_error: std::cell::RefCell<Option<(Hobject, StoreReadError)>>,
+    /// Fault injection (tests): the next reads inside a [`PgStoreOps::reads_later`] scope (`recovery_info_checked`,
+    /// `build_push`, `list_objects`, `object_version`, `omap_keys_over`, `snapmap_get_checked`) answer
+    /// [`StoreReadError::Later`] this many times (store loads submitted).
+    #[cfg(feature = "test-knobs")]
+    pub read_waits: std::cell::Cell<u32>,
+    /// Fault injection (tests): the next `omap_keys_over` probes inside a `reads_later` scope answer `Later` this many
+    /// times (the listing before them is warm).
+    #[cfg(feature = "test-knobs")]
+    pub probe_waits: std::cell::Cell<u32>,
+    /// The lease of the running `reads_later` scope (None = no scope; tests).
+    #[cfg(feature = "test-knobs")]
+    pub read_scope: std::cell::Cell<Option<u64>>,
+    /// The lease of the running [`PgStoreOps::lease_session`] run (0 = none) and, per `list_objects` call / per
+    /// `recovery_info_checked` or `build_push` call inside a `reads_later` scope, the session it ran in (tests).
+    #[cfg(feature = "test-knobs")]
+    pub session: std::cell::Cell<u64>,
+    #[cfg(feature = "test-knobs")]
+    pub list_sessions: std::cell::RefCell<Vec<u64>>,
+    #[cfg(feature = "test-knobs")]
+    pub rec_sessions: std::cell::RefCell<Vec<u64>>,
+    /// Fault injection (tests): the next EC shard reads (`ec_read*`, `ec_getattr(s)`, `ec_omap_*`) inside a
+    /// [`PgStoreOps::reads_refusable`] run are refused this many times (`-EIO`; the run answers `Later`).
+    #[cfg(feature = "test-knobs")]
+    pub ec_waits: std::cell::Cell<u32>,
+    /// A [`PgStoreOps::reads_refusable`] run is open / one of its reads was refused (tests).
+    #[cfg(feature = "test-knobs")]
+    pub refusable: std::cell::Cell<bool>,
+    #[cfg(feature = "test-knobs")]
+    pub refused: std::cell::Cell<bool>,
+    /// Tests: an EC shard read outside a `reads_refusable` run, or a `recovery_info_checked` outside a `reads_later`
+    /// scope, panics: the daemon's store would wait for the device there (adr 0756 step 8).
+    #[cfg(feature = "test-knobs")]
+    pub nb_strict: std::cell::Cell<bool>,
+    /// Fault injection (tests): the metadata of the next runtime PG loads (`load_pg_later`, `list_temps_later`,
+    /// `list_pgs_later`) is cold this many times: the queued load answers `Later` and submits its load, while the
+    /// blocking form of the same read panics on a strict store (adr 0756 step 13).
+    #[cfg(feature = "test-knobs")]
+    pub load_waits: std::cell::Cell<u32>,
+    /// Runtime PG loads refused since creation (tests: the wake cycles of a queued load).
+    #[cfg(feature = "test-knobs")]
+    pub load_refusals: std::cell::Cell<u32>,
     /// Fault injection (tests): the next `warm` probes answer "cold" this many times (cold tree pages).
     #[cfg(feature = "test-knobs")]
     pub warm_waits: std::cell::Cell<u32>,
@@ -1107,6 +1662,14 @@ pub struct MemStore {
     pub leases: std::cell::RefCell<BTreeMap<u64, SpgT>>,
     #[cfg(feature = "test-knobs")]
     pub lease_next: std::cell::Cell<u64>,
+    /// Fault injection (tests): what a refused scrub / snap trim read loaded stays resident only under a residency
+    /// lease. Without one the store evicts it before the next wake, so an item that waits unleased starts over at
+    /// every wake and never finishes (adr 0756 am. 10).
+    #[cfg(feature = "test-knobs")]
+    pub evict_unpinned: std::cell::Cell<bool>,
+    /// Refused scrub / snap trim store reads since creation (tests: the bounded wake cycles of a waiting item).
+    #[cfg(feature = "test-knobs")]
+    pub scrub_refusals: std::cell::Cell<u32>,
     /// Fault injection (tests): the next `warm_data` probes answer "device reads in flight" this many times.
     #[cfg(feature = "test-knobs")]
     pub data_waits: std::cell::Cell<u32>,
@@ -1127,11 +1690,185 @@ pub struct MemStore {
     pub eager_info: bool,
     /// Fault injection (tests): the SnapMapper index cannot be read (`snapmap_next`, `snapmap_check`).
     pub snapmap_error: bool,
+    /// Dedup tier pools ([`PgStoreOps::set_dedup_tiers`]).
+    pub dedup_tiers: std::cell::RefCell<BTreeSet<u64>>,
+    /// The store keeps no EC dedup info (`collect_csum` off; default false = collecting).
+    pub ec_fp_off: bool,
+    /// Smallest / largest object size EC dedup collection takes (0 = no limit) and whether all-zero objects are kept
+    /// (the adapter's `flashstore_dedup_min_object_size`, linkable cap, `flashstore_dedup_zero_objects`).
+    pub ec_fp_min: std::cell::Cell<u64>,
+    pub ec_fp_max: std::cell::Cell<u64>,
+    pub ec_fp_zero: std::cell::Cell<bool>,
+    /// EC fingerprint state per PG (the roles and what the chunk collected) and the records published, for tests.
+    pub ec_fp: std::cell::RefCell<BTreeMap<SpgT, MemEcFp>>,
+    pub ec_records: std::cell::RefCell<Vec<MemEcRecord>>,
+    /// Fault injection (tests): the shard reports its object version one higher in its fingerprints.
+    #[cfg(feature = "test-knobs")]
+    pub ec_fp_skew: std::cell::Cell<bool>,
+    /// EC fingerprint counters (what the adapter reports in `bluestore dedup stats`).
+    pub ec_stats: std::cell::Cell<DedupSkipped>,
+}
+
+/// EC fingerprint state of one PG of a [`MemStore`].
+#[derive(Debug, Clone, Default)]
+pub struct MemEcFp {
+    pub role: Option<crate::ecfp::EcFpRole>,
+    pub entries: BTreeMap<Hobject, replwire::EcFpEntry>,
+    /// Objects of the chunk the acting primary may record (it began them under its role).
+    pub captured: BTreeSet<Hobject>,
+}
+
+/// A record [`MemStore`] published through `dedup_record_ec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemEcRecord {
+    pub spg: SpgT,
+    pub oid: Hobject,
+    pub f: [u8; 32],
+    pub version: Eversion,
 }
 
 impl MemStore {
+    /// Make an EC shard read outside a refusable run panic (`nb_strict`, adr 0756 step 8). A no-op without the
+    /// `test-knobs` feature, so shared test code compiled by other crates builds either way.
+    pub fn set_nb_strict(&self, on: bool) {
+        #[cfg(feature = "test-knobs")]
+        self.nb_strict.set(on);
+        #[cfg(not(feature = "test-knobs"))]
+        let _ = on;
+    }
+
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Test knob `read_waits`: a read inside a `reads_later` scope answers `Later` while it lasts.
+    #[cfg(feature = "test-knobs")]
+    fn read_refused(&self) -> Result<(), StoreReadError> {
+        let w = self.read_waits.get();
+        if self.read_scope.get().is_none() || w == 0 {
+            return Ok(());
+        }
+        self.read_waits.set(w - 1);
+        self.refused.set(true);
+        Err(StoreReadError::Later)
+    }
+    /// [`MemStore::read_refused`] of a runtime PG load (adr 0756 step 13): a cold load needs the store's loads, so it
+    /// runs in a [`PgStoreOps::reads_later`] scope and answers `Later` (the blocking form of the same cold read panics
+    /// on the strict store).
+    #[cfg(feature = "test-knobs")]
+    fn load_refused(&self) -> Result<(), StoreReadError> {
+        assert!(
+            !self.nb_strict.get() || self.read_scope.get().is_some(),
+            "blocking pg load"
+        );
+        let w = self.load_waits.get();
+        if self.read_scope.get().is_none() || w == 0 {
+            return Ok(());
+        }
+        self.load_waits.set(w - 1);
+        self.load_refusals.set(self.load_refusals.get() + 1);
+        Err(StoreReadError::Later)
+    }
+    /// The blocking form of a runtime PG load of cold metadata would wait for the device: the strict store panics. Boot
+    /// loads a mounted store's metadata with no cold knob set, so only a runtime caller that skipped
+    /// [`PgStoreOps::load_pg_later`] trips it.
+    #[cfg(feature = "test-knobs")]
+    fn blocking_pg_load_ok(&self, what: &str) {
+        assert!(
+            !self.nb_strict.get() || self.load_waits.get() == 0,
+            "blocking {what}"
+        );
+    }
+    /// The stored state [`PgStoreOps::load_pg`] answers, without the blocking check.
+    fn load_pg_state(&self, spg: SpgT) -> Option<PersistedPg> {
+        self.pgs.get(&spg).map(|p| {
+            let mut p = p.p.clone();
+            p.normalize();
+            p
+        })
+    }
+    /// [`MemStore::read_refused`] of a recovery read (`recovery_info_checked`, `build_push`), recording its session.
+    #[cfg(feature = "test-knobs")]
+    fn rec_read_refused(&self) -> Result<(), StoreReadError> {
+        assert!(
+            !self.nb_strict.get() || self.read_scope.get().is_some(),
+            "blocking recovery info read"
+        );
+        if self.read_scope.get().is_some() {
+            self.rec_sessions.borrow_mut().push(self.session.get());
+        }
+        self.read_refused()
+    }
+    /// [`MemStore::read_refused`] of a scrub / snap trim store read (adr 0756 step 9): it runs in a `reads_later`
+    /// scope and the [`MemStore::nb_strict`] store panics outside one. With `evict_unpinned` the store drops what a
+    /// run loaded unless a residency lease pins it: a refusal outside a lease session (the wait has none yet) keeps
+    /// its load count, so the item re-runs cold at every wake.
+    #[cfg(feature = "test-knobs")]
+    fn scrub_refused(&self) -> Result<(), StoreReadError> {
+        assert!(
+            !self.nb_strict.get() || self.read_scope.get().is_some(),
+            "blocking scrub / snap trim store read"
+        );
+        if self.evict_unpinned.get() && self.read_scope.get().is_some() && self.session.get() == 0 {
+            if self.read_waits.get() == 0 {
+                return Ok(());
+            }
+            self.refused.set(true);
+            self.scrub_refusals.set(self.scrub_refusals.get() + 1);
+            return Err(StoreReadError::Later);
+        }
+        let r = self.read_refused();
+        if r.is_err() {
+            self.scrub_refusals.set(self.scrub_refusals.get() + 1);
+        }
+        r
+    }
+    /// [`MemStore::scrub_refused`] of the `scrub_purged_snaps` walk's mapper scan (adr 0756 step 10): it runs in a
+    /// `reads_later` scope and the strict store panics outside one.
+    #[cfg(feature = "test-knobs")]
+    fn purged_refused(&self) -> Result<(), StoreReadError> {
+        assert!(
+            !self.nb_strict.get() || self.read_scope.get().is_some(),
+            "blocking purged-snaps mapper scan"
+        );
+        self.read_refused()
+    }
+    /// [`MemStore::scrub_refused`] of the activation's EC stash listing (adr 0756 step 13): it runs in a `reads_later`
+    /// scope and the strict store panics outside one.
+    #[cfg(feature = "test-knobs")]
+    fn stash_refused(&self) -> Result<(), StoreReadError> {
+        assert!(
+            !self.nb_strict.get() || self.read_scope.get().is_some(),
+            "blocking EC stash listing"
+        );
+        self.read_refused()
+    }
+    /// Test knobs `ec_waits` / `nb_strict` for an EC shard read.
+    #[cfg(feature = "test-knobs")]
+    fn ec_refused(&self) -> Result<(), i32> {
+        if !self.refusable.get() {
+            assert!(!self.nb_strict.get(), "blocking EC shard read");
+            return Ok(());
+        }
+        let w = self.ec_waits.get();
+        if w == 0 {
+            return Ok(());
+        }
+        self.ec_waits.set(w - 1);
+        self.refused.set(true);
+        Err(-5)
+    }
+
+    pub(crate) fn ec_stat(&self, f: impl FnOnce(&mut DedupSkipped)) {
+        let mut s = self.ec_stats.get();
+        f(&mut s);
+        self.ec_stats.set(s);
+    }
+    /// Objects `StoreOp::LinkPunch` punched in a PG, in order (a test checks a recovered link was punched).
+    pub fn punches(&self, spg: SpgT) -> Vec<Hobject> {
+        self.pgs
+            .get(&spg)
+            .map(|p| p.punches.clone())
+            .unwrap_or_default()
     }
     /// Non-temp object map of a PG (for convergence checks).
     pub fn objects(&self, spg: SpgT) -> BTreeMap<Hobject, MemObj> {
@@ -1180,6 +1917,7 @@ fn empty_persisted(spg: SpgT) -> PersistedPg {
         },
         past_intervals: PastIntervals::default(),
         epoch: 0,
+        bytes_counted: true,
     }
 }
 
@@ -1608,6 +2346,7 @@ impl MemStore {
                 p: (*c.state).clone(),
                 objects: objs,
                 removals: vec![],
+                punches: vec![],
                 stash,
                 snapmap: {
                     let mut m = crate::snaps::MemMap::default();
@@ -1645,14 +2384,19 @@ impl MemStore {
                 p: empty_persisted(spg),
                 objects: BTreeMap::new(),
                 removals: vec![],
+                punches: vec![],
                 stash: BTreeMap::new(),
                 snapmap: Default::default(),
             });
             return;
         }
-        if matches!(op, StoreOp::RemovePg) {
+        if matches!(op, StoreOp::RemovePg { .. }) {
             self.pgs.remove(&spg);
             return;
+        }
+        #[cfg(feature = "test-knobs")]
+        if matches!(op, StoreOp::WalTailLossComplete) {
+            self.wal_tail_loss.remove(&spg);
         }
         // Every PG starts with `CreatePg`; a write to a PG that does not exist is a bug of the
         // caller (e.g. a write after deletion): count it and ignore it.
@@ -1664,9 +2408,13 @@ impl MemStore {
         };
         match op {
             StoreOp::SplitOut { .. } | StoreOp::MergeIn { .. } => unreachable!("handled by submit"),
-            StoreOp::CreatePg | StoreOp::RemovePg => unreachable!(),
+            StoreOp::CreatePg | StoreOp::RemovePg { .. } => unreachable!(),
+            StoreOp::CacheWrite { .. } | StoreOp::WalTailLossComplete => {}
             StoreOp::PutEpoch(e) => pg.p.epoch = *e,
-            StoreOp::PutInfo(i) => pg.p.info = (**i).clone(),
+            StoreOp::PutInfo(i) => {
+                pg.p.info = (**i).clone();
+                pg.p.bytes_counted = true;
+            }
             StoreOp::PutPastIntervals(pi) => pg.p.past_intervals = (**pi).clone(),
             // like the real store: the fast form leaves the persisted head behind (`PersistedPg::normalize` at load)
             StoreOp::LogAppendFast(es) => {
@@ -1682,11 +2430,20 @@ impl MemStore {
                     pg.p.log.log.push_back(e.clone());
                 }
             }
-            StoreOp::LogTrim { to, dups_from, .. } => {
+            StoreOp::LogTrim {
+                to,
+                dups_from,
+                skipped,
+                ..
+            } => {
                 let l = &mut pg.p.log;
                 let n = l.log.partition_point(|e| e.version <= *to);
                 for e in l.log.drain(..n) {
-                    if dups_from.is_some_and(|f| e.version >= f) {
+                    // the trimmed entries at or above `dups_from` become the dup records, the ones in `skipped` are
+                    // below the dup window and are not (the store adapters drop their key range the same way)
+                    if dups_from.is_some_and(|f| e.version >= f)
+                        && !skipped.is_some_and(|(lo, hi)| e.version >= lo && e.version <= hi)
+                    {
                         l.dups.extend(e.dups());
                     }
                 }
@@ -1733,6 +2490,16 @@ impl MemStore {
                 l.can_rollback_to = *h;
                 l.rollback_info_trimmed_to = *h;
             }
+            StoreOp::LogSetHeadKeep(h) => pg.p.log.head = *h,
+            StoreOp::LinkPunch(soid) => {
+                // no blocks to free here: the punched object reads zeros at its size, like the store's
+                if let Some(o) = pg.objects.get_mut(soid)
+                    && o.xattrs.contains_key(denc::dedup::LINK_ATTR)
+                {
+                    o.data.fill(0);
+                    pg.punches.push(soid.clone());
+                }
+            }
             StoreOp::LogReplace(l) => pg.p.log = (**l).clone(),
             StoreOp::LogDups(d) => pg.p.log.dups = d.iter().cloned().collect(),
             StoreOp::Missing(ch) => {
@@ -1753,7 +2520,7 @@ impl MemStore {
                 pg.p.missing.missing.clear();
                 pg.p.missing.may_include_deletes = *may_include_deletes;
             }
-            StoreOp::ApplyTxn { middle, data } => {
+            StoreOp::ApplyTxn { middle, data } | StoreOp::RecoveryTxn { middle, data } => {
                 if let Err(e) = apply_txn(pg, spg, middle, data) {
                     self.bad_txns += 1;
                     self.last_bad_txn = Some(e);
@@ -1788,7 +2555,68 @@ impl MemStore {
     }
 }
 
+impl MemStore {
+    /// Apply `txn` now: the in-memory store's synchronous form for its tests and tools (the `PgStoreOps` face is `queue`,
+    /// which every store implements directly; adr 0756 step 13).
+    pub fn submit(&mut self, spg: SpgT, txn: &StoreTxn) {
+        self.apply(spg, txn);
+    }
+
+    /// Apply every op of `txn`: split / merge first, whatever their position. A bad op is counted (`bad_txns`).
+    fn apply(&mut self, spg: SpgT, txn: &StoreTxn) {
+        for op in txn
+            .ops
+            .iter()
+            .filter(|o| matches!(o, StoreOp::SplitOut { .. } | StoreOp::MergeIn { .. }))
+        {
+            match op {
+                StoreOp::SplitOut { children, .. } => self.split_out(spg, children),
+                StoreOp::MergeIn { sources, .. } => self.merge_in(spg, sources),
+                _ => {}
+            }
+        }
+        for op in txn
+            .ops
+            .iter()
+            .filter(|o| !matches!(o, StoreOp::SplitOut { .. } | StoreOp::MergeIn { .. }))
+        {
+            self.apply_op(spg, op);
+        }
+    }
+}
+
 impl PgStoreOps for MemStore {
+    #[cfg(feature = "test-knobs")]
+    fn wal_tail_loss_pending(&self, spg: SpgT) -> bool {
+        self.wal_tail_loss.contains(&spg)
+    }
+
+    fn dedup_write_cfg(&self, _spg: SpgT) -> Option<DedupWriteCfg> {
+        self.dedup_write
+    }
+
+    fn dedup_admit(&self, bytes: &[u8]) -> Option<DedupTicket> {
+        (bytes.len() as u64 <= DEDUP_COPY_MAX.min(self.dedup_budget? / 8))
+            .then(|| DedupTicket::new(bytes.len() as u64))
+    }
+
+    fn dedup_cand_push(&self, spg: SpgT, interval: u32, cand: DedupCand) {
+        self.dedup_cands.borrow_mut().push((spg, interval, cand));
+    }
+
+    fn dedup_write_run(&self, client_busy: bool, _live: &dyn Fn(SpgT, u32) -> bool) -> bool {
+        self.dedup_runs.borrow_mut().push(client_busy);
+        false
+    }
+
+    fn set_dedup_tiers(&self, pools: BTreeSet<u64>) {
+        *self.dedup_tiers.borrow_mut() = pools;
+    }
+
+    fn is_dedup_tier(&self, pool: u64) -> bool {
+        self.dedup_tiers.borrow().contains(&pool)
+    }
+
     fn admission_ready(&self) -> bool {
         #[cfg(feature = "test-knobs")]
         {
@@ -1803,7 +2631,14 @@ impl PgStoreOps for MemStore {
         !self.eager_info
     }
     fn list_temps(&self, spg: SpgT) -> Vec<Hobject> {
+        #[cfg(feature = "test-knobs")]
+        self.blocking_pg_load_ok("pg temps listing");
         self.temp_list(spg)
+    }
+    #[cfg(feature = "test-knobs")]
+    fn list_temps_later(&self, spg: SpgT) -> Result<Vec<Hobject>, StoreReadError> {
+        self.load_refused()?;
+        Ok(self.temp_list(spg))
     }
     #[cfg(feature = "test-knobs")]
     fn lease_open(&self, spg: SpgT) -> u64 {
@@ -1815,6 +2650,45 @@ impl PgStoreOps for MemStore {
     #[cfg(feature = "test-knobs")]
     fn lease_release(&self, lease: u64) {
         self.leases.borrow_mut().remove(&lease);
+    }
+    #[cfg(feature = "test-knobs")]
+    fn reads_later<R>(&self, lease: u64, f: impl FnOnce() -> R) -> R
+    where
+        Self: Sized,
+    {
+        let outer = self.read_scope.replace(Some(lease));
+        let r = f();
+        self.read_scope.set(outer);
+        r
+    }
+    #[cfg(feature = "test-knobs")]
+    fn reads_refusable<R>(&self, f: impl FnOnce() -> R) -> Result<R, StoreReadError>
+    where
+        Self: Sized,
+    {
+        let outer = (self.refusable.replace(true), self.refused.replace(false));
+        let r = f();
+        let refused = self.refused.replace(outer.1);
+        self.refusable.set(outer.0);
+        if refused {
+            Err(StoreReadError::Later)
+        } else {
+            Ok(r)
+        }
+    }
+    #[cfg(feature = "test-knobs")]
+    fn lease_session<R>(
+        &self,
+        lease: u64,
+        f: impl FnOnce() -> Result<R, StoreReadError>,
+    ) -> Result<R, StoreReadError>
+    where
+        Self: Sized,
+    {
+        let outer = self.session.replace(lease);
+        let r = f();
+        self.session.set(outer);
+        r
     }
     #[cfg(feature = "test-knobs")]
     fn lease_release_pg(&self, spg: SpgT) {
@@ -1854,39 +2728,29 @@ impl PgStoreOps for MemStore {
         false
     }
     fn list_pgs(&self) -> Vec<SpgT> {
+        #[cfg(feature = "test-knobs")]
+        self.blocking_pg_load_ok("pg listing");
         self.pgs.keys().copied().collect()
     }
-    fn load_pg(&self, spg: SpgT) -> Option<PersistedPg> {
-        self.pgs.get(&spg).map(|p| {
-            let mut p = p.p.clone();
-            p.normalize();
-            p
-        })
+    #[cfg(feature = "test-knobs")]
+    fn list_pgs_later(&self) -> Result<Vec<SpgT>, StoreReadError> {
+        self.load_refused()?;
+        Ok(self.pgs.keys().copied().collect())
     }
-    fn submit(&mut self, spg: SpgT, txn: &StoreTxn) {
-        // split / merge first, whatever their position
-        for op in txn
-            .ops
-            .iter()
-            .filter(|o| matches!(o, StoreOp::SplitOut { .. } | StoreOp::MergeIn { .. }))
-        {
-            match op {
-                StoreOp::SplitOut { children, .. } => self.split_out(spg, children),
-                StoreOp::MergeIn { sources, .. } => self.merge_in(spg, sources),
-                _ => {}
-            }
-        }
-        for op in txn
-            .ops
-            .iter()
-            .filter(|o| !matches!(o, StoreOp::SplitOut { .. } | StoreOp::MergeIn { .. }))
-        {
-            self.apply_op(spg, op);
-        }
+    fn load_pg(&self, spg: SpgT) -> Option<PersistedPg> {
+        #[cfg(feature = "test-knobs")]
+        self.blocking_pg_load_ok("pg load");
+        self.load_pg_state(spg)
+    }
+    #[cfg(feature = "test-knobs")]
+    fn load_pg_later(&self, spg: SpgT) -> Result<Option<PersistedPg>, StoreReadError> {
+        self.load_refused()?;
+        Ok(self.load_pg_state(spg))
     }
     fn queue(&mut self, spg: SpgT, txn: &StoreTxn, _token: u64) -> Queued {
+        // every op applies now, so the txn is durable when this returns; a bad op is reported as rejected
         let before = self.bad_txns;
-        self.submit(spg, txn);
+        self.apply(spg, txn);
         match (self.bad_txns > before, &self.last_bad_txn) {
             (true, Some(e)) => Queued::Rejected(e.clone()),
             _ => Queued::Durable,
@@ -1897,6 +2761,8 @@ impl PgStoreOps for MemStore {
         spg: SpgT,
         soid: &Hobject,
     ) -> Result<ObjectRecoveryInfo, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.rec_read_refused()?;
         let ob = self
             .pgs
             .get(&spg)
@@ -1945,6 +2811,23 @@ impl PgStoreOps for MemStore {
         if let Some(e) = self.push_error.take() {
             return Err(e);
         }
+        #[cfg(any(test, feature = "test-knobs"))]
+        if !before.first
+            && self
+                .push_continue_error
+                .borrow()
+                .as_ref()
+                .is_some_and(|(o, _)| *o == ri.soid)
+        {
+            let (_, e) = self
+                .push_continue_error
+                .borrow_mut()
+                .take()
+                .expect("armed continuation failure");
+            return Err(e);
+        }
+        #[cfg(feature = "test-knobs")]
+        self.rec_read_refused()?;
         let ob = self
             .pgs
             .get(&spg)
@@ -1996,7 +2879,10 @@ impl PgStoreOps for MemStore {
             }
         }
         let range_end = ri.copy_subset.iter().map(|(s, l)| s + l).max().unwrap_or(0);
-        if budget > 0 && !ri.copy_subset.is_empty() {
+        if ob.xattrs.contains_key(MEM_LINK_ATTR) {
+            // linked (doc/spec/dedup-linking.md 8): the data range goes as one sparse hole, like the real store
+            after.data_recovered_to = range_end;
+        } else if budget > 0 && !ri.copy_subset.is_empty() {
             // single contiguous span from data_recovered_to
             let start = before.data_recovered_to;
             let end = (start + budget).min(range_end).min(ob.data.len() as u64);
@@ -2034,18 +2920,40 @@ impl PgStoreOps for MemStore {
         if self.list_error {
             return Err(StoreReadError::Io);
         }
+        #[cfg(feature = "test-knobs")]
+        if self.read_scope.get().is_some() {
+            self.list_sessions.borrow_mut().push(self.session.get());
+            self.read_refused()?;
+        }
         Ok(self.list_objects_impl(spg, begin, max))
     }
-    fn omap_keys_over(&self, spg: SpgT, soid: &Hobject, limit: u64) -> Option<bool> {
+    fn omap_keys_over(
+        &self,
+        spg: SpgT,
+        soid: &Hobject,
+        limit: u64,
+    ) -> Result<bool, StoreReadError> {
         if self.omap_probe_error {
-            return None;
+            return Err(StoreReadError::Io);
+        }
+        #[cfg(feature = "test-knobs")]
+        {
+            self.read_refused()?;
+            let w = self.probe_waits.get();
+            if self.read_scope.get().is_some() && w > 0 {
+                self.probe_waits.set(w - 1);
+                return Err(StoreReadError::Later);
+            }
         }
         self.pgs
             .get(&spg)
             .and_then(|p| p.objects.get(soid))
             .map(|o| o.omap.len() as u64 > limit)
+            .ok_or(StoreReadError::NoObject)
     }
     fn object_version(&self, spg: SpgT, soid: &Hobject) -> Result<Eversion, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.read_refused()?;
         let ob = self
             .pgs
             .get(&spg)
@@ -2067,8 +2975,10 @@ impl PgStoreOps for MemStore {
         deep: bool,
         max_objects: usize,
         max_bytes: u64,
-    ) -> crate::scrub::ScrubPart {
-        self.scrub_part(spg, start, end, deep, max_objects, max_bytes)
+    ) -> Result<crate::scrub::ScrubPart, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.scrub_refused()?;
+        Ok(self.scrub_part(spg, start, end, deep, max_objects, max_bytes))
     }
     fn build_scrub_map_ec(
         &self,
@@ -2080,8 +2990,83 @@ impl PgStoreOps for MemStore {
         max_bytes: u64,
         mode: replwire::ecscrub::EcScrubMode,
         chunk: u32,
-    ) -> crate::scrub::ScrubPart {
-        self.scrub_part_ec(spg, start, end, deep, max_objects, max_bytes, mode, chunk)
+    ) -> Result<crate::scrub::ScrubPart, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.scrub_refused()?;
+        Ok(self.scrub_part_ec(spg, start, end, deep, max_objects, max_bytes, mode, chunk))
+    }
+    fn reset_scrub(&self, spg: SpgT) {
+        if let Some(f) = self.ec_fp.borrow_mut().get_mut(&spg) {
+            f.entries.clear();
+            f.captured.clear();
+        }
+    }
+    fn dedup_ec_enabled(&self, _pool: u64) -> bool {
+        !self.ec_fp_off
+    }
+    fn scrub_ec_fp(&self, spg: SpgT, role: Option<crate::ecfp::EcFpRole>) {
+        self.ec_fp.borrow_mut().entry(spg).or_default().role = role;
+    }
+    fn scrub_ec_fp_take(&self, spg: SpgT) -> Vec<replwire::EcFpEntry> {
+        self.ec_fp
+            .borrow()
+            .get(&spg)
+            .map(|f| f.entries.values().cloned().collect())
+            .unwrap_or_default()
+    }
+    fn dedup_ec_eligible(&self, size: u64, count: bool) -> bool {
+        let (small, large) = (
+            size < self.ec_fp_min.get(),
+            self.ec_fp_max.get() != 0 && size > self.ec_fp_max.get(),
+        );
+        if count {
+            self.ec_stat(|s| {
+                s.small += u64::from(small && size > 0);
+                s.large += u64::from(large);
+            });
+        }
+        size > 0 && !small && !large
+    }
+    fn dedup_record_ec(
+        &self,
+        spg: SpgT,
+        oid: &Hobject,
+        f: &[u8; 32],
+        all_zero: bool,
+        version: Eversion,
+    ) {
+        if all_zero && !self.ec_fp_zero.get() {
+            self.ec_stat(|s| s.zero += 1);
+            return;
+        }
+        if !self
+            .ec_fp
+            .borrow()
+            .get(&spg)
+            .is_some_and(|p| p.captured.contains(oid))
+        {
+            return;
+        }
+        self.ec_stat(|s| s.ec_recorded += 1);
+        // one record per object: a rescrub replaces it
+        let mut recs = self.ec_records.borrow_mut();
+        recs.retain(|r| !(r.spg == spg && r.oid == *oid));
+        recs.push(MemEcRecord {
+            spg,
+            oid: oid.clone(),
+            f: *f,
+            version,
+        });
+    }
+    fn dedup_ec_event(&self, e: EcFpEvent) {
+        self.ec_stat(|s| match e {
+            EcFpEvent::Incomplete => s.ec_incomplete += 1,
+            EcFpEvent::VersionMismatch => s.ec_version_mismatch += 1,
+            EcFpEvent::Dropped => s.ecfp_dropped += 1,
+        });
+    }
+    fn dedup_skipped(&self) -> DedupSkipped {
+        self.ec_stats.get()
     }
     fn ec_read(
         &self,
@@ -2090,6 +3075,8 @@ impl PgStoreOps for MemStore {
         off: u64,
         len: u64,
     ) -> Result<(Vec<u8>, u64), i32> {
+        #[cfg(feature = "test-knobs")]
+        self.ec_refused()?;
         let o = self
             .pgs
             .get(&spg)
@@ -2101,6 +3088,8 @@ impl PgStoreOps for MemStore {
         Ok((o.data[s..e].to_vec(), size))
     }
     fn ec_getattrs(&self, spg: SpgT, soid: &Hobject) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, i32> {
+        #[cfg(feature = "test-knobs")]
+        self.ec_refused()?;
         self.pgs
             .get(&spg)
             .and_then(|p| p.objects.get(soid))
@@ -2108,6 +3097,8 @@ impl PgStoreOps for MemStore {
             .ok_or(-2)
     }
     fn ec_omap_header(&self, spg: SpgT, soid: &Hobject) -> Result<Vec<u8>, i32> {
+        #[cfg(feature = "test-knobs")]
+        self.ec_refused()?;
         self.pgs
             .get(&spg)
             .and_then(|p| p.objects.get(soid))
@@ -2122,6 +3113,8 @@ impl PgStoreOps for MemStore {
         max_bytes: u64,
         max_entries: usize,
     ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), i32> {
+        #[cfg(feature = "test-knobs")]
+        self.ec_refused()?;
         let o = self
             .pgs
             .get(&spg)
@@ -2138,11 +3131,33 @@ impl PgStoreOps for MemStore {
             max_entries,
         ))
     }
-    fn ec_list_stash(&self, spg: SpgT) -> Vec<(Hobject, u64)> {
-        self.pgs
-            .get(&spg)
-            .map(|p| p.stash.keys().cloned().collect())
-            .unwrap_or_default()
+    fn ec_list_stash(
+        &self,
+        spg: SpgT,
+        _cur: &mut StashCursor,
+        _batch: usize,
+    ) -> Result<(Vec<(Hobject, u64)>, bool), StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.stash_refused()?;
+        // in memory: one batch answers the whole listing (no loads, so no cursor and no refusal of its own)
+        Ok((
+            self.pgs
+                .get(&spg)
+                .map(|p| p.stash.keys().cloned().collect())
+                .unwrap_or_default(),
+            true,
+        ))
+    }
+    fn link_objs(&self, spg: SpgT) -> u64 {
+        self.pgs.get(&spg).map_or(0, |p| {
+            p.objects
+                .iter()
+                .filter(|(h, o)| !h.is_temp() && o.xattrs.contains_key(denc::dedup::LINK_ATTR))
+                .count() as u64
+        })
+    }
+    fn may_hold_links(&self) -> bool {
+        true
     }
     fn object_stats(&self, spg: SpgT) -> (u64, u64) {
         self.pgs.get(&spg).map_or((0, 0), |p| {
@@ -2159,6 +3174,8 @@ impl PgStoreOps for MemStore {
         snap: u64,
         max: usize,
     ) -> Result<Vec<Hobject>, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.scrub_refused()?;
         if self.snapmap_error {
             return Err(StoreReadError::Io);
         }
@@ -2167,18 +3184,28 @@ impl PgStoreOps for MemStore {
             None => Ok(Vec::new()),
         }
     }
-    fn snapmap_get(&self, spg: SpgT, clone: &Hobject) -> Option<Vec<u64>> {
-        self.pgs.get(&spg).and_then(|p| p.snapmap.get(clone))
-    }
     fn snapmap_get_checked(
         &self,
         spg: SpgT,
         clone: &Hobject,
     ) -> Result<Option<Vec<u64>>, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.read_refused()?;
         if self.snapmap_error {
             return Err(StoreReadError::Io);
         }
-        Ok(self.snapmap_get(spg, clone))
+        Ok(self.pgs.get(&spg).and_then(|p| p.snapmap.get(clone)))
+    }
+    fn snapmap_seek_snap(&self, spg: SpgT, snap: u64) -> Result<Option<u64>, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.scrub_refused()?;
+        if self.snapmap_error {
+            return Err(StoreReadError::Io);
+        }
+        match self.pgs.get(&spg) {
+            Some(p) => p.snapmap.seek_snap(snap),
+            None => Ok(None),
+        }
     }
     fn snapmap_scan(
         &self,
@@ -2186,6 +3213,8 @@ impl PgStoreOps for MemStore {
         from: &[u8],
         max: usize,
     ) -> Result<(Vec<u64>, Option<Vec<u8>>), StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.purged_refused()?;
         if self.snapmap_error {
             return Err(StoreReadError::Io);
         }
@@ -2199,15 +3228,17 @@ impl PgStoreOps for MemStore {
         spg: SpgT,
         start: &Hobject,
         end: &Hobject,
-    ) -> (Vec<crate::snaps::MapOp>, Vec<String>) {
+    ) -> Result<(Vec<crate::snaps::MapOp>, Vec<String>), StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.scrub_refused()?;
         if self.snapmap_error {
-            return (
+            return Ok((
                 Vec::new(),
                 vec![format!("{SNAPMAP_READ_ERR}listing the clones failed")],
-            );
+            ));
         }
         let Some(p) = self.pgs.get(&spg) else {
-            return Default::default();
+            return Ok(Default::default());
         };
         let clones = p
             .objects
@@ -2216,12 +3247,17 @@ impl PgStoreOps for MemStore {
             .filter(|(h, _)| crate::snaps::is_clone(h))
             .map(|(h, _)| (h.clone(), p.snapmap.get(h)))
             .collect();
-        snapmap_check_with(clones, |h| {
+        Ok(snapmap_check_with(clones, |h| {
             p.objects
                 .get(h)
                 .and_then(|o| o.xattrs.get(b"snapset".as_slice()))
                 .and_then(|b| denc::from_slice::<SnapSet>(b).ok())
-        })
+        }))
+    }
+    fn snapmap_key_scan(&self, _spg: SpgT) -> Result<Vec<String>, StoreReadError> {
+        #[cfg(feature = "test-knobs")]
+        self.scrub_refused()?;
+        Ok(Vec::new())
     }
 }
 
@@ -2256,7 +3292,6 @@ impl MemStore {
 
 // ---------------------------------------------------------------- PG migration between cores (adr 0031)
 
-use denc::types::Ghobject;
 use std::collections::VecDeque;
 
 /// Why a migration import batch was not applied (adr 0031 am. 5).
@@ -2292,6 +3327,8 @@ pub enum MigOp {
     },
     /// Final size of an object (also creates trailing holes).
     Size { oid: Ghobject, size: u64 },
+    /// Local store metadata, copied with the last batch of a PG migration.
+    WalTailLoss { key: Vec<u8> },
 }
 
 impl MigOp {
@@ -2299,6 +3336,7 @@ impl MigOp {
     pub fn bytes(&self) -> usize {
         match self {
             MigOp::Data { data, .. } => data.len(),
+            MigOp::WalTailLoss { key } => key.len(),
             MigOp::Omap { kv, .. } => kv.iter().map(|(k, v)| k.len() + v.len()).sum(),
             MigOp::Obj { attrs, hdr, .. } => {
                 hdr.len() + attrs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
@@ -2308,7 +3346,7 @@ impl MigOp {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ObjPos {
     pub oid: Ghobject,
     pub size: u64,
@@ -2318,7 +3356,7 @@ pub struct ObjPos {
     pub started: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Start,
     Objects,
@@ -2327,7 +3365,7 @@ pub enum Phase {
 }
 
 /// Where an export stopped.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExportCursor {
     pub list: Ghobject,
     pub listed_all: bool,
@@ -2335,6 +3373,9 @@ pub struct ExportCursor {
     pub cur: Option<ObjPos>,
     pub phase: Phase,
     pub generation: u64,
+    /// Residency lease of a refused step (adr 0756 form R; 0 = none): opened at its first refusal, released when a step
+    /// succeeds or the export is dropped.
+    pub lease: u64,
 }
 
 impl Default for ExportCursor {
@@ -2346,8 +3387,103 @@ impl Default for ExportCursor {
             cur: None,
             phase: Phase::Start,
             generation: 0,
+            lease: 0,
         }
     }
+}
+
+/// Where the held-instance listing ([`PgStoreOps::mig_pgs`], adr 0756 step 13) stopped.
+#[derive(Debug, Clone, Default)]
+pub struct PgListCursor {
+    /// The store's PG collections as the listing took them (empty: not taken yet).
+    pub colls: Vec<SpgT>,
+    /// Position in `colls`: the collections before it are confirmed; a refused batch resumes at the first
+    /// unconfirmed one (the probe that was refused, not the batch's start).
+    pub at: usize,
+    /// Residency leases of the batch in flight, one per store shard (as [`ExportCursor::lease`]; empty: none).
+    pub leases: Vec<u64>,
+    /// End of the batch in flight (`cur.at`'s original range, 0: none in flight): a re-run completes the refused
+    /// batch's own range, so one run lists at most `batch` collections however many times it was refused.
+    pub end: usize,
+    /// The refused batch's confirmed results so far: a re-run returns them with the rest (a probed collection is
+    /// confirmed - probed once, listed once, never probed again by this listing).
+    pub out: Vec<SpgT>,
+}
+
+/// Where the EC stash listing ([`PgStoreOps::ec_list_stash`], adr 0756 step 13) stopped.
+#[derive(Debug, Clone, Default)]
+pub struct StashCursor {
+    /// The first stash object the next batch lists (`None`: from the start of the collection).
+    pub after: Option<Ghobject>,
+}
+
+/// Where a headroom scan ([`PgStoreOps::mig_size`]) stopped.
+#[derive(Debug, Clone, Default)]
+pub struct SizeCursor {
+    /// Listing position (`None`: the scan has not started).
+    pub list: Option<Ghobject>,
+    pub listed_all: bool,
+    /// Listed objects whose omap is not summed yet; the omap position of the first.
+    pub queue: VecDeque<Ghobject>,
+    pub omap_from: Vec<u8>,
+    /// Data and object bytes from the collection counters, omap bytes so far.
+    pub base: u64,
+    pub omap: u64,
+    /// Residency lease of a refused step (as [`ExportCursor::lease`]).
+    pub lease: u64,
+}
+
+/// Why a migration read step returned no result (adr 0756 step 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigError {
+    /// Not an error: the step needs store loads (submitted) or waits for a txn of the PG; run it again once
+    /// [`PgStoreOps::progress`] moved.
+    Later,
+    /// The store failed (fail-stop).
+    Failed(String),
+}
+
+/// [`PgStoreOps::progress`]: equal values = the store did not move in between.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreProgress(pub [u64; 5]);
+
+/// Placement of an object's local copy on this OSD's device for the lab `object_blocks` command
+/// (adr 0787-lab-object-blocks, TEST ONLY): its size and either the inline-data marker or its data extents with the
+/// device identity and block addresses.
+#[cfg(feature = "lab-object-blocks")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectBlocks {
+    /// Object size (logical bytes).
+    pub size: u64,
+    /// The data lives inline in the tree (no device blocks).
+    pub inline: bool,
+    /// Device identity as the backend names it (block node, `spdk`, lab file name).
+    pub device: String,
+    /// That device's LBA size in bytes.
+    pub lba_size: u32,
+    /// Data extents in logical order (empty for an inline object).
+    pub extents: Vec<ObjectExtent>,
+}
+
+/// One data extent of a local object copy: its logical range and the device run behind it.
+#[cfg(feature = "lab-object-blocks")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjectExtent {
+    /// Logical byte offset of the extent's first byte.
+    pub offset: u64,
+    /// Logical bytes of the object in the extent (its device run is whole blocks, so the object's last extent can be
+    /// shorter; of a compressed extent: the bytes its chunk stands for).
+    pub length: u64,
+    /// First device block (engine blocks of 4 KiB).
+    pub pba: u64,
+    /// Device blocks of the extent (physical).
+    pub blocks: u32,
+    /// The blocks are a compressed chunk standing for `length` logical bytes.
+    pub compressed: bool,
+    /// The blocks may be shared with a clone or dedup link (refcounted).
+    pub shared: bool,
+    /// Recorded crc32c of the extent's first device block (salted with its block address).
+    pub crc: u32,
 }
 
 /// Inline-compression counters ([`PgStoreOps::comp_perf`]), cumulative; times in ns.
@@ -2422,6 +3558,43 @@ pub enum PoolMsg {
     Spare { shard: u32, chunks: u64, prog: u64 },
 }
 
+/// One UNREF queue record of a store (dedup linking, doc/spec/dedup-linking.md 5, 8): link `link_id` of incarnation
+/// `incarnation` of master `master` (object name `<alg>.<hex digest>`) in `tier_pool`, released by an unlink of `oid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnrefRec {
+    /// The record key (scan cursor, delete) and its device shard.
+    pub key: Vec<u8>,
+    pub shard: u32,
+    pub tier_pool: i64,
+    pub incarnation: u64,
+    pub link_id: u64,
+    pub master: String,
+    pub alg: u8,
+    pub digest: Vec<u8>,
+    pub oid: Hobject,
+}
+
+/// One pending index record of a store (dedup linking, doc/spec/dedup-linking.md 7): master `oid` holds (or held)
+/// pending link keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendRec {
+    /// The record key (scan cursor) and its device shard.
+    pub key: Vec<u8>,
+    pub shard: u32,
+    pub oid: Hobject,
+    /// The EC shard the record's PG collection holds on this OSD (`NO_SHARD`: replicated PG).
+    pub pg_shard: denc::types::ShardId,
+}
+
+/// Why [`PgStoreOps::unref_scan`] / [`PgStoreOps::pend_scan`] returned no records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnrefScanErr {
+    /// A tree page is loading (its read was submitted): scan again later.
+    Busy,
+    /// The store could not read its records.
+    Failed(String),
+}
+
 /// One core's dedup info listing request (adr 0593-dedup-deep-scrub-reformat, dedup-collection.md 6): digest shard `shard`
 /// of `2^shard_bits` of `pool`, after the raw record key `after` (the fork's key bytes, empty = from the start), at most
 /// `max` records with time `>= retrieve_after_ns`; records older than `remove_before_ns` are deleted on the way;
@@ -2429,6 +3602,10 @@ pub enum PoolMsg {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DedupListReq {
     pub pool: i64,
+    /// Current acting-primary ownership indexed by PG seed; length = pool pg_num.
+    /// Shared with the per-core memo so listing parts do not copy the vector.
+    /// Empty (including an absent pool/map) returns no records; pruning still runs.
+    pub primary_pgs: std::sync::Arc<[bool]>,
     pub shard: u32,
     pub shard_bits: u32,
     pub after: Vec<u8>,
@@ -2436,14 +3613,94 @@ pub struct DedupListReq {
     pub retrieve_after_ns: u64,
     pub remove_before_ns: u64,
     pub max_duration_s: f64,
+    /// Maximum examined records, including skipped/pruned ones (0 = unlimited).
+    pub max_examined: usize,
 }
 
-/// One record of a listing: its raw key (the fork's key bytes) and fields.
+/// An EC source fingerprint outcome the PG decides (doc/spec/dedup-collection.md 12.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcFpEvent {
+    /// An object lacks a data shard's fingerprint (degraded PG, classic member, lost or preempted message).
+    Incomplete,
+    /// A shard reported another version or length than the primary's object_info implies.
+    VersionMismatch,
+    /// A fingerprint message was dropped (not expected, bad content).
+    Dropped,
+}
+
+/// Objects dedup info collection skipped since mount (`bluestore dedup stats`), and the EC source fingerprint counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DedupSkipped {
+    /// Shard objects hashed (12.3).
+    pub ec_hashed: u64,
+    /// EC records staged (12.5).
+    pub ec_recorded: u64,
+    /// [`EcFpEvent::Incomplete`].
+    pub ec_incomplete: u64,
+    /// [`EcFpEvent::VersionMismatch`].
+    pub ec_version_mismatch: u64,
+    /// [`EcFpEvent::Dropped`].
+    pub ecfp_dropped: u64,
+    /// All-zero objects (`flashstore_dedup_zero_objects` false).
+    pub zero: u64,
+    /// Objects below `flashstore_dedup_min_object_size`.
+    pub small: u64,
+    /// Objects above the linkable cap (`opwire::dedup_link::DEDUP_MAX_OBJECT`).
+    pub large: u64,
+    /// Objects with a current dedup record.
+    pub current: u64,
+    /// Deferred write-time records (doc/spec/dedup-collection.md 13).
+    pub wrec: WriteRecCounters,
+}
+
+/// Counters of the deferred write-time records of one core (the budget gauges are of the whole OSD).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteRecCounters {
+    /// Offers at durable handoff plus refused copy attempts.
+    pub offered: u64,
+    /// Candidates admitted.
+    pub queued: u64,
+    /// Physical bytes copied by candidate writes, including block padding and abandoned snapshots.
+    pub copied_bytes: u64,
+    /// Admission drops: budget full, object too large, recent eviction or hasher backlog, queue full. Admitted candidates
+    /// end as recorded or stale (the object changed), retry exhausted, store error, evicted, no longer primary, all zero,
+    /// or option off.
+    pub dropped_budget_full: u64,
+    pub dropped_too_large: u64,
+    pub dropped_busy: u64,
+    pub dropped_queue: u64,
+    pub dropped_stale: u64,
+    pub dropped_retry_exhausted: u64,
+    pub dropped_error: u64,
+    pub dropped_evicted: u64,
+    pub dropped_primary: u64,
+    /// All-zero objects (zero objects are not collected).
+    pub dropped_zero: u64,
+    /// Candidates cleared when disabled or handed off while disabled.
+    pub dropped_off: u64,
+    /// Records made, bytes hashed for them, nanoseconds of hashing.
+    pub recorded: u64,
+    pub hashed_bytes: u64,
+    pub hash_ns: u64,
+    /// Candidates waiting now (gauge).
+    pub depth: u64,
+    /// Admitted bytes still to hash, including tickets awaiting durable handoff.
+    pub unhashed_bytes: u64,
+    /// Unread written cache occupancy, peak and effective ceiling (OSD gauges).
+    pub budget_used: u64,
+    pub budget_peak: u64,
+    pub budget: u64,
+}
+
+/// One record of a listing: its raw key and fields; `digest_alg` = the store's digest algorithm code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DedupEntry {
     pub key: Vec<u8>,
     pub digest: Vec<u8>,
+    pub digest_alg: u8,
     pub ts_ns: u64,
+    pub onode_id: u64,
+    pub incarnation: u64,
     /// Object hash in bitwise-key form.
     pub hash_key: u32,
 }
@@ -2455,6 +3712,25 @@ pub struct DedupListPart {
     pub entries: Vec<DedupEntry>,
     pub examined: Vec<u8>,
     pub completed: bool,
+}
+
+/// The state of one `bluestore dedup stats` scan of a core (adr 0756 step 10, [`PgStoreOps::dedup_stats_step`]): the
+/// index position, the totals so far and the residency leases of the dedup shards: opened at the refusal of the batch in
+/// flight so its re-runs get further, released when that batch completes (a scan pins only the pages of its batch).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DedupStats {
+    /// Next index key to read (`None` = the range start).
+    pub from: Option<Vec<u8>>,
+    /// Record bytes and entries counted so far (bytes include the pool's pointer records).
+    pub bytes: u64,
+    pub entries: u64,
+    /// The range the scan is in: 0 the pool's records, 1 its pointer records (bytes only), 2 the OSD-wide UNREF queue of
+    /// dedup linking (counted in `unref`).
+    pub phase: u8,
+    /// UNREF queue records counted so far (any pool, doc/spec/dedup-linking.md 8).
+    pub unref: u64,
+    /// Residency leases of the scanned dedup shards while a batch waits for its index pages (empty = none held).
+    pub leases: Vec<u64>,
 }
 
 /// Merge the parts of all cores into one listing of at most `max` records: (records, cursor, completed). The cursor is the
@@ -2492,8 +3768,11 @@ mod dedup_merge_tests {
 
     fn e(k: u8) -> DedupEntry {
         DedupEntry {
+            onode_id: 0,
+            incarnation: 0,
             key: vec![k],
             digest: vec![k],
+            digest_alg: 1,
             ts_ns: 0,
             hash_key: 0,
         }

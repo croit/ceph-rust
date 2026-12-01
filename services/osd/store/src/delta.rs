@@ -270,6 +270,19 @@ pub fn new_pages(psz: usize, used: Option<usize>, lens: impl IntoIterator<Item =
     n
 }
 
+// Collection layout bounds, checked against the counting allocator below. Hash tables are at least 7/16 full just
+// after growth. B-tree nodes hold at least 5 entries outside the root (11 entries, 12 child links at capacity).
+const MAP_ENTRY: usize = ((std::mem::size_of::<(u64, Chain)>() + 1) * 16).div_ceil(7);
+const AGE_ROOT: usize = 2 * std::mem::size_of::<usize>() + 11 * std::mem::size_of::<(u64, u64)>();
+const AGE_ENTRY: usize = (AGE_ROOT + 12 * std::mem::size_of::<usize>()).div_ceil(5);
+
+impl Chain {
+    /// Payload capacity and the fixed charge for the chain and its two indexes.
+    fn bytes(&self) -> usize {
+        MAP_ENTRY + AGE_ENTRY + self.route.capacity() + self.ops.capacity()
+    }
+}
+
 /// All chains of a shard, by base page address.
 #[derive(Debug, Default)]
 pub struct ChainSet {
@@ -277,6 +290,8 @@ pub struct ChainSet {
     /// `(oldest, addr)` of every chain: the holders of a segment and the fold order without a scan.
     age: BTreeSet<(u64, u64)>,
     bytes: usize,
+    /// Hash table allocation high-water mark (removes may reduce reported capacity through tombstones).
+    table_bytes: usize,
 }
 
 impl ChainSet {
@@ -289,46 +304,81 @@ impl ChainSet {
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
-    /// Bytes of ops held (the RAM the chains cost).
+    /// Chain RAM, including payload capacity and index storage (conservative node occupancy).
+    /// An emptied hash table retains its allocation; charge that even after its chains leave.
     pub fn bytes(&self) -> usize {
+        self.bytes
+            + self.table_bytes.saturating_sub(self.len() * MAP_ENTRY)
+            + if self.table_bytes == 0 { 0 } else { AGE_ROOT }
+    }
+    /// RAM of the chains themselves: [`ChainSet::bytes`] without the retained table, which only an empty set frees.
+    pub fn chain_ram(&self) -> usize {
         self.bytes
     }
     pub fn get(&self, addr: u64) -> Option<&Chain> {
         self.map.get(&addr)
     }
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.map = FxMap::default();
         self.age.clear();
         self.bytes = 0;
+        self.table_bytes = 0;
     }
     pub fn remove(&mut self, addr: u64) -> bool {
         match self.map.remove(&addr) {
             Some(c) => {
-                self.bytes -= c.ops.len();
+                self.bytes -= c.bytes();
                 self.age.remove(&(c.oldest, addr));
                 true
             }
             None => false,
         }
     }
+    /// Drop the chains `keep` rejects (mount: the base page is gone).
+    pub fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        let stale: Vec<u64> = self.map.keys().copied().filter(|&a| !keep(a)).collect();
+        for a in stale {
+            self.remove(a);
+        }
+    }
     /// Append an entry taken against the base image `(addr, crc)` in segment `seq`. An entry against another image
-    /// of the same address replaces the chain (that page was rewritten; the old entries are stale).
-    pub fn add(&mut self, addr: u64, crc: u32, seq: u64, route: &[u8], ops: &[u8]) {
+    /// of the same address replaces the chain (that page was rewritten; the old entries are stale). Returns the RAM of
+    /// the chain after the append.
+    pub fn add(&mut self, addr: u64, crc: u32, seq: u64, route: &[u8], ops: &[u8]) -> usize {
         if self.map.get(&addr).is_some_and(|c| c.crc != crc) {
             self.remove(addr);
         }
         let c = self.map.entry(addr).or_insert_with(|| {
             self.age.insert((seq, addr));
-            Chain {
+            let c = Chain {
                 crc,
                 ops: Vec::new(),
                 oldest: seq,
                 route: route.to_vec(),
-            }
+            };
+            self.bytes += c.bytes();
+            c
         });
+        let before = c.ops.capacity();
         c.ops.extend_from_slice(&(ops.len() as u32).to_le_bytes());
         c.ops.extend_from_slice(ops);
-        self.bytes += 4 + ops.len();
+        self.bytes += c.ops.capacity() - before;
+        let held = c.bytes();
+        // capacity excludes empty buckets and the trailing control group (16 bytes).
+        let buckets = self.map.capacity().next_power_of_two();
+        self.table_bytes = self
+            .table_bytes
+            .max(buckets * (std::mem::size_of::<(u64, Chain)>() + 1) + 16);
+        held
+    }
+    /// Chain RAM an entry of `entry` bytes (length prefix included) adds against the base image `(addr, crc)`: a new
+    /// chain also brings its fixed charge and its route key of `route` bytes.
+    pub fn entry_cost(&self, addr: u64, crc: u32, route: usize, entry: usize) -> usize {
+        if self.map.get(&addr).is_some_and(|c| c.crc == crc) {
+            entry
+        } else {
+            MAP_ENTRY + AGE_ENTRY + route + entry
+        }
     }
     /// Mount / fsck: one entry of a persisted segment `seq` (`len` with its [`RESTART`] flag).
     pub fn load(
@@ -410,7 +460,7 @@ impl ChainSet {
             }
             let c = &self.map[&a];
             out.push((a, c.crc, c.route.clone()));
-            got += c.ops.len();
+            got += c.bytes();
         }
         out
     }
@@ -501,6 +551,88 @@ mod tests {
     use super::*;
     use crate::page::{Ents, FMT_SLOTTED};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn entry_cost_charges_a_new_chain_its_fixed_part_and_route() {
+        let mut cs = ChainSet::new();
+        assert_eq!(cs.entry_cost(7, 1, 5, 9), MAP_ENTRY + AGE_ENTRY + 5 + 9);
+        cs.add(7, 1, 1, b"route", b"entry");
+        assert_eq!(
+            cs.entry_cost(7, 1, 5, 9),
+            9,
+            "an existing chain grows by the entry"
+        );
+        assert_eq!(
+            cs.entry_cost(7, 2, 5, 9),
+            MAP_ENTRY + AGE_ENTRY + 5 + 9,
+            "another base image starts a new chain"
+        );
+    }
+
+    #[test]
+    fn chain_charge_covers_retained_heap_and_vec_slack() {
+        for n in [1, 3, 4, 7, 8, 64, 449, 1024, 4096] {
+            let (cs, heap) = crate::test_alloc::retained_bytes(|| {
+                let mut cs = ChainSet::new();
+                for a in 0..n {
+                    cs.add(a, 1, a, b"route", b"entry");
+                    // Appends exercise spare Vec capacity, not just one exact allocation.
+                    cs.add(a, 1, a, b"unused-route", b"another entry");
+                }
+                cs
+            });
+            assert!(heap > 0);
+            assert!(
+                cs.bytes() >= heap as usize,
+                "{n}: charged {}, heap {heap}",
+                cs.bytes()
+            );
+            assert!(cs.bytes() <= 2 * heap as usize, "{n}: excessive charge");
+            let expected = cs.bytes();
+            let mut cs = cs;
+            let (_, ops) = cs.lend(0);
+            assert_eq!(
+                cs.bytes(),
+                expected,
+                "relog keeps the lent capacity charged"
+            );
+            cs.give_back(0, ops);
+            assert_eq!(cs.bytes(), expected);
+        }
+        // Measure from an empty set so frees subtract from precisely the allocations we counted.
+        let (mut cs, heap) = crate::test_alloc::retained_bytes(|| {
+            let mut cs = ChainSet::new();
+            for a in 0..4096 {
+                cs.add(a, 1, a, b"k", b"entry");
+            }
+            for a in 0..4095 {
+                cs.remove(a);
+            }
+            cs
+        });
+        assert!(
+            cs.bytes() >= heap as usize,
+            "sparse table is still allocated"
+        );
+        let (empty, heap) = crate::test_alloc::retained_bytes(|| {
+            let mut empty = ChainSet::new();
+            empty.add(1, 1, 1, b"k", b"entry");
+            empty.remove(1);
+            empty
+        });
+        assert!(
+            empty.bytes() >= heap as usize,
+            "empty age root is still charged"
+        );
+        cs.clear();
+        assert_eq!(cs.bytes(), 0, "clear releases the table");
+        cs.add(1, 1, 1, b"k", b"entry");
+        cs.add(1, 2, 2, b"new route", b"replacement");
+        assert_eq!(cs.bytes, cs.map.values().map(Chain::bytes).sum::<usize>());
+        let (_, ops) = cs.lend(1);
+        cs.relogged(1, ops, 3);
+        assert_eq!(cs.bytes, cs.map.values().map(Chain::bytes).sum::<usize>());
+    }
 
     fn leaf_from(m: &BTreeMap<Vec<u8>, Vec<u8>>, psz: usize) -> Vec<u8> {
         let mut e = Ents::default();
@@ -688,7 +820,7 @@ mod tests {
                     let mut all: Vec<(u64, u64, usize)> = cs
                         .map
                         .iter()
-                        .map(|(a, c)| (c.oldest, *a, c.ops.len()))
+                        .map(|(a, c)| (c.oldest, *a, c.bytes()))
                         .collect();
                     all.sort_unstable();
                     let (mut got, mut exp) = (0usize, Vec::new());
@@ -715,7 +847,9 @@ mod tests {
         for step in 0..2000u64 {
             let addr = r.below(64) * 8;
             match r.below(4) {
-                0 => cs.add(addr, r.below(2) as u32, step / 50, b"k", b"x"),
+                0 => {
+                    cs.add(addr, r.below(2) as u32, step / 50, b"k", b"x");
+                }
                 1 => {
                     cs.remove(addr);
                 }

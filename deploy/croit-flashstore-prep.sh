@@ -73,7 +73,7 @@ driver=$(opt flashstore_driver vfio-pci)
 # spellings refused): croit-flashstore-tool reads it from the same conf. The tool also proves an NVMe unused before
 # an unbind (bind_nvme), so prep needs it on every host.
 command -v croit-flashstore-tool >/dev/null \
-  || die "croit-flashstore-tool not found: it resolves the hugepage budget and proves an NVMe unused before the unbind (install the croit-flashstore-osd package; container hosts: docker create --name flashstore-tool-copy IMAGE && docker cp flashstore-tool-copy:/usr/bin/croit-flashstore-tool /usr/local/bin/ && docker rm flashstore-tool-copy; podman likewise)"
+  || die "croit-flashstore-tool not found: it resolves the hugepage budget and proves an NVMe unused before the unbind (install the croit-flashstore-osd package; container hosts too: it carries the unit, this script and the container runner, adr 0760)"
 rc=0
 need_mb=$(croit-flashstore-tool hugepage-budget --id "$id" --cluster "$cluster" --conf "$conf") || rc=$?
 [ "$rc" = 0 ] || die "hugepage budget of osd.$id (croit-flashstore-tool hugepage-budget exit $rc, reason above)"
@@ -116,6 +116,51 @@ if [ "$nonroot" = 1 ]; then
   # DPDK creates its hugepage files here as the daemon user: group access + sticky (files stay private to their owner)
   run chgrp "$gid" "$huge_dir"
   run chmod 1770 "$huge_dir"
+fi
+
+# ---- data dir (osd_data, configurable): used for the sed-opal marker check and, below, the non-root chown.
+# Matches osddir::expand: known variables only, one pass, unknown names intact. Never evaluates config as shell code.
+if [ -n "${FLASHSTORE_DATA_DIR:-}" ]; then
+  dd=$FLASHSTORE_DATA_DIR
+else
+  dd=$(opt osd_data "/var/lib/ceph/osd/$cluster-$id" | PREP_CLUSTER="$cluster" PREP_ID="$id" awk '
+    BEGIN {v["cluster"]=ENVIRON["PREP_CLUSTER"]; v["id"]=ENVIRON["PREP_ID"]; v["type"]="osd"; v["name"]="osd." v["id"]}
+    {
+      s=$0; out=""
+      while (match(s, /\$(\{[A-Za-z0-9_]*\}|[A-Za-z0-9_]*)/)) {
+        out=out substr(s,1,RSTART-1); raw=substr(s,RSTART,RLENGTH); k=substr(raw,2)
+        if (substr(k,1,1)=="{") k=substr(k,2,length(k)-2)
+        out=out ((k in v) ? v[k] : raw); s=substr(s,RSTART+RLENGTH)
+      }
+      printf "%s%s",out,s
+    }')
+fi
+
+# ---- sed-opal unlock (spec c.2): a rootfs `sed-opal` marker means the drive is Opal-encrypted and must be unlocked
+# before the driver bind (SPDK tier) / before the daemon (kernel tier). `sed-unlock` resolves the controller from the
+# marker and rebinds to nvme when needed. The drive is touched only after the key was fetched from the mon: a mon that
+# stays unreachable past flashstore_sed_unlock_wait is sed-unlock exit 1 (drive untouched, unit fails with exit 1 and can
+# simply be restarted later); a refusal (wrong drive, key mismatch, drive rejected the key) is exit 3.
+if [ -e "$dd/sed-opal" ]; then
+  log "sed-opal marker present: unlocking before the driver bind"
+  if [ "$dry" = 1 ]; then
+    log "dry: croit-flashstore-tool sed-unlock --id $id --cluster $cluster --conf $conf --data-dir $dd"
+  else
+    rc=0
+    croit-flashstore-tool sed-unlock --id "$id" --cluster "$cluster" --conf "$conf" --data-dir "$dd" >&2 || rc=$?
+    case $rc in
+      0) ;;
+      1) log "sed-unlock for osd.$id failed (exit 1, reason above): the drive was not touched and stays locked; fix the cause and restart the unit (mon unreachable: once the mons are reachable, systemctl restart croit-flashstore-osd@$id)"
+         exit 1 ;;
+      *) die "sed-unlock for osd.$id failed (exit $rc): the drive is not unlocked; refusing to bind it" ;;
+    esac
+    log "sed-opal unlocked"
+  fi
+elif [ "$kernel_storage" = 1 ] && [ "$dry" != 1 ]; then
+  # No marker and the kernel tier: one read-only Level 0 Discovery and an INFO line if the drive is Opal 2 capable
+  # (never a write, no rebind, no key; the SPDK tier is not probed: its controller is on vfio). `|| true`: a hint must
+  # never fail this unit.
+  croit-flashstore-tool sed-hint --id "$id" --cluster "$cluster" --conf "$conf" --data-dir "$dd" >&2 || true
 fi
 
 # ---- driver bind of the ONE NVMe function. Admission (NVMe class, no holders/mounts/swap, exclusive O_EXCL + lock
@@ -172,23 +217,6 @@ if [ "$nonroot" = 1 ]; then
   [ -d "$d" ] || run install -d -o "$uid" -g "$gid" -m 0750 "$d"
   [ "$(stat -c %u "$d" 2>/dev/null)" = "$uid" ] || run chown "$uid:$gid" "$d"
   run chmod 0750 "$d"
-  if [ -n "${FLASHSTORE_DATA_DIR:-}" ]; then
-    dd=$FLASHSTORE_DATA_DIR
-  else
-    # Match osddir::expand: known variables only, one pass, unknown names intact.
-    # Do not evaluate configuration as shell code or re-expand substituted values.
-    dd=$(opt osd_data "/var/lib/ceph/osd/$cluster-$id" | PREP_CLUSTER="$cluster" PREP_ID="$id" awk '
-      BEGIN {v["cluster"]=ENVIRON["PREP_CLUSTER"]; v["id"]=ENVIRON["PREP_ID"]; v["type"]="osd"; v["name"]="osd." v["id"]}
-      {
-        s=$0; out=""
-        while (match(s, /\$(\{[A-Za-z0-9_]*\}|[A-Za-z0-9_]*)/)) {
-          out=out substr(s,1,RSTART-1); raw=substr(s,RSTART,RLENGTH); k=substr(raw,2)
-          if (substr(k,1,1)=="{") k=substr(k,2,length(k)-2)
-          out=out ((k in v) ? v[k] : raw); s=substr(s,RSTART+RLENGTH)
-        }
-        printf "%s%s",out,s
-      }')
-  fi
   # small dir (keyring, markers); recursive only when the top is not ours yet (first run after switching to non-root).
   # osd_data is configurable: a recursive chown as root only on a directory that is an OSD dir (whoami present), never
   # on a mistyped parent such as / or /var/lib.

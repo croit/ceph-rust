@@ -15,7 +15,7 @@
 //! least one write goes out), so the WAL writes of every shard (the client ack path) queue behind at most that much bulk
 //! data. The kernel tier gives a WAL write no priority over a checkpoint write (one blk-mq hardware queue per core, no
 //! IO scheduler on NVMe; passthrough has none at all), and the controller serves its queues round-robin: what is in
-//! flight ahead of a WAL write is what it waits for. Device write bandwidth x WAL write latency (e9455: ~24 us) is below
+//! flight ahead of a WAL write is what it waits for. Device write bandwidth x WAL write latency (reference_host: ~24 us) is below
 //! one largest device write, so that is the bound the bandwidth-delay product gives; small scattered page writes still
 //! go out together up to it. Each shard also keeps its own share in its slot, so a mount or a failure returns what an
 //! instance that reaps nothing more had in flight.
@@ -47,6 +47,9 @@ pub struct DevIdle {
     ck: Line,
     /// 1 = a shard holds the deallocate turn (adr 0642).
     trim: Line,
+    /// Slowest device latency per deallocate unit any shard of the device measured (ns; 0 = none yet): sizes every
+    /// shard's next command (adr 0642 am. 1). Written once per completed deallocate.
+    trim_unit: Line,
     /// Device admission window of the shards' data writes (adr 0643-device-admission-fifo).
     pub admit: crate::admit::DevAdmit,
 }
@@ -171,6 +174,17 @@ impl DevIdle {
         }
     }
 
+    /// A deallocate of the device took `ns` per unit: kept if it is the slowest so far (never lowered: a fast
+    /// completion of ranges the drive had already unmapped must not grow later commands).
+    pub(crate) fn trim_unit_note(&self, ns: u64) {
+        self.trim_unit.0.fetch_max(ns, Relaxed);
+    }
+
+    /// Slowest device latency per deallocate unit measured on the device (0 = none yet).
+    pub(crate) fn trim_unit_ns(&self) -> u64 {
+        self.trim_unit.0.load(Relaxed)
+    }
+
     #[cfg(test)]
     pub(crate) fn ck_bytes(&self) -> u64 {
         self.ck.0.load(Relaxed)
@@ -178,7 +192,7 @@ impl DevIdle {
 }
 
 /// One shard's view of the other queues of its device: the slot values it last saw and when (its own clock).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DevView {
     seen: Vec<u64>,
     changed: u64,
@@ -315,5 +329,12 @@ mod tests {
         d.trim_give(1);
         assert!(d.trim_take(2));
         assert!(!d.trim_take(1));
+        // the slowest latency per unit of every shard of the device; a faster one never lowers it
+        assert_eq!(d.trim_unit_ns(), 0);
+        d.trim_unit_note(500);
+        d.trim_unit_note(200);
+        assert_eq!(d.trim_unit_ns(), 500);
+        d.trim_unit_note(900);
+        assert_eq!(d.trim_unit_ns(), 900);
     }
 }

@@ -7,8 +7,8 @@
 //! layout the host's `ceph-crash` agent posts to the mgr crash module (`RECENT_CRASH`, `ceph crash ls/info`).
 //!
 //! The panic hook runs on the panicking core before the process aborts (`panic = "abort"`); it only formats strings and
-//! writes two small files and aborts even in unwind builds. Linux daemon startup suppresses native cores with
-//! `PR_SET_DUMPABLE=0` (`LimitCORE=0` alone does not exclude piped collectors: cores hold keys and data).
+//! writes two small files and aborts even in unwind builds. Native cores stay possible as in the stock daemons: after the
+//! privilege drop the process is dumpable again (adr 0035 am. 5).
 //!
 //! Fatal signals (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGXCPU, SIGXFSZ, SIGSYS: FFI in SPDK/liburing/verbs, unsafe code, `abort()` of the
 //! liveness watchdog) get a minimal dump from a signal handler that only uses async-signal-safe calls (clock_gettime,

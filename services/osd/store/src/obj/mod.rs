@@ -28,13 +28,15 @@ pub mod txn;
 mod upgrade_omap;
 
 pub use check::CheckReport;
+pub use datacache::WriteReceipt;
 pub use defrag::DefragStats;
 pub use recompact::{Census, RcStats};
-pub use shardio::{CacheDropped, ShardStore};
+pub use shardio::{CacheDropped, CoreClk, ShardStore};
 pub use store::{
     CACHE_UNIT_BYTES, CollStats, CompCounters, DATA_FLOOR_BYTES, MIN_CACHE_PAGES, ObjStat,
-    POINT_PER_UNIT, PRE_PIECE, PreTicket, QueueBuildContext, QueueBuilder, Queued, ScrubResult,
-    ShardMountState, Store, StoreCfg, StoreStatfs, run_soft_for_pages, shard_of_spg,
+    POINT_PER_UNIT, PRE_PIECE, PreTicket, Progress, QueueBuildContext, QueueBuilder, QueueFence,
+    Queued, STALL_NS, ScrubResult, ShardMountState, Store, StoreCfg, StoreStatfs,
+    run_soft_for_pages, shard_of_spg,
 };
 pub use txn::{KvRunData, OTxn, TOp};
 pub(crate) use upgrade_omap::{avail_blocks as upgrade_avail_blocks, blocks_of as upgrade_blocks};
@@ -55,6 +57,44 @@ pub struct SpanStats {
     pub allocated_shared: u64,
     pub extents: u64,
     pub frags: u64,
+}
+
+/// Placement of an object's local copy on this OSD's device (adr 0787-lab-object-blocks, TEST ONLY): its size and either
+/// the inline-data marker or its data extents with device addresses.
+#[cfg(feature = "lab-object-blocks")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjBlocks {
+    /// Object size (logical bytes).
+    pub size: u64,
+    /// The data lives inline in the tree (`F_INLINE`, adr 0021 am. 14): no device blocks.
+    pub inline: bool,
+    /// Device identity as the backend names it (`BlockDev::name`: block node, `spdk`, lab file name).
+    pub device: String,
+    /// That device's LBA size in bytes.
+    pub lba_size: u32,
+    /// Data extents in logical order (empty for an inline object).
+    pub extents: Vec<ObjExtent>,
+}
+
+/// One data extent of a local object copy: its logical range and the device run behind it.
+#[cfg(feature = "lab-object-blocks")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjExtent {
+    /// Logical byte offset of the extent's first byte.
+    pub offset: u64,
+    /// Logical bytes of the object in the extent (its device run is whole blocks, so the object's last extent can be
+    /// shorter; of a compressed extent: the bytes its chunk stands for).
+    pub length: u64,
+    /// First device block (engine blocks of [`crate::BLK`]).
+    pub pba: u64,
+    /// Device blocks of the extent (physical).
+    pub blocks: u32,
+    /// The blocks are a compressed chunk standing for `length` logical bytes.
+    pub compressed: bool,
+    /// The blocks may be shared with a clone or dedup link (refcounted, adr 0021 am. 32).
+    pub shared: bool,
+    /// Recorded crc32c of the extent's first device block (salted with its block address).
+    pub crc: u32,
 }
 
 /// Data state of one object (adr 0593-dedup-deep-scrub-reformat): while `tracking`, every data change bumps `dv`; the

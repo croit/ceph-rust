@@ -18,9 +18,10 @@ rocksdb = ["store/rocksdb"]
 lab = ["store/lab"]
 splinterdb = ["store/splinterdb"]
 # TEST ONLY: fault knobs (deletion NoSpace) for the integration tests; never in production builds (adr 0024).
-test-knobs = []
-# Elastic shard capacity (adr 0021 am. 53): pool messages between per-core stores. Default off.
-elastic = ["store/elastic"]
+test-knobs = ["store/test-knobs"]
+# TEST ONLY (adr 0024, adr 0787-lab-object-blocks): implements `PgStoreOps::object_blocks` on the device store, for the
+# lab `object_blocks` tell command. Absent from production builds.
+lab-object-blocks = ["store/lab-object-blocks", "peering/lab-object-blocks"]
 
 [dependencies]
 wprof = { path = "../wprof" }
@@ -35,7 +36,6 @@ denc = { version = "0.0.0", path = "../../../crates/denc" }
 bytes = "1.12.1"
 foldhash = "0.2.0"
 crc = { path = "../../../crates/crc" }
-md-5 = "0.11.0"
 sha2 = "0.11.1"
 
 [dev-dependencies]

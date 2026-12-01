@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -248,7 +248,7 @@ fn reserved_contextual_registration_uses_server_default_and_private_completions(
     snapshots.extend([9, 7]);
     let context = RequestContext {
         snap_sequence: 9,
-        snapshots,
+        snapshots: snapshots.into(),
         ..Default::default()
     };
     let t = q
@@ -263,11 +263,13 @@ fn reserved_contextual_registration_uses_server_default_and_private_completions(
             context,
         )
         .unwrap();
-    assert!(q.charged_bytes() >= 16 * 8);
+    // The shared list charges its two ids (no Vec capacity exists any more;
+    // the `Arc` allocation is shared with the realm that owns it).
+    assert!(q.charged_bytes() >= 2 * 8);
     let d = q.dispatch(t, route()).unwrap();
     assert_eq!(d.message.ops[0].watch().timeout, 0);
     assert_eq!(d.message.snap_seq, 9);
-    assert_eq!(d.message.snaps, vec![9, 7]);
+    assert_eq!(d.message.snaps.as_ref(), &[9, 7][..]);
     let r = opwire::MOSDOpReply::for_request(&d.message, 1);
     assert!(q.reply(t, 1, 1, r).unwrap());
     assert_eq!(q.poll_into(&mut [None]), 0);

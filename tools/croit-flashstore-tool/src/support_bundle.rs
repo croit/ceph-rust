@@ -6,7 +6,7 @@
 //! copies the OSD's `ceph.conf` (secret option values redacted; keyring files are never copied) and, with `--id`, the tail of the OSD log. Nothing is written to the device and no
 //! store is mounted read-write: every step opens the device alone, reads, and releases it. Output goes only under
 //! `--out` (no default). Exit: 0 every step ok, 1 a step failed, 2 usage, 3 refused (OSD running / device held).
-use crate::objectstore::{osd_running, resolve_dev};
+use crate::objectstore::{Resolved, osd_running, resolve_dev};
 use crate::{arg, usage_err};
 use outfmt::Format;
 use serde_json::{Value, json};
@@ -33,28 +33,50 @@ pub fn run(a: &[String], f: Format) -> i32 {
         Err(e) => return usage_err(&e),
     };
     // Resolve the device (and the running OSD, if any) exactly like the other offline commands.
-    let (spec, id) = match resolve_dev(a) {
-        Ok((spec, who)) => {
-            if let Some((d, asok)) = &who
-                && osd_running(asok)
-            {
-                eprintln!(
-                    "croit-flashstore-tool: osd.{id} is running (admin socket {asok} answers): stop it first (systemctl stop croit-flashstore-osd@{id})",
-                    id = d.whoami
-                );
-                return 3;
-            }
-            (spec, who.map(|(d, _)| d.whoami))
-        }
+    let Resolved {
+        spec,
+        dir: who,
+        path: _,
+        selection,
+    } = match resolve_dev(a) {
+        Ok(x) => x,
         Err(e) if e.starts_with("refused:") => {
             eprintln!("croit-flashstore-tool: {e}");
             return 3;
         }
         Err(e) => return usage_err(&e),
     };
+    if let Some((d, asok)) = &who
+        && osd_running(asok)
+    {
+        eprintln!(
+            "croit-flashstore-tool: osd.{id} is running (admin socket {asok} answers): stop it first (systemctl stop croit-flashstore-osd@{id})",
+            id = d.whoami
+        );
+        return 3;
+    }
+    let id = who.as_ref().map(|(d, _)| d.whoami);
     // A malformed `--dev` is a usage error here, not a step failure of the child `dump`.
-    if let Err(e) = nvme::any::DevSpec::parse(&spec) {
-        return usage_err(&format!("support-bundle: --dev {spec}: {e}"));
+    let parsed = match nvme::any::DevSpec::parse(&spec) {
+        Ok(s) => s,
+        Err(e) => return usage_err(&format!("support-bundle: --dev {spec}: {e}")),
+    };
+    // A device named next to an OSD dir must be that OSD's store: the collected steps below open `--dev` alone, so the
+    // identity of the two selectors is checked once here (same routine as the store commands).
+    if selection == crate::objectstore::Selection::DevAndDir {
+        let ctrl = match crate::devopen::open(&parsed, false, crate::devopen::MOUNT_HUGEPAGES_MB) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("croit-flashstore-tool: support-bundle: {spec}: {e}");
+                return e.exit_code();
+            }
+        };
+        if let Err((e, code)) =
+            crate::objectstore::validate_device(&ctrl, who.as_ref().map(|(d, _)| d), selection)
+        {
+            eprintln!("croit-flashstore-tool: support-bundle: {e}");
+            return code;
+        }
     }
 
     match bundle(&spec, id, &cluster, a, out_path, f) {
@@ -240,10 +262,14 @@ fn private_bundle_dir(out: &Path) -> std::io::Result<()> {
 /// dash and underscore in option names alike.
 fn is_secret_option(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-    n == "keyring"
-        || ["key", "secret", "password", "passwd", "token"]
-            .iter()
-            .any(|word| n == *word || n.strip_suffix(word).is_some_and(|p| p.ends_with('_')))
+    if n == "keyring" {
+        return true;
+    }
+    // Ceph spells the plural too (`rgw_crypt_s3_kms_encryption_keys`): compare the last `_`-separated word with one
+    // optional trailing `s` stripped.
+    let word = n.rsplit('_').next().unwrap_or_default();
+    let word = word.strip_suffix('s').unwrap_or(word);
+    ["key", "secret", "password", "passwd", "token"].contains(&word)
 }
 
 /// `ceph.conf` text with the value of every secret option replaced by `<redacted>` (also its backslash
@@ -349,9 +375,19 @@ mod tests {
 
     #[test]
     fn conf_secret_option_values_are_redacted() {
-        let conf = "[global]\nfsid = abc\n# key = commented\n[osd.1]\n\tkey = AQDsecret==\nosd_data = /x\nrgw crypt vault_key = V\\\n  continued\nadmin-secret=S\nkeyring = /etc/ceph/k\nmon_host = 1.2.3.4\n";
+        let conf = "[global]\nfsid = abc\n# key = commented\n[osd.1]\n\tkey = AQDsecret==\nosd_data = /x\nrgw crypt vault_key = V\\\n  continued\nadmin-secret=S\nkeyring = /etc/ceph/k\nrgw_crypt_s3_kms_encryption_keys = testkey=AQDkms==\nfoo_secrets = plural-secret\nx_tokens = plural-token\nmon_host = 1.2.3.4\nosd_pool_default_size = 3\n";
         let r = redact_conf(conf);
-        for leak in ["AQDsecret", "continued", "=S\n", "/etc/ceph/k", "= V"] {
+        for leak in [
+            "AQDsecret",
+            "continued",
+            "=S\n",
+            "/etc/ceph/k",
+            "= V",
+            "testkey",
+            "AQDkms",
+            "plural-secret",
+            "plural-token",
+        ] {
             assert!(!r.contains(leak), "{leak}: {r}");
         }
         for keep in [
@@ -360,6 +396,7 @@ mod tests {
             "[osd.1]",
             "osd_data = /x",
             "mon_host = 1.2.3.4",
+            "osd_pool_default_size = 3",
         ] {
             assert!(r.contains(keep), "{keep}: {r}");
         }
@@ -377,10 +414,11 @@ mod tests {
     #[test]
     fn conf_passwords_and_tokens_from_other_daemon_sections_are_redacted() {
         // A shared ceph.conf can hold gateway credentials even when collected for an OSD.
-        let conf = "[client.rgw.gateway]\nrgw_keystone_admin_password = password-value\nrgw keystone admin token = token-value\nPASSWORD=bare-password\nadmin-passwd = passwd-value\nmon_host = monitor\n";
+        let conf = "[client.rgw.gateway]\nrgw_keystone_admin_password = password-value\nrgw_keystone_admin_passwords = plural-password\nrgw keystone admin token = token-value\nPASSWORD=bare-password\nadmin-passwd = passwd-value\nmon_host = monitor\n";
         let r = redact_conf(conf);
         for leak in [
             "password-value",
+            "plural-password",
             "token-value",
             "bare-password",
             "passwd-value",

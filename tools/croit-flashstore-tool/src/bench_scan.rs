@@ -24,13 +24,13 @@
 //! listing steps / entries; a blocking step includes its device waits = core lost), refused runs, longest step, and
 //! point-op latency p50 / p99 / max with the count of point ops that waited behind a step.
 //! Exit: 0 ok, 1 store error / content mismatch, 2 usage.
-use crate::bench::{arg, num, obj, pgc, pgmeta};
+use crate::bench::{arg, num, obj, pgc, sim_store};
 use denc::types::Ghobject;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::time::Instant;
-use store::dev::{MonoClock, SimClock, SimConfig, SimDisk, SimImage};
-use store::layout::{MkfsParams, mkfs};
+use store::dev::{MonoClock, SimConfig, SimDisk, SimImage};
+use store::layout::MkfsParams;
 use store::obj::txn::Bytes;
 use store::obj::{OTxn, Queued, Store, StoreCfg, TOp};
 use store::rng::Rng;
@@ -175,36 +175,19 @@ fn fill(c: &Cfg) -> Result<(SimImage, SimConfig), String> {
         ..sim.clone()
     };
     let disk = SimDisk::new(fast);
-    {
-        let mut dev = disk.queue();
-        let mut clk = SimClock::default();
-        let p = MkfsParams {
-            shards: 1,
-            wal_blocks: 8192,
-            align_blocks: 1,
-            meta_pct: 12,
-            node_size: 8192,
-            ..Default::default()
-        };
-        mkfs(&mut dev, &mut clk, &p).map_err(|e| format!("mkfs: {e:?}"))?;
-    }
-    let d2 = disk.clone();
-    let (mut st, _) = Store::mount(
-        move || d2.queue(),
-        MonoClock::default(),
-        StoreCfg::default(),
-    )
-    .map_err(|e| format!("mount: {e:?}"))?;
+    let p = MkfsParams {
+        shards: 1,
+        wal_blocks: 8192,
+        align_blocks: 1,
+        meta_pct: 12,
+        node_size: 8192,
+        ..Default::default()
+    };
+    let mut st = sim_store(&disk, &p, StoreCfg::default(), [PG])?;
     let e = |e: store::obj::ObjError| e.to_string();
     let mut t = OTxn::new();
-    t.push(TOp::MkColl {
-        cid: pgc(PG),
-        bits: 0,
-        exist_ok: true,
-    });
-    t.touch(pgc(PG), &pgmeta(PG));
     t.touch(pgc(PG), &big());
-    st.commit(&t).map_err(e)?;
+    st.commit(&store::Mounting::new(), &t).map_err(e)?;
     let mut i = 0;
     while i < c.keys {
         let n = (c.keys - i).min(1000);
@@ -216,7 +199,7 @@ fn fill(c: &Cfg) -> Result<(SimImage, SimConfig), String> {
                 .map(|k| (Bytes::Owned(okey(k)), Bytes::Owned(oval(k, c.val))))
                 .collect(),
         });
-        st.commit(&t).map_err(e)?;
+        st.commit(&store::Mounting::new(), &t).map_err(e)?;
         i += n;
     }
     let mut i = 0;
@@ -226,7 +209,7 @@ fn fill(c: &Cfg) -> Result<(SimImage, SimConfig), String> {
         for k in i..i + n {
             t.touch(pgc(PG), &lobj(k));
         }
-        st.commit(&t).map_err(e)?;
+        st.commit(&store::Mounting::new(), &t).map_err(e)?;
         i += n;
     }
     let data = vec![0xa5u8; BLK];
@@ -245,10 +228,10 @@ fn fill(c: &Cfg) -> Result<(SimImage, SimConfig), String> {
                 })
                 .collect(),
         });
-        st.commit(&t).map_err(e)?;
+        st.commit(&store::Mounting::new(), &t).map_err(e)?;
     }
-    st.checkpoint().map_err(e)?;
-    st.sync().map_err(e)?;
+    st.checkpoint(&store::Mounting::new()).map_err(e)?;
+    st.sync(&store::Mounting::new()).map_err(e)?;
     drop(st);
     sim.read_ns = c.read_us * 1000;
     sim.jitter_ns = sim.read_ns / 10;

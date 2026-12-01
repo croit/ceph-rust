@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -280,6 +280,24 @@ fn keyring_syntax_variants() {
     assert!(Keyring::parse("[foo.1]\nkey = x\n").is_err());
     assert!(Keyring::parse("[osd.1]\nbogus = x\n").is_err());
     assert!(Keyring::parse("[osd.1]\nkey = !!!\n").is_err());
+}
+
+/// A quoted value is trimmed inside its quotes and only a comment may follow the closing quote (stock's INI
+/// reader): `caps mon = " allow r "` is `allow r`, `key = "AQ..==" junk` is a parse error.
+#[test]
+fn keyring_quoted_values_are_trimmed_and_sealed() {
+    let k = k1().to_base64().unwrap();
+    let txt = format!("[osd.1]\nkey = \" {k} \"\ncaps mon = \" allow r \"\n");
+    let kr = Keyring::parse(&txt).unwrap();
+    let e = kr.get("osd.1").unwrap();
+    assert_eq!(e.key.as_ref().unwrap(), &k1(), "the quoted key is trimmed");
+    assert_eq!(e.caps["mon"], "allow r");
+    // a comment after the closing quote is fine
+    let txt = format!("[osd.1]\nkey = \"{k}\" ; base64\n");
+    assert!(Keyring::parse(&txt).is_ok());
+    // any other text is a parse error: the value ends at the closing quote
+    let txt = format!("[osd.1]\nkey = \"{k}\" junk\n");
+    assert!(Keyring::parse(&txt).is_err());
 }
 
 /// A repeated section continues the entity (concatenated keyrings): later lines win per field, earlier

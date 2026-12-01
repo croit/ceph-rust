@@ -19,7 +19,7 @@ pub const ROOT_MAGIC: u32 = 0x544f_4f52; // "ROOT"
 /// Written only when they differ from the plain form (`ckpt_lsn + 1` both), so a store without live runs keeps the old slot.
 pub const ROOT_MAGIC2: u32 = 0x3254_4f52; // "RT2"
 /// 2: `e` records may be windows of compressed chunks (`EXT_VIEW`, adr 0059 am. 4).
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 /// Incompatible feature bits (`Superblock::features`) this build understands. A store carrying any other bit, or another
 /// `FORMAT_VERSION`, is refused at mount with `Corrupt("unsupported ...")` instead of being misread: a later build
 /// that extends the format sets a bit here (or bumps the version) and older builds from this one on stop cleanly.
@@ -76,8 +76,7 @@ pub const FEAT_EXT_VALUE: u64 = 2048;
 /// mkfs only; a store without it never writes the form. Bit 8192 was the LZ4 form of am. 58 as first shipped (retired: such a store is refused, re-mkfs).
 pub const FEAT_VAL_COMP: u64 = 16384;
 /// Chunk-table data regions (adr 0021 am. 47, elastic shards step 1): each shard owns `base_pct` % of its data space as whole
-/// `chunk_blocks` chunks (superblock fields); the rest is unowned (future shared pool). Mkfs only, needs the cargo feature
-/// `elastic`; a build without it refuses such a store (re-mkfs).
+/// `chunk_blocks` chunks (superblock fields); the rest is unowned (future shared pool). Mkfs only.
 pub const FEAT_CHUNKED: u64 = 4096;
 /// Omap batch runs (adr 0476): WAL record ops `RunPut` / `RunMerge` (tags 4, 5), root slot form 2 (WAL
 /// floor). An older build cannot replay such a WAL. Set by mkfs with `FEAT_OMAP_COUNTERS`
@@ -92,10 +91,11 @@ pub const FEAT_DELTA_RELOG: u64 = 65536;
 /// since `FEAT_OMAP_UNCOUNTED` no build writes the tags (replay reads them as a plain removal / put).
 pub const FEAT_OMAP_BLIND: u64 = 131072;
 /// Dedup pipeline state (adr 0593-dedup-deep-scrub-reformat): onode format 4 (`F_DVER`, data version), collection format 3
-/// (tracking state) and dedup records (tag `D`). An older build would refuse those records as corrupt, so the bit must be
-/// durable before the first of them: set when data version tracking is first switched on (`Store::queue`), never by mkfs
-/// or mount, so a store without dedup use stays mountable by an older build. Sticky like `FEAT_COMPRESSION`.
-pub const FEAT_DEDUP: u64 = 262144;
+/// (tracking state) and object-keyed dedup records (`D`, `R`, `F_DREC`, adr 0593 am. 3). An older build would refuse those records as corrupt, so the bit must be
+/// durable before the first of them: set when data version tracking is first switched on, by `SetCollDvTrack` or by a PG
+/// collection created in a tracked pool (`Store::queue`), never by mkfs or mount, so a store without dedup use stays
+/// mountable by an older build. Sticky like `FEAT_COMPRESSION`.
+pub const FEAT_DEDUP: u64 = 1 << 28;
 /// Omap LSM engine (adr 0610): user omap keys live in the shard's olsm runs instead of the tree: WAL record ops tags
 /// 8-10 (`Op::Omap`), run manifest records (tree tag `l`). An older build can neither replay such a WAL nor see the
 /// omap. Mkfs only (`MkfsParams::omap_lsm`, default off during phase 2).
@@ -130,6 +130,26 @@ pub const FEAT_OMAP_TOMBS: u64 = 1 << 24;
 pub const FEAT_OMAP_ROCKSDB: u64 = 1 << 25;
 /// Independent file-backed SplinterDB OMAP. Old/feature-disabled binaries refuse.
 pub const FEAT_OMAP_SPLINTERDB: u64 = 1 << 26;
+/// Every block but the two superblock copies is AES-256-XTS ciphertext on the device (adr 0763 point 9); the
+/// superblock names the cipher (`Superblock::cipher`) and the key id (`Superblock::key_id`). Set by `mkfs` only when a
+/// root secret was given (`MkfsParams::root_secret`) and never added to an existing store (no in-place conversion).
+/// An older build would serve ciphertext as data, so it refuses the store.
+pub const FEAT_ENCRYPTED: u64 = 1 << 27;
+/// Native omap LSM runs may carry the format 4 meta extent with a distinct-key sketch (adr 0782): an older build would
+/// refuse such a run as corrupt at mount or fsck, so it refuses the store instead. Set (sticky) by every writable mount
+/// of a native LSM store and by the tree omap upgrade, before the first run of this build is written.
+pub const FEAT_OLSM_SKETCH: u64 = 1 << 29;
+/// Omap pile tier (adr 0815): spilled sorted omap runs in front of the tree (manifest `Y` records, pile run extents). An
+/// older build would neither see the spilled entries nor account their blocks, so it refuses the store. Mkfs only
+/// (`MkfsParams::omap_pile`, default off); never with an omap engine.
+pub const FEAT_OMAP_PILE: u64 = 1 << 30;
+/// Pile filing records by reference (adr 0815 am. 26): a filing slice is logged as its pile sources (runs, key bounds,
+/// range cutoffs, entry count and crc) instead of its entries; replay re-merges it from the pile chunks. An older build
+/// could not replay such a record, so it refuses the store. Mkfs only, with `FEAT_OMAP_PILE`
+/// (`MkfsParams::pile_file_ref`, default on).
+pub const FEAT_PILE_FILE_REF: u64 = 1 << 31;
+/// Cipher id of AES-256-XTS in `Superblock::cipher`: the only cipher this build knows (adr 0763 points 1 and 9).
+pub const CIPHER_AES_256_XTS: u32 = 1;
 /// Pinned library has 64 registered thread slots; reserve one for provisioning.
 /// This bounds only the optional foreign engine, not native shard/core routing.
 pub const MAX_SPLINTERDB_SHARDS: u32 = 63;
@@ -140,7 +160,9 @@ pub const FEATURES_STICKY: u64 = FEAT_COMPRESSION
     | FEAT_DEDUP
     | FEAT_LOG_DUPS
     | FEAT_OMAP_UNCOUNTED
-    | FEAT_OMAP_TOMBS;
+    | FEAT_OMAP_TOMBS
+    | FEAT_ENCRYPTED
+    | FEAT_OLSM_SKETCH;
 /// Most expansions one store takes (the list sits in the superblock block).
 pub const MAX_EXPANSIONS: usize = 64;
 /// Extents are whole multiples of this many blocks per shard (16 MiB).
@@ -168,6 +190,10 @@ pub const FEATURES_KNOWN: u64 = FEAT_ELASTIC_META
     | FEAT_LOG_DUPS
     | FEAT_OMAP_UNCOUNTED
     | FEAT_OMAP_TOMBS
+    | FEAT_ENCRYPTED
+    | FEAT_OLSM_SKETCH
+    | FEAT_OMAP_PILE
+    | FEAT_PILE_FILE_REF
     | if cfg!(feature = "rocksdb") {
         FEAT_OMAP_ROCKSDB
     } else {
@@ -178,14 +204,19 @@ pub const FEATURES_KNOWN: u64 = FEAT_ELASTIC_META
     } else {
         0
     }
-    | if cfg!(feature = "elastic") {
-        FEAT_CHUNKED
-    } else {
-        0
-    };
+    | FEAT_CHUNKED;
 const DIR_ENTRY: usize = 128;
 /// Entries per lending-table block (adr 0021 am. 49; format in `lend`).
 pub const LEND_EPB: u64 = 509;
+
+/// Build id of this binary (`build.rs`): the git commit it was compiled from (`<sha12>`, `-dirty` when that tree had
+/// uncommitted tracked changes), [`BUILD_UNKNOWN`] when the build had neither a tree nor `FLASHSTORE_GIT`. The OSD writes
+/// it into the OSD data dir (`flashstore_build`) at mkfs and at every writable mount; the offline tools compare it
+/// against their own (adr 0788).
+pub const BUILD_ID: &str = env!("FLASHSTORE_GIT");
+/// What a build without git information calls itself (`build.rs`): it names no build, so it matches nothing and a tool
+/// refuses a store that records it (adr 0788).
+pub const BUILD_UNKNOWN: &str = "unknown";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Superblock {
@@ -222,6 +253,12 @@ pub struct Superblock {
     /// Passthrough DSM accepted (`Some(true)`) or rejected (`Some(false)`) by the mkfs probe (stored only with
     /// `FEAT_DSM_VERDICT`, else `None` = unknown).
     pub dsm_verdict: Option<bool>,
+    /// Cipher id of the store's at-rest encryption (stored only with `FEAT_ENCRYPTED`, else 0). Any id decodes; a mount
+    /// refuses one this build does not know (adr 0763 point 9).
+    pub cipher: u32,
+    /// Key id of the store's at-rest encryption (stored only with `FEAT_ENCRYPTED`, else zeros): the check value of the
+    /// derived key, so a mount knows whether the key it was given is the store's (adr 0763 point 9).
+    pub key_id: [u8; xts::derive::KEY_CHECK_LEN],
 }
 
 /// One device expand: shard `s` owns blocks `start + s * per_shard .. + per_shard` as an extra data extent.
@@ -271,6 +308,11 @@ impl Superblock {
             // 2 = no verdict under the bit: decode refuses it (mkfs sets the bit only with a verdict)
             e.u8(self.dsm_verdict.map_or(2, u8::from));
         }
+        if self.features & FEAT_ENCRYPTED != 0 {
+            // cipher id and key id (the derived key's check value): the superblock stays plaintext, so a mount knows
+            // what key the store needs before it has one (adr 0763 points 4 and 9)
+            e.u32(self.cipher).bytes(&self.key_id);
+        }
         let c = crc(&e.b);
         e.u32(c);
         e.pad_to(BLK);
@@ -298,7 +340,10 @@ impl Superblock {
             .then_some((version, features))
     }
 
-    fn decode(b: &[u8]) -> Option<Superblock> {
+    /// Decode one superblock copy from its raw device bytes: `None` when the bytes are not an intact plaintext
+    /// superblock. Blocks 0 and 1 are the only plaintext blocks of a store (adr 0763 point 4), so this runs on the
+    /// bytes the raw device returns ([`read_super_copies`]), never on decrypted bytes.
+    pub fn decode(b: &[u8]) -> Option<Superblock> {
         let mut d = Dec::new(b);
         if d.bytes(8)? != SB_MAGIC {
             return None;
@@ -329,6 +374,8 @@ impl Superblock {
             chunk_blocks: 0,
             upgrading: 0,
             dsm_verdict: None,
+            cipher: 0,
+            key_id: [0; xts::derive::KEY_CHECK_LEN],
         };
         if sb.features & FEAT_ELASTIC_META != 0 {
             sb.cell_pages = d.u32()?;
@@ -365,6 +412,11 @@ impl Superblock {
                 _ => return None,
             };
         }
+        if sb.features & FEAT_ENCRYPTED != 0 {
+            // any cipher id decodes: the mount refuses an unknown one with the id in its message (adr 0763 point 9)
+            sb.cipher = d.u32()?;
+            sb.key_id = d.arr16()?;
+        }
         let end = d.pos;
         if d.u32()? != crc(&b[..end]) {
             return None;
@@ -392,7 +444,6 @@ pub struct ShardDir {
     /// Chunk size in blocks of a chunked store (derived from the superblock, not stored here; 0 = plain region).
     pub chunk_blocks: u64,
     /// Borrowed chunks of a chunked store by slot (engine block or `alloc::HOLE`; derived from the lending table, adr 0021 am. 49).
-    #[cfg(feature = "elastic")]
     pub lent: Vec<u64>,
 }
 
@@ -406,7 +457,6 @@ impl ShardDir {
     pub fn in_data(&self, blk: u64, n: u64) -> bool {
         let inside =
             |s: u64, len: u64| blk.checked_sub(s).is_some_and(|r| r <= len && n <= len - r);
-        #[cfg(feature = "elastic")]
         if self
             .lent
             .iter()
@@ -419,7 +469,6 @@ impl ShardDir {
 
     /// The data block allocator of this shard (empty: nothing allocated).
     pub fn new_alloc(&self) -> crate::alloc::Alloc {
-        #[cfg(feature = "elastic")]
         if let Some(nc) = self.data_blocks.checked_div(self.chunk_blocks) {
             let phys: Vec<u64> = (0..nc)
                 .map(|i| self.data_start + i * self.chunk_blocks)
@@ -460,7 +509,6 @@ impl ShardDir {
             data_blocks: d.u64()?,
             ext: Vec::new(),
             chunk_blocks: 0,
-            #[cfg(feature = "elastic")]
             lent: Vec::new(),
         };
         d.bytes(DIR_ENTRY - (d.pos - s))?;
@@ -717,14 +765,14 @@ impl MkfsParams {
                 meta_base_cap(bytes, shards)
             },
             // elastic shard capacity default (adr 0021 am. 55): production devices get the chunked store with the shared pool
-            chunked: cfg!(feature = "elastic") && !lab,
+            chunked: !lab,
             base_pct: PROD_BASE_PCT,
             ..MkfsParams::default()
         }
     }
 }
 
-/// `store_shards` setting: `auto` (one shard per configured OSD core) or an explicit count.
+/// `store_shards` setting: `auto` (the caller's default) or an explicit count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreShards {
     Auto,
@@ -743,10 +791,11 @@ impl StoreShards {
         }
     }
 
-    /// The shard count for an OSD that runs on `cores` cores.
-    pub fn resolve(self, cores: usize) -> u32 {
+    /// The shard count: `auto` resolves to `auto_shards`, the count the caller's `auto` stands for (`mkfs`: the tool's
+    /// fixed default; `bench`: the cores it runs on), clamped to 1..=MAX_SHARDS.
+    pub fn resolve(self, auto_shards: usize) -> u32 {
         match self {
-            StoreShards::Auto => (cores as u32).clamp(1, MAX_SHARDS),
+            StoreShards::Auto => (auto_shards as u32).clamp(1, MAX_SHARDS),
             StoreShards::Count(n) => n,
         }
     }
@@ -776,7 +825,7 @@ pub struct MkfsParams {
     pub elastic_meta: bool,
     /// Pages per meta cell; 0 = `cell_pages_for`.
     pub cell_pages: u32,
-    /// Chunk-table data regions (default off, cargo feature `elastic`, adr 0021 am. 47): each shard owns `base_pct` % of its data space
+    /// Chunk-table data regions (adr 0021 am. 47): each shard owns `base_pct` % of its data space
     /// as whole chunks of `chunk_blocks` (power of two; default 1 GiB), the rest stays unowned.
     pub chunked: bool,
     pub base_pct: u32,
@@ -814,6 +863,16 @@ pub struct MkfsParams {
     pub omap_rocksdb: bool,
     /// Fresh stores only; also selects the native logical OMAP WAL representation.
     pub omap_splinterdb: bool,
+    /// Omap pile tier (`FEAT_OMAP_PILE`, adr 0815; default off): tree omap with spilled runs; needs `omap_runs`, never
+    /// with an omap engine.
+    pub omap_pile: bool,
+    /// Pile filing records by reference (`FEAT_PILE_FILE_REF`, adr 0815 am. 26; default on): only with `omap_pile`.
+    /// Off formats a pile store whose filing records carry their entries (the format before am. 26).
+    pub pile_file_ref: bool,
+    /// Root secret of a new encrypted store (adr 0763 point 9): `Some` formats the store with `FEAT_ENCRYPTED` and
+    /// encrypts every block but the two superblock copies. `None` = a plain store. Never printed (`Debug` names only
+    /// its length); custody of the secret is the caller's (adr 0763 point 10).
+    pub root_secret: Option<crate::encrypt::RootSecret>,
 }
 
 /// Default elastic cell size: about 1 MiB of tree pages (a multiple of 64 pages), at most 1/64 of a shard's pages.
@@ -856,6 +915,9 @@ impl Default for MkfsParams {
             omap_lsm: false,
             omap_rocksdb: false,
             omap_splinterdb: false,
+            omap_pile: false,
+            pile_file_ref: true,
+            root_secret: None,
             cell_pages: 0,
             chunked: false,
             base_pct: 75,
@@ -887,6 +949,13 @@ fn encode_dir(dirs: &[ShardDir], bytes: usize) -> Vec<u8> {
 
 /// Compute the layout (pure).
 pub fn plan(total_blocks: u64, p: &MkfsParams) -> Result<(Superblock, Vec<ShardDir>)> {
+    // adr 0763 point 4: RocksDB and SplinterDB keep the OMAP keys and values in their own files outside the device,
+    // which the XTS layer cannot cover. Never plan a store that claims encryption and leaves its OMAP data plaintext.
+    if p.root_secret.is_some() && (p.omap_rocksdb || p.omap_splinterdb) {
+        return Err(StoreError::Invalid(
+            "an encrypted store cannot use an OMAP engine outside the device (rocksdb, splinterdb)",
+        ));
+    }
     if p.omap_rocksdb && !cfg!(feature = "rocksdb") {
         return Err(StoreError::Invalid(
             "RocksDB format requires the rocksdb build feature",
@@ -902,6 +971,11 @@ pub fn plan(total_blocks: u64, p: &MkfsParams) -> Result<(Superblock, Vec<ShardD
             "SplinterDB requires its build feature and an exclusive engine selection",
         ));
     }
+    if p.omap_pile && (!p.omap_runs || p.omap_lsm || p.omap_rocksdb || p.omap_splinterdb) {
+        return Err(StoreError::Invalid(
+            "the omap pile tier needs the tree omap run format and no omap engine",
+        ));
+    }
     let bad = |m: &str| Err(StoreError::BadGeometry(m.into()));
     if p.shards == 0 || p.shards > MAX_SHARDS {
         return bad(&format!("shards must be 1..={MAX_SHARDS}"));
@@ -911,16 +985,12 @@ pub fn plan(total_blocks: u64, p: &MkfsParams) -> Result<(Superblock, Vec<ShardD
     }
     let dir_blocks = dir_blocks_for(p.shards);
     let dir_blk = 2;
-    if p.chunked {
-        if !cfg!(feature = "elastic") {
-            return bad("chunked store needs the cargo feature elastic");
-        }
-        if !(10..=90).contains(&p.base_pct)
+    if p.chunked
+        && (!(10..=90).contains(&p.base_pct)
             || !p.chunk_blocks.is_power_of_two()
-            || p.chunk_blocks < crate::alloc::WIN
-        {
-            return bad("base_pct 10..=90 and chunk_blocks a power of two >= 256");
-        }
+            || p.chunk_blocks < crate::alloc::WIN)
+    {
+        return bad("base_pct 10..=90 and chunk_blocks a power of two >= 256");
     }
     // the lending table of a chunked store (adr 0021 am. 49) follows the directory: two copies per table block, sized for
     // an upper bound of the pool chunks (the exact count depends on the regions placed behind it)
@@ -984,7 +1054,6 @@ pub fn plan(total_blocks: u64, p: &MkfsParams) -> Result<(Superblock, Vec<ShardD
             },
             ext: Vec::new(),
             chunk_blocks: if p.chunked { p.chunk_blocks } else { 0 },
-            #[cfg(feature = "elastic")]
             lent: Vec::new(),
         });
     }
@@ -1037,6 +1106,12 @@ pub fn plan(total_blocks: u64, p: &MkfsParams) -> Result<(Superblock, Vec<ShardD
                 0
             }
             | if p.chunked { FEAT_CHUNKED } else { 0 }
+            | if p.omap_pile { FEAT_OMAP_PILE } else { 0 }
+            | if p.omap_pile && p.pile_file_ref {
+                FEAT_PILE_FILE_REF
+            } else {
+                0
+            }
             | if p.dsm_verdict.is_some() {
                 FEAT_DSM_VERDICT
             } else {
@@ -1069,6 +1144,10 @@ pub fn plan(total_blocks: u64, p: &MkfsParams) -> Result<(Superblock, Vec<ShardD
         chunk_blocks: if p.chunked { p.chunk_blocks } else { 0 },
         upgrading: 0,
         dsm_verdict: p.dsm_verdict,
+        // the encryption fields are filled by `mkfs` (like `lba_size` / `plp`, which come from the device): a root
+        // secret is a key, not a layout input
+        cipher: 0,
+        key_id: [0; xts::derive::KEY_CHECK_LEN],
     };
     if p.elastic_meta && (sb.cell_pages < 64 || !sb.cell_pages.is_multiple_of(64)) {
         return bad("cell pages must be a multiple of 64");
@@ -1079,6 +1158,10 @@ pub fn plan(total_blocks: u64, p: &MkfsParams) -> Result<(Superblock, Vec<ShardD
 
 /// Format the device: refuses volatile-cache devices (adr 0008) unless overridden. Writes shard dirs, root
 /// slots, an invalidated WAL head per shard, then both superblock copies last.
+///
+/// With `MkfsParams::root_secret` the store is encrypted (adr 0763 point 9): every block but the two superblock copies
+/// is written through [`crate::dev::EncryptedDev`], and the copies stay plaintext so a mount reads the format, the
+/// cipher and the key id before it has a key.
 pub fn mkfs<D: BlockDev, C: Clock>(
     dev: &mut D,
     clk: &mut C,
@@ -1087,6 +1170,10 @@ pub fn mkfs<D: BlockDev, C: Clock>(
     let g = dev.geometry();
     if g.vwc && !p.allow_volatile_cache {
         return Err(StoreError::VolatileCache);
+    }
+    // a sysfs-only cache state (Identify refused) is no proof of a non-volatile cache: PLP needs attestation
+    if !g.cache_attested && !p.allow_volatile_cache {
+        return Err(StoreError::UnattestedCache);
     }
     if g.lba_size == 0 || !(BLK as u32).is_multiple_of(g.lba_size) || g.lba_size > BLK as u32 {
         return Err(StoreError::BadGeometry(format!("lba size {}", g.lba_size)));
@@ -1098,24 +1185,58 @@ pub fn mkfs<D: BlockDev, C: Clock>(
     sb.size_bytes = cap;
     sb.awupf_lbas = g.awupf_lbas;
     sb.awun_lbas = g.awun_lbas;
-    sb.plp = !g.vwc;
+    // PLP attested (no volatile cache, known from Identify): only then does the store promise durable acks without
+    // per-write FUA. An unattested state (sysfs fallback) needs the operator's allow-volatile override above, and the
+    // superblock records `plp = false` so a later open on that path (see `read_super`) knows it.
+    sb.plp = !g.vwc && g.cache_attested;
+    // the key of an encrypted store (adr 0763 point 9), derived before the first write so a bad root secret never
+    // erases an existing store. mkfs is the only path that sets the bit: no mount, heal or upgrade ever adds it.
+    let key = crate::encrypt::mkfs_key(p.root_secret.as_ref())?;
+    if let Some(key) = &key {
+        sb.features |= FEAT_ENCRYPTED;
+        sb.cipher = CIPHER_AES_256_XTS;
+        sb.key_id = *key.check();
+    }
 
-    let mut io = Sio::new(dev, clk);
-    // the old store (if any) is gone first: a crash from here on leaves no superblock = not formatted, never a mix
-    io.zero(0, 2)?;
+    // the old store (if any) is gone first: a crash from here on leaves no superblock = not formatted, never a mix.
+    // A zero block through the superblock write helper: the two copies stay plaintext (adr 0763 point 4).
+    write_super_copies(dev, clk, &[0u8; BLK])?;
+    match &key {
+        Some(key) => {
+            let cipher = crate::encrypt::queue_cipher(key)?;
+            let mut enc = crate::dev::EncryptedDev::new(&mut *dev, cipher);
+            write_blocks(&mut enc, clk, &sb, &dirs, p)?;
+        }
+        None => write_blocks(&mut *dev, clk, &sb, &dirs, p)?,
+    }
+    // the superblock copies stay plaintext (adr 0763 point 4): written last, through the raw device
+    write_super_copies(dev, clk, &sb.encode())?;
+    Ok((sb, dirs))
+}
+
+/// Everything `mkfs` writes below the superblock copies: the shard directory, the lending table, the WAL rings, the
+/// root slots. `dev` is the encryption decorator of an encrypted store and the raw device of a plain one, so this
+/// function never needs to know which (adr 0763 point 4).
+fn write_blocks<D: BlockDev, C: Clock>(
+    mut dev: D,
+    clk: &mut C,
+    sb: &Superblock,
+    dirs: &[ShardDir],
+    p: &MkfsParams,
+) -> Result<()> {
+    let mut io = Sio::new(&mut dev, clk);
     // everything replay reads must be ours: the WAL rings are zeroed whole (stale units of an earlier store with
     // the same fsid/mkfs_time and a catching-up epoch would validate), roots and the directory are rewritten below,
     // meta images / bitmaps / data are only reachable through the new roots (adr 0021 am. 36)
-    for d in &dirs {
+    for d in dirs {
         io.zero(d.wal_start, d.wal_blocks)?;
     }
-    io.write_one(sb.dir_blk, &encode_dir(&dirs, sb.dir_blocks as usize * BLK))?;
-    #[cfg(feature = "elastic")]
+    io.write_one(sb.dir_blk, &encode_dir(dirs, sb.dir_blocks as usize * BLK))?;
     if p.chunked {
-        crate::lend::format(&mut io, &crate::lend::Geom::of(&sb, &dirs)?)?;
+        crate::lend::format(&mut io, &crate::lend::Geom::of(sb, dirs)?)?;
     }
     let zero = vec![0u8; BLK];
-    for d in &dirs {
+    for d in dirs {
         let slot = RootSlot {
             shard: d.shard,
             seq: 1,
@@ -1126,15 +1247,12 @@ pub fn mkfs<D: BlockDev, C: Clock>(
         // slot = seq & 1 (even: A, odd: B); seq 1 lives in B
         io.write(&[(d.root_b, &slot.encode()), (d.root_a, &zero)])?;
     }
-    let b = sb.encode();
-    io.write_one(0, &b)?;
-    io.write_one(1, &b)?;
-    Ok((sb, dirs))
+    Ok(())
 }
 
 /// Names of the feature bits in `f` (unknown bits as `0x..`), for status output.
 pub fn feature_names(f: u64) -> Vec<String> {
-    const N: [(u64, &str); 26] = [
+    const N: [(u64, &str); 30] = [
         (FEAT_ELASTIC_META, "elastic_meta"),
         (FEAT_COMPACT_INT, "compact_int"),
         (FEAT_INLINE_DATA, "inline_data"),
@@ -1160,7 +1278,11 @@ pub fn feature_names(f: u64) -> Vec<String> {
         (FEAT_OMAP_UNCOUNTED, "omap_uncounted"),
         (FEAT_OMAP_TOMBS, "omap_tombs"),
         (FEAT_OMAP_SPLINTERDB, "omap_splinterdb"),
+        (FEAT_ENCRYPTED, "encrypted"),
+        (FEAT_OLSM_SKETCH, "olsm_sketch"),
         (FEAT_CHUNKED, "chunked"),
+        (FEAT_OMAP_PILE, "omap_pile"),
+        (FEAT_PILE_FILE_REF, "pile_file_ref"),
     ];
     let mut v: Vec<String> = N
         .iter()
@@ -1336,15 +1458,75 @@ fn check_dirs(sb: &Superblock, dirs: &[ShardDir]) -> Result<()> {
     Ok(())
 }
 
-/// Read and validate superblock (either copy) and shard directory.
-pub fn read_super<D: BlockDev, C: Clock>(
+/// Engine blocks of the two superblock copies: 0 and 1. They are the only plaintext blocks of a store (adr 0763
+/// point 4), so they are also the only blocks an [`EncryptedDev`](crate::dev::EncryptedDev) refuses
+/// ([`PLAINTEXT_BYTES`](crate::dev::PLAINTEXT_BYTES)).
+pub const SUPER_COPY_BLOCKS: u64 = crate::dev::PLAINTEXT_BYTES / BLK as u64;
+
+/// Read both superblock copies: the store's only superblock read (adr 0763 point 4).
+///
+/// Every superblock read goes through here (`read_super_only` for the mount, the tools, fsck and the offline upgrade;
+/// `heal_super` for the mount heal and the expand), and `dev` is the RAW device, never an
+/// [`EncryptedDev`](crate::dev::EncryptedDev): the copies are plaintext, so the decorator would decrypt them and no
+/// copy would decode. The runtime feature gate submits the same two blocks through
+/// [`PlainSuper`](crate::dev::PlainSuper), the device below the decorator, because its write is queued work
+/// (adr 0756 step 11).
+///
+/// A copy that is not an intact superblock comes back as it is: the caller decides (the mount merges the copies that
+/// decode, the heal rewrites both).
+pub fn read_super_copies<D: BlockDev, C: Clock>(dev: &mut D, clk: &mut C) -> Result<[Vec<u8>; 2]> {
+    let mut blks = Sio::new(dev, clk).read(&[(0, 1), (1, 1)])?.into_iter();
+    let (Some(c0), Some(c1)) = (blks.next(), blks.next()) else {
+        return Err(StoreError::Corrupt(
+            "superblock: a copy read returned no data".into(),
+        ));
+    };
+    Ok([c0, c1])
+}
+
+/// Write superblock copy `copy` (block 0 or 1) to the device: the store's only superblock write (adr 0763 point 4).
+///
+/// Every superblock write goes through here or [`write_super_copies`] (`mkfs`'s invalidate and final write, the mount
+/// heal, the expand). `dev` is the RAW device, never an [`EncryptedDev`](crate::dev::EncryptedDev) (the copies stay
+/// plaintext, see [`read_super_copies`]); the write is durable on return (adr 0008), so a caller that writes copy 0 and
+/// then copy 1 has copy 0 durable before copy 1 starts. The runtime feature gate writes the same two blocks through
+/// [`PlainSuper`](crate::dev::PlainSuper) (adr 0756 step 11).
+pub fn write_super_copy<D: BlockDev, C: Clock>(
     dev: &mut D,
     clk: &mut C,
-) -> Result<(Superblock, Vec<ShardDir>)> {
+    copy: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    if copy >= SUPER_COPY_BLOCKS {
+        return Err(StoreError::Invalid(
+            "superblock copy index outside the two copies a store has",
+        ));
+    }
+    Sio::new(dev, clk).write_one(copy, bytes)
+}
+
+/// Write both superblock copies with the same bytes: copy 0 first, durable before copy 1 starts (the commit point,
+/// adr 0008). `mkfs` (format and invalidate) and the expand write the pair this way, through
+/// [`write_super_copy`] and so through the plaintext blocks (adr 0763 point 4).
+pub fn write_super_copies<D: BlockDev, C: Clock>(
+    dev: &mut D,
+    clk: &mut C,
+    bytes: &[u8],
+) -> Result<()> {
+    write_super_copy(dev, clk, 0, bytes)?;
+    write_super_copy(dev, clk, 1, bytes)
+}
+
+/// Read and validate the superblock (either copy): the format, the geometry, the feature bits and, of an encrypted
+/// store, the cipher and the key id.
+///
+/// Blocks 0 and 1 are the only blocks of a store that are plaintext (adr 0763 point 4), so this runs on the raw device
+/// ([`read_super_copies`]): it is the call that tells a mount what key the store needs, and the one a tool uses to show
+/// a store's state without a key. It reads nothing else.
+pub fn read_super_only<D: BlockDev, C: Clock>(dev: &mut D, clk: &mut C) -> Result<Superblock> {
     let geometry = dev.geometry();
     let cap = geometry.capacity_bytes();
-    let mut io = Sio::new(dev, clk);
-    let blks = io.read(&[(0, 1), (1, 1)])?;
+    let blks = read_super_copies(dev, clk)?;
     let copies: Vec<Superblock> = blks.iter().filter_map(|b| Superblock::decode(b)).collect();
     // any intact copy written by a build with another format (version, unknown feature bit) refuses the mount: never
     // fall back to an older copy of a store a newer build already touched; such a copy may not even decode here
@@ -1383,11 +1565,43 @@ pub fn read_super<D: BlockDev, C: Clock>(
             "ambiguous legacy RocksDB bit-23 store: no automatic format conversion",
         ));
     }
+    // the omap pile tier (adr 0815) holds spilled tree runs: with an omap engine (or without the run format) the mount
+    // would leave its pile runs unread (mkfs and the LSM upgrade refuse the combination; a copy holding it is damage)
+    if copies.iter().any(|s| {
+        s.features & FEAT_OMAP_PILE != 0
+            && (s.features & FEAT_OMAP_RUNS == 0
+                || s.features & (FEAT_OMAP_LSM | FEAT_OMAP_ROCKSDB | FEAT_OMAP_SPLINTERDB) != 0)
+    }) {
+        return Err(StoreError::Invalid(
+            "omap pile tier with an omap engine or without the omap run format: refused",
+        ));
+    }
+    // filing records by reference (adr 0815 am. 26) name pile runs: without the pile tier nothing would resolve them
+    if copies
+        .iter()
+        .any(|s| s.features & FEAT_PILE_FILE_REF != 0 && s.features & FEAT_OMAP_PILE == 0)
+    {
+        return Err(StoreError::Invalid(
+            "pile filing references without the omap pile tier: refused",
+        ));
+    }
     // FEAT_COMPRESSION is sticky: a crash (or another core) between the two copy writes of the first compressed
     // write must not let a fallback copy hide it
     let sticky = copies.iter().fold(0, |a, s| a | s.features) & FEATURES_STICKY;
+    // an encrypted store's cipher and key id belong to the bit: a copy that carries the bit carries its fields, and the
+    // picked copy may be the other one (mkfs writes the copies last, so this is a torn pair, not a mixed store)
+    let enc = copies
+        .iter()
+        .find(|s| s.features & FEAT_ENCRYPTED != 0)
+        .map(|s| (s.cipher, s.key_id));
     let mut sb = copies.into_iter().next().ok_or(StoreError::NotFormatted)?;
     sb.features |= sticky;
+    if let Some((cipher, key_id)) = enc
+        && sb.features & FEAT_ENCRYPTED != 0
+    {
+        sb.cipher = cipher;
+        sb.key_id = key_id;
+    }
     check_super(&sb, cap)?;
     // Reject before callers can heal copies, set feature bits or publish a mount epoch.
     if sb.lba_size != geometry.lba_size {
@@ -1396,6 +1610,82 @@ pub fn read_super<D: BlockDev, C: Clock>(
             geometry.lba_size, sb.lba_size
         )));
     }
+    // the store records PLP: a cache state read only from sysfs (Identify refused) is not proof (adr 0008, the
+    // `klinear` rule). A store formatted with the explicit allow-volatile override (`plp == false`) may open.
+    if sb.plp && !geometry.cache_attested {
+        return Err(StoreError::UnattestedCache);
+    }
+    Ok(sb)
+}
+
+/// The superblock head of a store for a re-mkfs decision (`prepare --wipe`): like [`read_super_only`], except that a
+/// store of an OLDER format version is returned as decoded instead of refused. Its identity fields (OSD uuid, cluster
+/// fsid, encryption bit) are what the caller decides on; nothing else of it is trusted or opened. Both copies are judged
+/// from one read: a newer version (or an unknown feature bit on a current-version copy) on either copy refuses as newer, and copies that disagree on version, identity or
+/// encryption refuse as corrupt, also on a current-version store (no copy is picked over the other). A consistent
+/// current-version store reads as in [`read_super_only`].
+pub fn read_super_for_wipe<D: BlockDev, C: Clock>(dev: &mut D, clk: &mut C) -> Result<Superblock> {
+    let blks = read_super_copies(dev, clk)?;
+    let copies: Vec<Superblock> = blks.iter().filter_map(|b| Superblock::decode(b)).collect();
+    // an older version is judged by its version alone: a feature bit an older format used and this build retired
+    // (format 2's time-keyed dedup bit `1 << 18`) is not one a newer build added
+    let newer = blks
+        .iter()
+        .filter_map(|b| Superblock::newer(b))
+        .find(|&(version, _)| version >= FORMAT_VERSION)
+        .or_else(|| {
+            copies
+                .iter()
+                .find(|s| s.version > FORMAT_VERSION)
+                .map(|s| (s.version, s.features))
+        });
+    if let Some((version, features)) = newer {
+        return Err(StoreError::Newer(format!(
+            "store format version {version} features {:?} is newer than this build (version {FORMAT_VERSION})",
+            feature_names(features)
+        )));
+    }
+    // the copies must name one store, whatever its version: a wipe never decides on one side of a disagreement
+    if let Some(first) = copies.first()
+        && let Some(other) = copies.iter().find(|s| {
+            s.version != first.version
+                || s.osd_fsid != first.osd_fsid
+                || s.cluster_fsid != first.cluster_fsid
+                || (s.features ^ first.features) & FEAT_ENCRYPTED != 0
+        })
+    {
+        return Err(StoreError::Corrupt(format!(
+            "the superblock copies disagree (version {} / {}, encrypted {} / {}): the store's identity is unclear",
+            first.version,
+            other.version,
+            first.features & FEAT_ENCRYPTED != 0,
+            other.features & FEAT_ENCRYPTED != 0
+        )));
+    }
+    match copies.into_iter().next() {
+        Some(old) if old.version < FORMAT_VERSION => Ok(old),
+        _ => read_super_only(dev, clk),
+    }
+}
+
+/// Read and validate superblock (either copy) and shard directory.
+pub fn read_super<D: BlockDev, C: Clock>(
+    dev: &mut D,
+    clk: &mut C,
+) -> Result<(Superblock, Vec<ShardDir>)> {
+    let sb = read_super_only(dev, clk)?;
+    let dirs = read_dirs(dev, clk, &sb)?;
+    Ok((sb, dirs))
+}
+
+/// Read and validate the shard directory of `sb` (its lending table on a chunked store). Both are data, so on an
+/// encrypted store they come through the device decorator, never from the raw device (adr 0763 point 4).
+pub fn read_dirs<D: BlockDev, C: Clock>(
+    dev: &mut D,
+    clk: &mut C,
+    sb: &Superblock,
+) -> Result<Vec<ShardDir>> {
+    let mut io = Sio::new(dev, clk);
     let dir = io.read_one(sb.dir_blk, sb.dir_blocks)?;
     if crc(&dir) != sb.dir_crc {
         return Err(StoreError::Corrupt("shard directory crc".into()));
@@ -1405,8 +1695,8 @@ pub fn read_super<D: BlockDev, C: Clock>(
         .map(|_| ShardDir::decode(&mut d))
         .collect::<Option<Vec<_>>>()
         .ok_or(StoreError::Corrupt("shard directory".into()))?;
-    check_dirs(&sb, &dirs)?;
-    let mut dirs = with_expansions(&sb, dirs)?;
+    check_dirs(sb, &dirs)?;
+    let mut dirs = with_expansions(sb, dirs)?;
     if sb.features & FEAT_CHUNKED != 0 {
         // the allocator scans whole windows of a chunk (mkfs refuses smaller chunks)
         if sb.chunk_blocks < crate::alloc::WIN {
@@ -1425,15 +1715,14 @@ pub fn read_super<D: BlockDev, C: Clock>(
             }
         }
         // borrowed chunks per shard from the lending table (adr 0021 am. 49): allocator, replay and fsck see them
-        #[cfg(feature = "elastic")]
         {
-            let l = crate::lend::Lending::load(&mut io, &sb, &dirs)?;
+            let l = crate::lend::Lending::load(&mut io, sb, &dirs)?;
             for d in dirs.iter_mut() {
                 d.lent = l.slots(d.shard);
             }
         }
     }
-    Ok((sb, dirs))
+    Ok(dirs)
 }
 
 /// Add the extents of the superblock's expansions to the shard directory entries (and check them).
@@ -1483,20 +1772,73 @@ fn managed_end(sb: &Superblock, dirs: &[ShardDir]) -> u64 {
     }
 }
 
+/// The serialization of the superblock read-modify-write per device ([`heal_super`], the feature gate of a running
+/// store): one writer reads both copies, unions the sticky bits with its own and writes both back, so only one of them
+/// may be in flight per device at a time. `heal_super` blocks on it (mount may wait for the device); the feature gate
+/// takes it with [`SuperRmw::try_lock`] and defers to its next poll ([`Store::feature_poll`]). The device is the
+/// handle's [`BlockDev::rmw_domain`]: a daemon's devices name none (one process-wide domain, the device is claimed
+/// exclusively), a simulator names each disk, so the stores of unrelated disks in one process never wait for each
+/// other.
+static SUPER_RMW: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static SUPER_RMW_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A held superblock read-modify-write of one device domain; dropping it (also on unwind: a panic under it left no
+/// partial state, both copies are re-read by the next holder) lets the next writer of that device in.
+#[derive(Debug)]
+pub(crate) struct SuperRmw(u64);
+
+impl SuperRmw {
+    fn held() -> std::sync::MutexGuard<'static, Vec<u64>> {
+        SUPER_RMW
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until no other writer of `domain` holds it.
+    pub(crate) fn lock(domain: u64) -> SuperRmw {
+        let mut held = Self::held();
+        while held.contains(&domain) {
+            held = SUPER_RMW_FREED
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        held.push(domain);
+        SuperRmw(domain)
+    }
+
+    /// `None` = another writer of `domain` is between its reads and its writes.
+    pub(crate) fn try_lock(domain: u64) -> Option<SuperRmw> {
+        let mut held = Self::held();
+        if held.contains(&domain) {
+            return None;
+        }
+        held.push(domain);
+        Some(SuperRmw(domain))
+    }
+}
+
+impl Drop for SuperRmw {
+    fn drop(&mut self) {
+        let mut held = Self::held();
+        if let Some(i) = held.iter().position(|&d| d == self.0) {
+            held.swap_remove(i);
+        }
+        drop(held);
+        SUPER_RMW_FREED.notify_all();
+    }
+}
+
 /// Make both superblock copies equal to `sb` (the copy `read_super` picked): a crash between the two writes of an
 /// expand (or a torn copy) leaves one copy older; a later fallback to it would lose the extents shards allocate in.
 /// Copy 0 first, each write durable on completion (adr 0008). Sticky feature bits found in either copy are kept
 /// (another core may have set one since `sb` was read). The read-modify-write is serialized across the cores of the
-/// process (cold path): two cores enabling different sticky bits at once would otherwise each write the copies without
-/// the other's bit. One process owns a device (exclusive claim), so this covers every writer.
+/// device ([`SuperRmw`], cold path): two cores enabling different sticky bits at once would otherwise each write the
+/// copies without the other's bit. One process owns a device (exclusive claim), so this covers every writer. Both
+/// copies are read and written through [`read_super_copies`]/[`write_super_copy`], the plaintext blocks (adr 0763
+/// point 4), so `dev` is the raw device even on an encrypted store.
 pub fn heal_super<D: BlockDev, C: Clock>(dev: &mut D, clk: &mut C, sb: &Superblock) -> Result<()> {
-    static SUPER_RMW: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    // a panic under the lock left no partial state behind it: both copies are re-read
-    let _rmw = SUPER_RMW
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut io = Sio::new(dev, clk);
-    let cur = io.read(&[(0, 1), (1, 1)])?;
+    let _rmw = SuperRmw::lock(dev.rmw_domain());
+    let cur = read_super_copies(dev, clk)?;
     let mut sb = sb.clone();
     for c in &cur {
         if let Some(s) = Superblock::decode(c) {
@@ -1506,7 +1848,7 @@ pub fn heal_super<D: BlockDev, C: Clock>(dev: &mut D, clk: &mut C, sb: &Superblo
     let b = sb.encode();
     for (blk, c) in cur.iter().enumerate() {
         if c[..] != b[..] {
-            io.write_one(blk as u64, &b)?;
+            write_super_copy(dev, clk, blk as u64, &b)?;
         }
     }
     Ok(())
@@ -1602,10 +1944,7 @@ pub fn expand<D: BlockDev, C: Clock>(dev: &mut D, clk: &mut C) -> Result<Option<
         per_shard,
     });
     s.size_bytes = g.capacity_bytes();
-    let b = s.encode();
-    let mut io = Sio::new(dev, clk);
-    io.write_one(0, &b)?;
-    io.write_one(1, &b)?;
+    write_super_copies(dev, clk, &s.encode())?;
     Ok(Some(ExpandReport {
         old_bytes: sb.size_bytes,
         new_bytes: s.size_bytes,
@@ -1788,24 +2127,62 @@ pub(crate) fn read_meta_image_checked<D: BlockDev, C: Clock>(
 }
 
 /// Read both root slots; the valid one with the highest seq wins.
+///
+/// A caller reaches this only after a superblock and a shard directory were read and validated, so no valid slot
+/// copy means the shard's meta region is damaged: [`StoreError::Corrupt`] (permanent, adr 0786), never
+/// [`StoreError::NotFormatted`], which says the device holds no store at all.
 pub fn read_root<D: BlockDev, C: Clock>(
     dev: &mut D,
     clk: &mut C,
     dir: &ShardDir,
 ) -> Result<RootSlot> {
-    let mut io = Sio::new(dev, clk);
-    let blks = io.read(&[(dir.root_a, 1), (dir.root_b, 1)])?;
-    blks.iter()
-        .filter_map(|b| RootSlot::decode(b))
+    let blks = Sio::new(dev, clk).read(&[(dir.root_a, 1), (dir.root_b, 1)])?;
+    blks.into_iter()
+        .filter_map(|b| RootSlot::decode(&b))
         .filter(|r| r.shard == dir.shard)
         .max_by_key(|r| r.seq)
-        .ok_or(StoreError::NotFormatted)
+        .ok_or_else(|| StoreError::Corrupt("no valid root slot copy".into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dev::{SimClock, SimConfig, SimDisk};
+
+    /// The superblock read-modify-write is exclusive per device domain only: a holder of one disk never defers the
+    /// feature gate of another disk in the process, and dropping the holder (also on unwind) lets the next one in.
+    #[test]
+    fn super_rmw_is_exclusive_per_device_domain() {
+        let (a, b) = (
+            SimDisk::new(SimConfig::new(1 << 20)),
+            SimDisk::new(SimConfig::new(1 << 20)),
+        );
+        let (da, db) = (a.queue().rmw_domain(), b.queue().rmw_domain());
+        assert_eq!(
+            da,
+            a.queue().rmw_domain(),
+            "every queue of one disk is one domain"
+        );
+        assert_ne!(da, db);
+        let held = SuperRmw::try_lock(da).expect("free");
+        assert!(SuperRmw::try_lock(da).is_none(), "one writer per device");
+        let other = SuperRmw::try_lock(db).expect("another device is independent");
+        drop(held);
+        drop(SuperRmw::try_lock(da).expect("released"));
+        // a panic under the lock releases it
+        let r = std::panic::catch_unwind(|| {
+            let _g = SuperRmw::lock(da);
+            panic!("under the lock");
+        });
+        assert!(r.is_err());
+        drop(SuperRmw::lock(da));
+        // a blocking writer waits for the holder of its device and runs after it
+        let t = std::thread::spawn(move || drop(SuperRmw::lock(db)));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!t.is_finished(), "waits for the holder of its device");
+        drop(other);
+        t.join().unwrap();
+    }
 
     fn small() -> MkfsParams {
         MkfsParams {
@@ -1846,9 +2223,8 @@ mod tests {
             // all store offsets still resolve, but Shard::mount forbids the new geometry.
             sb.lba_size = 512;
             // A torn/missing copy makes a premature superblock heal observable.
-            let mut io = Sio::new(&mut dev, &mut clk);
-            io.write_one(0, &sb.encode()).unwrap();
-            io.write_one(1, &[0; BLK]).unwrap();
+            write_super_copy(&mut dev, &mut clk, 0, &sb.encode()).unwrap();
+            write_super_copy(&mut dev, &mut clk, 1, &[0; BLK]).unwrap();
             let before = disk.image();
             let writes = disk.stats().writes;
             assert!(crate::fsck::fsck(&mut dev, &mut clk, None).is_err());
@@ -2049,6 +2425,90 @@ mod tests {
         }
     }
 
+    /// A pile store (adr 0815) whose superblock copy also names an omap engine, or lost the run format, is refused at
+    /// mount (its pile runs would stay unread), copy 0 or 1, and nothing is rewritten; the pile store itself mounts.
+    #[test]
+    fn a_pile_store_with_an_omap_engine_bit_is_refused() {
+        let pile = MkfsParams {
+            omap_pile: true,
+            ..small()
+        };
+        for copy in [0, 1] {
+            for bad in [
+                FEAT_OMAP_LSM,
+                FEAT_OMAP_ROCKSDB | FEAT_OMAP_LSM,
+                FEAT_OMAP_SPLINTERDB,
+                0,
+            ] {
+                let disk = SimDisk::new(SimConfig::new(64 << 20));
+                let mut dev = disk.queue();
+                let mut clk = SimClock::default();
+                let (mut sb, _) = mkfs(&mut dev, &mut clk, &pile).unwrap();
+                assert_ne!(sb.features & FEAT_OMAP_PILE, 0);
+                assert!(read_super(&mut dev, &mut clk).is_ok());
+                if bad == 0 {
+                    sb.features &= !FEAT_OMAP_RUNS;
+                } else {
+                    sb.features |= bad;
+                }
+                Sio::new(&mut dev, &mut clk)
+                    .write_one(copy, &sb.encode())
+                    .unwrap();
+                let before = disk.image();
+                let e = read_super(&mut dev, &mut clk).unwrap_err();
+                // an engine bit this build does not know is refused as a newer format first
+                if bad & !FEATURES_KNOWN == 0 {
+                    assert!(format!("{e:?}").contains("omap pile tier"), "{e:?}");
+                }
+                let after = disk.image();
+                for block in [0, 1] {
+                    assert_eq!(before.read_lba(block), after.read_lba(block));
+                }
+            }
+        }
+    }
+
+    /// Filing references (adr 0815 am. 26): mkfs sets `FEAT_PILE_FILE_REF` with the pile tier unless asked not to, never
+    /// without it; a copy holding the bit without the pile tier is refused at mount and nothing is rewritten.
+    #[test]
+    fn pile_filing_references_come_with_the_pile_tier_only() {
+        let feats = |p: &MkfsParams| {
+            let disk = SimDisk::new(SimConfig::new(64 << 20));
+            let (mut dev, mut clk) = (disk.queue(), SimClock::default());
+            mkfs(&mut dev, &mut clk, p).unwrap().0.features
+        };
+        let pile = MkfsParams {
+            omap_pile: true,
+            ..small()
+        };
+        assert_ne!(feats(&pile) & FEAT_PILE_FILE_REF, 0);
+        let copy = MkfsParams {
+            pile_file_ref: false,
+            ..pile.clone()
+        };
+        assert_eq!(
+            feats(&copy) & (FEAT_PILE_FILE_REF | FEAT_OMAP_PILE),
+            FEAT_OMAP_PILE
+        );
+        assert_eq!(feats(&small()) & FEAT_PILE_FILE_REF, 0);
+        for copy in [0, 1] {
+            let disk = SimDisk::new(SimConfig::new(64 << 20));
+            let (mut dev, mut clk) = (disk.queue(), SimClock::default());
+            let (mut sb, _) = mkfs(&mut dev, &mut clk, &pile).unwrap();
+            sb.features &= !FEAT_OMAP_PILE;
+            Sio::new(&mut dev, &mut clk)
+                .write_one(copy, &sb.encode())
+                .unwrap();
+            let before = disk.image();
+            let e = read_super(&mut dev, &mut clk).unwrap_err();
+            assert!(format!("{e:?}").contains("pile filing references"), "{e:?}");
+            let after = disk.image();
+            for block in [0, 1] {
+                assert_eq!(before.read_lba(block), after.read_lba(block));
+            }
+        }
+    }
+
     /// The upgrade mark (adr 0611) round-trips with its step id; a mark without an id is a damaged copy.
     #[test]
     fn upgrading_mark_roundtrip() {
@@ -2069,7 +2529,6 @@ mod tests {
         assert_eq!(Superblock::decode(&sb.encode()).unwrap().upgrading, 0);
     }
 
-    #[cfg(feature = "elastic")]
     #[test]
     fn chunked_mkfs_mount_roundtrip() {
         let disk = SimDisk::new(SimConfig::new(64 << 20));
@@ -2122,16 +2581,6 @@ mod tests {
         assert!(expand(&mut dev, &mut clk).is_err());
     }
 
-    #[cfg(not(feature = "elastic"))]
-    #[test]
-    fn chunked_mkfs_needs_the_feature() {
-        let p = MkfsParams {
-            chunked: true,
-            ..small()
-        };
-        assert!(plan(64 << 8, &p).is_err());
-    }
-
     #[test]
     fn superblock_copy_fallback_and_corruption() {
         let disk = SimDisk::new(SimConfig::new(64 << 20));
@@ -2180,9 +2629,7 @@ mod tests {
         let mut clk = SimClock::default();
         let (mut sb, _) = mkfs(&mut dev, &mut clk, &small()).unwrap();
         sb.features |= FEAT_OMAP_SPLINTERDB | FEAT_OMAP_LSM;
-        Sio::new(&mut dev, &mut clk)
-            .write_one(1, &sb.encode())
-            .unwrap();
+        write_super_copy(&mut dev, &mut clk, 1, &sb.encode()).unwrap();
         let writes = disk.stats().write_lbas;
         assert!(matches!(
             read_super(&mut dev, &mut clk),
@@ -2213,9 +2660,13 @@ mod tests {
                 0u64,
                 &(|s: &mut Superblock| s.features |= 1 << 40) as &dyn Fn(&mut Superblock),
             ),
-            (0, &|s: &mut Superblock| s.version = 0), // an older format
-            (1, &|s: &mut Superblock| s.version = 0),
+            // Format 2 stores use the old onode-only OMAP identity.
+            (0, &|s: &mut Superblock| s.version = 2),
+            (1, &|s: &mut Superblock| s.version = 2),
             (1, &|s: &mut Superblock| s.features |= 1 << 63),
+            // ADR 0593 am. 3: the time-keyed dedup layout is incompatible, even with only one old copy.
+            (0, &|s: &mut Superblock| s.features |= 262144),
+            (1, &|s: &mut Superblock| s.features |= 262144),
             (1, &|s: &mut Superblock| s.version = FORMAT_VERSION + 1),
         ] {
             mark(0, &|_| {});
@@ -2229,6 +2680,114 @@ mod tests {
                 }
                 Err(StoreError::Newer(m)) => assert!(m.contains("downgrade not possible"), "{m}"),
                 r => panic!("copy {copy}: {r:?}"),
+            }
+        }
+    }
+
+    /// `prepare --wipe` re-creates an OSD whose store this build cannot mount (adr 0611 S1: "re-mkfs this OSD"): the
+    /// head of an older format reads with its identity; the mount path still refuses it, a newer store still refuses.
+    #[test]
+    fn an_older_format_head_reads_for_a_wipe_only() {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        let mut dev = disk.queue();
+        let mut clk = SimClock::default();
+        let (sb, _) = mkfs(&mut dev, &mut clk, &small()).unwrap();
+        let mark = |f: &dyn Fn(&mut Superblock)| {
+            let mut s = sb.clone();
+            f(&mut s);
+            let mut dev = disk.queue();
+            let mut clk = SimClock::default();
+            for copy in [0, 1] {
+                Sio::new(&mut dev, &mut clk)
+                    .write_one(copy, &s.encode())
+                    .unwrap();
+            }
+        };
+        mark(&|s| s.version = FORMAT_VERSION - 1);
+        let old = read_super_for_wipe(&mut dev, &mut clk).unwrap();
+        assert_eq!(old.version, FORMAT_VERSION - 1);
+        assert_eq!(old.osd_fsid, sb.osd_fsid);
+        assert_eq!(old.cluster_fsid, sb.cluster_fsid);
+        assert!(matches!(
+            read_super_only(&mut dev, &mut clk),
+            Err(StoreError::Corrupt(_))
+        ));
+        mark(&|s| s.version = FORMAT_VERSION + 1);
+        assert!(matches!(
+            read_super_for_wipe(&mut dev, &mut clk),
+            Err(StoreError::Newer(_))
+        ));
+        // a bit an older format used and this build retired (format 2's time-keyed dedup `1 << 18`) reads as older;
+        // the same bit on a current-version copy is a newer build's
+        assert_eq!(FEATURES_KNOWN & (1 << 18), 0);
+        mark(&|s| {
+            s.version = FORMAT_VERSION - 1;
+            s.features |= 1 << 18;
+        });
+        assert_eq!(
+            read_super_for_wipe(&mut dev, &mut clk).unwrap().osd_fsid,
+            sb.osd_fsid
+        );
+        mark(&|s| s.features |= 1 << 18);
+        assert!(matches!(
+            read_super_for_wipe(&mut dev, &mut clk),
+            Err(StoreError::Newer(_))
+        ));
+        mark(&|_| {});
+        assert_eq!(
+            read_super_for_wipe(&mut dev, &mut clk).unwrap().version,
+            FORMAT_VERSION
+        ); // mixed copies: an older copy next to a current, an encrypted, another identity or a newer one never picks a
+        // side
+        let one = |copy: u64, f: &dyn Fn(&mut Superblock)| {
+            let mut s = sb.clone();
+            f(&mut s);
+            let mut dev = disk.queue();
+            let mut clk = SimClock::default();
+            Sio::new(&mut dev, &mut clk)
+                .write_one(copy, &s.encode())
+                .unwrap();
+        };
+        type Mark<'a> = &'a dyn Fn(&mut Superblock);
+        // two current-version copies that name different OSDs refuse too
+        one(0, &|_| {});
+        one(1, &|s| s.osd_fsid = [9; 16]);
+        assert!(matches!(
+            read_super_for_wipe(&mut dev, &mut clk),
+            Err(StoreError::Corrupt(_))
+        ));
+        let cases: [(Mark, bool); 5] = [
+            (
+                &|s| {
+                    s.version = FORMAT_VERSION - 1;
+                    s.cluster_fsid = [8; 16];
+                },
+                false,
+            ),
+            (&|_| {}, false),
+            (
+                &|s| {
+                    s.version = FORMAT_VERSION - 1;
+                    s.features |= FEAT_ENCRYPTED;
+                },
+                false,
+            ),
+            (
+                &|s| {
+                    s.version = FORMAT_VERSION - 1;
+                    s.osd_fsid = [9; 16];
+                },
+                false,
+            ),
+            (&|s| s.version = FORMAT_VERSION + 1, true),
+        ];
+        for (other, newer) in cases {
+            one(0, &|s| s.version = FORMAT_VERSION - 1);
+            one(1, other);
+            match read_super_for_wipe(&mut dev, &mut clk) {
+                Err(StoreError::Newer(_)) if newer => {}
+                Err(StoreError::Corrupt(m)) if !newer => assert!(m.contains("disagree"), "{m}"),
+                r => panic!("mixed copies: {r:?}"),
             }
         }
     }
@@ -2287,7 +2846,6 @@ mod tests {
 
     /// C1: CRC-valid but out-of-range superblock values are `Corrupt` at read_super, never a panic or a wrapped
     /// address later in the mount.
-    #[cfg(feature = "elastic")]
     #[test]
     fn crc_valid_out_of_range_superblock_is_corrupt() {
         let disk = SimDisk::new(SimConfig::new(64 << 20));
@@ -2303,9 +2861,7 @@ mod tests {
         let put = |s: &Superblock| {
             let mut dev = disk.queue();
             let mut clk = SimClock::default();
-            let mut io = Sio::new(&mut dev, &mut clk);
-            io.write_one(0, &s.encode()).unwrap();
-            io.write_one(1, &s.encode()).unwrap();
+            write_super_copies(&mut dev, &mut clk, &s.encode()).unwrap();
         };
         let mut s = sb.clone();
         s.chunk_blocks = 128;
@@ -2355,11 +2911,9 @@ mod tests {
         let write = |s: &Superblock, dir: Option<(u64, &[u8])>| {
             let mut dev = disk.queue();
             let mut clk = SimClock::default();
-            let mut io = Sio::new(&mut dev, &mut clk);
-            io.write_one(0, &s.encode()).unwrap();
-            io.write_one(1, &s.encode()).unwrap();
+            write_super_copies(&mut dev, &mut clk, &s.encode()).unwrap();
             if let Some((blk, dir)) = dir {
-                io.write_one(blk, dir).unwrap();
+                Sio::new(&mut dev, &mut clk).write_one(blk, dir).unwrap();
             }
         };
         let mut check = |what: &str| match read_super(&mut dev, &mut clk) {
@@ -2429,7 +2983,6 @@ mod tests {
 
     /// S5: a chunked shard whose data space holds no whole base chunk is refused by `plan`: mkfs never writes a
     /// directory its own `read_super` refuses (or an allocator over an empty base).
-    #[cfg(feature = "elastic")]
     #[test]
     fn chunked_plan_refuses_a_shard_without_a_base_chunk() {
         // 64 MiB, 4 shards of 4080 blocks: 3700 data blocks = 3 chunks of 1024, 25 % of them rounds to no base chunk
@@ -2578,6 +3131,39 @@ mod tests {
             mkfs(&mut disk.queue(), &mut clk, &small()),
             Err(StoreError::BadGeometry(_))
         ));
+    }
+
+    /// ECNV-1: a cache state read only from sysfs (Identify refused, `cache_attested: false`) is no proof that the
+    /// drive has no volatile cache (the `klinear` rule). A store with the operator's explicit allow-volatile override
+    /// (`plp == false`) opens on that path; a PLP store is refused.
+    #[test]
+    fn plp_store_refuses_an_unattested_cache_state() {
+        let mut clk = SimClock::default();
+        let mut cfg = SimConfig::new(64 << 20);
+        cfg.cache_attested = false;
+        let disk = SimDisk::new(cfg.clone());
+        let mut dev = disk.queue();
+        assert_eq!(
+            mkfs(&mut dev, &mut clk, &small()).unwrap_err(),
+            StoreError::UnattestedCache
+        );
+        let mut p = small();
+        p.allow_volatile_cache = true;
+        let (sb, _) = mkfs(&mut dev, &mut clk, &p).unwrap();
+        assert!(!sb.plp);
+        // the recorded override lets the store open on the sysfs-only path
+        let disk = SimDisk::from_image(&disk.image(), cfg.clone());
+        read_super(&mut disk.queue(), &mut clk).unwrap();
+        // a PLP store (formatted on an attested device) is refused once the cache state is only read from sysfs
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        let mut dev = disk.queue();
+        let (sb, _) = mkfs(&mut dev, &mut clk, &small()).unwrap();
+        assert!(sb.plp);
+        let disk = SimDisk::from_image(&disk.image(), cfg);
+        assert_eq!(
+            read_super(&mut disk.queue(), &mut clk).unwrap_err(),
+            StoreError::UnattestedCache
+        );
     }
 
     #[test]

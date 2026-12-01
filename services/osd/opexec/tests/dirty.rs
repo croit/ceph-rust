@@ -38,7 +38,7 @@ fn w(name: &str, ops: Vec<OsdOp>) -> MOSDOp {
 }
 fn snapc(mut m: MOSDOp, seq: u64, snaps: &[u64]) -> MOSDOp {
     m.snap_seq = seq;
-    m.snaps = snaps.to_vec();
+    m.snaps = snaps.into();
     m
 }
 

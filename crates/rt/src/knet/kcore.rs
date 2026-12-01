@@ -7,9 +7,10 @@
 //! with io_uring completions as the network input.
 use super::{KNet, Waited};
 use crate::{Idle, XPort};
+use osd::liveness::{Phase, note_phase};
 use osd::{Backend, Osd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Longest sleep of a deep-idle core: the store sweep (1 ms) runs at least this often; also the first-op-after-idle latency
@@ -231,6 +232,9 @@ pub struct KCore {
     tl: bool,
     /// Phase ends of the current iteration (after net poll, after timers).
     phase_at: [Duration; 2],
+    /// Liveness slot this core publishes its loop phase and entry time to (`Osd::phase_slot`,
+    /// `osd::liveness::note_phase`): a wedged core names the phase it stopped in. `None` = not supervised (tests, tools).
+    liveness: Option<&'static AtomicU64>,
     /// Lab diag (`NV_PHASE`): ends of the store phase's parts (store poll, cross-core pump; timers end at `phase_at[1]`).
     store_at: [Duration; 2],
     /// Lab diag (`NV_PHASE`): end of the last idle iteration's body (before its ring sleep).
@@ -290,6 +294,7 @@ impl KCore {
                 _ => false,
             },
             phase_at: [Duration::ZERO; 2],
+            liveness: None,
             store_at: [Duration::ZERO; 2],
             idle_end: Duration::ZERO,
             io_at: IterIo::default(),
@@ -362,7 +367,7 @@ impl KCore {
         x: &mut Option<&mut XPort>,
         driven: &mut bool,
     ) -> bool {
-        let now = self.t0.elapsed(); // the only clock read of the iteration
+        let now = self.t0.elapsed(); // one time for the iteration’s scheduling decisions
         // lab diag: the counters now = at the end of the previous iteration (its stall line reports the deltas)
         let io = (self.phase_diag > 0).then(|| IterIo::of(&self.net.stats, x.as_deref()));
         if self.prev_work {
@@ -446,12 +451,16 @@ impl KCore {
         }
         self.prev_now = now;
         let mut work = false;
+        // the liveness slot names the phase a wedged core stopped in; entries without a clock read of their own (the
+        // flushes, the cross-core pump, the timers) report the time since the most recent stamp of the iteration
+        note_phase(self.liveness, Phase::NetPoll, now);
         // stamp BEFORE the ring is reaped and decoded: rx_poll->routed = the TCP read + msgr2 decode of this iteration
         osd.trace_rx_polled();
         if self.net.poll(osd, now) {
             *driven = true;
             work = true;
         }
+        note_phase(self.liveness, Phase::Output, now);
         // what this pass queued for other cores (ops decoded here for their PG cores, repops, replies) leaves before the
         // store poll, whose checkpoint step may take a while (adr 0021 am. 80)
         if let Some(x) = x.as_deref_mut()
@@ -467,12 +476,14 @@ impl KCore {
             osd.apply_late();
         }
         self.phase_at[0] = self.t0.elapsed();
-        if osd.poll_store(now) {
+        note_phase(self.liveness, Phase::StorePoll, self.phase_at[0]);
+        if osd.poll_store_completions(now) {
             *driven = true;
         }
         if self.phase_diag > 0 {
             self.store_at[0] = self.t0.elapsed();
         }
+        note_phase(self.liveness, Phase::CrossCorePump, self.phase_at[0]);
         if let Some(x) = x.as_deref_mut()
             && x.pump_with(osd, now, &mut |o| {
                 if self.net.flush_out(o) {
@@ -485,11 +496,16 @@ impl KCore {
         if self.phase_diag > 0 {
             self.store_at[1] = self.t0.elapsed();
         }
+        if osd.poll_dedup_write(now) {
+            *driven = true;
+        }
+        note_phase(self.liveness, Phase::Timers, self.phase_at[0]);
         if self.osd_due.is_some_and(|d| d <= now) {
             osd.on_timer(now);
             *driven = true;
         }
         self.phase_at[1] = self.t0.elapsed();
+        note_phase(self.liveness, Phase::Output, self.phase_at[1]);
         // every iteration: output queued outside a "driven" producer leaves before the core parks (adr 0074 am. 4)
         if self.net.output_pass(osd, now, *driven) || *driven {
             self.osd_due = osd.next_timer();
@@ -529,8 +545,9 @@ impl KCore {
         stop: &Arc<AtomicBool>,
         mut log: impl FnMut(osd::LogLine),
     ) -> i32 {
-        osd.start(self.t0.elapsed());
+        osd.start_with_clock(self.t0);
         osd.set_local_send_first(true);
+        self.liveness = osd.phase_slot();
         self.probe_wake();
         let mut driven = true;
         let mut stopping = false;
@@ -556,7 +573,11 @@ impl KCore {
             }
             let work = self.step(osd, &mut x, &mut driven);
             if let Some(l) = self.stall.take() {
-                log(osd::LogLine { prio: 0, text: l });
+                log(osd::LogLine {
+                    prio: 0,
+                    text: l,
+                    ring_only: false,
+                });
             }
             if self.tl
                 && let Some(l) = store::diag::tl_take(self.busy_ns)
@@ -572,6 +593,7 @@ impl KCore {
                         "stall: {l} core={} epoch_ms={ms}",
                         std::thread::current().name().unwrap_or("-")
                     ),
+                    ring_only: false,
                 });
             }
             if let Some(q) = io_late.take() {
@@ -606,6 +628,8 @@ impl KCore {
             }
             self.idle_iters += 1;
             osd.note_idle_iter();
+            // the ring sleep (or spin) of this iteration, stamped with the last clock read of it
+            note_phase(self.liveness, Phase::IdleSleep, self.prev_now);
             match self.idle {
                 Idle::Spin => std::hint::spin_loop(),
                 Idle::Sleep => {
@@ -637,6 +661,14 @@ impl KCore {
                         for d in [self.osd_due, self.net.next_due()].into_iter().flatten() {
                             cap = cap.min(d.saturating_sub(self.prev_now));
                         }
+                        // The gate used the pass timestamp. If quiet began during the pass, poll again before sleeping.
+                        if let Some(d) = osd.dedup_write_deadline(self.prev_now) {
+                            let left = d.saturating_sub(self.t0.elapsed());
+                            if left.is_zero() {
+                                continue;
+                            }
+                            cap = cap.min(left);
+                        }
                         // RDMA: request a CQ event, put its channel into the ring and look at the CQ once more; a
                         // completion that arrived before the arming raises no event (verbs rule), so work found here
                         // means no sleep
@@ -645,6 +677,8 @@ impl KCore {
                             driven = true;
                             continue;
                         }
+                        // the store ring's completions end the sleep through their wake slot, armed below while the
+                        // store has IO in flight
                         if !quiet && store_irq {
                             #[cfg(feature = "kernel-nvme")]
                             if nvme::kdev::thread_ready() {
@@ -655,11 +689,9 @@ impl KCore {
                         // the last re-check, after the sleep is announced; only a sleep that happens is booked (the
                         // output audit of adr 0074 am. 4 included)
                         let end = self.net.wait_if(cap, || {
-                            let idle = x
-                                .as_deref()
-                                .is_none_or(|x| x.inbox_empty() && !x.backlog_movable())
-                                && !osd.input_resumable()
-                                && !osd.handed_work();
+                            let idle = osd.core_idle()
+                                && x.as_deref()
+                                    .is_none_or(|x| x.inbox_idle(osd) && !x.backlog_movable());
                             if idle {
                                 osd.note_park();
                             }
@@ -697,6 +729,7 @@ impl KCore {
                 Err(e) => log(osd::LogLine {
                     prio: 0,
                     text: format!("knet: store device ring: {e} (store completions polled)"),
+                    ring_only: false,
                 }),
             }
         }
@@ -726,8 +759,8 @@ fn iter_diag() -> String {
 
 /// Lab diag (`NV_PHASE`): transport and cross-core counters of one core at an iteration boundary. Two snapshots give
 /// what one iteration received, sent and handled: a long net phase that drained many sockets (bytes, completions,
-/// re-reap passes) differs from one long completion that ran an op inline (`cqe_peak`), and a long cross-core pump
-/// shows its messages by kind.
+/// re-reap passes) differs from one long completion that ran an op inline (`cqe_peak`, the longest reap batch of the
+/// iteration), and a long cross-core pump shows its messages by kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct IterIo {
     rx_bytes: u64,
@@ -735,7 +768,8 @@ struct IterIo {
     tx_bytes: u64,
     tx_cqes: u64,
     more: u64,
-    /// Longest single completion handler since the last reset (ns) and its kind.
+    /// Longest reap batch of completions since the last reset (ns) and its kind: the completion's kind when the batch
+    /// held one, `batch` when it held more (the diagnostics time the batch, not each completion; MSGR-5).
     cqe_peak: (u64, u64),
     /// Cross-core messages handled by kind (op, wire, other): count, ns (`XPort::msg_stat`, kept under `NV_PHASE`).
     xmsg: [(u64, u64); 3],

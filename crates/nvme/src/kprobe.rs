@@ -68,11 +68,17 @@ fn identify_ns_cmd_for(nsid: u32, buf: &mut [u8]) -> AdminCmd {
 
 /// Get Log Page 0x02 (SMART / Health, global nsid), 512 bytes.
 fn smart_cmd(buf: &mut [u8]) -> AdminCmd {
-    // CDW10: log page id 0x02, NUMD = dwords - 1 (0's based)
+    log_cmd(0x02, u32::MAX, false, buf)
+}
+
+/// Get Log Page `log_id` (global nsid) into `buf`: NUMD from its length, RAE (bit 15) set only where a read must not
+/// clear asynchronous events (the Error Information log).
+fn log_cmd(log_id: u8, nsid: u32, rae: bool, buf: &mut [u8]) -> AdminCmd {
+    let numd = (buf.len() as u32 / 4).saturating_sub(1);
     AdminCmd::data_in(
         0x02,
-        u32::MAX,
-        0x02 | ((buf.len() as u32 / 4 - 1) << 16),
+        nsid,
+        u32::from(log_id) | (u32::from(rae) << 15) | (numd << 16),
         buf,
     )
 }
@@ -206,6 +212,19 @@ impl KernelProbe {
         }
     }
 
+    /// Identify Controller + Identify Namespace of this namespace node (both read-only admin commands the kernel allows
+    /// on a read-only open): the pages of the smartctl-style device-health document.
+    pub fn identify(&self) -> Result<crate::health::Identify, SmartError> {
+        let mut c = vec![0u8; 4096];
+        self.admin_cmd_denied(identify_cmd(&mut c))?;
+        let name = self.0.file_name().unwrap_or_default().to_string_lossy();
+        let nsid = crate::health::namespace_id(&name);
+        let mut n = vec![0u8; 4096];
+        self.admin_cmd_denied(identify_ns_cmd_for(nsid, &mut n))?;
+        crate::health::Identify::parse(&c, &n, nsid)
+            .ok_or_else(|| SmartError::Failed("short identify page".to_owned()))
+    }
+
     /// Raw Identify Controller page (4096 bytes; read-only admin command).
     pub fn identify_ctrl_raw(&self) -> Result<Vec<u8>, String> {
         let mut b = vec![0u8; 4096];
@@ -226,6 +245,12 @@ impl KernelProbe {
         self.admin_cmd_denied(smart_cmd(&mut b))?;
         Ok(b)
     }
+
+    /// Get Log Page `log_id` (broadcast NSID) into `buf`: the device-health logs of the direct route (read-only admin
+    /// commands). `rae` keeps the read from clearing asynchronous events (the Error Information log).
+    pub fn get_log(&self, log_id: u8, rae: bool, buf: &mut [u8]) -> Result<(), SmartError> {
+        self.admin_cmd_denied(log_cmd(log_id, u32::MAX, rae, buf))
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +264,19 @@ mod tests {
         let mut b = [0u8; 512];
         let c = smart_cmd(&mut b);
         assert_eq!((c.opcode, c.nsid, c.cdw10), (0x02, u32::MAX, 0x007f_0002));
+        // the device-health logs: NUMD from the buffer, RAE only on the error log
+        let mut b = [0u8; 16 * 64];
+        let c = log_cmd(0x01, u32::MAX, true, &mut b);
+        assert_eq!(
+            (c.opcode, c.nsid, c.cdw10, c.data_len),
+            (0x02, u32::MAX, 0x00ff_8001, 1024)
+        );
+        let mut b = [0u8; 564];
+        let c = log_cmd(0x06, u32::MAX, false, &mut b);
+        assert_eq!(
+            (c.opcode, c.nsid, c.cdw10, c.data_len),
+            (0x02, u32::MAX, 0x008c_0006, 564)
+        );
         let mut b = vec![0u8; 4096];
         let c = identify_cmd(&mut b);
         assert_eq!((c.opcode, c.cdw10, c.data_len), (0x06, 1, 4096));

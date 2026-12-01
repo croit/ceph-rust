@@ -127,9 +127,13 @@ impl MissingSet {
     pub fn revise_have(&mut self, oid: &Hobject, have: Eversion) {
         self.track(oid, |m| m.revise_have(oid, have));
     }
-    /// Object recovered at `v`.
+    /// Object data recovered at `v`.
     pub fn got(&mut self, oid: &Hobject, v: Eversion) -> bool {
         self.track(oid, |m| m.got(oid, v))
+    }
+    /// Object removal completed at `v`.
+    pub fn got_delete(&mut self, oid: &Hobject, v: Eversion) -> bool {
+        self.track(oid, |m| m.got_delete(oid, v))
     }
     pub fn rm(&mut self, oid: &Hobject) {
         self.track(oid, |m| m.rm(oid));
@@ -221,10 +225,14 @@ pub struct Trimmed {
     /// gone, so the store drops the persisted dups below it as one key range without reading them. A dropped and a
     /// kept record of the same version (extra request ids) both persist.
     pub dups_from: Option<Eversion>,
-    /// The persisted dups cannot be derived from "trimmed entries at or above `dups_from`": a trimmed entry older than
-    /// the dup window was not made a dup but lies above a kept (older) record, or a dropped and a kept record share a
-    /// version. The PG then also sends the full dup list ([`crate::store::StoreOp::LogDups`]). Rare: only a trim far
-    /// beyond the window, or extra request ids on the boundary entry.
+    /// Version range `(first, last)` of the trimmed entries that did not become dup records because they are older
+    /// than the dup window (`None`: every trimmed entry was made a dup). One contiguous range (the log is
+    /// version-ordered): a store that keeps trimmed entries as its dup source drops it (the part below `dups_from` is
+    /// already gone) instead of rewriting the whole dup list.
+    pub skipped: Option<(Eversion, Eversion)>,
+    /// A dropped and a kept dup record share a version (extra request ids on the boundary entry), so the derived form
+    /// "one record per request id of every retained entry" would resurrect a record that is gone: the PG then also
+    /// sends the full dup list ([`crate::store::StoreOp::LogDups`]). Rare: only extra request ids on the boundary.
     pub dups_rewrite: bool,
 }
 
@@ -489,6 +497,7 @@ impl IndexedLog {
         if to <= self.log.tail {
             return Trimmed {
                 dups_from: self.log.dups.front().map(|d| d.version),
+                skipped: None,
                 dups_rewrite: false,
             };
         }
@@ -499,7 +508,7 @@ impl IndexedLog {
             head_v.saturating_sub(cfg.log_dups_tracked.saturating_sub(1))
         };
         let n = self.prefix_le(to);
-        let mut skipped = None;
+        let mut skipped: Option<(Eversion, Eversion)> = None;
         for e in self.log.log.range(..n) {
             if self.objects.get(&e.soid).is_some_and(|x| x.0 == e.version) {
                 self.objects.remove(&e.soid);
@@ -518,7 +527,11 @@ impl IndexedLog {
                     self.log.dups.push_back(d);
                 }
             } else {
-                skipped = Some(e.version);
+                // versions ascend in the log: the skipped entries are one contiguous prefix of the trimmed range
+                skipped = Some(match skipped {
+                    Some((lo, _)) => (lo, e.version),
+                    None => (e.version, e.version),
+                });
             }
         }
         self.log.log.drain(..n);
@@ -543,13 +556,19 @@ impl IndexedLog {
         let dups_from = self.log.dups.front().map(|d| d.version);
         Trimmed {
             dups_from,
-            dups_rewrite: dups_from
-                .is_some_and(|f| skipped.is_some_and(|s| s >= f) || last_dropped == Some(f)),
+            skipped,
+            // The persisted dups are derivable from the retained entries when (a) no retained (trimmed) entry above
+            // `dups_from` was skipped -- `skipped` names exactly those, and the store drops that key range -- and
+            // (b) no dropped record shares a version with a kept one: `drain(..drop)` takes the oldest records, so a
+            // dropped version is <= `dups_from`, and only the boundary version can carry an extra request id that is
+            // dropped while its sibling record stays. Then the entry (source of records for all its request ids on
+            // load) would bring the dropped record back, and only the full list can express the difference.
+            dups_rewrite: dups_from.is_some_and(|f| last_dropped == Some(f)),
         }
     }
     /// Entries to send after `since` (spec 6.6). The slice tail is accurate: the version of
     /// our newest entry <= `since` (our own tail if none), so a receiver whose entries above
-    /// `since` differ from ours can detect the divergence. Same rule as `pgwire::PgLog::copy_after`.
+    /// `since` differ from ours can detect the divergence.
     pub fn copy_after(&self, since: Eversion) -> PgLog {
         let idx = self.log.log.partition_point(|e| e.version <= since);
         let tail = if idx == 0 {
@@ -673,7 +692,9 @@ fn stash_cleanup_ops(ec: &EcRoll, es: &[LogEntry], ops: &mut Vec<StoreOp>) {
     }
 }
 
-/// Per-object processing of divergent entries (spec 7.3); `ec` enables case 4 and the stash cleanup.
+/// Per-object processing of divergent entries (spec 7.3); `ec` enables case 4 and the stash cleanup. `live` gets every
+/// object left live at an older state without a push (case 3 leaving missing, case 4, mode O entries that skipped us):
+/// it may hold a link again (rule P, adr 0777-ec-dedup-source-linking 5).
 fn process_divergent(
     log: &IndexedLog,
     info: &PgInfo,
@@ -681,6 +702,7 @@ fn process_divergent(
     ops: &mut Vec<StoreOp>,
     divergent: Vec<LogEntry>,
     ec: Option<&EcRoll>,
+    live: &mut Vec<Hobject>,
 ) {
     let mut by_obj: BTreeMap<Hobject, Vec<LogEntry>> = BTreeMap::new();
     for e in divergent {
@@ -708,10 +730,42 @@ fn process_divergent(
             continue;
         }
         let prior = es[0].prior_version;
-        // what a recovery of the object must reach: the prior version, or a newer authoritative entry that skipped our
-        // NP shard (it left the prior shard bytes valid, but the object, and so the recovery source, is at that version;
-        // `add_next_event` keeps a missing item's need at the newest entry the same way)
-        let need = log.newest_for(&oid).map_or(prior, |v| v.max(prior));
+        // A sparse shard may first see a divergent write whose predecessor was
+        // never authoritative. Retained authoritative history wins over that
+        // predecessor, even when it is older. Outside the retained window an
+        // old prior remains valid; an unproven sparse-log prior needs the current
+        // authoritative source version instead of a fabricated exact version.
+        let authoritative = log.entry_for(&oid);
+        let unproven =
+            ec.is_some_and(|e| e.ctx.opt) && authoritative.is_none() && prior > log.tail();
+        let need = authoritative.map_or_else(
+            || {
+                if unproven {
+                    crate::damage::NEED_ANY
+                } else {
+                    prior
+                }
+            },
+            |e| e.version,
+        );
+        let prior_proven = prior == Eversion::default()
+            || prior <= log.tail()
+            || log
+                .log
+                .log
+                .binary_search_by(|e| e.version.cmp(&prior))
+                .ok()
+                .is_some_and(|i| log.log.log[i].object_is_indexed() && log.log.log[i].soid == oid);
+        if ec.is_some_and(|e| e.ctx.opt) && authoritative.is_some_and(|e| e.is_delete()) {
+            // The authoritative object is gone; undoing a divergent creation or
+            // modification must not resurrect it as a non-delete missing item.
+            ops.push(StoreOp::RemoveObject(oid.clone()));
+            if let Some(ec) = ec {
+                stash_cleanup_ops(ec, &es, ops);
+            }
+            missing.rm(&oid);
+            continue;
+        }
         if let Some(ec) = ec.filter(|e| e.ctx.opt) {
             // mode O (spec 6.2): partial writes that skipped our shard left nothing here to undo; the object's prior
             // version still comes from the first divergent entry
@@ -721,10 +775,14 @@ fn process_divergent(
                     missing.rm(&oid);
                     ops.push(StoreOp::RemoveObject(oid.clone()));
                 } else if let Some(it) = missing.get(&oid) {
-                    if it.have == prior {
+                    if prior_proven && it.have == prior {
                         missing.rm(&oid);
+                        live.push(oid);
                     } else {
                         missing.revise_need(oid.clone(), need, false);
+                        if !prior_proven {
+                            missing.forget_have(&oid);
+                        }
                     }
                 }
                 continue;
@@ -759,20 +817,30 @@ fn process_divergent(
             }
         } else if let Some(it) = missing.get(&oid) {
             // case 3
-            if it.have == prior {
+            if prior_proven && it.have == prior {
                 missing.rm(&oid);
+                live.push(oid);
             } else {
                 missing.revise_need(oid.clone(), need, false);
+                if !prior_proven {
+                    missing.forget_have(&oid);
+                    if !known_absent {
+                        ops.push(StoreOp::RemoveObject(oid.clone()));
+                    }
+                }
             }
         } else if let Some(rb) = ec.and_then(|ec| rollback_object(ec, &es)) {
             // case 4 (EC): every divergent entry is rollbackable and above the auth `can_rollback_to`: undo them, the
-            // object is back at its prior version and not missing
+            // local shard is back at its own prior generation and not missing.
+            // Unseen divergent writes skipped this shard; its stash predates all
+            // locally written divergence even if the global prior is unproven.
             if !rb.shard_ops.is_empty() {
                 ops.push(StoreOp::Shard(rb.shard_ops));
             }
             if !rb.snap_ops.is_empty() {
                 ops.push(StoreOp::SnapMap(rb.snap_ops));
             }
+            live.push(oid);
         } else {
             // case 5: delete local copy, recover the prior version
             if !known_absent {
@@ -784,6 +852,41 @@ fn process_divergent(
             missing.add(oid.clone(), need, Eversion::default(), false);
         }
     }
+}
+
+/// Repair old optimized-EC missing items contradicted by retained authoritative
+/// object history. An unrecorded need newer than the retained tail uses the
+/// lower-bound marker, never an inferred deletion. Older trimmed needs remain
+/// exact. Reset have/clean regions before full recovery.
+pub(crate) fn reconcile_ec_missing(
+    log: &IndexedLog,
+    missing: &mut MissingSet,
+    ops: &mut Vec<StoreOp>,
+) -> bool {
+    let revisions: Vec<_> = missing
+        .iter()
+        .filter_map(|(oid, item)| {
+            let (version, deleted) = match log.entry_for(oid) {
+                Some(entry) => (entry.version, entry.is_delete()),
+                None if !item.is_delete() && item.need > log.tail() => {
+                    (crate::damage::NEED_ANY, false)
+                }
+                None => return None,
+            };
+            (item.need > version).then(|| (oid.clone(), version, deleted))
+        })
+        .collect();
+    let changed = !revisions.is_empty();
+    for (oid, version, deleted) in revisions {
+        if deleted && !missing.may_include_deletes() {
+            missing.rm(&oid);
+            ops.push(StoreOp::RemoveObject(oid));
+        } else {
+            missing.revise_need(oid.clone(), version, deleted);
+            missing.forget_have(&oid);
+        }
+    }
+    changed
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -800,11 +903,12 @@ pub fn rewind_divergent_log(
     ops: &mut Vec<StoreOp>,
     newhead: Eversion,
 ) -> Result<(), MergeError> {
-    rewind_divergent_log_x(log, info, missing, ops, newhead, None)
+    rewind_divergent_log_x(log, info, missing, ops, newhead, None, &mut Vec::new())
 }
 
 /// [`rewind_divergent_log`] for an EC shard: rollbackable divergent entries are rolled back (case 4) and the stash
-/// of removed objects is cleaned (`ctx`: geometry of the pool and our shard).
+/// of removed objects is cleaned (`ctx`: geometry of the pool and our shard). `live`: the objects rolled back or left
+/// live at an older state (rule P candidates).
 pub fn rewind_divergent_log_ec(
     log: &mut IndexedLog,
     info: &mut PgInfo,
@@ -812,8 +916,13 @@ pub fn rewind_divergent_log_ec(
     ops: &mut Vec<StoreOp>,
     newhead: Eversion,
     ctx: crate::ecroll::EcCtx,
+    live: &mut Vec<Hobject>,
 ) -> Result<(), MergeError> {
-    rewind_divergent_log_x(log, info, missing, ops, newhead, Some(ctx))
+    rewind_divergent_log_x(log, info, missing, ops, newhead, Some(ctx), live)?;
+    if ctx.opt && reconcile_ec_missing(log, missing, ops) {
+        recompute_last_complete(log, info, missing);
+    }
+    Ok(())
 }
 
 fn rewind_divergent_log_x(
@@ -823,6 +932,7 @@ fn rewind_divergent_log_x(
     ops: &mut Vec<StoreOp>,
     newhead: Eversion,
     ec: Option<crate::ecroll::EcCtx>,
+    live: &mut Vec<Hobject>,
 ) -> Result<(), MergeError> {
     if newhead < log.log.tail {
         return Err(MergeError::NoOverlap);
@@ -842,25 +952,31 @@ fn rewind_divergent_log_x(
         ctx,
         olog_crt: crt0,
     });
-    process_divergent(log, info, missing, ops, divergent, er.as_ref());
+    process_divergent(log, info, missing, ops, divergent, er.as_ref(), live);
     recompute_last_complete(log, info, missing);
     Ok(())
 }
 
 fn merge_dups(l: &mut VecDeque<LogDup>, o: &VecDeque<LogDup>, tail: Eversion) -> bool {
-    let before = l.clone();
-    if l.is_empty() {
-        l.extend(o.iter().cloned());
-    } else {
-        let newest = l.back().unwrap().version;
-        let oldest = l.front().unwrap().version;
-        l.extend(o.iter().filter(|d| d.version > newest).cloned());
-        for d in o.iter().rev().filter(|d| d.version < oldest) {
-            l.push_front(d.clone());
-        }
+    let edge = |d: Option<&LogDup>| d.map_or(Eversion::default(), |d| d.version);
+    let (oldest, newest) = (edge(l.front()), edge(l.back()));
+    let n = l.len();
+    // a dup above the tail is dropped at once: adding it would change nothing
+    l.extend(
+        o.iter()
+            .filter(|d| d.version > newest && d.version <= tail)
+            .cloned(),
+    );
+    for d in o
+        .iter()
+        .rev()
+        .filter(|d| d.version < oldest && d.version <= tail)
+    {
+        l.push_front(d.clone());
     }
+    let added = l.len() - n;
     l.retain(|d| d.version <= tail);
-    *l != before
+    added > 0 || l.len() != n + added
 }
 
 /// `merge_log(oinfo, olog)` (spec 7.2): adopt the authoritative log `olog`.
@@ -872,11 +988,13 @@ pub fn merge_log(
     oinfo: &PgInfo,
     olog: &PgLog,
 ) -> Result<bool, MergeError> {
-    merge_log_x(log, info, missing, ops, oinfo, olog, None)
+    merge_log_x(log, info, missing, ops, oinfo, olog, None, &mut Vec::new())
 }
 
 /// [`merge_log`] for an EC shard (adr 0040): divergent entries roll back, `can_rollback_to` := head while
-/// `rollback_info_trimmed_to` keeps the stash cleanup debt of our older entries.
+/// `rollback_info_trimmed_to` keeps the stash cleanup debt of our older entries. `live` as for
+/// [`rewind_divergent_log_ec`].
+#[expect(clippy::too_many_arguments)]
 pub fn merge_log_ec(
     log: &mut IndexedLog,
     info: &mut PgInfo,
@@ -885,10 +1003,17 @@ pub fn merge_log_ec(
     oinfo: &PgInfo,
     olog: &PgLog,
     ctx: crate::ecroll::EcCtx,
+    live: &mut Vec<Hobject>,
 ) -> Result<bool, MergeError> {
-    merge_log_x(log, info, missing, ops, oinfo, olog, Some(ctx))
+    let changed = merge_log_x(log, info, missing, ops, oinfo, olog, Some(ctx), live)?;
+    let repaired = ctx.opt && reconcile_ec_missing(log, missing, ops);
+    if repaired {
+        recompute_last_complete(log, info, missing);
+    }
+    Ok(changed || repaired)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn merge_log_x(
     log: &mut IndexedLog,
     info: &mut PgInfo,
@@ -897,6 +1022,7 @@ fn merge_log_x(
     oinfo: &PgInfo,
     olog: &PgLog,
     ec: Option<crate::ecroll::EcCtx>,
+    live: &mut Vec<Hobject>,
 ) -> Result<bool, MergeError> {
     let ec_rit = log.log.rollback_info_trimmed_to;
     let ec_crt = log.log.can_rollback_to;
@@ -938,7 +1064,7 @@ fn merge_log_x(
     // 3. rewind if we are ahead
     if olog.head < log.log.head {
         // EC: the divergent entries roll back (case 4) and removed objects give up their stash, as on MOSDPGInfo
-        rewind_divergent_log_x(log, info, missing, ops, olog.head, ec)?;
+        rewind_divergent_log_x(log, info, missing, ops, olog.head, ec, live)?;
         changed = true;
     } else if olog.head > log.log.head {
         // 4. find the cut: newest auth entry <= our head, bounded below by max(ot, orig_tail)
@@ -1010,7 +1136,7 @@ fn merge_log_x(
             ctx,
             olog_crt: olog.can_rollback_to.max(ec_crt),
         });
-        process_divergent(log, info, missing, ops, divergent, er.as_ref());
+        process_divergent(log, info, missing, ops, divergent, er.as_ref(), live);
         log.log.head = olog.head;
         info.last_update = olog.head;
         log.log.can_rollback_to = olog.head;
@@ -1071,7 +1197,11 @@ pub fn proc_replica_log_ec(
     omissing: &mut MissingSet,
     ctx: crate::ecroll::EcCtx,
 ) {
-    proc_replica_log_x(our, oinfo, olog, omissing, Some(ctx))
+    proc_replica_log_x(our, oinfo, olog, omissing, Some(ctx));
+    if ctx.opt && reconcile_ec_missing(our, omissing, &mut Vec::new()) {
+        recompute_last_complete(our, oinfo, omissing);
+        oinfo.last_complete = oinfo.last_complete.min(oinfo.last_update);
+    }
 }
 
 fn proc_replica_log_x(
@@ -1100,7 +1230,17 @@ fn proc_replica_log_x(
             let mut copy = IndexedLog::new(olog.clone());
             let mut sink = Vec::new();
             // `lu` is never below the copy's tail (bounded by `olog.tail`): the rewind itself writes `lu` into oinfo
-            if rewind_divergent_log_x(&mut copy, oinfo, omissing, &mut sink, lu, ec).is_ok() {
+            if rewind_divergent_log_x(
+                &mut copy,
+                oinfo,
+                omissing,
+                &mut sink,
+                lu,
+                ec,
+                &mut Vec::new(),
+            )
+            .is_ok()
+            {
                 // 21.2.0 B5: partial-write coverage past the rolled-back head is void
                 crate::ecopt::clamp_pwlc(oinfo, lu);
             }
@@ -1162,6 +1302,94 @@ pub(crate) fn decode_log_entries(
         return Err(denc::Error::TrailingBytes(d.remaining()));
     }
     Ok((es, encs))
+}
+
+#[cfg(test)]
+mod dup_merge_tests {
+    use super::*;
+    use denc::types::Eversion;
+
+    fn dup(v: u64) -> LogDup {
+        LogDup {
+            version: Eversion::new(3, v),
+            ..Default::default()
+        }
+    }
+
+    fn versions(l: &VecDeque<LogDup>) -> Vec<u64> {
+        l.iter().map(|d| d.version.version).collect()
+    }
+
+    /// `merge_dups` reports a change exactly when the final list differs: new dups above and below, the tail trim, and
+    /// nothing at all for a merge that adds and trims nothing (also when the added dup is dropped by the trim again).
+    #[test]
+    fn merge_dups_reports_a_change_only_when_the_list_changes() {
+        let tail = Eversion::new(3, 20);
+        let mut l = VecDeque::from([dup(5), dup(6)]);
+        assert!(
+            !merge_dups(&mut l, &VecDeque::new(), tail),
+            "nothing to merge"
+        );
+        assert!(
+            !merge_dups(&mut l, &VecDeque::from([dup(5), dup(6)]), tail),
+            "the same dups are no change"
+        );
+        assert!(merge_dups(&mut l, &VecDeque::from([dup(2), dup(9)]), tail));
+        assert_eq!(versions(&l), vec![2, 5, 6, 9], "older and newer merged in");
+        assert!(!merge_dups(&mut l, &VecDeque::from([dup(2), dup(9)]), tail));
+        assert!(merge_dups(&mut l, &VecDeque::new(), Eversion::new(3, 6)));
+        assert_eq!(versions(&l), vec![2, 5, 6], "the tail trim is a change");
+        // a dup the trim drops at once changes nothing
+        assert!(!merge_dups(
+            &mut l,
+            &VecDeque::from([dup(9)]),
+            Eversion::new(3, 6)
+        ));
+        // an empty list takes the peer's dups
+        let mut e = VecDeque::new();
+        assert!(merge_dups(&mut e, &VecDeque::from([dup(3), dup(4)]), tail));
+        assert_eq!(versions(&e), vec![3, 4]);
+        assert!(merge_dups(&mut e, &VecDeque::new(), Eversion::new(3, 1)));
+        assert!(e.is_empty(), "trimmed below every dup");
+    }
+
+    /// The change count must agree with "did the final list differ" and the merge must match the reference (dups of the
+    /// peer outside our range are merged in, dups inside it are ignored, everything above the tail goes) for every
+    /// shape of both lists.
+    #[test]
+    fn merge_dups_matches_the_reference_merge() {
+        let all: Vec<u64> = (1..=8).collect();
+        let subsets: Vec<Vec<u64>> = (0u32..1 << 8)
+            .map(|m| {
+                all.iter()
+                    .copied()
+                    .filter(|v| m & (1 << (v - 1)) != 0)
+                    .collect()
+            })
+            .collect();
+        for a in &subsets {
+            for b in &subsets {
+                for tail in [0, 3, 5, 8, 20].map(|v| Eversion::new(3, v)) {
+                    let (oldest, newest) = match (a.first(), a.last()) {
+                        (Some(f), Some(n)) => (*f, *n),
+                        _ => (0, 0),
+                    };
+                    let mut want = a.clone();
+                    want.extend(b.iter().copied().filter(|v| *v < oldest || *v > newest));
+                    want.retain(|v| *v <= tail.version);
+                    want.sort_unstable();
+                    let mut l: VecDeque<LogDup> = a.iter().map(|v| dup(*v)).collect();
+                    let o: VecDeque<LogDup> = b.iter().map(|v| dup(*v)).collect();
+                    assert_eq!(
+                        merge_dups(&mut l, &o, tail),
+                        want != *a,
+                        "a={a:?} b={b:?} tail={tail:?}"
+                    );
+                    assert_eq!(versions(&l), want, "a={a:?} b={b:?} tail={tail:?}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

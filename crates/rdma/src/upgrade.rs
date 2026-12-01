@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Sans-IO half of the msgr2 RDMA upgrade on one core (spec 18, 0469-rdma-transport): the per-connection jobs behind the
@@ -892,6 +892,7 @@ mod tests {
             Release {
                 slots: vec![3],
                 credits: 5,
+                session: None,
             },
         );
         assert!(u.poll().is_none());

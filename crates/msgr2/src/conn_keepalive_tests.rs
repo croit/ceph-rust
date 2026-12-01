@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 use super::*;
@@ -31,6 +31,24 @@ fn ready() -> Connection {
     c.sid = Some(sid);
     c.st = St::Ready;
     c
+}
+
+/// A keepalive stamp past 2106 keeps a valid u32 wire value: it saturates instead of wrapping into the past.
+#[test]
+fn keepalive_stamp_past_2106_saturates_on_the_wire() {
+    let p = keepalive2(Duration::new(u64::from(u32::MAX) + 1, 7));
+    assert_eq!(p.sec, u32::MAX);
+    assert_eq!(p.nsec, 7);
+    // the bytes on the wire are the saturated stamp
+    assert_eq!(
+        p.to_bytes().unwrap(),
+        Keepalive2 {
+            sec: u32::MAX,
+            nsec: 7
+        }
+        .to_bytes()
+        .unwrap()
+    );
 }
 
 /// A KEEPALIVE2 that cannot be encoded must fault the link: swallowing the error would stop the heartbeat silently

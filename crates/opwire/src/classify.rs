@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -50,14 +50,20 @@ pub const fn is_extent_op(o: u16) -> bool {
             | op::CMPEXT
     )
 }
-/// V1 ops that return EOPNOTSUPP (s3.3, s12).
+/// Engine-internal op (dedup linking, `op::is_link_internal`): never valid from a client (-EOPNOTSUPP).
+pub const fn is_internal_only(o: u16) -> bool {
+    op::is_link_internal(o)
+}
+/// Ops only `osd.N` requesters may send (link commit checks and reference removal; -EPERM).
+pub const fn is_osd_only(o: u16) -> bool {
+    matches!(o, op::LINK_HELD | op::UNREF)
+}
+/// V1 ops that return EOPNOTSUPP (s3.3, s12). TMAPUP/TMAPPUT/TMAPGET are implemented (spec osd-tmap.md); TMAP2OMAP
+/// stays later (s6).
 pub const fn is_later(o: u16) -> bool {
     matches!(
         o,
         op::MASKTRUNC
-            | op::TMAPGET
-            | op::TMAPUP
-            | op::TMAPPUT
             | op::TMAP2OMAP
             | op::SETTRUNC
             | op::GET_INTERNAL_VERSIONS
@@ -159,6 +165,12 @@ pub struct OpInfo {
     pub primary_only: bool,
     /// Order wrt writes as a write: may_write, client RWORDERED, or watch PING.
     pub rwordered: bool,
+    /// A ROLLBACK op resolves its snap through the pool's removed-snaps view (the one reader of it after the message
+    /// was built: it is also a write, `may_write` covers the log/dup side).
+    pub rollback: bool,
+    /// Some op is engine-internal ([`is_internal_only`]) / for `osd.N` only ([`is_osd_only`]).
+    pub internal_only: bool,
+    pub osd_only: bool,
     pub cls: Vec<ClsCap>,
 }
 
@@ -173,6 +185,8 @@ impl OpInfo {
             if c & (op::MODE_RD | op::MODE_WR) == 0 {
                 return Err(errno::EINVAL);
             }
+            i.internal_only |= is_internal_only(c);
+            i.osd_only |= is_osd_only(c);
             if is_pg_op(c) {
                 i.pg_op = true;
                 i.primary_only = true;
@@ -202,6 +216,9 @@ impl OpInfo {
             }
             if modifies(c) {
                 i.may_write = true;
+            }
+            if c == op::ROLLBACK {
+                i.rollback = true;
             }
             if reads(c) {
                 i.may_read = true;

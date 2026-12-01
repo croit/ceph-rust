@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -100,7 +100,7 @@ pub fn samples() -> Vec<(&'static str, u16, ClientMsg)> {
             OsdOp::call(b"lock", b"lock", b"inp"),
         ],
         snap_seq: 9,
-        snaps: vec![9, 7, 3],
+        snaps: vec![9, 7, 3].into(),
         retry_attempt: 2,
         features: 0x3f17_ffff_fffd_ffff,
         ..Default::default()

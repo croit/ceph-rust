@@ -145,11 +145,20 @@ fn classic(sorted: &Sorted, doc: Doc) -> Value {
                         (false, false) => "integer",
                     },
                 }),
-                _ if avg => json!({
-                    "avgcount": c.v.avgcount,
-                    "sum": secs(c.v.value),
-                    "avgtime": secs(c.v.value.checked_div(c.v.avgcount).unwrap_or(0)),
-                }),
+                _ if avg => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("avgcount".to_owned(), json!(c.v.avgcount));
+                    m.insert(
+                        "avgtime".to_owned(),
+                        json!(secs(c.v.value.checked_div(c.v.avgcount).unwrap_or(0))),
+                    );
+                    m.insert("sum".to_owned(), json!(secs(c.v.value)));
+                    // classic v21 adds the largest single sample when there is one
+                    if c.max_inc != 0 {
+                        m.insert("max_inc".to_owned(), json!(secs(c.max_inc)));
+                    }
+                    Value::Object(m)
+                }
                 _ if time => json!(secs(c.v.value)),
                 _ => json!(c.v.value),
             };
@@ -226,7 +235,7 @@ fn counter_documents_are_the_classic_json() {
 
 /// The counter names, types and units are pinned in `tests/perf-schema.txt` (`logger counter type metric_type
 /// value_type priority units nick`, sorted): operator dashboards and ceph-exporter read them. Per-PG loggers and the
-/// elastic-pool store counters (`lend_*`, `reclaim_*`, feature `elastic`) are left out. Splinter's feature-only
+/// elastic-pool store counters (`lend_*`, `reclaim_*`) are left out. Splinter's feature-only
 /// additions are pinned separately, not excluded from the assertion. `UPDATE_PERF_NAMES=1` rewrites the common
 /// file only in a build without Splinter; feature additions must be reviewed separately.
 #[test]
@@ -295,7 +304,7 @@ fn counter_bodies_are_built_by_the_admin_socket_threads() {
     use messages::{MCommand, MCommandReply, Message};
     let mut mc = published();
     let p = std::env::temp_dir().join(format!("ctrsnap-{}.asok", std::process::id()));
-    let (srv, link) = crate::asok::start(&p).unwrap();
+    let (srv, link) = crate::asok::start(&p, 0o660).unwrap();
     mc.osds[0].attach_asok(link);
     let cl = mc.client(0);
     mc.osds[0]
@@ -315,7 +324,7 @@ fn counter_bodies_are_built_by_the_admin_socket_threads() {
     let msg = MCommand {
         fsid: mc.fsid,
         cmd: vec![r#"{"prefix":"counter dump","format":"json"}"#.into()],
-        data: vec![],
+        data: vec![].into(),
     }
     .into();
     let reply = |mc: &Mc| {

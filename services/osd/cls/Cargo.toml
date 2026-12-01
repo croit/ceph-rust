@@ -15,13 +15,14 @@ description = "Object classes (lock, rbd) as a static registry over the ClsCtx o
 workspace = true
 
 [features]
-# In-memory ClsCtx implementation (lab/test backend, adr 0024). Off in production.
+# In-memory ClsCtx implementation (internal/test backend, adr 0024). Off in production.
 mem = []
 # Dev tool: examples/capture.rs records classic-OSD transcripts (needs the lab cluster).
 capture = ["dep:oprobe"]
 
 [dependencies]
 denc = { path = "../../../crates/denc" }
+cls-lock = { path = "../../../crates/cls-lock" }
 crc = { path = "../../../crates/crc" }
 oprobe = { path = "../../../tools/oprobe", optional = true }
 

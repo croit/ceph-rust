@@ -49,7 +49,7 @@ fn run() -> Result<(), String> {
         })
         .map_err(|e| format!("admit: {e:?}"))?;
     client
-        .set_deadline_us(token, client.monotonic_us() + 60_000_000)
+        .set_deadline_us(token, client.monotonic_us() + 60_000_000, 60_000_000)
         .map_err(|e| format!("deadline: {e:?}"))?;
     let dispatch = client
         .dispatch(token, route)

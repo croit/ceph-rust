@@ -15,6 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+/// Idle owner wake with a deferred ring item pending (see the module): Linux only, it drives a real io_uring.
+#[cfg(target_os = "linux")]
+#[path = "owner_wake_tests.rs"]
+mod owner_wake_tests;
+
 /// A received message: (connection, bytes, running crc).
 type Got = (u64, Vec<u8>, u32);
 
@@ -52,6 +57,12 @@ struct Mock {
     idle_expired: BTreeSet<u64>,
     progress_calls: u64,
     written: Vec<(u64, usize)>,
+    /// Accept-time placement and steered-dial outcomes the transport reported (`Driver::net_placed`,
+    /// `Driver::net_dial_steered`).
+    placed: Vec<Placed>,
+    dial_steered: Vec<bool>,
+    /// `Driver::dial_owner` answer of this mock (`None` = no source-port steering).
+    dial_owner: Option<u32>,
     paused: bool,
     paused_connections: BTreeSet<u64>,
     flip_admission: Option<u64>,
@@ -191,6 +202,15 @@ impl Driver for Shared {
     }
     fn output_written(&mut self, conn: u64, bytes: usize) {
         self.0.lock().unwrap().written.push((conn, bytes));
+    }
+    fn dial_owner(&self, _conn: u64) -> Option<u32> {
+        self.0.lock().unwrap().dial_owner
+    }
+    fn net_placed(&mut self, how: Placed) {
+        self.0.lock().unwrap().placed.push(how);
+    }
+    fn net_dial_steered(&mut self, steered: bool) {
+        self.0.lock().unwrap().dial_steered.push(steered);
     }
     fn poll_io(&mut self) -> Option<IoCmd> {
         self.0.lock().unwrap().io.pop_front()
@@ -371,6 +391,15 @@ impl Driver for Local {
         self.sh.0.lock().unwrap().secure_puts += 1;
         self.feed_secure(conn, &[]);
     }
+    fn dial_owner(&self, conn: u64) -> Option<u32> {
+        self.sh.dial_owner(conn)
+    }
+    fn net_placed(&mut self, how: Placed) {
+        self.sh.net_placed(how);
+    }
+    fn net_dial_steered(&mut self, steered: bool) {
+        self.sh.net_dial_steered(steered);
+    }
 }
 
 struct Srv {
@@ -387,40 +416,51 @@ impl Srv {
     }
 }
 
-/// Four free ports from a block below the ephemeral range, unique within this test process: kernel-picked (port 0)
-/// ports were also handed out as client source ports and to other tests running in parallel (bind races, a "dead" port
-/// that answered).
-fn free_ports() -> [u16; 4] {
-    use std::sync::atomic::AtomicU32;
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seed = std::process::id() * 52;
-    loop {
-        let base = 20_000 + (seed + NEXT.fetch_add(4, Ordering::Relaxed)) % 12_000;
-        let ports = [0, 1, 2, 3].map(|i| (base + i) as u16);
-        if ports
-            .iter()
-            .all(|&p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok())
-        {
-            return ports;
-        }
-    }
+/// The four listeners on IPv4 loopback, each on a kernel-assigned port. The first core's socket of a kind binds port 0
+/// and the other cores join its reuseport group, so every port is one this run owns from the start: nothing is probed
+/// and released for a parallel test (or a dial's source port) to take in between.
+fn binds_port0() -> Binds {
+    Binds(std::array::from_fn(|_| {
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]
+    }))
 }
 
 fn binds(ports: [u16; 4]) -> Binds {
     Binds(ports.map(|p| vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)]))
 }
 
-/// Free ports bound for `n` cores; retried with fresh ports when a parallel test took one between probe and bind.
+/// Listener ports bound for `n` cores, taken from the listeners themselves (`local_addr`), as `[public, cluster,
+/// heartbeat front, heartbeat back]`.
 fn bind_free(n: usize, steer: &Steer, backlog: i32) -> ([u16; 4], Vec<[Vec<OwnedFd>; 4]>) {
-    for _ in 0..20 {
-        let ports = free_ports();
-        match bind_all(&binds(ports), n, steer, backlog) {
-            Ok(f) => return (ports, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(e) => panic!("bind: {e}"),
-        }
-    }
-    panic!("no free ports after 20 tries");
+    bind_free_with(n, steer, backlog, &ListenOpts::default())
+}
+
+/// [`bind_free`] with [`ListenOpts`].
+fn bind_free_with(
+    n: usize,
+    steer: &Steer,
+    backlog: i32,
+    opts: &ListenOpts,
+) -> ([u16; 4], Vec<[Vec<OwnedFd>; 4]>) {
+    let fds = bind_all_with(&binds_port0(), n, steer, backlog, opts).expect("bind port 0");
+    let ports = std::array::from_fn(|i| local_addr(&fds[0][i][0]).expect("listener addr").port());
+    (ports, fds)
+}
+
+/// A port nothing answers on, held for as long as the returned fd lives: a socket bound but never listening makes the
+/// kernel refuse the connect, and while it owns the port no listener or dial's source port can take it (a probed and
+/// released port could be taken and answer).
+fn refuse_port() -> (u16, OwnedFd) {
+    // SAFETY: plain socket(2); the fd is owned right away.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+    // SAFETY: fresh valid fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let (sa, len) = listen::sockaddr(&SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    // SAFETY: our own fd, a valid sockaddr of its family.
+    let r = unsafe { libc::bind(fd.as_raw_fd(), (&raw const sa).cast(), len) };
+    assert_eq!(r, 0, "bind: {}", std::io::Error::last_os_error());
+    (local_addr(&fd).expect("bound addr").port(), fd)
 }
 
 fn spawn_core(
@@ -580,6 +620,60 @@ fn paused_input_keeps_draining_the_socket_into_hold_storage() {
     assert!(n.held_bytes == 0);
 }
 
+/// MSGR-8: the spill store is mapped zeroed and untouched, so a core's default store (512 x 64 KiB = 32 MiB) adds
+/// address space, not resident memory, at startup (it turned resident only once a paused receive spills into it).
+///
+/// The resident size is process-wide and the other tests of this binary allocate and touch memory at the same time, so
+/// the measurement runs in a child of this binary that runs only this test (`--exact`).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_spill_store_is_not_resident_at_startup() {
+    const CHILD: &str = "CROIT_TEST_SPILL_RSS_CHILD";
+    const NAME: &str = "knet::tests::the_spill_store_is_not_resident_at_startup";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the measurement child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("spill store resident growth"),
+            "measurement child failed ({:?}):\n{stdout}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    fn resident() -> u64 {
+        let statm = std::fs::read_to_string("/proc/self/statm").expect("/proc/self/statm");
+        // SAFETY: plain page-size query, always positive.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        // field 2 is the resident set in pages
+        statm
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            * page
+    }
+    let cfg = KCfg::default();
+    // allocator and libtest first-use costs (arenas, the statm read buffer) are not the store's
+    drop(Spill::new(1, 4096).expect("warm-up"));
+    let _ = resident();
+    let before = resident();
+    let spill = Spill::new(cfg.bufs, cfg.buf_size).expect("spill store");
+    let grown = resident().saturating_sub(before);
+    let mib = (cfg.bufs as u64 * cfg.buf_size as u64) >> 20;
+    println!("spill store resident growth {grown} B of {mib} MiB per core");
+    assert!(
+        grown < 1 << 20,
+        "the {mib} MiB spill store of one core turned {grown} B resident at startup"
+    );
+    drop(spill);
+}
+
 #[test]
 fn independent_receive_admission_keeps_held_bytes_in_connection_order() {
     let (ports, mut fds) = bind_free(1, &Steer::Hash, 128);
@@ -735,6 +829,276 @@ fn held_bytes_of_a_closed_socket_never_reach_a_redial_with_the_same_id() {
     assert_eq!(n.held_bytes, 0);
 }
 
+/// A connection's socket moves to another ring (`detach_connection` / `adopt_connection`, an MDS client reconnect that
+/// lands on a worker not holding its session): the bytes held here and the receives that completed before the cancel
+/// travel with it in order, the socket stays open (no FIN, no reset at the peer), the old driver hears nothing more, and
+/// the new ring receives the rest of the stream.
+#[test]
+fn a_detached_socket_resumes_on_another_ring_without_losing_bytes() {
+    use std::os::fd::IntoRawFd;
+    let cfg = || KCfg {
+        bufs: 16,
+        buf_size: 4096,
+        direct_min: 0,
+        ..KCfg::default()
+    };
+    let (_, mut fa) = bind_free(1, &Steer::Hash, 128);
+    let (_, mut fb) = bind_free(1, &Steer::Hash, 128);
+    let mut a = KNet::new(cfg(), fa.remove(0)).unwrap();
+    let mut b = KNet::new(cfg(), fb.remove(0)).unwrap();
+    let (mut da, mut db) = (Shared::default(), Shared::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let (ida, idb) = (7, 9);
+    let slot = a.add_conn(server.into_raw_fd(), ida, false);
+    a.arm_recv(slot);
+    let start = Instant::now();
+    let first = pattern(6 << 10, 3);
+    peer.write_all(&first).unwrap();
+    while da.0.lock().unwrap().rx.get(&ida).map_or(0, Vec::len) < first.len() {
+        assert!(start.elapsed() < Duration::from_secs(5), "first bytes");
+        a.poll(&mut da, start.elapsed());
+        a.submit();
+    }
+    // the driver stops taking input: the next bytes are held by ring a
+    da.0.lock().unwrap().paused = true;
+    let held = pattern(8 << 10, 5);
+    peer.write_all(&held).unwrap();
+    while a.held_bytes < held.len() {
+        assert!(start.elapsed() < Duration::from_secs(5), "held bytes");
+        a.poll(&mut da, start.elapsed());
+        a.submit();
+    }
+    a.detach_connection(ida).unwrap();
+    assert!(a.detach_connection(ida).is_err(), "detached once");
+    let late = pattern(5 << 10, 9);
+    peer.write_all(&late).unwrap();
+    let gone = loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "detach never completed"
+        );
+        a.poll(&mut da, start.elapsed());
+        a.submit();
+        if let Some(d) = a.take_detached() {
+            break d;
+        }
+    };
+    assert_eq!(gone.id, ida);
+    assert_eq!(a.held_bytes, 0, "held storage released");
+    assert!(a.slots[slot as usize].is_none(), "slot freed");
+    {
+        let m = da.0.lock().unwrap();
+        assert_eq!(
+            m.rx[&ida], first,
+            "the old driver saw only the bytes before the detach"
+        );
+        assert!(m.closed.is_empty() && m.eof.is_empty(), "no close reported");
+    }
+    let mut got = gone.rx.clone();
+    assert!(got.len() >= held.len(), "held bytes travel");
+    b.adopt_connection(gone.fd, idb);
+    let want: Vec<u8> = held.iter().chain(&late).copied().collect();
+    while got.len() + db.0.lock().unwrap().rx.get(&idb).map_or(0, Vec::len) < want.len() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "adopted stream stalled"
+        );
+        b.poll(&mut db, start.elapsed());
+        b.submit();
+    }
+    got.extend_from_slice(&db.0.lock().unwrap().rx[&idb]);
+    assert_eq!(got, want, "every byte once, in order");
+    // the socket is alive: the peer still reaches the new ring
+    let more = pattern(1 << 10, 11);
+    peer.write_all(&more).unwrap();
+    while db.0.lock().unwrap().rx[&idb].len() < want.len() - gone.rx.len() + more.len() {
+        assert!(start.elapsed() < Duration::from_secs(5), "socket alive");
+        b.poll(&mut db, start.elapsed());
+        b.submit();
+    }
+    assert!(db.0.lock().unwrap().closed.is_empty());
+}
+
+/// Only a quiet connection detaches: one with output still queued for the kernel stays and keeps its driver.
+#[test]
+fn a_connection_with_queued_output_does_not_detach() {
+    let (mut n, slot, _peer) = idle_conn(5);
+    n.slots[slot as usize]
+        .as_mut()
+        .unwrap()
+        .out
+        .push_back(Bytes::from_static(b"x"));
+    let e = n.detach_connection(5).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(n.by_id.contains_key(&5), "still owned here");
+    assert!(n.detach_connection(77).is_err(), "unknown id");
+}
+
+/// Send-side sibling of the test above: a slot that still drains an in-flight send after `close()` no longer owns its
+/// connection id. When the session redials under that id (zero backoff), the old slot must not pull the new stream's
+/// output onto its own socket (the new banner/HELLO went to the old fd and never reached the new peer) and must not
+/// report the old socket's bytes as written for the new stream.
+#[test]
+fn lingering_closed_slot_does_not_pull_or_credit_redialed_id() {
+    use std::os::fd::IntoRawFd;
+    let (_, mut fds) = bind_free(1, &Steer::Hash, 128);
+    let mut n = KNet::new(KCfg::default(), fds.remove(0)).unwrap();
+    let mut d = Shared::default();
+    let id = 94;
+    let now = Duration::from_secs(1);
+    // the old stream: a send is in flight (modelled, its completion is driven below; the peer never reads)
+    let old_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut old_peer = TcpStream::connect(old_l.local_addr().unwrap()).unwrap();
+    let (old_srv, _) = old_l.accept().unwrap();
+    let old = n.add_conn(old_srv.into_raw_fd(), id, false);
+    let old_out = Bytes::from(pattern(1 << 20, 13));
+    {
+        let c = n.slots[old as usize].as_mut().unwrap();
+        c.sending = true;
+        c.inflight += 1;
+        c.st.runs.push(old_out.clone());
+    }
+    n.close(&mut d, id, now);
+    assert!(
+        n.slots[old as usize]
+            .as_ref()
+            .is_some_and(|c| !c.dying && c.closing.is_some() && c.sending),
+        "the close lingers behind the in-flight send"
+    );
+    assert_eq!(n.by_id.get(&id), None, "the close released the id");
+    // the session redials: a new socket owns the id, msgr2 queues its banner/HELLO for it
+    let new_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut new_peer = TcpStream::connect(new_l.local_addr().unwrap()).unwrap();
+    let (new_srv, _) = new_l.accept().unwrap();
+    let new = n.add_conn(new_srv.into_raw_fd(), id, false);
+    n.arm_recv(new);
+    let banner = pattern(4096, 29);
+    d.0.lock()
+        .unwrap()
+        .out
+        .entry(id)
+        .or_default()
+        .push_back(Bytes::from(banner.clone()));
+    // the old socket's in-flight send completes
+    n.on_send(&mut d, old, 0, old_out.len() as i32, 0, now);
+    assert_eq!(
+        n.by_id.get(&id),
+        Some(&new),
+        "the redialed slot owns the id"
+    );
+    old_peer.set_nonblocking(true).unwrap();
+    new_peer.set_nonblocking(true).unwrap();
+    let (mut got, mut stale) = (Vec::new(), 0);
+    let t0 = Instant::now();
+    while got.len() < banner.len() && stale == 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "WARNING TIMEOUT redialed stream output exceeded 5s (test)"
+        );
+        n.poll(&mut d, t0.elapsed());
+        n.flush_out(&mut d);
+        n.submit();
+        let mut buf = [0u8; 4096];
+        match new_peer.read(&mut buf) {
+            Ok(0) => panic!("the new socket closed before its output arrived"),
+            Ok(k) => got.extend_from_slice(&buf[..k]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("new socket read: {e}"),
+        }
+        // a drained or still open old socket reads nothing: EOF, reset and WouldBlock all mean "no bytes"
+        if let Ok(k) = old_peer.read(&mut buf) {
+            stale += k;
+        }
+    }
+    assert_eq!(
+        stale, 0,
+        "the redialed stream's bytes went to the old socket"
+    );
+    assert_eq!(got, banner, "the new socket gets the new stream");
+    let t1 = Instant::now();
+    while d.0.lock().unwrap().written.is_empty() {
+        assert!(
+            t1.elapsed() < Duration::from_secs(5),
+            "WARNING TIMEOUT write receipt exceeded 5s (test)"
+        );
+        n.poll(&mut d, t1.elapsed());
+        n.submit();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        d.0.lock().unwrap().written,
+        [(id, banner.len())],
+        "only the new stream's bytes are reported as written"
+    );
+}
+
+/// The gate skips only an id that ANOTHER live slot took: a graceful close without a redial keeps the write receipts
+/// of its own bytes and still drains output queued before the close, ahead of the FIN.
+#[test]
+fn lingering_closed_slot_without_redial_still_credits_its_bytes() {
+    use std::os::fd::IntoRawFd;
+    let (_, mut fds) = bind_free(1, &Steer::Hash, 128);
+    let mut n = KNet::new(KCfg::default(), fds.remove(0)).unwrap();
+    let mut d = Shared::default();
+    let id = 95;
+    let now = Duration::from_secs(1);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(l.local_addr().unwrap()).unwrap(); // never reads
+    let (srv, _) = l.accept().unwrap();
+    let slot = n.add_conn(srv.into_raw_fd(), id, false);
+    let old_out = Bytes::from(pattern(64 << 10, 17));
+    let queued = pattern(2048, 31);
+    {
+        let c = n.slots[slot as usize].as_mut().unwrap();
+        c.sending = true;
+        c.inflight += 1;
+        c.st.runs.push(old_out.clone());
+    }
+    d.0.lock()
+        .unwrap()
+        .out
+        .entry(id)
+        .or_default()
+        .push_back(Bytes::from(queued.clone()));
+    n.close(&mut d, id, now);
+    assert!(
+        n.slots[slot as usize]
+            .as_ref()
+            .is_some_and(|c| !c.dying && c.closing.is_some()),
+        "the close lingers behind the in-flight send"
+    );
+    assert_eq!(n.by_id.get(&id), None, "no redial: no slot owns the id");
+    // the old socket's in-flight send completes
+    n.on_send(&mut d, slot, 0, old_out.len() as i32, 0, now);
+    assert_eq!(
+        d.0.lock().unwrap().written,
+        [(id, old_out.len())],
+        "the closed connection's own bytes are still credited"
+    );
+    peer.set_nonblocking(true).unwrap();
+    let mut got = Vec::new();
+    let t0 = Instant::now();
+    while got.len() < queued.len() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "WARNING TIMEOUT pre-close output exceeded 5s (test)"
+        );
+        n.poll(&mut d, t0.elapsed());
+        n.flush_out(&mut d);
+        n.submit();
+        let mut buf = [0u8; 4096];
+        match peer.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => got.extend_from_slice(&buf[..k]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("peer read: {e}"),
+        }
+    }
+    assert_eq!(got, queued, "output queued before the close still drains");
+}
+
 /// Hold storage is owned per socket: one resume pass delivers every connection's held bytes while the OSD takes its
 /// input, a connection with a large backlog never keeps another one's held bytes back.
 #[test]
@@ -881,17 +1245,13 @@ fn drop_retires_in_flight_requests_before_freeing_their_memory() {
 /// retried too (before: only `0..4` were re-armed, so the heartbeat listeners never accepted again: a silent stall).
 #[test]
 fn every_listener_rearms_after_an_accept_resource_shortage() {
-    let ports = free_ports();
-    let binds = Binds(ports.map(|p| {
+    let binds = Binds(std::array::from_fn(|_| {
         vec![
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), p),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p),
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         ]
     }));
-    let mut fds = match bind_all(&binds, 1, &Steer::Hash, 128) {
-        Ok(f) => f,
-        Err(e) => panic!("dual-stack bind {ports:?}: {e}"),
-    };
+    let mut fds = bind_all(&binds, 1, &Steer::Hash, 128).expect("dual-stack bind");
     let mut n = KNet::new(KCfg::default(), fds.remove(0)).unwrap();
     assert_eq!(n.lst.len(), 8, "two families for each of the four kinds");
     assert!(
@@ -945,21 +1305,158 @@ fn a_dead_paused_slot_does_not_arm_a_redial_under_the_same_id() {
     assert!(n.paused_rx.is_empty(), "the stale entry is dropped");
 }
 
-/// A ring that cannot take an entry and cannot be submitted to (closed fd) must give up loudly instead of spinning a
-/// core forever. The zcrx ring pushes through the same bound as the knet ring.
+/// A fake ring: SQ depth 2, an enter that answers EAGAIN `eagain` times, and the entries the kernel took.
+struct FakeRing {
+    sq: VecDeque<u64>,
+    depth: usize,
+    eagain: u32,
+    taken: Vec<u64>,
+}
+
+impl SqPush<Entry> for FakeRing {
+    fn sq_push(&mut self, e: &Entry) -> bool {
+        if self.sq.len() >= self.depth {
+            return false;
+        }
+        self.sq.push_back(e.get_user_data());
+        true
+    }
+
+    fn sq_free(&mut self) -> usize {
+        self.sq_free_slots()
+    }
+}
+
+impl FakeRing {
+    fn sq_free_slots(&self) -> usize {
+        self.depth - self.sq.len()
+    }
+
+    fn submit(&mut self) -> io::Result<usize> {
+        if self.eagain > 0 {
+            self.eagain -= 1;
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        let n = self.sq.len();
+        self.taken.extend(self.sq.drain(..));
+        Ok(n)
+    }
+}
+
+/// The drop drain waits for its last in-flight requests in 100 ms intervals. An interval that expires without a
+/// completion reports `ETIME`, which only ends the wait: the drain keeps counting down its budget and only leaks when
+/// that budget is spent. Before, the expiry reached the stop-fail classification and panicked, freeing buffers a ring
+/// could still write into.
 #[test]
-#[should_panic(expected = "io_uring submission queue stalled")]
-fn a_broken_ring_reports_a_stalled_submission_queue() {
-    let ring = IoUring::new(1).unwrap();
+fn a_drain_interval_expiry_keeps_draining() {
+    let mut q = SqOverflow::new();
+    drain_enter(&mut q, Err(io::Error::from_raw_os_error(libc::ETIME)));
+    assert_eq!(q.retry_errs, 0, "an expired interval is not a retry");
+    drain_enter(&mut q, Err(io::Error::from_raw_os_error(libc::EAGAIN)));
+    assert_eq!(q.retry_errs, 1, "backpressure still counts as a retry");
+    drain_enter(&mut q, Ok(0));
+    assert_eq!(q.retry_errs, 1, "a successful enter is not counted");
+}
+
+/// A full SQ (memory pressure, CQ backpressure) queues entries instead of spinning the core: no panic on a retryable
+/// enter, everything reaches the kernel in submission order once submits succeed again.
+#[test]
+fn sq_full_entries_wait_in_order_and_survive_retryable_enters() {
+    let mut ring = FakeRing {
+        sq: VecDeque::new(),
+        depth: 2,
+        eagain: 2,
+        taken: Vec::new(),
+    };
+    let mut q = SqOverflow::new();
+    for i in 0..5u64 {
+        q.push(&mut ring, opcode::Nop::new().build().user_data(i));
+    }
+    assert_eq!(ring.sq.len(), 2, "the SQ takes what fits");
+    assert_eq!(q.pending.len(), 3, "the rest waits in order");
+    assert_eq!(q.queued, 3, "and is counted");
+    // the kernel cannot allocate the requests: EAGAIN twice is backpressure, not a dead ring
+    q.entered("test", ring.submit());
+    assert_eq!(q.retry_errs, 1);
+    q.entered("test", ring.submit());
+    assert_eq!(q.retry_errs, 2);
+    assert_eq!(
+        ring.sq.len(),
+        2,
+        "the refused entries stay queued in the SQ"
+    );
+    assert_eq!(q.pending.len(), 3);
+    // the next enter succeeds: the two SQ entries go out, and a later push must not overtake the waiting ones
+    q.entered("test", ring.submit());
+    assert!(ring.sq.is_empty());
+    q.push(&mut ring, opcode::Nop::new().build().user_data(5));
+    assert_eq!(q.pending.len(), 4, "behind the entries that already waited");
+    q.flush(&mut ring);
+    assert_eq!(q.pending.len(), 2);
+    q.entered("test", ring.submit());
+    q.flush(&mut ring);
+    q.entered("test", ring.submit());
+    assert!(q.pending.is_empty());
+    assert_eq!(
+        ring.taken,
+        (0..6).collect::<Vec<u64>>(),
+        "submission order preserved, nothing lost"
+    );
+    assert_eq!(q.retry_errs, 2, "successful enters are not counted");
+}
+
+/// A linked pair (a connect and its `LinkTimeout`) is never split by a full SQ: with one slot free neither entry goes
+/// onto the SQ (a submit would end the batch with the connect's `IO_LINK`, running it unlinked), and the backlog moves
+/// both together once two slots are free.
+#[test]
+fn a_linked_pair_is_never_split_by_a_full_sq() {
+    let mut ring = FakeRing {
+        sq: VecDeque::new(),
+        depth: 3,
+        eagain: 0,
+        taken: Vec::new(),
+    };
+    let nop = |i: u64| opcode::Nop::new().build().user_data(i);
+    let mut q = SqOverflow::new();
+    q.push(&mut ring, nop(0));
+    q.push(&mut ring, nop(1)); // one slot left
+    q.push_linked(&mut ring, nop(10), nop(11));
+    assert_eq!(
+        ring.sq.len(),
+        2,
+        "neither half of the pair took the last slot"
+    );
+    assert_eq!(q.pending.len(), 2);
+    q.flush(&mut ring);
+    assert_eq!(ring.sq.len(), 2, "still one slot: the pair waits whole");
+    ring.submit().unwrap();
+    q.flush(&mut ring);
+    assert_eq!(ring.sq, [10, 11], "both halves moved in one flush");
+    assert!(q.pending.is_empty());
+    // with room for both the pair goes straight onto the SQ
+    ring.submit().unwrap();
+    q.push_linked(&mut ring, nop(20), nop(21));
+    assert_eq!(ring.sq, [20, 21]);
+    ring.submit().unwrap();
+    assert_eq!(ring.taken, [0, 1, 10, 11, 20, 21]);
+}
+
+/// A ring that is gone (its fd closed) stop-fails with the errno and the queued count instead of spinning.
+#[test]
+#[should_panic(expected = "io_uring_enter failed")]
+fn a_gone_ring_stop_fails_with_its_errno_and_queued_count() {
+    let ring = IoUring::new(2).unwrap();
     let fd = ring.as_raw_fd();
     // the ring stays alive (leaked) so its fd is never closed a second time (and possibly reused) by Drop
     let mut ring = std::mem::ManuallyDrop::new(ring);
     // SAFETY: our own ring fd, and `ring` is never submitted to again after the panic.
     unsafe { libc::close(fd) };
-    let e = opcode::Nop::new().build().user_data(0);
-    // SAFETY: a nop carries no buffer.
-    unsafe { ring.submission().push(&e) }.unwrap();
-    push_sqe_bounded(&mut ring, &mut 0, e, Duration::from_millis(10));
+    let mut q = SqOverflow::new();
+    for i in 0..3u64 {
+        q.push(&mut *ring, opcode::Nop::new().build().user_data(i));
+    }
+    assert_eq!(q.pending.len(), 1, "the third entry waited in the backlog");
+    q.entered("test", ring.submit());
 }
 
 /// An operator `sockbuf` the kernel refuses is reported (before: both `setsockopt` results were dropped, the setting
@@ -968,6 +1465,188 @@ fn a_broken_ring_reports_a_stalled_submission_queue() {
 fn a_refused_socket_buffer_size_is_an_error() {
     let e = listen::set_sockbuf(-1, 1 << 20).unwrap_err();
     assert_eq!(e.raw_os_error(), Some(libc::EBADF), "{e}");
+}
+
+/// `getsockopt` of a plain socket that took `want`, i.e. the value the kernel makes of it (it doubles the request and
+/// caps it at `net.core.rmem_max`/`wmem_max`): the reference the listeners and the dialed sockets are compared against.
+fn reference_sockbuf(name: i32, want: Option<u32>) -> i32 {
+    // SAFETY: plain socket(2); the fd is owned and closed below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+    if let Some(want) = want {
+        assert!(
+            listen::setopt(fd, libc::SOL_SOCKET, name, want as i32).is_ok(),
+            "reference setsockopt: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let got = listen::getopt(fd, libc::SOL_SOCKET, name).expect("reference getsockopt");
+    // SAFETY: our own socket, closed once.
+    unsafe { libc::close(fd) };
+    got
+}
+
+/// `ListenOpts::sockbuf` (`ms_tcp_rcvbuf`): the listeners carry the configured `SO_SNDBUF`/`SO_RCVBUF`, exactly the value
+/// the kernel makes of that request; 0 leaves the kernel's socket buffer untouched (autotuning, no `setsockopt`).
+#[test]
+fn the_listener_socket_buffers_follow_the_setting() {
+    const WANT: u32 = 1 << 20;
+    let opts = ListenOpts {
+        port_steer: false,
+        sockbuf: WANT,
+    };
+    let (_, fds) = bind_free_with(1, &Steer::Hash, 16, &opts);
+    let fd = fds[0][0][0].as_raw_fd();
+    for name in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        assert_eq!(
+            listen::getopt(fd, libc::SOL_SOCKET, name),
+            Some(reference_sockbuf(name, Some(WANT))),
+            "listener option {name}"
+        );
+    }
+    let (_, plain) = bind_free_with(1, &Steer::Hash, 16, &ListenOpts::default());
+    for name in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        assert_eq!(
+            listen::getopt(plain[0][0][0].as_raw_fd(), libc::SOL_SOCKET, name),
+            Some(reference_sockbuf(name, None)),
+            "a 0 setting is the kernel's own default (option {name})"
+        );
+    }
+}
+
+/// `KCfg::sockbuf` (`ms_tcp_rcvbuf`) reaches a dialed socket before the connect: same value as the listener of the same
+/// setting, so the whole OSD (listeners and dials) runs on one operator value.
+#[test]
+fn a_dialed_socket_takes_the_socket_buffers() {
+    const WANT: u32 = 1 << 20;
+    let (_, mut fds) = bind_free(1, &Steer::Hash, 16);
+    let mut n = KNet::new(
+        KCfg {
+            sockbuf: WANT,
+            ..KCfg::default()
+        },
+        fds.remove(0),
+    )
+    .unwrap();
+    let mut d = Shared::default();
+    let t = Instant::now();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    d.0.lock().unwrap().io.push_back(IoCmd::Dial {
+        conn: 77,
+        target: EntityAddr::v4(
+            EntityAddr::TYPE_MSGR2,
+            0,
+            [127, 0, 0, 1],
+            l.local_addr().unwrap().port(),
+        ),
+        src: None,
+    });
+    // the transport runs on this thread: the dial is issued by `pump_io`, so the listener must not block on accept
+    let mut peer = None;
+    while d.0.lock().unwrap().connected.is_empty() || peer.is_none() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "WARNING TIMEOUT dial exceeded 20s (test)"
+        );
+        if peer.is_none() {
+            peer = l.accept().ok();
+        }
+        n.pump_io(&mut d, t.elapsed());
+        n.poll(&mut d, t.elapsed());
+        n.submit();
+    }
+    let slot = *n.by_id.get(&77).expect("dialed slot");
+    let fd = n.slots[slot as usize].as_ref().expect("dialed conn").fd;
+    for name in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        assert_eq!(
+            listen::getopt(fd, libc::SOL_SOCKET, name),
+            Some(reference_sockbuf(name, Some(WANT))),
+            "dialed option {name}"
+        );
+    }
+}
+
+/// `ms_tcp_listen_backlog`: the value reaches `listen(2)`, so a small one bounds the accept queue (Linux completes at
+/// most `backlog + 1` connections until one is accepted) — a fixed 512 would take all four.
+#[test]
+fn the_listener_backlog_bounds_the_accept_queue() {
+    const BACKLOG: i32 = 1;
+    let (ports, _fds) = bind_free(1, &Steer::Hash, BACKLOG);
+    // four non-blocking connects without a single accept
+    let mut cs = Vec::new();
+    for _ in 0..4 {
+        // SAFETY: plain socket(2); the fd is owned and closed with `cs`.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let (sa, len) =
+            listen::sockaddr(&SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[0]));
+        // SAFETY: our own socket, a valid sockaddr of its family.
+        let r = unsafe { libc::connect(fd, (&raw const sa).cast(), len) };
+        let e = std::io::Error::last_os_error();
+        assert!(
+            r == 0 || e.raw_os_error() == Some(libc::EINPROGRESS),
+            "connect: {e}"
+        );
+        // SAFETY: our own fd, owned by the OwnedFd from here on.
+        cs.push(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    // Count the connections the kernel completed: a dropped SYN leaves its socket pending (no event), an accepted one
+    // is writable with no pending error. Bounded wait, one poll per round.
+    let established = |pfd: &[libc::pollfd]| {
+        pfd.iter()
+            .filter(|p| p.revents & libc::POLLOUT != 0)
+            .filter(|p| {
+                let mut err: i32 = -1;
+                let mut l = size_of::<i32>() as libc::socklen_t;
+                // SAFETY: plain getsockopt of an i32 into our own stack variable.
+                let r = unsafe {
+                    libc::getsockopt(
+                        p.fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&raw mut err).cast(),
+                        &raw mut l,
+                    )
+                };
+                r == 0 && err == 0
+            })
+            .count()
+    };
+    let t0 = Instant::now();
+    let mut done = 0;
+    while done < BACKLOG as usize + 1 {
+        let mut pfd: Vec<libc::pollfd> = cs
+            .iter()
+            .map(|c| libc::pollfd {
+                fd: c.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: the pollfd array is ours, sized by the slice.
+        let r = unsafe { libc::poll(pfd.as_mut_ptr(), pfd.len() as libc::nfds_t, 1000) };
+        assert!(r >= 0, "poll: {}", std::io::Error::last_os_error());
+        done = established(&pfd);
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "WARNING TIMEOUT listen backlog exceeded 10s (test): {done} of 4 connections completed"
+        );
+    }
+    // the queue never takes more than `backlog + 1`, whatever the fourth SYN does
+    assert_eq!(
+        done,
+        BACKLOG as usize + 1,
+        "with backlog {} at most {} of 4 connections complete",
+        BACKLOG,
+        BACKLOG + 1
+    );
 }
 
 /// A zero-copy send keeps its runs alive until the notification; the vector comes from hold storage a notification
@@ -1048,10 +1727,7 @@ fn zero_copy_close_keeps_queued_output_until_notification() {
         .unwrap();
     let mut received = Vec::new();
     client.read_to_end(&mut received).unwrap_or_else(|e| {
-        if matches!(
-            e.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        ) {
+        if ioerr::io_timed_out(&e) {
             panic!("WARNING TIMEOUT graceful close output exceeded 3s (zero-copy close test): {e}");
         }
         panic!("graceful close output failed: {e}");
@@ -1138,9 +1814,10 @@ fn zero_copy_close_cut_frees_the_slot_of_a_peer_that_stopped_reading() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap(); // never reads
     let (server, _) = listener.accept().unwrap();
-    // adopted without the accept path's loopback probe (`local_peer` false): the sends really go zero copy
+    // adopted outside the accept path: mark the loopback peer as remote so the sends really go zero copy
     let id = 92;
     let slot = n.add_conn(server.into_raw_fd(), id, false);
+    n.slots[slot as usize].as_mut().unwrap().local_peer = Some(false);
     let mut d = Local::new(Shared::default());
     d.sh.0
         .lock()
@@ -1348,6 +2025,76 @@ fn sends_to_a_peer_on_this_host_never_go_zero_copy() {
     // zero copy is on for every batch size (zc_min 1), yet a loopback peer gets plain sends only: the kernel would copy
     // anyway, and looped zero-copy skbs skew the receiver's window estimate (rcvbuf overrun, see `submit_send`)
     assert_eq!(st.zc_sends, 0);
+}
+
+/// MSGR-9: the peer's locality is resolved on the first read and kept on the connection. With the default config
+/// (`zc_min = 0`: the zero-copy gate never reads it) an accept and a dial pay no interface dump (`local_addrs`, a
+/// getifaddrs walk) on the core; the test build counts the dumps in `KNet::local_dumps`.
+#[test]
+fn accept_and_dial_do_not_dump_the_interface_list() {
+    let (ports, mut fds) = bind_free(1, &Steer::Hash, 128);
+    assert_eq!(KCfg::default().zc_min, 0, "the default sends no zero copy");
+    let mut n = KNet::new(KCfg::default(), fds.remove(0)).unwrap();
+    let mut d = Shared::default();
+    let t = Instant::now();
+    // accept: a client connects and the OSD sends it a message through the send gate
+    let mut client = client(ports[0]);
+    while d.0.lock().unwrap().accepted.is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(20), "accept timed out");
+        n.poll(&mut d, t.elapsed());
+        n.submit();
+    }
+    let id = d.0.lock().unwrap().accepted[0].0;
+    d.0.lock()
+        .unwrap()
+        .out
+        .entry(id)
+        .or_default()
+        .push_back(Bytes::from_static(b"hello"));
+    n.flush_out(&mut d);
+    n.submit();
+    let mut hello = [0u8; 5];
+    client
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    client.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello, b"hello");
+    // dial: the transport connects to a plain listener
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    d.0.lock().unwrap().io.push_back(IoCmd::Dial {
+        conn: 7,
+        target: EntityAddr::v4(
+            EntityAddr::TYPE_MSGR2,
+            0,
+            [127, 0, 0, 1],
+            l.local_addr().unwrap().port(),
+        ),
+        src: None,
+    });
+    // the transport runs on this thread: the dial is only issued by `pump_io` below, so the listener must not be
+    // accepted on blocking (that waits for a connect nobody starts)
+    l.set_nonblocking(true).unwrap();
+    let mut peer = None;
+    while d.0.lock().unwrap().connected.is_empty() || peer.is_none() {
+        assert!(t.elapsed() < Duration::from_secs(20), "dial timed out");
+        if peer.is_none() {
+            peer = l.accept().ok();
+        }
+        n.pump_io(&mut d, t.elapsed());
+        n.flush_out(&mut d);
+        n.poll(&mut d, t.elapsed());
+        n.submit();
+    }
+    assert_eq!(
+        n.local_dumps, 0,
+        "the default accept and dial path dumped the interface list"
+    );
+    // the locality is resolved once, on the first read, and stays on the connection
+    let slot = *n.by_id.get(&id).unwrap();
+    assert!(n.local_peer(slot), "a loopback peer is a local peer");
+    assert_eq!(n.local_dumps, 1);
+    assert!(n.local_peer(slot));
+    assert_eq!(n.local_dumps, 1, "the connection keeps its locality");
 }
 
 #[test]
@@ -1625,6 +2372,60 @@ fn dial_connects_and_exchanges() {
     s.stop();
 }
 
+/// `dump_net_cores`: a peer dial reports whether the steered source port (the target core's port class) was bound, or
+/// whether it fell back to an automatic port (here: the source address is not local, so every class port fails its
+/// bind and the dial then fails on the fallback bind).
+#[test]
+fn dial_reports_the_steered_source_port_outcome() {
+    let cfg = KCfg {
+        peer_cores: 2,
+        ..KCfg::default()
+    };
+    let s = start(cfg, false);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let m = s.mock.clone();
+    m.0.lock().unwrap().dial_owner = Some(0);
+    m.0.lock().unwrap().io.push_back(IoCmd::Dial {
+        conn: 7,
+        target: EntityAddr::v4(EntityAddr::TYPE_MSGR2, 0, [127, 0, 0, 1], port),
+        src: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    });
+    m.0.lock().unwrap().live.insert(7);
+    let (_peer, from) = l.accept().unwrap();
+    assert_eq!(u32::from(from.port()) % 2, 0, "source port of core 0");
+    wait_until("dial steering reported", || {
+        !m.0.lock().unwrap().dial_steered.is_empty()
+    });
+    assert_eq!(m.0.lock().unwrap().dial_steered, [true]);
+    s.stop();
+
+    let s = start(
+        KCfg {
+            peer_cores: 2,
+            ..KCfg::default()
+        },
+        false,
+    );
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let m = s.mock.clone();
+    m.0.lock().unwrap().dial_owner = Some(0);
+    m.0.lock().unwrap().io.push_back(IoCmd::Dial {
+        conn: 8,
+        target: EntityAddr::v4(EntityAddr::TYPE_MSGR2, 0, [127, 0, 0, 1], port),
+        src: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))),
+    });
+    wait_until("dial steering reported", || {
+        !m.0.lock().unwrap().dial_steered.is_empty()
+    });
+    assert_eq!(m.0.lock().unwrap().dial_steered, [false], "no class port");
+    wait_until("fallback dial failed", || {
+        m.0.lock().unwrap().failed == [(8, false)]
+    });
+    s.stop();
+}
+
 /// The dial socket is bound to the OSD's own address before connect (not the route's pick): the peer sees `src`.
 #[test]
 fn dial_binds_the_given_source_address() {
@@ -1721,7 +2522,8 @@ fn dial_never_binds_a_source_of_the_other_family() {
 /// An accepted v6 connection carries its peer address (both families) to the OSD.
 #[test]
 fn accept_reports_the_peer_of_either_family() {
-    let ports = free_ports();
+    // Kernel-assigned ports: each kind's listener owns its port from the bind on, so the v6 public listener under test
+    // cannot be taken by a parallel test or a dial's source port before the connect (a probed and released port could).
     let binds = Binds(std::array::from_fn(|i| {
         vec![SocketAddr::new(
             if i == 0 {
@@ -1729,17 +2531,15 @@ fn accept_reports_the_peer_of_either_family() {
             } else {
                 IpAddr::V4(Ipv4Addr::LOCALHOST)
             },
-            ports[i],
+            0,
         )]
     }));
-    let mut fds = match bind_all(&binds, 1, &Steer::Hash, 16) {
-        Ok(f) => f,
-        Err(e) => panic!("bind {ports:?}: {e}"),
-    };
+    let mut fds = bind_all(&binds, 1, &Steer::Hash, 16).expect("bind");
+    let port = local_addr(&fds[0][0][0]).expect("listener addr").port();
     let mock = Shared::default();
     let stop = Arc::new(AtomicBool::new(false));
     let th = spawn_core(KCfg::default(), fds.remove(0), mock.clone(), stop.clone());
-    let _c = TcpStream::connect(("::1", ports[0])).unwrap();
+    let _c = TcpStream::connect(("::1", port)).unwrap();
     wait_until("accepted", || !mock.0.lock().unwrap().accepted.is_empty());
     assert_eq!(mock.0.lock().unwrap().accepted[0].1, Listener::Public);
     stop.store(true, Ordering::Relaxed);
@@ -1749,7 +2549,7 @@ fn accept_reports_the_peer_of_either_family() {
 #[test]
 fn dial_to_closed_port_reports_refused() {
     let s = start(KCfg::default(), false);
-    let dead = free_ports()[0];
+    let (dead, _held) = refuse_port();
     s.mock.0.lock().unwrap().io.push_back(IoCmd::Dial {
         conn: 7,
         target: EntityAddr::v4(EntityAddr::TYPE_MSGR2, 0, [127, 0, 0, 1], dead),
@@ -1761,8 +2561,7 @@ fn dial_to_closed_port_reports_refused() {
 
 #[test]
 fn second_daemon_on_the_same_port_is_refused() {
-    let ports = free_ports();
-    let _a = bind_all(&binds(ports), 2, &Steer::Hash, 16).unwrap();
+    let (ports, _a) = bind_free(2, &Steer::Hash, 16);
     assert!(bind_all(&binds(ports), 1, &Steer::Hash, 16).is_err());
 }
 
@@ -1848,6 +2647,23 @@ fn public_connections_go_to_the_least_loaded_core() {
     });
     assert_eq!(ma.0.lock().unwrap().accepted.len(), 4, "core A");
     assert_eq!(mb.0.lock().unwrap().accepted.len(), 4, "core B (adopted)");
+    // what the driver reports for the per-core counters (`dump_net_cores`): A accepted all 8 and kept 4, B adopted 4
+    let placed = |m: &Shared, how: Placed| {
+        m.0.lock()
+            .unwrap()
+            .placed
+            .iter()
+            .filter(|p| **p == how)
+            .count()
+    };
+    assert_eq!(placed(&ma, Placed::Kept), 4, "core A kept");
+    assert_eq!(placed(&ma, Placed::Away), 4, "core A handed over");
+    assert_eq!(placed(&mb, Placed::Adopted), 4, "core B adopted");
+    assert_eq!(
+        placed(&mb, Placed::Kept),
+        0,
+        "core B accepted nothing itself"
+    );
     // data flows on both kinds
     for (i, c) in clients.iter().enumerate() {
         let data = pattern(70_000 + i, i as u8);
@@ -1946,7 +2762,7 @@ fn secure_wire(sizes: &[usize]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "local Linux secure-ring versus loan copy/CQE comparison, not NIC throughput"]
+#[ignore = "T4: local Linux secure-ring versus loan copy/CQE comparison, not NIC throughput"]
 fn perf_secure_receive_ring_vs_loan() {
     for size in [1 << 20, 4 << 20] {
         for direct_min in [0, 64 << 10] {
@@ -2270,12 +3086,11 @@ fn chunked_sends_deliver_identical_bytes() {
 #[test]
 fn peer_source_port_selects_the_cluster_listener_of_the_core() {
     const N: usize = 6;
-    let ports = free_ports();
     let opts = ListenOpts {
         port_steer: true,
         sockbuf: 0,
     };
-    let fds = bind_all_with(&binds(ports), N, &Steer::Hash, 128, &opts).unwrap();
+    let (ports, fds) = bind_free_with(N, &Steer::Hash, 128, &opts);
     for l in &fds {
         let fl = unsafe { libc::fcntl(l[1][0].as_raw_fd(), libc::F_GETFL) };
         unsafe { libc::fcntl(l[1][0].as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) };
@@ -2420,7 +3235,7 @@ fn dial_ports_land_on_the_peer_core_by_port_class() {
 /// doc/perf/sleep-register-20261101.md). Without a wake handle the re-check runs too.
 #[test]
 fn wake_poke_ends_the_ring_sleep() {
-    let fds = bind_all(&binds(free_ports()), 1, &Steer::Hash, 16).unwrap();
+    let (_, fds) = bind_free(1, &Steer::Hash, 16);
     let mut n = KNet::new(KCfg::default(), fds.into_iter().next().unwrap()).expect("ring");
     let t = Instant::now();
     assert_eq!(n.wait_if(Duration::from_secs(5), || false), None);
@@ -2489,13 +3304,304 @@ fn wake_poke_ends_the_ring_sleep() {
     );
 }
 
+/// A wake source above rt ends the owner's sleep through a completion of its own ring: a registered slot ends the
+/// sleep, is one-shot (the sleep after it fired is not ended by a stale poll), is re-armed by that next sleep, and is
+/// gone after `clear_wake_slot`. Nothing else about the transport is driven here: the count of sleeps a source ends is
+/// what the front end depends on, not a duration.
+#[test]
+fn wake_slot_readiness_ends_the_ring_sleep() {
+    let (_, fds) = bind_free(1, &Steer::Hash, 16);
+    let mut n = KNet::new(KCfg::default(), fds.into_iter().next().unwrap()).expect("ring");
+    let mut d = Shared::default();
+    let mut pipe = [0; 2];
+    // SAFETY: pipe2 fills the two-entry array with fresh descriptors.
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let (rx, tx) = (pipe[0], pipe[1]);
+    let write = move || {
+        // SAFETY: the write end of our pipe, one byte that nobody reads away before the test drains it.
+        assert_eq!(
+            unsafe { libc::write(tx, b"x".as_ptr().cast(), 1) },
+            1,
+            "pipe write"
+        );
+    };
+    // Without a registered source the slot kind cannot end a sleep.
+    let t = Instant::now();
+    let end = n.wait_if(Duration::from_millis(50), || true);
+    assert!(
+        t.elapsed() >= Duration::from_millis(40),
+        "slept {:?}",
+        t.elapsed()
+    );
+    assert_eq!(
+        end.map(|e| e.timed_out),
+        Some(true),
+        "an empty slot set leaves the sleep to its timeout"
+    );
+    n.poll(&mut d, Duration::ZERO);
+    n.set_wake_slot(WakeSlot::Client, rx, libc::POLLIN, 0);
+    // Two rounds: the second proves the fired slot was re-armed by the sleep before it (a one-shot that is not
+    // re-armed would run into the timeout).
+    for round in 0..2 {
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            write();
+        });
+        let t = Instant::now();
+        let end = n.wait_if(Duration::from_secs(5), || true);
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "round {round}: slot readiness did not end the sleep, slept {:?}",
+            t.elapsed()
+        );
+        assert_eq!(
+            end.map(|e| e.timed_out),
+            Some(false),
+            "round {round}: the readiness is the completion that ended the sleep"
+        );
+        h.join().unwrap();
+        n.poll(&mut d, Duration::ZERO);
+        assert!(
+            !n.wake_slots[WakeSlot::Client.index()].armed,
+            "round {round}: the fired slot is one-shot until the next sleep"
+        );
+        let mut byte = [0u8; 1];
+        // SAFETY: the read end of our pipe still holds the byte of this round.
+        assert_eq!(
+            unsafe { libc::read(rx, byte.as_mut_ptr().cast(), 1) },
+            1,
+            "round {round}: the byte of this round"
+        );
+    }
+    n.clear_wake_slot(WakeSlot::Client);
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        write();
+    });
+    let t = Instant::now();
+    let end = n.wait_if(Duration::from_millis(80), || true);
+    assert!(
+        t.elapsed() >= Duration::from_millis(70),
+        "a cleared slot must not end the sleep, slept {:?}",
+        t.elapsed()
+    );
+    assert_eq!(end.map(|e| e.timed_out), Some(true));
+    h.join().unwrap();
+    // SAFETY: descriptors this test created and nothing else uses.
+    unsafe {
+        libc::close(rx);
+        libc::close(tx);
+    }
+}
+
+/// A fresh pipe: the read end (a wake source that reports its hangup once its writer is gone) and its writer.
+fn wake_pipe() -> [RawFd; 2] {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 fills the two-entry array with fresh close-on-exec descriptors.
+    assert_eq!(
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
+        0,
+        "wake pipe"
+    );
+    fds
+}
+
+/// Live polls of the wake slot `i`, counted: each `AsyncCancel` on the slot's armed generation either terminates one
+/// poll the kernel still holds for it (result 0, one reference on its source) or finds none (`-ENOENT`).
+fn live_wake_polls(n: &mut KNet, i: usize) -> usize {
+    const MARK: u64 = u64::MAX;
+    let mut live = 0;
+    loop {
+        let u = ud(K_WAKE, i as u32, n.wake_slots[i].generation);
+        n.push(opcode::AsyncCancel::new(u).build().user_data(MARK));
+        let until = Instant::now() + Duration::from_secs(5);
+        let res = loop {
+            n.ring.submit_and_wait(1).expect("cancel probe");
+            if let Some(hit) = n.ring.completion().find(|e| e.user_data() == MARK) {
+                break hit.result();
+            }
+            assert!(
+                Instant::now() < until,
+                "WARNING TIMEOUT cancel probe exceeded 5s (wake slot {i})"
+            );
+        };
+        if res == 0 {
+            live += 1;
+        } else if res == -libc::ENOENT {
+            return live;
+        } else {
+            panic!("cancel of wake slot {i} answered {res}");
+        }
+    }
+}
+
+/// Replacing an armed wake slot's source must keep exactly one live poll for the slot and no poll for a source that is
+/// gone: the cancel of the replaced one names the generation it was armed under, so its completion leaves the poll that
+/// took its place armed. Reproduced by 1000 replacements, each on a fresh source whose predecessor is closed after its
+/// cancel completed - a poll left over from a closed source reports that hangup to the owner and holds its reference.
+#[test]
+fn replacing_an_armed_wake_slot_keeps_one_live_poll() {
+    const REPLACEMENTS: usize = 1000;
+    let (_, fds) = bind_free(1, &Steer::Hash, 16);
+    let mut n = KNet::new(KCfg::default(), fds.into_iter().next().unwrap()).expect("ring");
+    let mut d = Shared::default();
+    let slot = WakeSlot::Client.index();
+    let mut previous: Option<[RawFd; 2]> = None;
+    for round in 0..REPLACEMENTS {
+        let source = wake_pipe();
+        n.set_wake_slot(WakeSlot::Client, source[0], libc::POLLIN, round as u64);
+        n.arm_slots();
+        n.submit();
+        // The replaced poll's cancel completes here; its successor stays armed (the same completion tag would disarm
+        // it and every later sleep would arm one more poll for this slot).
+        n.poll(&mut d, Duration::ZERO);
+        assert!(
+            n.wake_slots[slot].armed,
+            "round {round}: the completion of the replaced poll disarmed its successor"
+        );
+        if let Some(old) = previous.replace(source) {
+            // SAFETY: the source of an earlier round whose poll was cancelled above.
+            unsafe {
+                libc::close(old[0]);
+                libc::close(old[1]);
+            }
+        }
+    }
+    assert_eq!(
+        live_wake_polls(&mut n, slot),
+        1,
+        "the slot holds one live poll for its current source, not an orphan of a replaced one"
+    );
+    let source = previous.expect("one source is left");
+    // SAFETY: the source of the last round and the ring of this test.
+    unsafe {
+        libc::close(source[0]);
+        libc::close(source[1]);
+    }
+}
+
+/// The window between arming a wake slot and the owner's enter is closed: readiness that arrives while the one-shot
+/// poll waits on the submission queue still ends the sleep, through that completion, and arms no second poll. The
+/// ordering is forced, not timed: the source is written after the poll was armed and before the enter.
+#[test]
+fn readiness_between_the_rearm_and_the_enter_ends_the_sleep() {
+    let (_, fds) = bind_free(1, &Steer::Hash, 16);
+    let mut n = KNet::new(KCfg::default(), fds.into_iter().next().unwrap()).expect("ring");
+    let mut d = Shared::default();
+    let slot = WakeSlot::Client.index();
+    let [rx, tx] = wake_pipe();
+    n.set_wake_slot(WakeSlot::Client, rx, libc::POLLIN, 0);
+    // The rearm as [`KNet::wait_if`] runs it, up to the enter: the one-shot poll is on the submission queue.
+    n.arm_slots();
+    n.flush();
+    // SAFETY: the write end of our pipe, one byte that the test drains below.
+    assert_eq!(
+        unsafe { libc::write(tx, b"x".as_ptr().cast(), 1) },
+        1,
+        "the wake arrives between the rearm and the enter"
+    );
+    let end = n.wait_if(Duration::from_secs(5), || true);
+    assert_eq!(
+        end.map(|e| e.timed_out),
+        Some(false),
+        "readiness that arrived between the rearm and the enter ended the sleep"
+    );
+    n.poll(&mut d, Duration::ZERO);
+    assert!(
+        !n.wake_slots[slot].armed,
+        "the wake was the armed poll's own completion"
+    );
+    let mut byte = [0u8; 1];
+    // SAFETY: the read end of our pipe still holds the byte written above.
+    assert_eq!(unsafe { libc::read(rx, byte.as_mut_ptr().cast(), 1) }, 1);
+    // A second poll armed for the same readiness would end this sleep; the slot is re-armed by it and stays silent.
+    let end = n.wait_if(Duration::from_millis(80), || true);
+    assert_eq!(
+        end.map(|e| e.timed_out),
+        Some(true),
+        "the wake armed exactly one poll: the sleep after it is not ended by a leftover"
+    );
+    // SAFETY: descriptors this test created and nothing else uses.
+    unsafe {
+        libc::close(rx);
+        libc::close(tx);
+    }
+}
+
+/// A successor source that takes over its predecessor's descriptor number is a new slot source: the kernel reuses
+/// numbers, so the registration names the object behind the fd (its id). The armed one-shot of the retired predecessor
+/// must not stand in for the successor: the successor's own readiness is the completion that ends the sleep (counted,
+/// not timed). The peer table shows this: a timed-out peer is retired and the next connection the kernel accepts can
+/// carry the descriptor number it freed.
+#[test]
+fn a_successor_source_on_the_same_descriptor_number_ends_the_sleep() {
+    let (_, fds) = bind_free(1, &Steer::Hash, 16);
+    let mut n = KNet::new(KCfg::default(), fds.into_iter().next().unwrap()).expect("ring");
+    let mut d = Shared::default();
+    let slot = WakeSlot::Client.index();
+    // Predecessor: a pipe whose writer stays open, so it reports neither readiness nor hangup.
+    let [rx, tx] = wake_pipe();
+    n.set_wake_slot(WakeSlot::Client, rx, libc::POLLIN, 1);
+    let end = n.wait_if(Duration::from_millis(50), || true);
+    assert_eq!(
+        end.map(|e| e.timed_out),
+        Some(true),
+        "an idle predecessor ends no sleep"
+    );
+    assert!(
+        n.wake_slots[slot].armed,
+        "the sleep armed the predecessor's one-shot"
+    );
+    // The predecessor is retired and its successor takes exactly its descriptor number (`dup2` names the number, so
+    // the cell does not depend on the allocator): the same (fd, events) now means another open file. The number is
+    // replaced atomically by `dup2` (no close first, so no other thread of this process can take it in between).
+    // SAFETY: the read end of the predecessor is ours (its armed poll holds the file, not the number) and the
+    // successor's read end replaces that number atomically.
+    let [srx, successor] = wake_pipe();
+    let taken = unsafe {
+        let taken = libc::dup2(srx, rx);
+        libc::close(srx);
+        taken
+    };
+    assert_eq!(taken, rx, "successor took the predecessor's number");
+    n.set_wake_slot(WakeSlot::Client, rx, libc::POLLIN, 2);
+    // The successor's readiness is there before the sleep: its poll is the completion that must end it.
+    // SAFETY: the write end of the successor's pipe, one byte that nobody has to read (the descriptors are closed at
+    // the end of the cell).
+    assert_eq!(
+        unsafe { libc::write(successor, b"x".as_ptr().cast(), 1) },
+        1,
+        "successor readiness"
+    );
+    let end = n.wait_if(Duration::from_millis(80), || true);
+    assert_eq!(
+        end.map(|e| e.timed_out),
+        Some(false),
+        "the successor's readiness did not end the sleep: the armed poll still waits on the retired predecessor"
+    );
+    n.poll(&mut d, Duration::ZERO);
+    assert!(
+        !n.wake_slots[slot].armed,
+        "the successor's one-shot fired, not one of its predecessor"
+    );
+    // SAFETY: descriptors this test created and nothing else uses.
+    unsafe {
+        libc::close(rx);
+        libc::close(tx);
+        libc::close(successor);
+    }
+}
+
 /// The RDMA control wake is the core's own (no mesh wake installed: `has_wake` stays false, like single-core mode and
 /// `--knet-wake off`): a core that announced its sleep (`rdma_sleep_check`) is woken by a poke of a control thread at once, the
 /// read is re-armed for the next sleep, and an awake core is not poked (no syscall) and sleeps its full cap.
 #[cfg(feature = "rdma")]
 #[test]
 fn rdma_control_reply_wakes_a_sleeping_core() {
-    let fds = bind_all(&binds(free_ports()), 1, &Steer::Hash, 16).unwrap();
+    let (_, fds) = bind_free(1, &Steer::Hash, 16);
     let mut n = KNet::new(KCfg::default(), fds.into_iter().next().unwrap()).expect("ring");
     let w = crate::wake::Wake::new().unwrap();
     n.set_rdma(KRdma::wake_only(w.clone()));
@@ -2549,18 +3655,17 @@ fn rdma_close_fence_timeout_message() {
 #[test]
 fn rdma_upgrade_skips_a_same_host_peer() {
     use std::os::fd::IntoRawFd;
-    let fds = bind_all(&binds(free_ports()), 1, &Steer::Hash, 16).unwrap();
+    let (_, fds) = bind_free(1, &Steer::Hash, 16);
     let mut n = KNet::new(KCfg::default(), fds.into_iter().next().unwrap()).expect("ring");
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let _client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (server, _) = l.accept().unwrap();
     let fd = server.into_raw_fd();
     let slot = n.add_conn(fd, 9, false);
-    assert!(local_peer(fd), "a loopback peer is a same-host peer");
-    n.slots[slot as usize].as_mut().unwrap().local_peer = local_peer(fd);
-    assert!(n.rdma_candidate(9).is_none());
-    n.slots[slot as usize].as_mut().unwrap().local_peer = false;
-    assert!(n.rdma_candidate(9).is_some_and(|(s, _)| s == slot));
+    assert!(peer_is_local(fd), "a loopback peer is a same-host peer");
+    assert_eq!(n.rdma_candidate(9), None);
+    n.slots[slot as usize].as_mut().unwrap().local_peer = Some(false);
+    assert_eq!(n.rdma_candidate(9), Some(slot));
 }
 
 /// Pin the calling thread to the CPU it runs on (threads it spawns inherit this). Loopback receive softirq runs on the
@@ -2843,15 +3948,15 @@ fn spread_send_reports_written_progress_on_success_and_error() {
             id: c.id,
             fd: c.fd,
             st: SendState::boxed(),
+            idx: 0,
             sent: 123,
             failed,
         };
         let sp = n.spread.as_mut().unwrap();
-        let job = match sp.submit_send(job) {
-            Ok(Some(job)) => job,
+        let run = match sp.submit_send(job) {
+            Ok(spread::Sent::Here(run)) => run,
             _ => panic!("single-core mesh must select itself"),
         };
-        let run = sp.park_send(job);
         sp.finish_send(run);
         let mut d = Shared::default();
         assert!(n.spread_reap(&mut d, Duration::ZERO));
@@ -2862,6 +3967,74 @@ fn spread_send_reports_written_progress_on_success_and_error() {
         assert!(!n.spread_reap(&mut d, Duration::ZERO));
         assert_eq!(d.0.lock().unwrap().written, [(99, 123)]);
     }
+}
+
+/// NET-5: a connection torn down while its send job still waits on a helper core is not left to that core. The job
+/// was never started there, so the owner withdraws it and frees the slot (and the fd) at once; the helper, when it
+/// finally looks, drops the job instead of sending on a socket number that no longer belongs to it.
+#[test]
+fn teardown_withdraws_a_queued_send_job_without_the_helper() {
+    let (mut n, slot, _peer) = idle_conn(94);
+    let mut cores = spread_mesh(2, None).into_iter();
+    n.set_spread(cores.next().unwrap());
+    let mut helper = cores.next().unwrap(); // core 1: never polled
+    let total = spread::SEND_SPREAD_MIN + 4096;
+    n.slots[slot as usize]
+        .as_mut()
+        .unwrap()
+        .st
+        .runs
+        .push(Bytes::from(vec![7u8; total]));
+    assert!(n.send_out(slot, total), "the batch goes to the helper core");
+    assert_eq!(n.slots[slot as usize].as_ref().unwrap().inflight, 1);
+    assert_eq!(n.spread.as_ref().unwrap().send_load()[1], 1);
+    n.teardown(slot);
+    assert!(
+        n.slots[slot as usize].is_none(),
+        "the slot is freed without the helper core"
+    );
+    assert!(
+        helper.take_send().is_none(),
+        "the withdrawn send job is not sent by the helper"
+    );
+    assert_eq!(
+        n.spread.as_ref().unwrap().send_load()[1],
+        0,
+        "the withdrawn job no longer counts as a send job of the helper"
+    );
+    assert!(n.spread.as_mut().unwrap().take_send_done().is_none());
+}
+
+/// NET-5, receive half: the same for a segment rest handed to a helper core that never runs. The slot and fd are the
+/// owner's to release at teardown, and the helper never fills the segment buffer it was handed.
+#[test]
+fn teardown_withdraws_a_queued_receive_job_without_the_helper() {
+    let (mut n, slot, _peer) = idle_conn(95);
+    let mut cores = spread_mesh(2, None).into_iter();
+    n.set_spread(cores.next().unwrap());
+    let mut helper = cores.next().unwrap(); // core 1: never polled
+    let left = 256 << 10;
+    {
+        let c = n.slots[slot as usize].as_mut().unwrap();
+        c.spread_ok = true;
+        c.rx = Rx::Direct(DirectRx::Crc {
+            v: msgr2::SegBuf::from(vec![0u8; 16]),
+            crc: crc::BlockCrcs::with_len(left),
+            left,
+        });
+    }
+    assert!(n.spread_out(slot), "the segment rest goes to the helper");
+    assert_eq!(n.slots[slot as usize].as_ref().unwrap().inflight, 1);
+    n.teardown(slot);
+    assert!(
+        n.slots[slot as usize].is_none(),
+        "the slot is freed without the helper core"
+    );
+    assert!(
+        helper.take_job().is_none(),
+        "the withdrawn receive job is not started by the helper"
+    );
+    assert!(n.spread.as_mut().unwrap().take_done().is_none());
 }
 
 /// Send spread (adr 0053 am. 12): echo replies of many connections leave as send jobs executed by the core with the
@@ -3209,7 +4382,7 @@ fn one_poll_drains_a_queued_direct_segment_completely() {
 
 /// RDMA liveness channel (msgr2 spec 18) on a RoCEv2 device (Soft-RoCE is enough): two cores on one thread, one upgraded
 /// connection between them over the device address. The passive side of every close learns it from the socket at once,
-/// after what arrived over the QP is delivered. Run by lab/rdma-spike/rxe-teardown-test.sh.
+/// after what arrived over the QP is delivered. Run by internal/rdma-spike/rxe-teardown-test.sh.
 #[cfg(feature = "rdma")]
 mod krdma_liveness {
     use super::*;
@@ -3468,7 +4641,7 @@ mod krdma_liveness {
     /// The production KNet command, CQ pass and output path complete one placed READ on the
     /// same QP. The provider owns the destination window and source registration throughout.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_handoff_reaches_driver_success() {
         use rdma::verbs::{ReadReceipt, WindowAttempt, WindowState};
 
@@ -3517,9 +4690,71 @@ mod krdma_liveness {
             .expect("CRC");
     }
 
+    /// A core without a registered payload heap (a file-tier OSD, `Core::set_zero_copy` never called) still
+    /// serves a placed READ: the reply pieces are copied into the registered send arena and the WRITEs post from
+    /// there, so the destination and the receipt are correct. Before the staging rule the preflight refused the
+    /// heap pieces and the attempt ended as an ordered error with no data. Stays `#[ignore]`d like every
+    /// `krdma_*` test (it needs the knet stack on a RoCEv2 device); the same rule runs in `cargo test` as
+    /// `verbs::write::tests::rxe_placed_read_stages_pieces_outside_the_registration`.
+    #[test]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    fn krdma_placement_stages_heap_pieces_without_a_payload_heap() {
+        use rdma::verbs::{ReadReceipt, WindowAttempt, WindowState};
+
+        let source: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let mut pair = upgraded_pair_with(None);
+        let attempt = WindowAttempt {
+            connection: 19,
+            tid: 30,
+            retry: 0,
+        };
+        let mut grant = placement_window(&mut pair, attempt);
+        let descriptor = grant.descriptor();
+        // Heap piece: no registration covers it on this sender, so the WRITE stages it.
+        pair.a().d.io.push_back(IoCmd::PlaceReadReply {
+            conn: CONN,
+            tid: attempt.tid,
+            retry: attempt.retry,
+            grant: descriptor,
+            pieces: vec![Bytes::from(source.clone())],
+            block_crcs: vec![crc::crc32c(0, &source)],
+            len: source.len() as u64,
+        });
+        pair.run_until("staged placement success", Duration::from_secs(10), |p| {
+            !p.a.as_ref().unwrap().d.placement_receipts.is_empty()
+                && !p.b.as_ref().unwrap().d.rx.is_empty()
+        });
+        assert!(pair.a().d.placement_refusals.is_empty());
+        assert!(pair.a().d.placement_faults.is_empty());
+        assert!(pair.a().d.placement_cancelled.is_empty());
+        let receipt_bytes = std::mem::take(&mut pair.a().d.placement_receipts[0].2);
+        assert_eq!(pair.b.as_ref().unwrap().d.rx, receipt_bytes);
+        let receipt = ReadReceipt::decode(&receipt_bytes, descriptor).expect("validated receipt");
+        // SAFETY: this test owns both QPs and observed the ordered reply on the client QP.
+        assert!(unsafe { grant.confirm_peer_retired_unchecked(attempt, descriptor.rkey) });
+        let (core, _) = pair.b().n.test_placement_core(CONN).unwrap();
+        grant.invalidate(core).expect("invalidate window");
+        pair.run_until(
+            "staged placement invalidation",
+            Duration::from_secs(10),
+            |_| grant.state() == WindowState::Retired,
+        );
+        let buffer = grant
+            .into_unbound()
+            .expect("retired window")
+            .into_destination()
+            .expect("registered destination")
+            .into_buffer()
+            .expect("original buffer");
+        assert_eq!(&buffer[1024..1024 + source.len()], &source[..]);
+        receipt
+            .verify(&buffer[1024..1024 + source.len()])
+            .expect("CRC");
+    }
+
     /// Already-queued SEND bytes precede the WRITE and its same-QP receipt.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_drains_older_output_before_receipt() {
         use rdma::verbs::{ReadReceipt, WindowAttempt, WindowState};
 
@@ -3581,13 +4816,13 @@ mod krdma_liveness {
 
     /// A SEND prefix exceeding all possible peer credits must wait, not reject placement.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_older_prefix_backpressure_waits_for_credits() {
         placement_older_prefix_backpressure(false);
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_older_prefix_backpressure_cancel_never_writes() {
         placement_older_prefix_backpressure(true);
     }
@@ -3701,7 +4936,7 @@ mod krdma_liveness {
     /// EOF has no WRITE, but still needs a same-QP terminal receipt and a
     /// retired destination before the caller may reuse its allocation.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_empty_eof_retires_without_write() {
         use rdma::verbs::{ReadReceipt, WindowAttempt, WindowState};
 
@@ -3750,7 +4985,7 @@ mod krdma_liveness {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_cancel_drains_writes_before_retired() {
         use rdma::verbs::{WindowAttempt, WindowState};
 
@@ -3804,7 +5039,7 @@ mod krdma_liveness {
     /// Two attempts on the same RC connection keep separate destination windows,
     /// receipts and source owners through the KNet CQ pass.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_parallel_owners_complete_independently() {
         use rdma::verbs::{ReadReceipt, WindowAttempt, WindowState};
 
@@ -3876,7 +5111,7 @@ mod krdma_liveness {
     /// A WRITE rejected by the peer's protection domain cannot turn into a
     /// success receipt or RETIRED proof. The live destination remains owned.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_bad_remote_key_faults_without_retirement() {
         use rdma::verbs::WindowAttempt;
 
@@ -3913,7 +5148,7 @@ mod krdma_liveness {
     /// Peer loss while SQ backpressure holds unposted pieces cannot produce
     /// a successful receipt or ordered RETIRED record for the whole attempt.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_placement_peer_loss_with_pending_writes_faults() {
         use rdma::verbs::WindowAttempt;
 
@@ -3963,10 +5198,10 @@ mod krdma_liveness {
     }
 
     /// Output queued while a send is blocked on credits (its notification consumed by a `flush_one` that found the queue
-    /// busy) leaves once the queue drains: the last reply of a burst never waits for a later message (ice-b client
+    /// busy) leaves once the queue drains: the last reply of a burst never waits for a later message (lab-b client
     /// cells: the last 4 MiB read reply sat until the client's 120 s deadline).
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_output_queued_behind_a_blocked_send_leaves() {
         let mut p = upgraded_pair();
         let first = payload(5);
@@ -3986,7 +5221,7 @@ mod krdma_liveness {
     /// registered range (large, unaligned, split across credit windows) go zero copy, small ones and one outside the range
     /// are copied; the stream arrives byte-exact and in order.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_zero_copy_output_arrives_byte_exact() {
         // the "payload heap": mapped for the life of the process
         let heap: &'static [u8] = Vec::leak(pattern(24 << 20, 11));
@@ -4020,7 +5255,7 @@ mod krdma_liveness {
     /// The WAIT loser of the msgr2 race: the client closes right after the switch, nothing sent. The server learns it from
     /// the socket at once (before: at its handshake timeout, then its close fence hit the destroyed QP).
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_liveness_close_right_after_the_switch_is_seen_at_once() {
         let mut p = upgraded_pair();
         p.b().d.io.push_back(IoCmd::Close { conn: CONN });
@@ -4033,7 +5268,7 @@ mod krdma_liveness {
 
     /// Graceful close with frames in flight: everything is delivered before the passive side sees the end.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_liveness_graceful_close_delivers_everything_then_ends() {
         let mut p = upgraded_pair();
         let data = payload(7);
@@ -4054,7 +5289,7 @@ mod krdma_liveness {
     /// The peer dies (no fence, no close: its process ends) while this side has output in flight: the end is seen at once
     /// and this side's QP goes before its sends could run into the transport retry limit.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn krdma_liveness_dead_peer_is_seen_at_once() {
         let mut p = upgraded_pair();
         let data = payload(3);
@@ -4093,6 +5328,70 @@ fn direct_receive_refuses_a_loan_smaller_than_the_announced_bytes() {
         left: 8192,
     };
     let _ = dx.receive_pointer();
+}
+
+/// Two OSDs started at the same moment: both searched (probed) the same ports before either bound. The second bind must
+/// not join the first's `SO_REUSEPORT` groups: its claim fails (`AddrInUse`), the search then takes other ports, and a
+/// fixed port set fails loudly.
+#[cfg(target_os = "linux")]
+#[test]
+fn simultaneous_osd_start_never_joins_the_other_reuseport_group() {
+    let lo = Ipv4Addr::LOCALHOST;
+    let min = loop {
+        let p = TcpListener::bind((lo, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if (20000..60000).contains(&p) && (p..p + 24).all(|q| TcpListener::bind((lo, q)).is_ok()) {
+            break p;
+        }
+    };
+    let sel = osd::portsel::PortSelect {
+        explicit: None,
+        min,
+        max: min + 23,
+        retry_count: 0,
+        retry_delay: 0.0,
+        addr_ports: [0, 0],
+    };
+    let sets: [Vec<SocketAddr>; 4] = std::array::from_fn(|_| vec![SocketAddr::from((lo, 0))]);
+    let sets: [&[SocketAddr]; 4] = std::array::from_fn(|i| sets[i].as_slice());
+    let bind = |p: [u16; 4]| {
+        let binds = Binds(std::array::from_fn(|i| {
+            vec![std::net::SocketAddr::from((lo, p[i]))]
+        }));
+        bind_all_with(&binds, 2, &Steer::Hash, 16, &ListenOpts::default())
+    };
+    // both processes searched before either bound: same ports
+    let pick = || osd::portsel::bind_with(&sel, sets, Ok::<_, std::io::Error>);
+    let a = pick().unwrap().0;
+    let b = pick().unwrap().0;
+    assert_eq!(a, b, "the search alone sees the same free ports twice");
+    // A binds; B's bind of the same ports is refused by the claim, not joined
+    let _fa = bind(a).unwrap();
+    let e = bind(b).expect_err("second bind of the same ports");
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+    assert!(e.to_string().contains("claimed"), "{e}");
+    // B as a bind_with caller searches again and lands on other ports
+    let (b2, _fb) = osd::portsel::bind_with(
+        &osd::portsel::PortSelect {
+            retry_count: 1,
+            ..sel.clone()
+        },
+        sets,
+        bind,
+    )
+    .unwrap();
+    let all: BTreeSet<u16> = a.iter().chain(&b2).copied().collect();
+    assert_eq!(all.len(), 8, "{a:?} {b2:?}");
+    // a fixed port set (--port-base) of A fails loudly
+    let ex = osd::portsel::PortSelect {
+        explicit: Some(a[0]),
+        ..sel
+    };
+    let e = osd::portsel::bind_with(&ex, sets, bind).unwrap_err();
+    assert!(e.contains("explicit ports"), "{e}");
 }
 
 /// Two OSD listener setups on one IP (per-core `SO_REUSEPORT` groups, like two OSDs of a host) and a foreign socket in
@@ -4188,14 +5487,16 @@ fn bounded_accept_keeps_waiting_peer_in_backlog_until_its_socket_slot_returns() 
 
 #[test]
 fn bounded_dual_family_accept_reserves_one_slot_per_armed_entry() {
-    let ports = free_ports();
-    let binds = Binds(ports.map(|p| {
+    let binds = Binds(std::array::from_fn(|_| {
         vec![
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), p),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p),
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         ]
     }));
     let mut fds = bind_all(&binds, 1, &Steer::Hash, 8).unwrap();
+    // each entry owns the port its first socket bound: entry 0 is the v6 listener, entry 1 the v4 one
+    let v6_port = local_addr(&fds[0][0][0]).expect("v6 listener").port();
+    let v4_port = local_addr(&fds[0][0][1]).expect("v4 listener").port();
     let mut net = KNet::new(
         KCfg {
             bounded_accept: true,
@@ -4206,7 +5507,7 @@ fn bounded_dual_family_accept_reserves_one_slot_per_armed_entry() {
     .unwrap();
     let mut driver = Shared::default();
     driver.0.lock().unwrap().accept_limit = Some(1);
-    let _v4 = TcpStream::connect((Ipv4Addr::LOCALHOST, ports[0])).unwrap();
+    let _v4 = TcpStream::connect((Ipv4Addr::LOCALHOST, v4_port)).unwrap();
     let start = Instant::now();
     while driver.0.lock().unwrap().accepted.is_empty() {
         net.poll(&mut driver, start.elapsed());
@@ -4217,7 +5518,7 @@ fn bounded_dual_family_accept_reserves_one_slot_per_armed_entry() {
     }
     // The IPv6 entry is first: an idle family must not reserve the only slot
     // and prevent the IPv4 connection above from being admitted.
-    let _v6 = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, ports[0])).unwrap();
+    let _v6 = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, v6_port)).unwrap();
     for _ in 0..32 {
         net.poll(&mut driver, start.elapsed());
     }
@@ -4237,4 +5538,83 @@ fn bounded_dual_family_accept_reserves_one_slot_per_armed_entry() {
         );
     }
     assert_eq!(driver.0.lock().unwrap().live.len(), 1);
+}
+
+/// Wait (bounded, loud) until the ring holds at least `want` completions that `poll` has not reaped yet.
+fn wait_cqes(n: &mut KNet, want: usize) {
+    let start = Instant::now();
+    loop {
+        // deferred task work is only flushed by an enter (the core loop submits at the end of every iteration)
+        n.submit();
+        let mut cq = n.ring.completion();
+        cq.sync();
+        let have = cq.len();
+        drop(cq);
+        if have >= want {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "WARNING TIMEOUT wait_cqes exceeded 5s ({have} of {want} completions)"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// MSGR-5: the completion diagnostics time one reap batch, never each completion. A poll that handles a batch costs two
+/// clock reads (`KNet::diag_clock`, counted in the test build) whatever the batch holds, and the batch is still
+/// recorded: a batch of one completion keeps that completion's kind (the OSD work an input completion drives inline),
+/// a larger one is reported as `batch`.
+#[test]
+fn the_completion_diagnostics_time_one_reap_batch_not_each_completion() {
+    use std::os::fd::IntoRawFd;
+    let (_, mut fds) = bind_free(1, &Steer::Hash, 128);
+    let mut n = KNet::new(KCfg::default(), fds.remove(0)).unwrap();
+    let mut d = Shared::default();
+    let mut peers = Vec::new();
+    for id in 1..=4u64 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let slot = n.add_conn(server.into_raw_fd(), id, false);
+        n.arm_recv(slot);
+        peers.push(peer);
+    }
+    n.submit();
+    for p in &mut peers {
+        p.write_all(b"x").unwrap();
+    }
+    let now = Duration::from_millis(1);
+    wait_cqes(&mut n, peers.len());
+    let rx = n.stats.rx_cqes;
+    n.diag_clocks = 0;
+    n.poll(&mut d, now);
+    assert!(
+        n.stats.rx_cqes - rx >= peers.len() as u64,
+        "one batch of completions"
+    );
+    assert_eq!(
+        n.diag_clocks, 2,
+        "one clock pair per reap batch, not one per completion"
+    );
+    assert!(n.stats.cqe_peak_ns > 0, "the batch is recorded");
+    assert_eq!(
+        n.stats.cqe_peak_kind, K_BATCH,
+        "a batch of several completions has no single kind"
+    );
+
+    n.diag_clocks = 0;
+    n.stats.cqe_peak_ns = 0;
+    n.stats.cqe_peak_kind = K_IGN;
+    peers[0].write_all(b"y").unwrap();
+    wait_cqes(&mut n, 1);
+    let rx = n.stats.rx_cqes;
+    n.poll(&mut d, now);
+    assert_eq!(n.stats.rx_cqes - rx, 1, "one completion in the batch");
+    assert_eq!(n.diag_clocks, 2);
+    assert!(n.stats.cqe_peak_ns > 0, "the completion is recorded");
+    assert_eq!(
+        n.stats.cqe_peak_kind, K_RECV,
+        "a batch of one keeps the completion's kind"
+    );
 }

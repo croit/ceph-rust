@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Owner-open journal recovery and journaled mutation ordering (journaling
@@ -18,14 +18,15 @@
 //!   start without finish is re-executed at the end of replay (SPEC-CHECK 2).
 //!   Then `target.flush()`, seal, persist the sealed positions (skipped when
 //!   unchanged) and hand back a ready [`JournalWriter`] continuing the TID
-//!   sequence. No tag is allocated: the data path never creates tags (ADR
-//!   0700). Any failure fails recovery loudly with its [`RecoveryStage`];
-//!   entries are never skipped to open anyway.
+//!   sequence. A compare-and-write is one record, so replay applies it
+//!   atomically: compare the whole range, write only on a full match. No tag
+//!   is allocated: the data path never creates tags (ADR 0700). Any failure
+//!   fails recovery loudly with its [`RecoveryStage`]; entries are never
+//!   skipped to open anyway.
 //! - [`journaled_mutation`] appends a request's events durably before its
 //!   data dispatch and completes them with the data result afterwards;
-//!   a compare-and-write is split into bounded sub-range events (one image
-//!   request) and is a barrier on both sides. A data error leaves the
-//!   request's entries uncommitted and stops
+//!   a compare-and-write is one record (never split) and is a barrier on both
+//!   sides. A data error leaves the request's entries uncommitted and stops
 //!   commit advancement at the completed prefix; the writer stays ready and
 //!   later requests (CAW and operations included) are admitted; the next
 //!   open replays the whole uncommitted suffix in order (stock-equivalent).
@@ -389,7 +390,8 @@ fn prefix(bytes: &[u8], length: u64) -> &[u8] {
 }
 
 /// Apply one DATA event, clipped to the image size. A compare-and-write
-/// mismatch is a normal replay outcome.
+/// record is one whole image request: it compares its full range and writes
+/// only on a full match, and a mismatch is a normal replay outcome.
 fn apply_data(target: &mut impl ReplayTarget, event: &JournalEvent<'_>) -> Result<(), i32> {
     let size = target.image_size();
     match *event {

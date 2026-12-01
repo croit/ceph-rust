@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -142,6 +142,70 @@ fn addr_v6_and_elen0() {
     let b = addr().encode_to_vec().unwrap();
     assert_eq!(from_slice::<EntityAddrVec>(&b).unwrap().0, vec![addr()]);
     assert_eq!(from_slice::<EntityAddrVec>(&[3]), Err(Error::BadMarker(3)));
+}
+
+/// A legacy-form AF_INET addr whose sockaddr union tail — the bytes after the 14 `sa_data` bytes that the
+/// addr2 form carries — is non-zero (fuzz repro shape).
+fn legacy_v4_with_union_tail() -> Vec<u8> {
+    let mut b = hex("00 00 00 00 | 44 33 22 11 | 00 02 | 1a 90 | 0a 00 00 01");
+    b.extend_from_slice(&[0xff; 20]); // 8 sin_zero bytes (carried) + 12 union bytes (never carried)
+    b.resize(136, 0);
+    b
+}
+
+#[test]
+fn addr_union_tail_is_canonical_on_decode() {
+    use denc::types::entity::AF_INET;
+    let a = from_slice::<EntityAddr>(&legacy_v4_with_union_tail()).unwrap();
+    assert_eq!(
+        (a.family, a.port(), a.ipv4()),
+        (AF_INET, 6800, Some([10, 0, 0, 1]))
+    );
+    // the 14 sa_data bytes the wire carries are kept ...
+    assert_eq!(a.data[6..14], [0xff; 8]);
+    // ... the 12 union bytes it cannot carry are zeroed, so decode -> encode -> decode is stable
+    assert_eq!(a.data[14..], [0; 12]);
+    assert_eq!(
+        from_slice::<EntityAddr>(&a.encode_to_vec().unwrap()).unwrap(),
+        a
+    );
+
+    // new form with elen 28 for an AF_INET addr (a peer may send the full union): same normalisation
+    let mut b = hex(
+        "01 | 01 01 28 00 00 00 | 02 00 00 00 | 44 33 22 11 | 1c 00 00 00 | 02 00 | 1a 90 | 0a 00 00 01",
+    );
+    b.extend_from_slice(&[0xff; 20]);
+    let a: EntityAddr = from_slice(&b).unwrap();
+    assert_eq!(
+        (a.family, a.port(), a.ipv4()),
+        (AF_INET, 6800, Some([10, 0, 0, 1]))
+    );
+    assert_eq!(a.data[14..], [0; 12]);
+    assert_eq!(
+        from_slice::<EntityAddr>(&a.encode_to_vec().unwrap()).unwrap(),
+        a
+    );
+}
+
+#[test]
+fn addrvec_legacy_union_tail_is_canonical() {
+    // addrvec marker 0 = one legacy addr: the marker byte IS the first byte of the addr's zero type slot
+    let b = legacy_v4_with_union_tail();
+    let v = from_slice::<EntityAddrVec>(&b).unwrap();
+    assert_eq!(v.0.len(), 1);
+    assert_eq!(v.0[0].data[14..], [0; 12]);
+    let e = v.encode_to_vec().unwrap();
+    assert_eq!(from_slice::<EntityAddrVec>(&e).unwrap(), v);
+}
+
+#[test]
+fn addr_v6_union_is_fully_carried() {
+    // AF_INET6 uses the whole 28-byte union (elen 28): flowinfo, address and scope all survive
+    let mut a = EntityAddr::v6(EntityAddr::TYPE_MSGR2, 7, [0xfd; 16], 3300, 0x0102_0304);
+    a.data[2..6].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]); // flowinfo
+    let b = a.encode_to_vec().unwrap();
+    assert_eq!(b.len(), 47);
+    assert_eq!(from_slice::<EntityAddr>(&b).unwrap(), a);
 }
 
 #[test]

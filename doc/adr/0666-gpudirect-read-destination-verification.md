@@ -78,9 +78,7 @@ arose while bringing it up:
   (`GpuRegion::notify_window_release`, called after its release watch died:
   READ retired, or QP destroyed after its session ended). -110 with
   `WARNING TIMEOUT` after `timeout_ms`, registration unchanged. A host
-  registration returns at once (its callback stays the proof). The NIXL
-  backend's `deregisterMem` calls it with its `timeout`; the shim holds no
-  retry logic.
+  registration returns at once (its callback confirms release).
 - The budget charge of a standalone host destination abandoned to a QP
   travels with its window (`ReleaseHook`) and returns to the client's
   registered-bytes budget once the QP's destroy released the parent MR and
@@ -119,10 +117,7 @@ arose while bringing it up:
 ## Consequences
 
 - A placed READ into device memory completes without a host byte check. The
-  caller must fence the device and read the region before trusting it; the
-  NIXL backend (contrib/nixl) reports the transfer as complete on the OSD
-  receipt and leaves the fence to the application, as NIXL does for its other
-  GPU backends.
+  caller must fence the device and read the region before trusting it.
 - A concurrent READ overlapping an outstanding window of the same GPU
   registration waits (-11) instead of running.
 - A registration whose window teardown failed can never be released (-16 for
@@ -148,7 +143,6 @@ arose while bringing it up:
 ## Open questions
 
 - Device-side receipt verification (a CUDA kernel or `cuMemcpyDtoH` of a sample)
-  as an opt-in helper: which layer owns it, the application or the NIXL
-  backend?
+  as an opt-in helper: which layer owns it, the application or its storage backend?
 - Whether the data cache should be registered for zero copy once placement is
   no longer lab-only (memory cost vs. the device read).

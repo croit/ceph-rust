@@ -10,22 +10,10 @@ use crate::monboot::{dial, read_some, sockaddr, write_all};
 use crate::{IoCmd, Listener, Osd};
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-/// Local address the kernel would use to reach `target` (no packets are sent).
-pub fn local_ip_towards(target: IpAddr, port: u16) -> Option<IpAddr> {
-    let wildcard = if target.is_ipv4() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-    };
-    let s = UdpSocket::bind(SocketAddr::new(wildcard, 0)).ok()?;
-    s.connect(SocketAddr::new(target, port)).ok()?;
-    Some(s.local_addr().ok()?.ip())
-}
 
 /// Nonblocking write of as much of `data` as the kernel takes; Err = connection broken.
 fn write_some(s: &mut TcpStream, data: &[u8]) -> Result<usize, ()> {
@@ -55,6 +43,24 @@ pub struct Binds {
     pub hb_back: Vec<SocketAddr>,
 }
 
+impl Binds {
+    /// The four listener kinds of `kinds` (public, cluster, heartbeat front, heartbeat back) on the bound `ports`.
+    pub fn of(kinds: [&[SocketAddr]; 4], ports: &[u16; 4]) -> Self {
+        let [public, cluster, hb_front, hb_back] = std::array::from_fn(|i| {
+            kinds[i]
+                .iter()
+                .map(|a| SocketAddr::new(a.ip(), ports[i]))
+                .collect()
+        });
+        Self {
+            public,
+            cluster,
+            hb_front,
+            hb_back,
+        }
+    }
+}
+
 /// The four bound OSD listeners, nonblocking (see [`bind_listeners`]).
 #[derive(Debug)]
 pub struct Listeners(Vec<(Listener, TcpListener)>);
@@ -81,20 +87,28 @@ pub fn bind_listeners(binds: &Binds) -> std::io::Result<Listeners> {
 
 /// Run `osd` on the bound `listeners` until it wants to exit or `stop` is set (then shut down gracefully first).
 /// Returns the exit code. `log` receives every log line.
+///
+/// The lifecycle steps are ordered like the production loop `kcore::step` (crates/rt/src/knet/kcore.rs): the send-first
+/// window is open only inside [`Osd::on_bytes`], this loop moves what it held back (repops) through the output pass,
+/// applies the held-back local txns with [`Osd::apply_late`], and only then polls the store; the timer and the log drain
+/// follow, as in kcore.
 pub fn run_osd<B: crate::Backend>(
     osd: &mut Osd<B>,
     listeners: Listeners,
     stop: &Arc<AtomicBool>,
     mut log: impl FnMut(&str),
 ) -> std::io::Result<i32> {
-    let t0 = Instant::now();
+    let t0 = store::fastclock::Mono::at(Instant::now());
     let lst = listeners.0;
     let mut socks: HashMap<u64, TcpStream> = HashMap::new();
     // Bytes the kernel did not take yet (offset = already written). Output is polled from the OSD only when a
     // connection has nothing pending, and the loop always keeps reading (no write-write deadlock).
     let mut pending: HashMap<u64, (Vec<u8>, usize)> = HashMap::new();
     let mut buf = vec![0u8; 1 << 17];
-    osd.start(t0.elapsed());
+    osd.start_with_clock(t0);
+    // send-first window in on_bytes (adr 0008 am. 3): the repops of a client write leave before its local txn, which the
+    // output pass below moves out and apply_late then submits (kcore::step does the same via its ring flush)
+    osd.set_local_send_first(true);
     let mut stopping = false;
     // Latency: after activity keep spinning for a few ms (a request needs several hops + a store sync), sleep only when
     // idle (a fixed 1 ms sleep per iteration cost ~0.5 ms per hop: QD1 4 KiB write 5.5 ms vs 2.0 ms classic in the lab).
@@ -126,6 +140,9 @@ pub fn run_osd<B: crate::Backend>(
             }
         }
         let now = t0.elapsed();
+        // the pass clock of this pass (after the idle wait, before any submit): device commands it submits are timed
+        // from here, so a sleep never counts as a command's latency (adr 0785)
+        osd.note_pass(now);
         if stop.load(Ordering::Relaxed) && !stopping {
             stopping = true;
             osd.shutdown(now);
@@ -221,6 +238,11 @@ pub fn run_osd<B: crate::Backend>(
                 pending.remove(&id);
                 osd.on_closed(id, t0.elapsed());
             }
+        }
+        // send-first (adr 0008 am. 3, kcore::step): the output pass above already took the repops to the sockets, only
+        // now submit the local txns the window held back — before poll_store, which every entry point must not overtake
+        if osd.late_pending() {
+            osd.apply_late();
         }
         if osd.poll_store(t0.elapsed()) {
             last_work = Instant::now(); // e.g. a bench writes one block per iteration: no idle sleep in between

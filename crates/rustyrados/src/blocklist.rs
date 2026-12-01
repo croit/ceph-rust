@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -75,6 +75,14 @@ pub enum BlocklistOutcome {
         target_epoch: u32,
         observed_epoch: u32,
         expires: UTime,
+    },
+    /// The commit is acknowledged and a newer map no longer carries the entry (expired, or removed by
+    /// another admin). Stock reports success without inspecting the entry.
+    Committed {
+        fsid: Uuid,
+        committed_epoch: u32,
+        target_epoch: u32,
+        observed_epoch: u32,
     },
     Failed {
         error: BlocklistError,
@@ -402,7 +410,9 @@ impl BlocklistQueue {
             let i = self.dispatch_cursor;
             self.dispatch_cursor = (i + 1) % self.entries.len();
             if let Some(e) = &mut self.entries[i] {
-                if e.outcome.is_some() || e.handed {
+                // A lost hand-off returns to unsent (`tid` cleared); an acknowledged commit is
+                // never handed off again and waits for its map observation instead.
+                if e.outcome.is_some() || e.tid.is_some() || e.committed.is_some() {
                     continue;
                 }
                 if time::is_due(e.deadline, self.now) {
@@ -428,7 +438,7 @@ impl BlocklistQueue {
         if e.outcome.is_some() {
             return Err(BlocklistError::AlreadyComplete);
         }
-        if e.handed {
+        if e.tid.is_some() {
             return Err(BlocklistError::Protocol);
         }
         e.handed = true;
@@ -449,7 +459,7 @@ impl BlocklistQueue {
         if e.outcome.is_some() {
             return Err(BlocklistError::AlreadyComplete);
         }
-        if e.handed {
+        if e.tid.is_some() {
             return Err(BlocklistError::Protocol);
         }
         e.fail(BlocklistError::Transport);
@@ -510,6 +520,9 @@ impl BlocklistQueue {
         }
         Ok(true)
     }
+    /// The session that carried `tid` is gone: stock MonClient resends pending commands, so the
+    /// entry returns to the dispatch queue with a fresh correlation on the next session (a
+    /// blocklist add is idempotent). A reply for the old tid answers nothing.
     pub fn lost(&mut self, tid: u64) {
         if let Some(e) = self
             .entries
@@ -518,26 +531,18 @@ impl BlocklistQueue {
             .find(|e| e.tid == Some(tid) && e.outcome.is_none())
         {
             e.tid = None;
-            e.fail(if time::is_due(e.deadline, self.now) {
-                BlocklistError::Deadline
-            } else {
-                BlocklistError::MonitorLost
-            });
         }
     }
+    /// Same for every command the lost session carried; the original deadline still bounds the
+    /// resend. A committed entry keeps its acknowledged epoch and read-only observation.
     pub fn monitor_lost(&mut self) {
         for e in self
             .entries
             .iter_mut()
             .flatten()
-            .filter(|e| e.outcome.is_none() && e.handed && e.committed.is_none())
+            .filter(|e| e.outcome.is_none())
         {
             e.tid = None;
-            e.fail(if time::is_due(e.deadline, self.now) {
-                BlocklistError::Deadline
-            } else {
-                BlocklistError::MonitorLost
-            });
         }
     }
     pub fn progress(&mut self, now: u64, map: &OsdMap, work: usize) -> Result<(), BlocklistError> {
@@ -595,6 +600,17 @@ impl BlocklistQueue {
                     })
                 }
                 Some(_) => e.fail(BlocklistError::Protocol),
+                // Stock returns 0 after the commit without inspecting the entry: a newer map may already
+                // have dropped it (expired, or removed by another admin). Only a map exactly at the
+                // committed epoch must still carry the entry.
+                None if map.epoch > committed_epoch => {
+                    e.outcome = Some(BlocklistOutcome::Committed {
+                        fsid: self.fsid,
+                        committed_epoch,
+                        target_epoch,
+                        observed_epoch: map.epoch,
+                    })
+                }
                 None => e.fail(BlocklistError::EntryAbsent),
             }
         }
@@ -1069,38 +1085,46 @@ mod tests {
         );
     }
     #[test]
-    fn monitor_loss_does_not_replay_handed_commands_or_erase_committed_waits() {
+    fn monitor_loss_resends_handed_commands_once_and_keeps_committed_waits() {
         let mut q = queue(3, 64);
         let queued = q.submit(request(1), 300).unwrap();
-        let lost = q.submit(request(2), 300).unwrap();
+        let resent = q.submit(request(2), 300).unwrap();
         let committed = q.submit(request(3), 300).unwrap();
-        q.mark_handed(lost, 10).unwrap();
+        q.mark_handed(resent, 10).unwrap();
         q.mark_handed(committed, 11).unwrap();
         let a = reply(&q, committed, 11, 12, 0);
         q.on_reply(101, a).unwrap();
         q.monitor_lost();
-        assert_eq!(q.next_command(3).unwrap().token, queued);
+        // The handed command returns to unsent and is resent exactly once on the next session;
+        // the never-sent one is unaffected and the committed wait keeps its acknowledged epoch.
         assert_eq!(q.waiting_epoch(), Some(12));
-        let c = take(&mut q);
-        assert_eq!(c.token, lost);
-        failed(
-            &c,
-            BlocklistError::MonitorLost,
-            BlocklistCertainty::Unknown,
-            None,
-        );
-        let mut m = map(12);
-        insert(&mut m, request(3), UTime::new(1, 0));
-        q.progress(102, &m, 3).unwrap();
-        assert_eq!(take(&mut q).token, committed);
+        assert_eq!(q.next_command(3).unwrap().token, queued);
         q.mark_handed(queued, 12).unwrap();
-        q.lost(12);
-        failed(
-            &take(&mut q),
-            BlocklistError::MonitorLost,
-            BlocklistCertainty::Unknown,
-            None,
-        );
+        assert_eq!(q.next_command(3).unwrap().token, resent);
+        q.mark_handed(resent, 13).unwrap();
+        assert!(q.next_command(3).is_none());
+        // A reply for the correlation the lost session carried answers nothing.
+        let stale = reply(&q, resent, 10, 12, 0);
+        assert!(!q.on_reply(102, stale).unwrap());
+        let a = reply(&q, queued, 12, 12, 0);
+        q.on_reply(102, a).unwrap();
+        let a = reply(&q, resent, 13, 12, 0);
+        q.on_reply(102, a).unwrap();
+        let mut m = map(12);
+        for nonce in [1, 2, 3] {
+            insert(&mut m, request(nonce), UTime::new(1, 0));
+        }
+        q.progress(102, &m, 3).unwrap();
+        assert_eq!(take(&mut q).token, queued);
+        assert_eq!(take(&mut q).token, resent);
+        assert_eq!(take(&mut q).token, committed);
+        // A single lost correlation is resent the same way.
+        let t = q.submit(request(4), 300).unwrap();
+        q.mark_handed(t, 14).unwrap();
+        q.lost(14);
+        assert_eq!(q.next_command(3).unwrap().token, t);
+        q.mark_handed(t, 15).unwrap();
+        assert!(q.next_command(3).is_none());
     }
     #[test]
     fn wildcard_and_range_do_not_substitute_for_exact_committed_entry() {
@@ -1143,6 +1167,44 @@ mod tests {
             ));
         }
     }
+    /// RADOS-5: the mon committed the add; a newer map that no longer carries the entry (expired or
+    /// removed by another admin) must report success, matching stock's wait-for-latest-map without
+    /// inspecting the entry. Only a map exactly at the committed epoch demands presence.
+    #[test]
+    fn newer_map_without_the_committed_entry_reports_success() {
+        let mut q = queue(1, 64);
+        let t = q.submit(request(4), 300).unwrap();
+        q.mark_handed(t, 1).unwrap();
+        let a = reply(&q, t, 1, 11, 0);
+        q.on_reply(101, a).unwrap();
+        q.progress(102, &map(12), 1).unwrap();
+        let done = take(&mut q);
+        assert_eq!(done.token, t);
+        assert_eq!(
+            done.outcome,
+            BlocklistOutcome::Committed {
+                fsid: map(12).fsid,
+                committed_epoch: 11,
+                target_epoch: 11,
+                observed_epoch: 12,
+            }
+        );
+        assert_eq!(done.ack.unwrap().result, 0);
+
+        let mut q = queue(1, 64);
+        let t = q.submit(request(4), 300).unwrap();
+        q.mark_handed(t, 1).unwrap();
+        let a = reply(&q, t, 1, 11, 0);
+        q.on_reply(101, a).unwrap();
+        q.progress(102, &map(11), 1).unwrap();
+        failed(
+            &take(&mut q),
+            BlocklistError::EntryAbsent,
+            BlocklistCertainty::Committed,
+            Some(11),
+        );
+    }
+
     #[test]
     fn sticky_map_and_clock_failures_preserve_certainty_and_detach_correlations() {
         for error in [

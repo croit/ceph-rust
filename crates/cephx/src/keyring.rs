@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -38,30 +38,38 @@ enum Section {
 }
 
 /// Tokenise one logical line's value after `=` into its text. Handles quotes,
-/// comments (`#`/`;` outside quotes) and `\x` escapes. The text can be base64 key material, so it is
+/// comments (`#`/`;` outside quotes) and `\x` escapes. A quoted value is trimmed inside its quotes and only a
+/// comment may follow the closing quote (stock's INI reader). The text can be base64 key material, so it is
 /// wiped on drop.
-fn parse_value(s: &str) -> Zeroizing<String> {
+fn parse_value(s: &str) -> std::result::Result<Zeroizing<String>, &'static str> {
     let s = s.trim_start();
     let mut out = Zeroizing::new(String::new());
-    let mut it = s.chars().peekable();
-    match it.peek() {
-        Some(&q @ ('"' | '\'')) => {
-            it.next();
-            while let Some(c) = it.next() {
+    match s.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let mut it = s.char_indices().skip(1);
+            let end = loop {
+                let Some((pos, c)) = it.next() else {
+                    return Err("unterminated quoted value");
+                };
                 if c == q {
-                    break;
+                    break pos + c.len_utf8();
                 }
-                if c == '\\' {
-                    if let Some(n) = it.next() {
-                        out.push(n);
-                    }
-                } else {
-                    out.push(c);
+                match c {
+                    '\\' => match it.next() {
+                        Some((_, n)) => out.push(n),
+                        None => return Err("quoted value ends in a lone escape"),
+                    },
+                    _ => out.push(c),
                 }
+            };
+            let rest = s[end..].trim_start();
+            if !rest.is_empty() && !matches!(rest.chars().next(), Some('#' | ';')) {
+                return Err("text after the closing quote");
             }
-            out
+            Ok(Zeroizing::new(out.trim().to_owned()))
         }
         _ => {
+            let mut it = s.chars();
             while let Some(c) = it.next() {
                 match c {
                     '#' | ';' => break,
@@ -73,7 +81,7 @@ fn parse_value(s: &str) -> Zeroizing<String> {
                     _ => out.push(c),
                 }
             }
-            Zeroizing::new(out.trim_end().to_owned())
+            Ok(Zeroizing::new(out.trim_end().to_owned()))
         }
     }
 }
@@ -139,7 +147,7 @@ impl Keyring {
                 .filter(|x| !x.is_empty())
                 .collect();
             let key = key.join(" ");
-            let val = parse_value(v);
+            let val = parse_value(v).map_err(|m| err(ln, m))?;
             let Section::Entity(name) = sec else { continue };
             let e = kr.entries.get_mut(name).unwrap();
             match key.as_str() {

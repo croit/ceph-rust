@@ -6,9 +6,10 @@
 //! jerasure reed_sol_van / reed_sol_r6_op over GF(2^16) (poly 0x1100B) and GF(2^32) (poly 0x400007), spec
 //! ec-jerasure-bitmatrix.md 7. A chunk is an array of w-bit words in little-endian byte order; parity word i is
 //! the XOR over data chunks j of M[r][j] * word i. Generic but matrix-sized slow field ops; the region kernels use
-//! per-coefficient split tables (one 256-entry table per coefficient byte).
+//! per-coefficient split tables (one 256-entry table per coefficient byte). The field and the kernels also serve
+//! shec at w=16/32 (spec ec-parity.md 6).
 
-use crate::gf::{DecodeError, PLAN_BYTES, PLAN_COUNT};
+use crate::gf::{CachedPlan, DecodeError, Field as GfField, PlanCache, invert_matrix, van_matrix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WideKind {
@@ -18,19 +19,43 @@ pub enum WideKind {
 
 /// Field of `w` bits (16 or 32): carry-less multiply with reduction by the primitive polynomial.
 #[derive(Debug, Clone, Copy)]
-struct Field {
+pub(crate) struct Field {
     w: u32,
     /// Low bits of the polynomial (x^w term implied).
     poly: u64,
 }
 
+impl GfField for Field {
+    type E = u32;
+    type Tab = Tab;
+    fn mul(&self, a: u32, b: u32) -> u32 {
+        Field::mul(self, a, b)
+    }
+    fn pow(&self, a: u32, n: u32) -> u32 {
+        Field::pow(self, a, n)
+    }
+    fn inv(&self, a: u32) -> u32 {
+        Field::inv(self, a)
+    }
+    fn bits(&self) -> u32 {
+        self.w
+    }
+    fn tab(&self, c: u32) -> Tab {
+        tab(self, c)
+    }
+    fn acc(&self, dst: &mut [u8], src: &[u8], c: u32, t: &Tab) {
+        acc(dst, src, c, t, self.w);
+    }
+}
+
 impl Field {
-    fn new(w: u32) -> Field {
+    pub(crate) fn new(w: u32) -> Field {
         Field {
             w,
             poly: if w == 16 { 0x100B } else { 0x40_0007 },
         }
     }
+    /// `a * b` with carry-less multiply and reduction by the primitive polynomial.
     fn mul(&self, a: u32, b: u32) -> u32 {
         let (mut a, mut b, mut r) = (u64::from(a), b, 0u64);
         let top = 1u64 << self.w;
@@ -76,102 +101,14 @@ fn coding_matrix(f: &Field, kind: WideKind, k: usize, m: usize) -> Vec<u32> {
         }
         return out;
     }
-    let n = k + m;
-    // extended Vandermonde (n x k)
-    let mut v = vec![0u32; n * k];
-    v[0] = 1;
-    v[(n - 1) * k + (k - 1)] = 1;
-    for i in 1..n - 1 {
-        for j in 0..k {
-            v[i * k + j] = f.pow(i as u32, j as u32);
-        }
-    }
-    // top k rows -> identity by column operations
-    for i in 1..k {
-        let p = (i..n)
-            .find(|&p| v[p * k + i] != 0)
-            .expect("vandermonde pivot");
-        if p != i {
-            for c in 0..k {
-                v.swap(p * k + c, i * k + c);
-            }
-        }
-        let d = v[i * k + i];
-        if d != 1 {
-            let id = f.inv(d);
-            for r in 0..n {
-                v[r * k + i] = f.mul(v[r * k + i], id);
-            }
-        }
-        for j in 0..k {
-            let e = v[i * k + j];
-            if j != i && e != 0 {
-                for r in 0..n {
-                    let t = f.mul(e, v[r * k + i]);
-                    v[r * k + j] ^= t;
-                }
-            }
-        }
-    }
-    let mut d: Vec<u32> = v[k * k..].to_vec();
-    // first row all ones (scale columns), then every later row's first element 1 (scale rows)
-    for j in 0..k {
-        let s = f.inv(d[j]);
-        if s != 1 {
-            for r in 0..m {
-                d[r * k + j] = f.mul(d[r * k + j], s);
-            }
-        }
-    }
-    for r in 1..m {
-        let s = f.inv(d[r * k]);
-        if s != 1 {
-            for j in 0..k {
-                d[r * k + j] = f.mul(d[r * k + j], s);
-            }
-        }
-    }
-    d
-}
-
-fn invert(f: &Field, a: &[u32], n: usize) -> Option<Vec<u32>> {
-    let mut m = a.to_vec();
-    let mut inv = vec![0u32; n * n];
-    for i in 0..n {
-        inv[i * n + i] = 1;
-    }
-    for c in 0..n {
-        let p = (c..n).find(|&r| m[r * n + c] != 0)?;
-        if p != c {
-            for j in 0..n {
-                m.swap(p * n + j, c * n + j);
-                inv.swap(p * n + j, c * n + j);
-            }
-        }
-        let s = f.inv(m[c * n + c]);
-        for j in 0..n {
-            m[c * n + j] = f.mul(m[c * n + j], s);
-            inv[c * n + j] = f.mul(inv[c * n + j], s);
-        }
-        for r in 0..n {
-            let e = m[r * n + c];
-            if r != c && e != 0 {
-                for j in 0..n {
-                    let (x, y) = (f.mul(e, m[c * n + j]), f.mul(e, inv[c * n + j]));
-                    m[r * n + j] ^= x;
-                    inv[r * n + j] ^= y;
-                }
-            }
-        }
-    }
-    Some(inv)
+    van_matrix(f, k, m)
 }
 
 /// Split tables of one coefficient: `t[b][x]` = c * (x << 8b) (b < w/8).
 #[derive(Debug, Clone)]
-struct Tab(Vec<[u32; 256]>);
+pub(crate) struct Tab(Vec<[u32; 256]>);
 
-fn tab(f: &Field, c: u32) -> Tab {
+pub(crate) fn tab(f: &Field, c: u32) -> Tab {
     let nb = (f.w / 8) as usize;
     let mut t = vec![[0u32; 256]; nb];
     for (b, tb) in t.iter_mut().enumerate() {
@@ -188,7 +125,7 @@ fn tab(f: &Field, c: u32) -> Tab {
 }
 
 #[expect(clippy::chunks_exact_to_as_chunks)]
-fn acc(dst: &mut [u8], src: &[u8], c: u32, t: &Tab, w: u32) {
+pub(crate) fn acc(dst: &mut [u8], src: &[u8], c: u32, t: &Tab, w: u32) {
     match c {
         0 => {}
         1 => dst.iter_mut().zip(src).for_each(|(d, s)| *d ^= *s),
@@ -253,9 +190,10 @@ impl WideCodec {
     pub fn m(&self) -> usize {
         self.m
     }
-    /// Region lengths must be a multiple of this (bytes per word).
+    /// Chunk alignment in bytes: `w * 4` for a `w`-bit code (spec ec-parity.md 7, jerasure van). Region lengths must be
+    /// a multiple of this.
     pub fn unit(&self) -> usize {
-        (self.f.w / 8) as usize
+        self.f.unit()
     }
 
     pub fn encode(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) {
@@ -287,7 +225,7 @@ impl WideCodec {
         for (i, h) in have.iter().enumerate() {
             self.gen_row(h.0, &mut sub[i * k..(i + 1) * k]);
         }
-        let inv = invert(&self.f, &sub, k).ok_or(DecodeError::Unrecoverable)?;
+        let inv = invert_matrix(&self.f, &sub, k).ok_or(DecodeError::Unrecoverable)?;
         let mut coef = vec![0u32; want.len() * k];
         let mut g = vec![0u32; k];
         for (wi, &raw) in want.iter().enumerate() {
@@ -330,7 +268,7 @@ impl WideCodec {
         want: &[usize],
         out: &mut [&mut [u8]],
     ) -> Result<(), DecodeError> {
-        let (k, w) = (self.k, self.f.w);
+        let k = self.k;
         if have.len() != k || out.len() != want.len() {
             return Err(DecodeError::Unrecoverable);
         }
@@ -347,28 +285,15 @@ impl WideCodec {
             return Err(DecodeError::Unrecoverable);
         }
         // the coefficient matrix depends only on (have, want): reuse it (incl. the split tables)
-        if Plan::bytes(k, want.len(), w) > PLAN_BYTES {
-            let plan = self.plan(have, want)?;
-            self.decode_with(&plan, have, out);
-            return Ok(());
-        }
         DECODE_PLANS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if let Some(i) = cache.plans.iter().position(|p| p.matches(self, have, want)) {
-                let plan = cache.plans.remove(i);
-                cache.plans.push(plan);
-            } else {
-                let plan = self.plan(have, want)?;
-                let bytes = Plan::bytes(k, want.len(), w);
-                while cache.plans.len() == PLAN_COUNT || cache.bytes + bytes > PLAN_BYTES {
-                    let evicted = cache.plans.remove(0);
-                    cache.bytes -= evicted.bytes_now();
-                }
-                cache.bytes += bytes;
-                cache.plans.push(plan);
-            }
-            self.decode_with(cache.plans.last().unwrap(), have, out);
-            Ok(())
+            cache
+                .borrow_mut()
+                .with(
+                    |p| p.matches(self, have, want),
+                    || self.plan(have, want).ok(),
+                    |plan| self.decode_with(plan, have, out),
+                )
+                .ok_or(DecodeError::Unrecoverable)
         })
     }
 }
@@ -407,19 +332,14 @@ impl Plan {
                     .saturating_mul(std::mem::size_of::<u32>() + tab),
             )
     }
+}
 
-    fn bytes_now(&self) -> usize {
+impl CachedPlan for Plan {
+    fn size(&self) -> usize {
         Plan::bytes(self.k, self.want.len(), self.w)
     }
 }
 
-struct Plans {
-    plans: Vec<Plan>,
-    bytes: usize,
-}
-
 thread_local! {
-    static DECODE_PLANS: std::cell::RefCell<Plans> = std::cell::RefCell::new(Plans {
-        plans: Vec::with_capacity(PLAN_COUNT), bytes: 0,
-    });
+    static DECODE_PLANS: std::cell::RefCell<PlanCache<Plan>> = std::cell::RefCell::new(PlanCache::new());
 }

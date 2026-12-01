@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -59,6 +59,9 @@ pub struct Config<E = String> {
     /// `ms_crc_data` (spec msgr2.md 4.3): segment CRCs of CRC-mode frames, read when a connection is created
     /// (default true; false leaves frame integrity to TCP).
     pub crc_data: bool,
+    /// `ms_connection_idle_timeout` of the mon connections (spec msgr2-idle.md, classic's global ms option): read when a
+    /// connection is created. The pinned default (`DEFAULT_IDLE_TIMEOUT`) when the caller does not set it.
+    pub idle_timeout: Duration,
     /// Drop central fsid/host before exposing snapshots (daemon/strict policy).
     pub filter_config_identity: bool,
     /// `mon_client_hunt_parallel` (0 = every candidate mon at once).
@@ -79,7 +82,10 @@ pub struct Config<E = String> {
     pub log_interval: Duration,
     /// `mon_client_max_log_entries_per_message` (default 1000, the pinned Ceph default).
     pub max_log_entries: usize,
-    /// `mon_subscribe_interval`: full resend of all subscriptions (None = never).
+    /// `mon_subscribe_interval`: full resend of all subscriptions (None = never). Off by default: every
+    /// mon of the pinned version keeps the subscriptions stateful (`MON_STATEFUL_SUB`), so a periodic
+    /// resend only makes each mon push a full `MConfig` and monmap again; set it for an old mon that
+    /// drops subscriptions.
     pub sub_renew_interval: Option<Duration>,
     /// `mon_client_target_rank` (pin one rank; testing).
     pub target_rank: Option<usize>,
@@ -95,6 +101,9 @@ pub struct Config<E = String> {
 }
 
 impl Config {
+    /// `ms_connection_idle_timeout` default (spec msgr2-idle.md).
+    pub const DEFAULT_IDLE_TIMEOUT: Duration = msgr2::Config::DEFAULT_IDLE_TIMEOUT;
+
     /// Defaults for entity `entity` (e.g. `client.admin`) with cephx `key`.
     pub fn new(entity: &str, key: Option<CryptoKey>) -> Self {
         Self::defaults(entity.to_owned(), key)
@@ -178,7 +187,10 @@ impl<E> Config<E> {
 
 impl<E: AsRef<[u8]>> Config<E> {
     fn defaults(entity: E, key: Option<CryptoKey>) -> Self {
-        let is_client = entity.as_ref().starts_with(b"client.");
+        // A client is a *parsed* client entity: a bare id (`admin`) is `client.admin`, not a daemon, so
+        // such a caller asks for no rotating keys and no daemon ticket set.
+        let is_client =
+            AuthName::parse_bytes(entity.as_ref()).is_none_or(|name| name.ty == ENTITY_CLIENT);
         Self {
             entity,
             messenger_name: None,
@@ -202,6 +214,7 @@ impl<E: AsRef<[u8]>> Config<E> {
             compression: false,
             frame_limits: msgr2::Limits::default(),
             crc_data: true,
+            idle_timeout: msgr2::Config::DEFAULT_IDLE_TIMEOUT,
             filter_config_identity: true,
             hunt_parallel: 3,
             hunt_interval: Duration::from_secs(3),
@@ -212,7 +225,7 @@ impl<E: AsRef<[u8]>> Config<E> {
             ping_timeout: Duration::from_secs(30),
             log_interval: Duration::from_secs(1),
             max_log_entries: 1000,
-            sub_renew_interval: Some(Duration::from_secs(86400)),
+            sub_renew_interval: None,
             target_rank: None,
             command_timeout: None,
             default_subs: true,
@@ -287,6 +300,7 @@ impl<E: AsRef<[u8]>> Config<E> {
             compression: self.compression,
             frame_limits: self.frame_limits,
             crc_data: self.crc_data,
+            idle_timeout: self.idle_timeout,
             filter_config_identity: self.filter_config_identity,
             hunt_parallel: self.hunt_parallel,
             hunt_interval: self.hunt_interval,
@@ -559,6 +573,40 @@ mod tests {
         assert_eq!(
             Config::new_client("client.admin", None).max_log_entries,
             1000
+        );
+    }
+
+    /// Every mon of the pinned version keeps subscriptions stateful (`MON_STATEFUL_SUB`; the pinned default
+    /// of `mon_subscribe_interval` is irrelevant there): nothing re-sends the whole subscription set daily.
+    #[test]
+    fn subscription_renewal_is_not_scheduled_by_default() {
+        for cfg in [
+            Config::new("osd.0", None),
+            Config::new_client("client.admin", None),
+        ] {
+            assert_eq!(cfg.sub_renew_interval, None);
+        }
+    }
+
+    /// A bare id is `client.<id>` (stock's entity classification): no rotating keys and the client ticket
+    /// set. A daemon keeps its daemon role.
+    #[test]
+    fn bare_entity_is_classified_as_a_client() {
+        let cfg = Config::new("admin", None);
+        assert_eq!(
+            cfg.auth_name(),
+            AuthName {
+                ty: ENTITY_CLIENT,
+                id: "admin".to_owned()
+            }
+        );
+        assert!(!cfg.want_rotating);
+        assert_eq!(cfg.want, ENTITY_MON | ENTITY_OSD | ENTITY_AUTH);
+        let daemon = Config::new("osd.3", None);
+        assert!(daemon.want_rotating);
+        assert_eq!(
+            daemon.want,
+            ENTITY_MON | ENTITY_OSD | cephx::none::ENTITY_MGR | ENTITY_AUTH
         );
     }
 

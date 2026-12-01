@@ -94,9 +94,9 @@ fn recovery_delete_from_a_non_primary_is_refused() {
     assert_eq!(acked(&pg), None, "no reply");
 }
 
-/// #13: the acting primary's delete applies only to an object missing here that the delete recovers (`got` accepts:
-/// a delete item, or an update item whose need is <= the delete's version); any other object keeps its local copy, the
-/// reply names only what was removed.
+/// #13: a recovery delete removes an object with a pending delete or an update whose need is <= the delete's version.
+/// An object absent from the missing set is acknowledged again. An object still owed as a newer update keeps its
+/// local copy and is omitted from the reply so the primary keeps it pending.
 #[test]
 fn recovery_delete_applies_only_to_objects_missing_at_that_version() {
     let (del, upd) = (Eversion::new(5, 4), Eversion::new(5, 6));
@@ -109,13 +109,21 @@ fn recovery_delete_applies_only_to_objects_missing_at_that_version() {
     );
     assert!(removed(&pg).is_empty(), "no local copy destroyed");
     assert!(pg.missing.contains(&obj("b")), "the update is still owed");
-    assert_eq!(acked(&pg), None, "nothing recovered, nothing acknowledged");
-    // the real one, next to a refused one: only `a` is removed and acknowledged
+    assert_eq!(
+        acked(&pg),
+        Some(vec![obj("c")]),
+        "the not-missing item is acknowledged, the newer-owed one is not"
+    );
+    // A physical removal also satisfies a newer pending delete. Only `a` is removed, and both items are acknowledged.
     let mut pg = replica(del, upd);
-    deliver(&mut pg, 0, vec![(obj("a"), del), (obj("c"), del)]);
+    deliver(
+        &mut pg,
+        0,
+        vec![(obj("a"), Eversion::new(5, 3)), (obj("c"), del)],
+    );
     assert_eq!(removed(&pg), vec![obj("a")]);
     assert!(!pg.missing.contains(&obj("a")));
-    assert_eq!(acked(&pg), Some(vec![obj("a")]));
+    assert_eq!(acked(&pg), Some(vec![obj("a"), obj("c")]));
 }
 
 /// NT-flags-05: the durable reply echoes the delete's header priority (classic sets the request's priority on it).

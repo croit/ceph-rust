@@ -605,45 +605,6 @@ impl PgLog {
             ..Default::default()
         }
     }
-
-    /// Slice with all entries `> since` (spec 6.6). Tail = version of our newest entry <= `since`
-    /// (our tail if none), so a receiver whose entries above that differ can detect divergence.
-    pub fn copy_after(&self, since: Eversion) -> PgLog {
-        let start = self.log.partition_point(|e| e.version <= since);
-        self.slice(start)
-    }
-
-    /// Newest `max` entries, tail rewritten to the version just before the first sent entry.
-    pub fn copy_up_to(&self, max: usize) -> PgLog {
-        self.slice(self.log.len().saturating_sub(max))
-    }
-
-    /// Slice from entry `start` on, tail = version of the entry before it (our tail at the front).
-    fn slice(&self, start: usize) -> PgLog {
-        let tail = if start == 0 {
-            self.tail
-        } else {
-            self.log[start - 1].version
-        };
-        PgLog {
-            head: self.head,
-            tail,
-            log: self.log.range(start..).cloned().collect(),
-            can_rollback_to: self.can_rollback_to,
-            rollback_info_trimmed_to: self.rollback_info_trimmed_to,
-            dups: self.dups.clone(),
-        }
-    }
-
-    /// Answer to `pg_query_t` LOG(since): `copy_after(since)`, or the full log when
-    /// `since != 0'0 && since < tail` (spec 6.6).
-    pub fn answer_log_query(&self, since: Eversion) -> PgLog {
-        if since != Eversion::default() && since < self.tail {
-            self.clone()
-        } else {
-            self.copy_after(since)
-        }
-    }
 }
 
 impl Encode for PgLog {

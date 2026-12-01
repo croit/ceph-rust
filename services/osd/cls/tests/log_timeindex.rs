@@ -764,3 +764,93 @@ fn timeindex_parse_utime_ctor_rules() {
         ]
     );
 }
+
+/// Key seconds are written from an unsigned u32 (`add`/`time_prefix`): parse as u64 saturating at
+/// u32::MAX, never through a signed `int` (2038-01-19 = 2147483648 broke that).
+#[test]
+fn timeindex_key_seconds_unsigned_2038() {
+    let mut s = MemStore::new();
+    let o = s.objects.entry(O.into()).or_default();
+    for k in [
+        "1_0.000000_zero",
+        "1_2147483649.000000_y2038",
+        "1_4294967295.000000_max",
+        "1_4294967296.000000_over",
+    ] {
+        o.omap.insert(k.as_bytes().to_vec(), b"v".to_vec());
+    }
+    // to < from disables the time boundary: every key is listed
+    let r = tlist(&mut s, t(1, 0), "1_", t(0, 0), 10);
+    let ts: Vec<_> = r
+        .entries
+        .iter()
+        .map(|e| (e.key_ext.clone(), e.key_ts))
+        .collect();
+    assert_eq!(
+        ts,
+        [
+            (b"zero".to_vec(), t(0, 0)),
+            (b"y2038".to_vec(), t(2_147_483_649, 0)),
+            (b"max".to_vec(), t(u32::MAX, 0)),
+            (b"over".to_vec(), t(u32::MAX, 0)),
+        ]
+    );
+}
+
+/// A key written after 2038-01-19 lists back with exactly that second.
+#[test]
+fn timeindex_list_after_2038() {
+    let mut s = MemStore::new();
+    tadd(&mut s, &[(t(2_147_483_647, 0), "before", "v0")]);
+    tadd(&mut s, &[(t(2_147_483_649, 7_000), "after", "v1")]);
+    tadd(&mut s, &[(t(u32::MAX, 0), "max", "v2")]);
+    assert_eq!(
+        omap_keys(&s),
+        [
+            "1_2147483647.000000_before",
+            "1_2147483649.000007_after",
+            "1_4294967295.000000_max"
+        ]
+    );
+    let r = tlist(&mut s, t(1, 0), "", t(0, 0), 10);
+    let got: Vec<_> = r
+        .entries
+        .iter()
+        .map(|e| (e.key_ts, e.key_ext.clone(), e.value.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (t(2_147_483_647, 0), b"before".to_vec(), b"v0".to_vec()),
+            // bug-compat: usec 7 is returned as 7 NANOseconds
+            (t(2_147_483_649, 7), b"after".to_vec(), b"v1".to_vec()),
+            (t(u32::MAX, 0), b"max".to_vec(), b"v2".to_vec()),
+        ]
+    );
+}
+
+/// `log trim` with a `to_time` whose nanosecond part is near `u32::MAX`: the +1000 µs exclusive bound carries into
+/// the seconds in u64 instead of overflowing the u32 nsec (a debug build used to panic).
+#[test]
+fn log_trim_bound_carries_a_near_u32_max_nsec() {
+    let mut s = MemStore::new();
+    for i in 1..=3u32 {
+        s.env.version = u64::from(i);
+        add(&mut s, vec![entry(t(100 * i, 0), "e")], true);
+    }
+    // 99.999999999s + 1 ms: nsec + 1e6 would exceed u32::MAX without the carry
+    let trim = |to: UTime| {
+        e(&lg::TrimOp {
+            from_time: t(0, 0),
+            to_time: to,
+            from_marker: Vec::new(),
+            to_marker: Vec::new(),
+        })
+    };
+    ok(&mut s, O, "log", "trim", &trim(t(99, u32::MAX)));
+    // the bound is 100.000999 s: the entry at 100 is removed, the later ones stay
+    assert_eq!(
+        omap_keys(&s),
+        ["1_0000000200.000000_2.1", "1_0000000300.000000_3.1"]
+    );
+}

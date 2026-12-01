@@ -413,6 +413,7 @@ fn import_guards_and_failure_leaves_nothing() {
     let mut c = rig(6);
     c.meta
         .commit_maps(
+            &store::Mounting::for_tests(),
             &[(
                 7,
                 osd::meta::MapKind::Full,
@@ -440,7 +441,8 @@ fn import_guards_and_failure_leaves_nothing() {
         .unwrap()
         .unwrap();
     sb.cluster_fsid = denc::types::Uuid([1; 16]);
-    osd::meta::MetaStore::store_superblock(&mut d.meta, &sb).unwrap();
+    osd::meta::MetaStore::store_superblock(&mut d.meta, &store::Mounting::for_tests(), &sb)
+        .unwrap();
     let o = run(
         &mut d,
         &["--op", "import", "--file", f.to_str().unwrap()],
@@ -517,7 +519,8 @@ fn import_crash_before_completion_is_garbage_collected() {
     t.omap_set(cid, &pm, replwire::pgmeta::REMOVE_KEY.as_bytes(), &[1]);
     let g = gh(s, &hobj(s, "x", SnapId::NOSNAP));
     t.write(cid, &g, 0, b"partial");
-    b.ad.with_store(|st| st.commit(&t)).unwrap();
+    b.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let mut b = remount(b);
     let _ = b.meta;
     // mount only queues the interrupted deletion (adr 0082: paced background removal); the durable marker keeps the PG refused
@@ -606,6 +609,7 @@ fn mark_complete_trim_log_and_reset() {
     let mut p = storeadapt::meta::load(&r.ad, s).unwrap().unwrap();
     p.info.last_backfill = denc::types::Hobject::MIN();
     r.ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &peering::StoreTxn {
             ops: vec![peering::StoreOp::PutInfo(Box::new(p.info.clone()))],
@@ -734,7 +738,8 @@ fn fix_lost_clears_the_flag() {
     let mut t = store::obj::OTxn::new();
     let nb = denc::to_vec(&oi).unwrap();
     t.setattr(CollT::Pg(s), &g, b"_", &nb);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let o = run(&mut r, &["--op", "fix-lost", "--dry-run"], b"");
     assert!(o.text().contains("is lost"), "{}", o.text());
     let raw =
@@ -781,6 +786,7 @@ fn export_rebuilds_a_missing_full_map_from_incrementals() {
     sb.compat_features = messages::types::CompatSet::osd_initial();
     r.meta
         .commit_maps(
+            &store::Mounting::for_tests(),
             &[
                 (4, osd::meta::MapKind::Full, m4.encode_full().unwrap()),
                 (5, osd::meta::MapKind::Inc, inc.encode_inc().unwrap()),
@@ -892,7 +898,8 @@ fn set_superblock_refuses_when_the_stored_one_is_unreadable() {
     t.sys = true;
     t.truncate(CollT::Meta, &g, 0);
     t.write(CollT::Meta, &g, 0, b"not a superblock");
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     // a foreign fsid without --force must be refused, and the store keeps its bytes
     let mut sb = messages::OsdSuperblock::default();
     sb.cluster_fsid = denc::types::Uuid([1; 16]);
@@ -924,6 +931,7 @@ fn mark_complete_refuses_version_overflow_without_mutation() {
     let mut p = storeadapt::meta::load(&r.ad, s).unwrap().unwrap();
     p.info.last_update.version = u64::MAX;
     r.ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &peering::StoreTxn {
             ops: vec![peering::StoreOp::PutInfo(Box::new(p.info.clone()))],
@@ -950,4 +958,200 @@ fn plain_and_json_documents_use_the_shared_formatter() {
             outfmt::Format::parse(format).unwrap().doc(&value)
         );
     }
+}
+
+/// Adr 0780: an interrupted migration leaves one PG's collection in two store shards of the device. `--store-shard`
+/// addresses exactly one of the two copies for every collection op (info, export, remove); without it the PG resolves
+/// to its hash shard.
+#[test]
+fn store_shard_addresses_one_duplicate_copy() {
+    use denc::types::Eversion;
+    use peering::{StoreOp, StoreTxn};
+    use store::obj::shard_of_spg;
+
+    let mut r = rig(6);
+    let s = spg(1, 2);
+    make_pg(&r, s, 5);
+    // the second copy of the same collection, in the device's other store shard
+    let hash = shard_of_spg(1, 2, 2) as u32;
+    let other = 1 - hash;
+    r.ad.with_store(|st| st.set_placement(1, 2, other));
+    r.ad.try_submit(
+        &store::Mounting::for_tests(),
+        s,
+        &StoreTxn {
+            ops: vec![StoreOp::CreatePg],
+        },
+    )
+    .unwrap();
+    let mut info = pgwire::PgInfo::new(s);
+    info.last_update = Eversion::new(7, 1);
+    info.last_complete = info.last_update;
+    r.ad.try_submit(
+        &store::Mounting::for_tests(),
+        s,
+        &StoreTxn {
+            ops: vec![StoreOp::PutInfo(Box::new(info)), StoreOp::PutEpoch(5)],
+        },
+    )
+    .unwrap();
+    r.ad.with_store(|st| st.set_placement(1, 2, hash));
+    let update = |r: &mut Rig, extra: &[&str]| -> String {
+        let mut a = vec!["--op", "info", "--pgid", "1.2"];
+        a.extend_from_slice(extra);
+        let o = run(r, &a, b"");
+        assert_eq!(o.code, 0, "{}", o.err);
+        let v: serde_json::Value = serde_json::from_slice(&o.out).unwrap();
+        v["last_update"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(update(&mut r, &[]), "3'9", "the hash shard's copy");
+    let shard = other.to_string();
+    let sel = shard.as_str();
+    assert_eq!(
+        update(&mut r, &["--store-shard", sel]),
+        "7'1",
+        "the copy in the named store shard"
+    );
+    // a selector pointing at nothing is an error, not a silent fallback to the hash shard
+    let o = run(
+        &mut r,
+        &["--op", "info", "--pgid", "1.2", "--store-shard", "5"],
+        b"",
+    );
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("2 store shards"), "{}", o.err);
+    let o = run(&mut r, &["--op", "info", "--store-shard", sel], b"");
+    assert_eq!(o.code, 1);
+    assert!(o.err.contains("needs --pgid"), "{}", o.err);
+    // removing one copy leaves the other in place
+    let o = run(
+        &mut r,
+        &[
+            "--op",
+            "remove",
+            "--pgid",
+            "1.2",
+            "--store-shard",
+            sel,
+            "--force",
+        ],
+        b"",
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    let o = run(
+        &mut r,
+        &["--op", "info", "--pgid", "1.2", "--store-shard", sel],
+        b"",
+    );
+    assert_ne!(o.code, 0, "the removed copy is gone");
+    // the rig keeps one mounted store, so the copy to look at is named again (a tool invocation mounts fresh)
+    let keep = hash.to_string();
+    let ksel = keep.as_str();
+    assert_eq!(
+        update(&mut r, &["--store-shard", ksel]),
+        "3'9",
+        "the other copy is untouched"
+    );
+    // that copy is now the only one of its instance: removing it needs --force-only-copy (adr 0780)
+    let o = run(
+        &mut r,
+        &[
+            "--op",
+            "remove",
+            "--pgid",
+            "1.2",
+            "--store-shard",
+            ksel,
+            "--force",
+        ],
+        b"",
+    );
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(o.err.contains("only copy"), "{}", o.err);
+    let o = run(
+        &mut r,
+        &[
+            "--op",
+            "remove",
+            "--pgid",
+            "1.2",
+            "--store-shard",
+            ksel,
+            "--force",
+            "--force-only-copy",
+        ],
+        b"",
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_ne!(
+        run(
+            &mut r,
+            &["--op", "info", "--pgid", "1.2", "--store-shard", ksel],
+            b""
+        )
+        .code,
+        0
+    );
+}
+
+/// Adr 0780: an EC instance two store shards hold is one instance, not an ambiguous PG: `--store-shard` restricts the
+/// enumeration to that shard and addresses its copy.
+#[test]
+fn store_shard_resolves_an_ec_instance_two_shards_hold() {
+    use denc::types::{Eversion, PgT, ShardId, SpgT};
+    use peering::{StoreOp, StoreTxn};
+    use store::obj::shard_of_spg;
+
+    let mut r = rig(6);
+    let inst = SpgT {
+        pgid: PgT::new(1, 2),
+        shard: ShardId(0),
+    };
+    make_pg(&r, inst, 5);
+    // the same EC instance in the device's other store shard, with a newer last_update
+    let hash = shard_of_spg(1, 2, 2) as u32;
+    let other = 1 - hash;
+    r.ad.with_store(|st| st.set_placement(1, 2, other));
+    r.ad.try_submit(
+        &store::Mounting::for_tests(),
+        inst,
+        &StoreTxn {
+            ops: vec![StoreOp::CreatePg],
+        },
+    )
+    .unwrap();
+    let mut info = pgwire::PgInfo::new(inst);
+    info.last_update = Eversion::new(7, 1);
+    info.last_complete = info.last_update;
+    r.ad.try_submit(
+        &store::Mounting::for_tests(),
+        inst,
+        &StoreTxn {
+            ops: vec![StoreOp::PutInfo(Box::new(info)), StoreOp::PutEpoch(5)],
+        },
+    )
+    .unwrap();
+    r.ad.with_store(|st| st.set_placement(1, 2, hash));
+    // without the selector two shards hold pgid 1.2: the instance must be named
+    let o = run(&mut r, &["--op", "info", "--pgid", "1.2"], b"");
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(o.err.contains("ambiguous"), "{}", o.err);
+    // the selector names the copy: only that shard's instance is enumerated
+    let shard = other.to_string();
+    let o = run(
+        &mut r,
+        &[
+            "--op",
+            "info",
+            "--pgid",
+            "1.2",
+            "--store-shard",
+            shard.as_str(),
+        ],
+        b"",
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    let v: serde_json::Value = serde_json::from_slice(&o.out).unwrap();
+    assert_eq!(v["pgid"], "1.2s0");
+    assert_eq!(v["last_update"], "7'1", "the copy in the named shard");
 }

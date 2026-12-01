@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -220,32 +220,40 @@ impl Bootstrap {
             let Some(token) = s.queue.next_unsent() else {
                 continue;
             };
+            // Only the first dispatch repeats the local pool checks; a resend after a lost session
+            // goes to the mon unchanged (stock validates the name at submit, and the mon answers 0
+            // for an already created pool and for an already deleted one).
+            let first = !s.queue.ever_sent(token);
             let Ok(message) = s.queue.prepare(token) else {
                 continue;
             };
-            let validation = match message.operation {
-                messages::PoolOperation::CreatePool => {
-                    if self
-                        .osdmap()
-                        .is_some_and(|map| map.pool_id_by_name_bytes(&message.name).is_some())
-                    {
-                        Err(SnapshotQueueError::PoolExists)
-                    } else {
-                        Ok(())
+            let validation = if !first {
+                Ok(())
+            } else {
+                match message.operation {
+                    messages::PoolOperation::CreatePool => {
+                        if self
+                            .osdmap()
+                            .is_some_and(|map| map.pool_id_by_name_bytes(&message.name).is_some())
+                        {
+                            Err(SnapshotQueueError::PoolExists)
+                        } else {
+                            Ok(())
+                        }
                     }
-                }
-                messages::PoolOperation::DeletePool => {
-                    if self
-                        .osdmap()
-                        .and_then(|map| map.pool(i64::from(message.pool)))
-                        .is_some()
-                    {
-                        Ok(())
-                    } else {
-                        Err(SnapshotQueueError::NoPool)
+                    messages::PoolOperation::DeletePool => {
+                        if self
+                            .osdmap()
+                            .and_then(|map| map.pool(i64::from(message.pool)))
+                            .is_some()
+                        {
+                            Ok(())
+                        } else {
+                            Err(SnapshotQueueError::NoPool)
+                        }
                     }
+                    _ => self.snapshot_pool(i64::from(message.pool)),
                 }
-                _ => self.snapshot_pool(i64::from(message.pool)),
             };
             if let Err(error) = validation {
                 let _ = self
@@ -354,6 +362,96 @@ mod tests {
                 ..
             }
         ));
+    }
+    /// RADOS-3: a pool create resent after a lost session goes to the mon unchanged; the local
+    /// name check belongs to the first dispatch only (the mon answers 0 for an existing pool).
+    #[test]
+    fn a_resent_pool_create_is_not_rejected_by_the_map_that_already_has_it() {
+        let mut b = enabled();
+        let token = b
+            .submit_pool_admin(
+                crate::PoolAdminRequest::Create {
+                    name: b"new".to_vec(),
+                    crush_rule: 255,
+                },
+                100,
+            )
+            .unwrap();
+        b.snapshots
+            .as_mut()
+            .unwrap()
+            .queue
+            .mark_sent(token, 11)
+            .unwrap();
+        b.monitor_event(MonEvent::SessionLost("fixture".into()));
+        assert_eq!(b.poll_snapshots_into(&mut [None]), 0);
+        // The session is replaced (composition fixture): the resend is what this test drives.
+        b.state = BootstrapState::Ready;
+        // The mon committed the create before the session dropped: the map already carries it.
+        let mut map = b.osdmap().unwrap().clone();
+        map.epoch += 1;
+        map.pool_name.insert(9, osdmap::PoolName::from("new"));
+        map.pools.insert(
+            9,
+            PgPool {
+                ptype: 1,
+                size: 3,
+                ..Default::default()
+            },
+        );
+        b.monitor.as_mut().unwrap().set_osdmap(map);
+        b.snapshot_dispatch(1);
+        assert_eq!(b.poll_snapshots_into(&mut [None]), 0);
+        // The same request is prepared again instead of failing with PoolExists.
+        let resend = b.snapshots.as_mut().unwrap().queue.prepare(token).unwrap();
+        assert_eq!(
+            (resend.operation, resend.name, resend.crush_rule),
+            (messages::PoolOperation::CreatePool, b"new".to_vec(), 255)
+        );
+        b.snapshots
+            .as_mut()
+            .unwrap()
+            .queue
+            .mark_sent(token, 12)
+            .unwrap();
+        b.monitor_event(MonEvent::Message {
+            tid: 12,
+            msg: Box::new(
+                messages::MPoolOpReply {
+                    version: 91,
+                    fsid: FSID,
+                    result: 0,
+                    epoch: 5,
+                    response_data: vec![],
+                }
+                .into(),
+            ),
+        });
+        let done = take(&mut b);
+        assert_eq!(done.token, token);
+        assert!(matches!(
+            done.outcome,
+            SnapshotOutcome::Completed(SnapshotReply {
+                result: 0,
+                snapshot_id: None,
+                ..
+            })
+        ));
+    }
+    /// RADOS-5: a pool operation queued while the monitor is not ready may sleep; its own deadline
+    /// is the wake, and the next ready monitor makes the dispatch runnable again.
+    #[test]
+    fn a_queued_pool_operation_sleeps_while_the_monitor_is_not_ready() {
+        let mut b = enabled();
+        assert!(b.can_sleep());
+        b.submit_snapshot(request(), 100).unwrap();
+        assert!(!b.can_sleep(), "a ready monitor can hand the operation off");
+        // The monitor is lost before the hand-off: the queued operation may wait.
+        b.state = BootstrapState::Hunting;
+        assert!(b.can_sleep());
+        assert_eq!(b.next_timer(), Some(Duration::from_micros(100)));
+        b.state = BootstrapState::Ready;
+        assert!(!b.can_sleep(), "a ready monitor can hand the operation off");
     }
     fn limits() -> SnapshotLimits {
         SnapshotLimits {
@@ -676,7 +774,7 @@ mod tests {
         assert_eq!(b.snapshot_error(), None);
     }
     #[test]
-    fn loss_retains_verified_id_and_never_replays_handed_off_unknown_allocation() {
+    fn loss_retains_verified_id_and_resends_handed_off_unknown_allocation() {
         let mut b = enabled();
         let known = handed_off(&mut b, 11, 100);
         reply(&mut b, 11, 42, 5);
@@ -684,15 +782,47 @@ mod tests {
         let unsent = b.submit_snapshot(request(), 100).unwrap();
         b.last_now = Duration::from_micros(2);
         b.monitor_event(MonEvent::SessionLost("fixture".into()));
+        // Nothing is finished by the loss: stock resends the pool operations on the new session.
+        assert_eq!(b.poll_snapshots_into(&mut [None]), 0);
+        let fsid = FSID;
+        let resend = b
+            .snapshots
+            .as_mut()
+            .unwrap()
+            .queue
+            .prepare(unknown)
+            .unwrap();
+        assert_eq!(resend.pool, request().pool as u32);
+        b.snapshots
+            .as_mut()
+            .unwrap()
+            .queue
+            .mark_sent(unknown, 13)
+            .unwrap();
+        // The reply to the lost session's correlation cannot answer the resend.
+        b.monitor_event(MonEvent::Message {
+            tid: 12,
+            msg: Box::new(
+                messages::MPoolOpReply {
+                    version: 91,
+                    fsid,
+                    result: 0,
+                    epoch: 4,
+                    response_data: 41u64.to_le_bytes().to_vec(),
+                }
+                .into(),
+            ),
+        });
+        assert_eq!(b.poll_snapshots_into(&mut [None]), 0);
+        reply(&mut b, 13, 43, 4);
         let done = take(&mut b);
         assert_eq!(done.token, unknown);
         assert!(matches!(
             done.outcome,
-            SnapshotOutcome::Failed {
-                error: SnapshotQueueError::MonitorLost,
-                possibly_sent: true,
-                reply: None
-            }
+            SnapshotOutcome::Completed(SnapshotReply {
+                snapshot_id: Some(43),
+                ..
+            })
         ));
         assert_eq!(
             b.snapshots

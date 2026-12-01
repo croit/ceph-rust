@@ -117,7 +117,13 @@ fn numa_keys(
     }
 }
 
-/// The CPU list of `flashstore_placement` (`cpus=[0, 1, 3] ...`).
+/// The `flashstore_placement` text: the OSD's CPUs and the placement description (`cpus=[0, 1, 3] l3 placement: node
+/// 0`). One format, parsed back by [`placement_cpus`] on the boot-metadata side.
+pub fn placement_text(cpus: &[usize], desc: &str) -> String {
+    format!("cpus={cpus:?} {desc}")
+}
+
+/// The CPU list of a [`placement_text`] value.
 pub fn placement_cpus(placement: Option<&str>) -> Vec<usize> {
     let Some(p) = placement else {
         return Vec::new();
@@ -237,6 +243,14 @@ pub fn keys(
             put(&bdev("serial"), d.ident.serial.clone());
         }
         put(&bdev("size"), d.size_bytes.to_string());
+        // the namespace's write granularity (NVMe NPWG/NPWA, NOWS): reported only when the device states it (0 =
+        // absent), so a drive without the OPTPERF fields or a sysfs-only Identify keeps the keys omitted
+        if d.iu_bytes > 0 {
+            put(&bdev("iu_bytes"), d.iu_bytes.to_string());
+        }
+        if d.nows_bytes > 0 {
+            put(&bdev("nows_bytes"), d.nows_bytes.to_string());
+        }
         put(
             &bdev("driver"),
             if d.kernel { "KernelDevice" } else { "SPDK" }.into(),
@@ -320,6 +334,8 @@ mod tests {
             kernel: true,
             ident: nvme::health::Ident::from_raw(b"MODEL1", b"SER1", b"FW1"),
             size_bytes: 1_000_000,
+            iu_bytes: 16384,
+            nows_bytes: 131072,
         }
     }
 
@@ -333,6 +349,19 @@ mod tests {
             vec![0, 1, 3]
         );
         assert!(placement_cpus(None).is_empty());
+    }
+
+    /// The published `flashstore_placement` text round-trips: producer and boot metadata agree on the CPU list.
+    #[test]
+    fn placement_text_round_trips() {
+        for cpus in [vec![], vec![7], vec![0, 1, 3, 15]] {
+            let t = placement_text(&cpus, "l3 placement: node 0");
+            assert_eq!(placement_cpus(Some(&t)), cpus, "{t}");
+        }
+        assert_eq!(
+            placement_text(&[0, 1, 3], "l3 placement: node 0"),
+            "cpus=[0, 1, 3] l3 placement: node 0"
+        );
     }
 
     #[test]
@@ -360,6 +389,8 @@ mod tests {
         assert_eq!(m["bluestore_bdev_model"], "MODEL1");
         assert_eq!(m["bluestore_bdev_serial"], "SER1");
         assert_eq!(m["bluestore_bdev_size"], "1000000");
+        assert_eq!(m["bluestore_bdev_iu_bytes"], "16384");
+        assert_eq!(m["bluestore_bdev_nows_bytes"], "131072");
         assert_eq!(m["bluestore_bdev_block_size"], "4096");
         assert_eq!(m["bluestore_bdev_optimal_io_size"], "131072");
         assert_eq!(m["bluestore_bdev_rotational"], "0");
@@ -373,6 +404,27 @@ mod tests {
             "croit-flashstore-osd has no BlueFS"
         );
         assert!(!m.contains_key("bluestore_min_alloc_size"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A device that reports no preferred write granularity (NSFEAT.OPTPERF clear, or sysfs-only Identify) omits the keys
+    /// instead of inventing the logical block size.
+    #[test]
+    fn absent_write_granularity_is_omitted() {
+        let root = tree();
+        let mut d = device();
+        d.iu_bytes = 0;
+        d.nows_bytes = 0;
+        let m = keys(
+            &root,
+            Some(&d),
+            &[0, 1],
+            "eth0",
+            "eth1",
+            StoreIdentity::default(),
+        );
+        assert!(!m.contains_key("bluestore_bdev_iu_bytes"));
+        assert!(!m.contains_key("bluestore_bdev_nows_bytes"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -416,7 +468,7 @@ mod tests {
         assert!(!m.contains_key("numa_node_cpus"));
         assert!(!m.contains_key("objectstore_numa_nodes"));
         assert!(!m.contains_key("bluestore_bdev_dev"));
-        // numa_node is the node of the pinned CPUs; osd_numa_node is not honoured by the placement, so not reported
+        // numa_node is the node of the pinned CPUs (an explicit osd_numa_node puts them all on the configured node)
         let m = keys(&root, None, &[4], "eth2", "eth2", StoreIdentity::default());
         assert_eq!(m["numa_node"], "1");
         assert_eq!(m["numa_node_cpus"], "4");

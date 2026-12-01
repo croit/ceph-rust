@@ -40,7 +40,7 @@ fn churn(a: &mut Alloc, data_blocks: u64, sizes: &[u32], steps: u64) -> (f64, u6
 }
 
 #[test]
-#[ignore = "measurement"]
+#[ignore = "T4: measurement"]
 fn borrowing_churn_cost() {
     const C: u64 = 16384;
     for sizes in [

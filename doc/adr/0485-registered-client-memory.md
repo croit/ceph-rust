@@ -8,7 +8,7 @@ Date: 2026-10-21
 
 ## Context
 
-The user requires native RADOS storage access for a future NIXL plugin without modifying NVIDIA KVBM or NIXL. ADR 0450 permits native extensions while ADR 0256 preserves librados application contracts. ADR 0469 implements SEND transport; ADR 0471 remains proposed and its amendment narrows placement to opt-in plain reads of at least 1 MiB. Its host-memory spike does not qualify GPU registration, memory-window binding, visibility or integrity.
+The native RADOS API needs to support access to externally allocated memory. ADR 0450 permits native extensions while ADR 0256 preserves librados application contracts. ADR 0469 implements SEND transport; ADR 0471 remains proposed and its amendment narrows placement to opt-in plain reads of at least 1 MiB. Its host-memory spike does not qualify GPU registration, memory-window binding, visibility or integrity.
 
 ## Decision
 
@@ -30,7 +30,7 @@ One client retains existing authentication, routing, request identity and durabi
 
 ## Consequences
 
-- + A future NIXL backend can adapt descriptors to the native client without another RADOS implementation.
+- + An external client can adapt descriptors to the native client without another RADOS implementation.
 - + Existing librados calls retain their current signatures and ownership semantics.
 - + Caller allocation lifetime is retained by the registration rather than inferred from an address.
 - - End-to-end placed reads need protocol, decoder and runtime changes plus the ADR 0471 performance gates.
@@ -40,6 +40,5 @@ One client retains existing authentication, routing, request identity and durabi
 ## Alternatives
 
 - Separate RADOS/RDMA library: duplicates authentication, maps and failure semantics.
-- NVIDIA KVBM/NIXL changes in this increment: outside the user's authorized scope.
 - Reuse host `Bytes` for GPU allocations: permits invalid CPU access and lacks GPU visibility semantics.
 - Registration cache keyed only by virtual address: freed/reused addresses do not establish allocation identity.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Own vectors from rados-client/ec-primary-routing.md (both pinned versions).
@@ -205,4 +205,25 @@ fn permuted_chunk_mapping_routes_to_the_hosted_canonical_shard() {
         assert_eq!(d.shard, ShardId(shard), "np {np:?}");
         assert_eq!(d.shard, ShardId(slot as i8), "np {np:?}");
     }
+}
+
+#[test]
+fn hash_to_spg_maps_replicated_pools_only() {
+    let mut m = map();
+    m.pools.insert(
+        702,
+        PgPool {
+            ptype: osdmap::pool::TYPE_REPLICATED,
+            size: 3,
+            pg_num: 8,
+            pgp_num: 8,
+            ..Default::default()
+        },
+    );
+    let s = m.hash_to_spg(702, 13).unwrap();
+    assert_eq!(s.shard, ShardId::NO_SHARD);
+    assert_eq!(s.pgid, m.object_to_pg(702, b"x", b"", b"", 13).unwrap());
+    // erasure coded or absent: no single PG
+    assert_eq!(m.hash_to_spg(701, 13), None);
+    assert_eq!(m.hash_to_spg(703, 13), None);
 }

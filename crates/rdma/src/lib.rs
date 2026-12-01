@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -39,6 +39,8 @@ pub mod tx;
 pub mod upgrade;
 
 #[cfg(all(feature = "verbs", target_os = "linux"))]
+pub mod library;
+#[cfg(all(feature = "verbs", target_os = "linux"))]
 pub mod verbs;
 
 /// Receive slot size: one RoCE MTU worth of pages is too small for msgr2 frames, 64 KiB keeps the per-SEND cost low
@@ -77,6 +79,11 @@ pub struct ReadOffer {
 pub struct Release {
     pub slots: Vec<u32>,
     pub credits: u32,
+    /// The session the QP held of its core's grant pool (`verbs::Core::detach`): its slab slot comes back with this
+    /// release. A QP that never had a session (a refused attach, a connect that failed, an upgrade that never attached)
+    /// is destroyed with `Release::default()` and frees no slot: the slot of a session in teardown stays taken (its QP
+    /// may still flush into the shared CQ) until that session's own release.
+    pub session: Option<crate::grant::Sid>,
 }
 
 /// What one side tells the other during the handover (0469-rdma-transport): QP number, initial PSN, RoCEv2 GID, the

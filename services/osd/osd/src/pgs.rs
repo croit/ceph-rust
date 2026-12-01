@@ -8,13 +8,22 @@
 //! cephx authorizers), actions become sends / store commits / mon requests, and client ops that
 //! reach a non-primary (or a primary whose role is disabled in M2) get the spec'd treatment
 //! (client-ops.md 5.1-5.4, 5.9, 5.10).
+//!
+//! `debug_osd 10` names what each PG did, from the observations this module has of the PG set: `pg <pgid> e<epoch>
+//! state <old> -> <new>` for every state change the 1 s tick sees (the words are the peering state names of
+//! `dump_pgstate_history`; a state that begins and ends between two ticks is not named), `pg <pgid> e<epoch>
+//! backfill|recovery started|finished` when the BACKFILLING or RECOVERING bit appears or clears (a clear also ends a
+//! revoked or too-full episode: it names an end, not a success), and `pg <pgid> e<epoch> pg_temp requested [<osd ids>]`
+//! / `pg <pgid> e<epoch> pg_temp cleared` for the temporary acting sets peering asks the mon for. `debug_reserver 10`
+//! names the remote-reservation traffic a PG of this OSD receives, one line per message and before the PG acts on it:
+//! `reserve remote <pgid> e<epoch> osd.<peer> requested|granted|rejected (toofull)|revoked|released` ([`resv_word`]).
 use crate::backend::Backend;
-use crate::meta::MetaStore as _;
-use crate::osd::{MsgrId, Osd, Purpose, State};
+use crate::loglevel::{Subsys, dout};
+use crate::osd::{ExitCk, MsgrId, Osd, Purpose, State, TICK};
 use crate::utilization::HoldWhy;
 use crate::xcore::{ConnInfo, XMsg, link_core};
 use denc::Encode;
-use denc::types::{EntityAddrVec, EntityName, PgT, SpgT};
+use denc::types::{EntityAddrVec, EntityName, PgT, ShardId, SpgT};
 use messages::{MOSDMap, MOSDPGCreated, MOSDPGTemp, Segments};
 use opwire::{ClientMsg, ClsFlags, MOSDOp, MOSDOpReply, OpInfo, errno, flag};
 use osdmap::{Incremental, OsdMap};
@@ -27,9 +36,6 @@ use std::time::Duration;
 /// `pg repeer` mon commands sent per 1 s tick after a runtime change of the EC switches.
 const REPEER_PER_TICK: usize = 4;
 
-pub(crate) const MAX_PARKED_OPS: usize = 4096;
-/// Payload bound of the waiting client ops of one core (classic bounds them with `osd_client_message_size_cap`).
-const MAX_PARKED_BYTES: u64 = 256 << 20;
 /// Undecodable PG messages on one link before it is closed.
 const BAD_MSGS_CLOSE: u32 = 8;
 /// First epoch of a map share toward a peer that knows `known`, we have `ours`: the newest `window` epochs at most
@@ -40,11 +46,41 @@ pub(crate) fn map_share_first(known: u32, ours: u32, window: u32) -> u32 {
     (known + 1).max(ours.saturating_sub(window.max(1) - 1))
 }
 
+/// `(spg, epoch, backfill, type)` of a remote-reservation message (MOSDPGBackfillReserve / MOSDPGRecoveryReserve),
+/// `None` for everything else: what the `debug_reserver` 10 line names.
+fn resv_msg(body: &Body) -> Option<(SpgT, u32, bool, u32)> {
+    match body {
+        Body::Repl(replwire::ReplMsg::BackfillReserve(m)) => {
+            Some((m.pgid, m.query_epoch, true, m.ty))
+        }
+        Body::Repl(replwire::ReplMsg::RecoveryReserve(m)) => {
+            Some((m.pgid, m.query_epoch, false, m.ty))
+        }
+        _ => None,
+    }
+}
+
+/// The word a reservation message's type gets in the `debug_reserver` 10 line, `None` for a type neither side sends.
+/// `backfill` picks the two code points of MOSDPGBackfillReserve or MOSDPGRecoveryReserve (they differ, and only the
+/// backfill one refuses or withdraws a too-full slot).
+fn resv_word(backfill: bool, ty: u32) -> Option<&'static str> {
+    use replwire::{MBackfillReserve as B, MRecoveryReserve as R};
+    Some(match (backfill, ty) {
+        (true, B::REQUEST) | (false, R::REQUEST) => "requested",
+        (true, B::GRANT) | (false, R::GRANT) => "granted",
+        (true, B::REJECT_TOOFULL) => "rejected (toofull)",
+        (true, B::RELEASE) | (false, R::RELEASE) => "released",
+        (true, B::REVOKE) | (true, B::REVOKE_TOOFULL) | (false, R::REVOKE) => "revoked",
+        _ => return None,
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct PeerConn {
     pub(crate) link: u64,
     pub(crate) up_from: u32,
-    pub(crate) addrs: EntityAddrVec,
+    /// Shared with the forwarding targets of the sending core when the link was made for one ([`Osd::pg_forward`]).
+    pub(crate) addrs: Arc<EntityAddrVec>,
 }
 
 struct Parked {
@@ -89,17 +125,86 @@ impl PgCounters {
     pub(crate) fn link_count(&mut self, what: &'static str) {
         *self.link_events.entry(what).or_default() += 1;
     }
+
+    /// This counter set as a JSON object (`dump_pgs`): stable field names, every field, the per-reason maps as nested
+    /// objects (never a `Debug` string: the liveness suite parses them).
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let map = |m: &BTreeMap<&'static str, u64>| -> BTreeMap<String, u64> {
+            m.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect()
+        };
+        let by_type = |m: &BTreeMap<u16, u64>| -> BTreeMap<String, u64> {
+            m.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        serde_json::json!({
+            "misdirected_dropped": self.misdirected_dropped,
+            "dropped_ops": map(&self.dropped_ops),
+            "eagain_replies": self.eagain_replies,
+            "parked_ops": self.parked_ops,
+            "peering_msgs_in": self.peering_msgs_in,
+            "peering_msgs_out": self.peering_msgs_out,
+            "bad_peer_msgs": self.bad_peer_msgs,
+            "bad_txns": self.bad_txns,
+            "pgs_loaded": self.pgs_loaded,
+            "commit_polls": self.commit_polls,
+            "commits": self.commits,
+            "in_by_type": by_type(&self.in_by_type),
+            "out_by_type": by_type(&self.out_by_type),
+            "link_events": map(&self.link_events),
+        })
+    }
+}
+
+/// The peering PG's counter set (`peering::PgCounters`) as a JSON object for `dump_pgs`: stable field names, every field
+/// (the per-reason maps and the counters of the recovery data movement included), never a `Debug` string.
+fn peering_counters_json(c: &peering::PgCounters) -> serde_json::Value {
+    let map = |m: &BTreeMap<&'static str, u64>| -> BTreeMap<String, u64> {
+        m.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect()
+    };
+    serde_json::json!({
+        "work_generation": c.work_generation,
+        "busy_ns": c.busy_ns,
+        "work_ops": c.work_ops,
+        "work_bytes": c.work_bytes,
+        "ran": c.ran,
+        "discards": map(&c.discards),
+        "errors": map(&c.errors),
+        "intervals": c.intervals,
+        "redrives": c.redrives,
+        "recovery_pushes": c.recovery_pushes,
+        "backfill_pushes": c.backfill_pushes,
+        "recovery_waiting_for_write": c.recovery_waiting_for_write,
+    })
+}
+
+/// The op engine's counters (`opexec::Counters`) as a JSON object for `dump_pgs`: one entry per row of
+/// [`opexec::Counters::rows`], the `client_ops_dropped_noreply_<reason>` family included.
+fn engine_counters_json(c: &opexec::Counters) -> serde_json::Value {
+    serde_json::Value::Object(
+        c.rows()
+            .into_iter()
+            .map(|(n, v)| (n.to_owned(), serde_json::json!(v)))
+            .collect(),
+    )
 }
 
 /// State changes kept per PG for `dump_pgstate_history`.
 const STATE_HIST: usize = 20;
+
+/// No client or recovery demand on a core for this long makes it idle for the PG deletion fast path (adr 0524 am. 8):
+/// the store's background gap (`store::shard::BG_BUSY_GAP_NS`).
+pub(crate) const RM_IDLE_GAP_NS: u64 = 10_000_000;
 
 /// Progress reporting of the background PG deletion (a log line every `log_every`; the rate feeds the perf gauges). The
 /// deletion itself is scheduled by the store adapter (`StoreAdapter::step_removals`, adr 0524).
 #[derive(Debug)]
 pub(crate) struct DelProgress {
     pub log_every: Duration,
-    /// `(time, objects deleted)` at the last progress sample, and the rate (objects/s) over that window.
+    /// `flashstore_delete_idle_fast` (adr 0524 am. 8, default on): on a core without client, recovery or peer PG input for
+    /// [`RM_IDLE_GAP_NS`], with no write of its PGs committing and a calm store, deletion steps run without the
+    /// best-effort limit and without a charge.
+    pub idle_fast: bool,
+    /// `(time, objects deleted)` at the last progress sample, and the rate (objects/s) over that window, rounded: the
+    /// `delete_objects_rate` perf gauge is an integer.
     sample: Option<(Duration, u64)>,
     pub rate: u64,
 }
@@ -108,6 +213,7 @@ impl Default for DelProgress {
     fn default() -> Self {
         DelProgress {
             log_every: Duration::from_secs(10),
+            idle_fast: true,
             sample: None,
             rate: 0,
         }
@@ -127,7 +233,8 @@ impl DelProgress {
         }
         self.sample = Some((now, objs_done));
         let n = objs_done.saturating_sub(o);
-        self.rate = (n as f64 / dt.as_secs_f64()) as u64;
+        // the gauge is an integer (perf.rs): round here, never truncate a slow deletion to 0 objects/s
+        self.rate = (n as f64 / dt.as_secs_f64()).round() as u64;
         Some((dt.as_secs_f64(), n))
     }
 
@@ -143,42 +250,19 @@ impl DelProgress {
     }
 }
 
-/// Pacing of the queued PG deletion on this core (adr 0524 am. 1): the deletion is background work of the store and follows
-/// its rule (adr 0021 am. 33, adr 0533). It runs back to back (one deletion txn in flight) once the core had no client
-/// demand for one background gap (`store::shard::BG_BUSY_GAP_NS`); while clients are active it takes one step per gap.
-/// Client demand = an op or peer PG message handed to this core's PG work (`Utilization::ops`), sampled every pass. Above
-/// the failsafe fill (client writes refused for space) the deletion is what returns the space: back to back.
-#[derive(Debug, Default)]
-pub(crate) struct RmPace {
-    /// `Utilization::ops` at the last look, when it last moved, the earliest next step under client demand.
-    ops: u64,
-    client_at: Option<Duration>,
-    next: Duration,
-}
-
-impl RmPace {
-    const GAP: Duration = Duration::from_nanos(store::shard::BG_BUSY_GAP_NS);
-
-    /// May a deletion step run now? `ops` = the core's PG work count, `full` = the OSD is above its failsafe fill.
-    /// `Some(paced)`: yes (paced = under client demand).
-    pub fn due(&mut self, ops: u64, full: bool, now: Duration) -> Option<bool> {
-        if ops != self.ops {
-            self.ops = ops;
-            self.client_at = Some(now);
-        }
-        match self.client_at {
-            _ if full => Some(false),
-            Some(t) if now < t + Self::GAP => (now >= self.next).then_some(true),
-            _ => Some(false),
-        }
-    }
-
-    /// The step of `due` queued a deletion txn.
-    pub fn stepped(&mut self, paced: bool, now: Duration) {
-        if paced {
-            self.next = now + Self::GAP;
-        }
-    }
+/// Progress line of the background PG deletion: objects/s of the window with one decimal (a truncated integer hid slow
+/// deletions), and the eta from the objects left at that window's rate. "eta unknown" when the window deleted nothing:
+/// the objects left then say nothing about the time (adr 0524 am. 6).
+pub(crate) fn delete_progress_line(pgs: u64, objs_left: u64, secs: f64, n: u64) -> String {
+    let rate = n as f64 / secs;
+    let eta = if n == 0 {
+        "eta unknown".to_string()
+    } else {
+        format!("eta ~{:.0} s", objs_left as f64 * secs / n as f64)
+    };
+    format!(
+        "pg deletion: {pgs} PGs queued, ~{objs_left} objects left, {rate:.1} objects/s ({n} in {secs:.0} s), {eta}"
+    )
 }
 
 /// Share of the PG core between listing continuations and message work (adr 0522). A listing that continues where its
@@ -200,6 +284,10 @@ pub(crate) struct ListShare {
     demand: bool,
     /// The last loop iteration had point/control demand from local links or the inbox.
     backlog: bool,
+    /// Peer PG messages (sub-writes, their replies, recovery, peering) reached a PG of this core in this iteration / the
+    /// last one ([`ListShare::note_peer`]): only [`ListShare::alone`] reads them, the share (`turn`) does not.
+    peer: bool,
+    peer_backlog: bool,
     /// A listing continuation was deferred or a gate probe sweep is unfinished (`Engine::runs_again`): its PG runs
     /// again in the next iteration (no store wake will come for it).
     pub pending: bool,
@@ -235,6 +323,14 @@ impl ListShare {
         true
     }
 
+    /// Listings have the core to themselves (adr 0817): neither the last loop iteration nor this one so far accepted
+    /// point or control work (client / forwarded messages other than listing requests, peer PG messages). A listing run
+    /// then lists whole: every continuation would get its turn anyway, the CPU slice only cost a run of the request per
+    /// slice. Off in the tests' `one_per_iteration` mode (messages always wait).
+    pub fn alone(&self) -> bool {
+        !self.one_per_iteration && !self.backlog && !self.demand && !self.peer && !self.peer_backlog
+    }
+
     /// The admitted continuation ended.
     pub fn ran(&mut self) {
         if let Some(t) = self.run.take() {
@@ -255,9 +351,16 @@ impl ListShare {
         self.demand |= !listing;
     }
 
+    /// A peer PG message reached a PG of this core (adr 0817): a listing pass does not list whole in this iteration
+    /// or the next, so replica sub-writes and recovery wait at most a CPU slice behind it.
+    pub fn note_peer(&mut self) {
+        self.peer = true;
+    }
+
     /// The store poll of a loop iteration starts.
     pub fn next_iteration(&mut self) {
         self.backlog = std::mem::take(&mut self.demand);
+        self.peer_backlog = std::mem::take(&mut self.peer);
         self.used = 0;
         self.run = None;
     }
@@ -283,6 +386,10 @@ pub(crate) struct PgHost<P: PgStoreOps> {
     pub set: PgSet,
     pub store: P,
     pub peers: crate::osd::FastMap<i32, PeerConn>,
+    /// Forwarding targets of this core's map, by OSD: `(map epoch checked, up_from, cluster addresses)`. A frame for
+    /// another core's link shares the addresses ([`Osd::pg_forward`]); a new map re-checks an entry and keeps its
+    /// addresses while the OSD's incarnation and addresses stay the same.
+    fwd_targets: crate::osd::FastMap<i32, (u32, u32, Arc<EntityAddrVec>)>,
     /// Latest encoded `pg_stat_t` per primary PG.
     pub stats: BTreeMap<PgT, Vec<u8>>,
     /// Primary PGs forgotten because their EC pool is no longer served: their last stat stays, marked inactive
@@ -292,15 +399,35 @@ pub(crate) struct PgHost<P: PgStoreOps> {
     pub created: BTreeSet<PgT>,
     parked: Vec<Parked>,
     pub(crate) parked_bytes: u64,
+    /// Client ops held at the client limit of the op QoS, FIFO (spec op-qos.md 3.6, adr 0752-op-qos-behaviour am. 2):
+    /// only with a configured client limit; once one waits every later non-strict client op of the core queues behind
+    /// it (per-PG and per-client order). Released by [`Osd::pg_qos_release`].
+    qos_held: std::collections::VecDeque<Parked>,
+    /// A held op is being re-run: it passes the hold test.
+    qos_releasing: bool,
     /// `(seq, since)` of the parked op being re-run (a re-park keeps them and is not counted again).
     reparking: Option<(u64, u64)>,
     /// Highest epoch (`have`) a map was asked for: asking again for it or an older one is a no-op, however long ago
     /// (classic `sub_want_increment`); the MonClient keeps the subscription and replays it with a new session.
-    last_map_req: Option<u32>,
+    pub(crate) last_map_req: Option<u32>,
+    /// When the map wait last progressed: a map applied (`map_durable`), an ask the monc queued
+    /// (`pg_request_map`) or a re-ask. The control core re-asks only after this goes stale while cores stay behind
+    /// (adr 0022 am. 3).
+    pub(crate) map_progress_at: Duration,
+    /// The first tick that saw the map wait non-empty (`map_reask_tick`), None = no wait: the re-ask interval runs
+    /// from whichever of this and `map_progress_at` is later, so a wait that begins long after the last map still
+    /// earns its full interval instead of re-asking off an hours-old map at once (adr 0022 am. 3).
+    pub(crate) map_wait_since: Option<Duration>,
+    /// Map re-asks run on this core (the control core; `flashstore_map_reask_s`).
+    pub(crate) map_reasks: u64,
+    /// The `(map epoch, gate wait)` of the last map-wait WARN line: the re-ask itself repeats every interval, the
+    /// line only when this key moved, so a parked epoch the mon never reaches cannot line-spam; the key clears when
+    /// the wait ends (nothing parked or asked), so a later wait with the same key logs again.
+    pub(crate) map_reask_warn: Option<(u32, bool)>,
     /// Per client connection: highest map epoch we believe it has (map sharing, client-ops 5.9).
-    proj: crate::osd::FastMap<u64, u32>,
+    pub(crate) proj: crate::osd::FastMap<u64, u32>,
     /// Last cluster-log WARN per EC pool that maps to us and its `(supported, serves)` verdict (once per hour and verdict).
-    ec_warned: BTreeMap<u64, (Duration, (bool, bool))>,
+    ec_warned: crate::ratelimit::RateLimited<u64, (bool, bool)>,
     /// EC pools currently mapped to this OSD, refreshed on maps independently of warning rate limits.
     ec_mapped: BTreeSet<u64>,
     /// EC switches (`ec_decline_unsupported`, `ec_enable_pools`, `ec_enable_optimized`) as last applied: a runtime change
@@ -327,10 +454,11 @@ pub(crate) struct PgHost<P: PgStoreOps> {
     bad_by_link: crate::osd::FastMap<u64, u32>,
     /// Local store failure: nothing is served or applied any more.
     pub dead: bool,
+    /// PG shards whose sub-write stream a stopping core refused (adr 0034 am. 16): no later sub-write of theirs is
+    /// applied ([`Osd::drain_pg_admits`]); empty unless stopping.
+    pub(crate) drain_fenced: BTreeSet<SpgT>,
     /// Background PG deletion progress reporting.
     pub del: DelProgress,
-    /// Pacing of the PG deletion steps by the core's client demand (adr 0524 am. 1).
-    pub rm_pace: RmPace,
     /// Core share of listing continuations (adr 0522).
     pub share: ListShare,
     /// Sampled per-op stage tracing of this core (trace.rs).
@@ -339,6 +467,11 @@ pub(crate) struct PgHost<P: PgStoreOps> {
     pub persist_t: crate::perf::PersistTimes,
     /// Local txns of client writes held back until their repops left this core (adr 0008 am. 2), in submit order.
     pub(crate) late: Vec<(SpgT, u64, peering::StoreTxn)>,
+    /// Spent action batch kept for the next one this core builds itself ([`Osd::settle_late`], commit batches); the PG
+    /// set's output buffer takes precedence ([`peering::pgset::PgSet::recycle`]).
+    acts_spare: Vec<Action>,
+    /// Commit completions of one store poll; kept between polls with its capacity.
+    done: Vec<(SpgT, u64)>,
     /// Inside a send-first window of the driver (`Osd::on_xmsg_send_first`).
     pub(crate) late_ok: bool,
     /// The driver closes the send-first window after a received chunk ([`Osd::set_local_send_first`]).
@@ -405,12 +538,33 @@ pub(crate) struct PgHost<P: PgStoreOps> {
     pub(crate) flow_peers: usize,
     /// croit-flashstore-osd peers whose store lacks `FEAT_LONG_NAME` (boot metadata `flashstore_long_names` != 1).
     pub(crate) peer_nolong: BTreeSet<i32>,
-    /// Source reads of copy-from in flight (copy.rs).
-    pub(crate) cp: crate::copy::Routes,
-    /// Lab (NV_PHASE): log when the 1 s re-probe safety net moves parked ops (a lost store wake-up held them).
+    /// OSD client ops in flight (clientop.rs).
+    pub(crate) calls: crate::clientop::Routes,
+    /// Dedup linking calls of master primaries running on this core's PG engines (dedupsrc.rs).
+    pub(crate) dcalls: crate::dedupsrc::Calls,
+    /// UNREF drain of this core's store shards (unrefdrain.rs).
+    pub(crate) unref: crate::unrefdrain::Drain,
+    /// Pending resolver of this core (pendresolve.rs).
+    pub(crate) pend: crate::pendresolve::Resolver,
+    pub(crate) verify: crate::dedupverify::Verifier,
+    /// Last OSD-level reqid sequence of this core (walker.rs `walk_reqid`).
+    pub(crate) walk_reqs: u64,
+    /// Dedup linking master side settings (dedupmaster.rs), refreshed with the config.
+    pub(crate) dedup: crate::dedupmaster::DedupConf,
+    /// Dedup classic guard (dedupguard.rs, control core): per violated pool the last cluster log error (time, verdict),
+    /// and the current `FLASHSTORE_DEDUP_LINK_CLASSIC_OSD` alert text (empty = none).
+    pub(crate) dguard_warned: crate::ratelimit::RateLimited<i64, crate::dedupguard::Violation>,
+    pub(crate) dguard_alert: String,
+    /// Dedup sets of the newest map (dedupguard.rs `pg_dedup_sets`) and its epoch.
+    pub(crate) dsets: Option<(u32, crate::dedupguard::DedupSets)>,
+    /// Lab (NV_PHASE): the PG set's tick diagnostics.
     pub(crate) wake_diag: bool,
+    /// Last `WARNING PG timer sweep rescued` line (`self.now`, at most one per second).
+    pub(crate) sweep_warn_at: Option<Duration>,
     /// Epochs per map share (`osd_map_share_max_epochs` / `osd_map_message_max`, [`map_share_first`]).
     pub(crate) map_share: u32,
+    /// `ec_optimized_direct` as last applied: the EC direct-read gate runs per client op, the switch changes rarely.
+    pub(crate) ec_direct: bool,
 }
 
 impl<P: PgStoreOps> PgHost<P> {
@@ -476,16 +630,23 @@ impl<P: PgStoreOps> PgHost<P> {
             set,
             store,
             peers: Default::default(),
+            fwd_targets: Default::default(),
             stats: BTreeMap::new(),
             created: BTreeSet::new(),
             parked: Vec::new(),
             parked_bytes: 0,
+            qos_held: Default::default(),
+            qos_releasing: false,
             reparking: None,
             last_map_req: None,
+            map_progress_at: Duration::ZERO,
+            map_wait_since: None,
+            map_reasks: 0,
+            map_reask_warn: None,
             proj: Default::default(),
             last_states: String::new(),
             state_hist: BTreeMap::new(),
-            ec_warned: BTreeMap::new(),
+            ec_warned: Default::default(),
             ec_mapped: BTreeSet::new(),
             ec_cfg_prev: None,
             repeer_q: VecDeque::new(),
@@ -499,12 +660,14 @@ impl<P: PgStoreOps> PgHost<P> {
             refuse_next: None,
             bad_by_link: Default::default(),
             dead: false,
+            drain_fenced: BTreeSet::new(),
             del: DelProgress::default(),
-            rm_pace: RmPace::default(),
             share: ListShare::default(),
             tr: Default::default(),
             persist_t: Default::default(),
             late: Vec::new(),
+            acts_spare: Vec::new(),
+            done: Vec::new(),
             late_ok: false,
             local_sf: false,
             c: PgCounters::default(),
@@ -540,9 +703,20 @@ impl<P: PgStoreOps> PgHost<P> {
             flow: Default::default(),
             flow_peers: 0,
             peer_nolong: BTreeSet::new(),
-            cp: Default::default(),
+            calls: Default::default(),
+            dcalls: Default::default(),
+            unref: Default::default(),
+            pend: Default::default(),
+            verify: Default::default(),
+            walk_reqs: 0,
+            dedup: Default::default(),
+            dguard_warned: Default::default(),
+            dsets: None,
+            dguard_alert: String::new(),
             wake_diag: std::env::var_os("NV_PHASE").is_some(),
+            sweep_warn_at: None,
             map_share: 40,
+            ec_direct: false,
         }
     }
 }
@@ -561,6 +735,20 @@ pub(crate) fn cur_mapping(set: &PgSet, map: &OsdMap, pg: PgT) -> pgwire::Mapping
     }
 }
 
+/// The shard of `pg`'s acting primary in the current map: EC PG instances carry it (a `NO_SHARD` pgid names no EC PG
+/// instance: its primary parks the op forever); `NO_SHARD` for replicated pools, a pool the map lacks, and an EC PG
+/// without an acting primary (the op waits for one).
+pub(crate) fn primary_shard(set: &PgSet, map: &OsdMap, pg: PgT) -> ShardId {
+    if !map.pool(pg.pool as i64).is_some_and(|p| p.is_erasure()) {
+        return ShardId::NO_SHARD;
+    }
+    let mp = cur_mapping(set, map, pg);
+    mp.acting
+        .iter()
+        .position(|&o| o == mp.acting_primary)
+        .map_or(ShardId::NO_SHARD, |i| ShardId(i as i8))
+}
+
 /// [`cur_mapping`] reduced to `(position of osd in acting, acting_primary)`, without a copy of the mapping when the
 /// core's map handle memoizes it (the per-op checks).
 pub(crate) fn cur_acting_pos(set: &PgSet, map: &OsdMap, pg: PgT, osd: i32) -> (Option<usize>, i32) {
@@ -571,6 +759,22 @@ pub(crate) fn cur_acting_pos(set: &PgSet, map: &OsdMap, pg: PgT, osd: i32) -> (O
             (m.acting.iter().position(|&o| o == osd), m.acting_primary)
         }
     }
+}
+
+/// Before MOSDBoot nobody should hear from us: local persistence and bookkeeping only (adr 0780 holds the rest).
+fn local_only(acts: Vec<Action>) -> Vec<Action> {
+    acts.into_iter()
+        .filter(|a| {
+            !matches!(
+                a,
+                Action::Send(_)
+                    | Action::NeedUpThru { .. }
+                    | Action::PgTemp { .. }
+                    | Action::RequestMap { .. }
+                    | Action::NeedOldMaps { .. }
+            )
+        })
+        .collect()
 }
 
 /// One local `Persist` of a PG batch (a client write on the primary, inline or held back, a repop apply, a commit
@@ -618,6 +822,16 @@ pub(crate) fn queue_persist<P: PgStoreOps>(
     }
 }
 
+/// The PG an op on an object of pool `pool` with placement hash `hash` goes to, shard included
+/// ([`primary_shard`]); `None` when the pool does not exist.
+pub(crate) fn primary_spg(set: &PgSet, map: &OsdMap, pool: i64, hash: u32) -> Option<SpgT> {
+    let pg = map.pool(pool)?.raw_pg_to_pg(PgT::new(pool as u64, hash));
+    Some(SpgT {
+        pgid: pg,
+        shard: primary_shard(set, map, pg),
+    })
+}
+
 impl<B: Backend> Osd<B> {
     pub(crate) fn pg_mono(&self) -> u64 {
         self.mnow().as_nanos() as u64
@@ -636,7 +850,12 @@ impl<B: Backend> Osd<B> {
 
     /// Absolute time of the next PG timer.
     pub(crate) fn pg_next_timer(&self) -> Option<Duration> {
-        let a = self.pg.set.next_deadline().map(Duration::from_nanos);
+        let held = (!self.pg.qos_held.is_empty()).then(|| self.pg.set.qos().client_at());
+        let a = [self.pg.set.next_deadline(), held]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(Duration::from_nanos);
         match (a, self.engines_next_deadline()) {
             (Some(x), Some(y)) => Some(x.min(y)),
             (x, y) => x.or(y),
@@ -663,14 +882,72 @@ impl<B: Backend> Osd<B> {
 
     /// PG and engine timers: the due PGs (core loop), or every PG (`all`, the 1 s tick with its safety nets).
     pub(crate) fn pg_timer(&mut self, all: bool) {
+        self.pg_qos_release();
         let now = self.pg_mono();
         let acts = if all {
-            self.pg.set.tick(now, &self.pg.store)
+            let acts = self.pg.set.tick(now, &self.pg.store);
+            // PGs the full sweep ran that were already due while no core-loop deadline pass (`tick_due`) had been
+            // offered them since their deadline was set: only the 1 s sweep moved them (a lost timer wake-up).
+            let rescued = self.pg.set.sweep_rescues();
+            if rescued != 0 {
+                self.perf.op.pg_sweep_rescues += rescued;
+                if self
+                    .pg
+                    .sweep_warn_at
+                    .is_none_or(|t| self.now.saturating_sub(t) >= TICK)
+                {
+                    self.pg.sweep_warn_at = Some(self.now);
+                    let line = format!("WARNING PG timer sweep rescued {rescued} PGs");
+                    self.logl(0, line);
+                }
+            }
+            acts
         } else {
             self.pg.set.tick_due(now, &self.pg.store)
         };
         self.pg_exec(acts);
         self.engines_tick();
+    }
+
+    /// Lost-wake detector (OSD-4), not a safety net: every parked op is run again by the event it waits for (store wake
+    /// tokens or a full store wake, EC wake, PG state change, engine timer). Once a second the parked engines are probed
+    /// anyway; an op this moves had lost its wake-up: counted (`lost_wake`) and reported with a WARNING, never silently.
+    fn lost_wake_check(&mut self) {
+        if self.pg.eng_parked.is_empty() {
+            return;
+        }
+        let before: Vec<(SpgT, usize)> = self
+            .pg
+            .eng_parked
+            .iter()
+            .filter_map(|s| self.pg.eng.get(s).map(|e| (*s, e.parked_len())))
+            .collect();
+        self.pg.wake.all = true;
+        self.pg_post();
+        let (mut moved, mut first) = (0u64, None);
+        for (spg, n) in before {
+            // an engine torn down by this pass (its PG changed) released nothing
+            let now_n = self.pg.eng.get(&spg).map_or(n, |e| e.parked_len());
+            if now_n < n {
+                moved += (n - now_n) as u64;
+                first.get_or_insert(spg);
+            }
+        }
+        if let Some(spg) = first {
+            self.perf.op.lost_wake += moved;
+            let state = self
+                .pg
+                .eng
+                .get(&spg)
+                .map(|e| e.dump_state())
+                .unwrap_or_default();
+            let line = format!(
+                "WARNING lost store wake-up: the 1 s parked-op check ran {moved} ops no wake had released, e.g. pg {spg}: \
+                 {state}; store {}",
+                self.pg.store.diag()
+            );
+            self.logl(0, line);
+        }
     }
 
     /// 1 s tick: timers + state summary log on change.
@@ -684,59 +961,34 @@ impl<B: Backend> Osd<B> {
         self.pg.set.set_scrub_load(load);
         self.pg_timer(true);
         self.sync_scrub_recovering();
+        self.sync_scrub_snaptrims();
         self.pg_repeer_drain();
         if self.state == State::Active {
             self.pg_resume_creates();
         }
-        // safety net against a lost store wake-up (seen live: an op gated on a prefetch waiter hung for 15 min): ops parked at
-        // the gate are re-probed once a second, not only when the store says something finished
-        if !self.pg.eng_parked.is_empty() {
-            let before: Vec<(SpgT, usize, String)> = if self.pg.wake_diag {
-                self.pg
-                    .eng_parked
-                    .iter()
-                    .filter_map(|s| {
-                        self.pg
-                            .eng
-                            .get(s)
-                            .map(|e| (*s, e.parked_len(), e.dump_state()))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            self.pg.wake.all = true;
-            self.pg_post();
-            let (mut moved, mut first) = (0, None);
-            for (spg, n, d) in before {
-                let now_n = self.pg.eng.get(&spg).map_or(0, |e| e.parked_len());
-                if now_n < n {
-                    moved += n - now_n;
-                    first.get_or_insert((spg, d));
-                }
-            }
-            if let Some((spg, d)) = first {
-                self.log(format!(
-                    "wake diag: the 1 s re-probe moved {moved} parked ops (lost store wake-up?), e.g. pg {spg}: {d}"
-                ));
-            }
-        }
+        self.lost_wake_check();
         let wall_ns = self.wall_origin_ns + self.now.as_nanos() as u64;
         let states = self.pg.set.pg_states();
         self.pg_observe(&states);
         let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-        let mut gone: BTreeSet<SpgT> = self.pg.state_hist.keys().copied().collect();
+        // the history is moved out for the loop: the level 10 line names a PG's old state while the history still holds
+        // it (one pointer move per tick, no per-PG copy)
+        let mut hist = std::mem::take(&mut self.pg.state_hist);
+        let mut gone: BTreeSet<SpgT> = hist.keys().copied().collect();
         for (spg, s) in states {
             gone.remove(&spg);
             *counts.entry(s.clone()).or_default() += 1;
-            let h = self.pg.state_hist.entry(spg).or_default();
-            if h.back().is_none_or(|(_, last)| *last != s) {
+            let h = hist.entry(spg).or_default();
+            let old = h.back().map(|(_, last)| last.as_str());
+            if old != Some(s.as_str()) {
+                self.pg_state_lines(spg, old, &s);
                 if h.len() >= STATE_HIST {
                     h.pop_front();
                 }
                 h.push_back((wall_ns, s));
             }
         }
+        self.pg.state_hist = hist;
         for g in gone {
             self.pg.state_hist.remove(&g);
         }
@@ -753,6 +1005,37 @@ impl<B: Backend> Osd<B> {
             self.log(format!("pg: {t}"));
         }
         self.pg_drain_notices();
+    }
+
+    /// Level 10 (`debug_osd`) lines of one PG state change: the transition (`old` = the state the previous tick saw,
+    /// `unknown` for a PG seen the first time) and the backfill / recovery episodes its bits start or end. Parsed only
+    /// when the level wants the lines: a disabled level costs the gate. A bit clear also ends an aborted episode
+    /// (revoke, too full, a flag), so the word is `finished` for any end; there is no per-episode object count here.
+    pub(crate) fn pg_state_lines(&mut self, spg: SpgT, old: Option<&str>, new: &str) {
+        use pgwire::state as st;
+        if !self.dout_wanted(Subsys::Osd, 10) {
+            return;
+        }
+        let (e, old) = (self.epoch(), old.unwrap_or("unknown"));
+        dout!(
+            self,
+            Subsys::Osd,
+            10,
+            "pg {} e{e} state {old} -> {new}",
+            spg.pgid
+        );
+        let (was, now) = (
+            st::parse_state(old).unwrap_or(0),
+            st::parse_state(new).unwrap_or(0),
+        );
+        for (bit, what) in [(st::RECOVERING, "recovery"), (st::BACKFILLING, "backfill")] {
+            let ended = match (was & bit != 0, now & bit != 0) {
+                (false, true) => "started",
+                (true, false) => "finished",
+                _ => continue,
+            };
+            dout!(self, Subsys::Osd, 10, "pg {} e{e} {what} {ended}", spg.pgid);
+        }
     }
 
     // ------------------------------------------------------------------ maps
@@ -817,6 +1100,10 @@ impl<B: Backend> Osd<B> {
         };
         self.pg_forget_restarted_peers(&new);
         let now = self.pg_mono();
+        // dedup classic guard: the linked pools of the newest map (the PG set re-evaluates on every map below)
+        let linked = self.pg_dedup_sets(&new).linked_u64();
+        let acts = self.pg.set.set_dedup_linked(now, linked, &self.pg.store);
+        self.pg_exec(acts);
         for h in chain.into_iter().map(handle) {
             let acts = self.pg.set.handle_map(now, h, &self.pg.store);
             self.pg_exec(acts);
@@ -842,6 +1129,7 @@ impl<B: Backend> Osd<B> {
         if self.is_control() {
             self.pg_warn_ec(&new);
             self.pg_check_isa_cache(&new);
+            self.pg_dedup_guard_check(&new);
         } else {
             self.pg_drain_notices();
         }
@@ -1061,37 +1349,56 @@ impl<B: Backend> Osd<B> {
         true
     }
 
-    /// Hand the pools' `compression_*` options, the deep-scrub reformat engines and the store-wide dedup settings
-    /// (`flashstore_dedup_digest` / `flashstore_dedup_zero_objects`) to the store (every core: each applies its own writes),
-    /// adr 0059 am. 1. The control core says once per pool and mode in the local log that the pool compresses.
+    /// Hand the pools' `compression_*` options, the deep-scrub reformat engines, the dedup tier pools and the store-wide
+    /// dedup settings (`flashstore_dedup_zero_objects` / `flashstore_dedup_min_object_size`) to the store (every core:
+    /// each applies its own writes), adr 0059 am. 1. The control core says once per pool and mode in the local log that
+    /// the pool compresses.
     fn pg_apply_compression(&mut self, map: &OsdMap) {
         self.pg.forget_deleted_pools(map);
+        if let Err(e) = B::wal_tail_loss_drop_pools(&self.pg.store, |spg| {
+            i64::try_from(spg.pgid.pool)
+                .is_ok_and(|pool| pool <= i64::from(map.pool_max) && map.pool(pool).is_none())
+        }) {
+            self.fail_stop(&format!("drop WAL tail loss entries of deleted pools: {e}"));
+        }
+        // dedup tier pools: deep scrub checks their masters (doc/spec/dedup-linking.md 9)
+        self.pg_dedup_sets(map);
         use osdmap::pool::OptVal;
         let s = |o: &osdmap::pool::PoolOpts, k: i32| match o.0.get(&k) {
             Some(OptVal::Str(v)) => v.clone(),
             _ => String::new(),
         };
-        let n = |o: &osdmap::pool::PoolOpts, k: i32| match o.0.get(&k) {
-            Some(OptVal::Int(v)) => (*v).max(0) as u64,
-            _ => 0,
-        };
+        let n = |o: &osdmap::pool::PoolOpts, k: i32| o.int(k).map_or(0, |v| v.max(0) as u64);
         // store-wide dedup settings (not pool options): applied once per map, also when it holds no pool at all
-        let alg = self
-            .conf
-            .get("flashstore_dedup_digest")
-            .unwrap_or("md5")
-            .to_owned();
-        if !self.pg.store.set_dedup_digest(&alg)
-            && self.is_control()
-            && self.pg.reformat_noted.insert((u64::MAX, alg.clone()))
-        {
-            self.log(format!(
-                "flashstore_dedup_digest '{alg}' unknown (md5, sha256): kept the previous one"
-            ));
-        }
         self.pg
             .store
             .set_dedup_zero_objects(self.conf.bool("flashstore_dedup_zero_objects", false));
+        self.pg
+            .store
+            .set_dedup_write_records(self.conf.bool("flashstore_dedup_write_records", true));
+        self.pg.set.set_dedup_write_quiet_us(self.conf.u64(
+            "flashstore_dedup_write_records_quiet_us",
+            peering::pgset::DEDUP_WRITE_QUIET_US_DEFAULT,
+        ));
+        let slice_kib = self.conf.u64(
+            "flashstore_dedup_write_records_slice_kib",
+            (storeadapt::wrec::SLICE >> 10) as u64,
+        );
+        self.pg
+            .store
+            .set_dedup_write_slice((slice_kib as usize) << 10);
+        let budget = self
+            .conf
+            .get("flashstore_dedup_write_records_budget")
+            .and_then(|v| crate::optval::size(v).ok())
+            .unwrap_or(u64::MAX);
+        self.pg
+            .store
+            .set_dedup_write_budget(budget / self.cores().max(1) as u64);
+        self.pg.store.set_dedup_min_object(self.conf.u64(
+            "flashstore_dedup_min_object_size",
+            storeadapt::dedup::DEDUP_MIN_OBJECT_DEFAULT,
+        ));
         for (id, pool) in &map.pools {
             if *id < 0 {
                 continue;
@@ -1194,13 +1501,17 @@ impl<B: Backend> Osd<B> {
             }
             // a policy change is logged with its actual effect; a pool that never compressed stays silent
             let off_mode = c.mode.is_empty() || c.mode == "none";
-            let cur = (c.mode.clone(), c.algorithm.clone());
-            if self.is_control()
-                && match self.pg.compress_noted.insert(*id as u64, cur.clone()) {
-                    Some(prev) => prev != cur,
+            // only the control core logs; compare by reference: no `(String, String)` clone per pool per
+            // config/map refresh when nothing changed
+            let changed = self.is_control()
+                && match self.pg.compress_noted.get(&(*id as u64)) {
+                    Some((mode, algorithm)) => mode != &c.mode || algorithm != &c.algorithm,
                     None => !off_mode,
-                }
-            {
+                };
+            if changed {
+                self.pg
+                    .compress_noted
+                    .insert(*id as u64, (c.mode.clone(), c.algorithm.clone()));
                 let name = map.pool_name.get(id).cloned().unwrap_or_default();
                 let algorithm = if c.algorithm.is_empty() {
                     "snappy"
@@ -1241,7 +1552,7 @@ impl<B: Backend> Osd<B> {
         let now = self.now;
         self.pg
             .ec_warned
-            .retain(|p, _| map.pools.contains_key(&(*p as i64)));
+            .retain(|p| map.pools.contains_key(&(*p as i64)));
         self.pg.ec_mapped.clear();
         let (en, opt) = self.ec_enables();
         for (id, pool) in &map.pools {
@@ -1279,13 +1590,11 @@ impl<B: Backend> Osd<B> {
             // rate limit per pool AND verdict: a pool created plain and flagged a moment later (allow_ec_optimizations)
             // must get the line of its new mode at once, not an hour later (live, adr 0039 am. 1)
             let verdict = (info.supported, serves);
-            if self.pg.ec_warned.get(&pool_id).is_some_and(|(t, v)| {
-                *v == verdict && now.saturating_sub(*t) < Duration::from_secs(3600)
-            }) {
+            if !self.pg.ec_warned.due(&pool_id, &verdict, now) {
                 continue;
             }
             if mapped && !serves {
-                self.pg.ec_warned.insert(pool_id, (now, verdict));
+                self.pg.ec_warned.note(pool_id, verdict, now);
                 let why = why.unwrap_or_default();
                 let msg = if peering::map::ec_declinable(&info, &opt, pool_id, &name)
                     && self.conf.bool("ec_decline_unsupported", true)
@@ -1309,7 +1618,7 @@ impl<B: Backend> Osd<B> {
                 && (!self.conf.bool("ec_enable_primary", true)
                     || (info.optimized && !self.conf.bool("ec_enable_optimized_primary", true)))
             {
-                self.pg.ec_warned.insert(pool_id, (now, verdict));
+                self.pg.ec_warned.note(pool_id, verdict, now);
                 let msg = format!(
                     "croit-flashstore-osd osd.{me} leads PGs of EC pool {pool_id}: the EC primary role is disabled (ec_enable_primary), \
                      those PGs stay inactive; set primary-affinity 0 on croit-flashstore-osd OSDs"
@@ -1320,16 +1629,205 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    /// Ask the mon for the maps after `have` (a worker core asks the control core).
+    /// Ask the mon for the maps after `have` (a worker core asks the control core). An ask that passes the latch
+    /// AND queues a monc subscription counts as map-wait progress (the control core's re-ask timer starts from here,
+    /// not from the park); one the monc table already holds does not — its answer may be lost or swallowed, which is
+    /// exactly what the re-ask repairs (adr 0022 am. 3). On the control core an ask for maps it already holds (its
+    /// own map is past `have`, the PG set just has not admitted it yet — a move round) is dropped: the answer is the
+    /// map itself, and a subscription would only fetch epochs back that the mon client already gave us.
     pub(crate) fn pg_request_map(&mut self, have: u32) {
         if self.pg.last_map_req.is_some_and(|e| e >= have) {
+            return;
+        }
+        if self.is_control() && self.epoch() > have {
             return;
         }
         self.pg.last_map_req = Some(have);
         if !self.is_control() {
             return self.xsend(0, XMsg::ReqMap { have });
         }
-        self.mon_sub("osdmap", u64::from(have) + 1, messages::SubItem::ONETIME);
+        if self.mon_sub("osdmap", u64::from(have) + 1, messages::SubItem::ONETIME) {
+            self.pg.map_progress_at = self.now;
+        }
+    }
+
+    /// A worker core's map request ([`XMsg::ReqMap`]): when the control core already holds a newer map than the
+    /// asker, the request itself is the answer — every map it holds above `have` was queued to the asker's ordered
+    /// lane before the request could arrive (the broadcast; `worker_map` dedups a repeat), so the ask is dropped and
+    /// the worker needs no mon round-trip. A control core that is itself behind forwards the ask to the mon
+    /// ([`Self::pg_request_map`]).
+    pub(crate) fn req_map_answer(&mut self, from: usize, have: u32) {
+        if self.is_control() && from != self.core_id() && self.epoch() > have {
+            return;
+        }
+        self.pg_request_map(have);
+    }
+
+    /// The map-wait state of this core (adr 0022 am. 3): peering's parked counts — messages, creates, scrub
+    /// commands — this OSD layer's map-parked client ops, and the ask latches, of which only an outstanding one
+    /// counts: a latch holds `have`, an ask for `have + 1`, so a latch below the PG set's own epoch was answered
+    /// while one at it is still outstanding (the latches themselves are never reset on arrival, classic
+    /// `sub_want_increment`).
+    pub(crate) fn pg_map_wait(&self) -> peering::MapWait {
+        let mut w = self.pg.set.map_wait(self.pg_mono());
+        // a client op ahead of our own map (client-ops 5.1) or arriving before any map: it waits for a map like a
+        // parked peering message and only clears when the epoch arrives — counted here, not in peering
+        let have = self.map.as_ref().map_or(0, |m| m.epoch);
+        for p in &self.pg.parked {
+            if p.epoch > have {
+                w.parked_client_ops = w.parked_client_ops.saturating_add(1);
+                w.newest_parked = w.newest_parked.max(p.epoch);
+                w.oldest_parked_ns = w
+                    .oldest_parked_ns
+                    .max(self.pg_mono().saturating_sub(p.since));
+            }
+        }
+        let cur = self.pg.set.epoch();
+        let outstanding = |e: u32| if e >= cur { e } else { 0 };
+        w.latched = outstanding(self.pg.last_map_req.unwrap_or(0)).max(outstanding(w.latched));
+        w
+    }
+
+    /// The map wait over every core: the control core's own plus the workers' last reports (at most one tick old).
+    pub(crate) fn pg_map_wait_all(&self) -> peering::MapWait {
+        let mut w = self.pg_map_wait();
+        for s in self.cl.stats.iter().flatten() {
+            let s = s.map_wait;
+            w.newest_parked = w.newest_parked.max(s.newest_parked);
+            w.parked_msgs = w.parked_msgs.saturating_add(s.parked_msgs);
+            w.parked_creates = w.parked_creates.saturating_add(s.parked_creates);
+            w.parked_scrub_cmds = w.parked_scrub_cmds.saturating_add(s.parked_scrub_cmds);
+            w.parked_client_ops = w.parked_client_ops.saturating_add(s.parked_client_ops);
+            w.oldest_parked_ns = w.oldest_parked_ns.max(s.oldest_parked_ns);
+            w.latched = w.latched.max(s.latched);
+        }
+        w
+    }
+
+    /// The map re-ask of the control core's 1 s tick (`flashstore_map_reask_s`, adr 0022 am. 3): nothing repeats a
+    /// map ask — the OSD's `last_map_req`, peering's `map_req` and the monc `Subs::want` dedup all no-op, and a lost
+    /// or swallowed answer parks creates, peering messages, scrub commands and client ops silently. While any core
+    /// stays behind — something parked for, or an ask outstanding at, an epoch past the control core's own map — and
+    /// the wait — since it began or last progressed, whichever is later — is at least the interval old (the wait begins
+    /// at the first tick that sees it; progress = a map applied, an ask the monc queued, a re-ask;
+    /// `PgHost::map_progress_at`, `PgHost::map_wait_since`), the control core forces the subscription again from after
+    /// the newest map it and the mon client hold, unlatches every core and logs a WARN. A wait for an epoch the control
+    /// core already holds is a PG-move gate (mig.rs `drain_held`), not a mon question: no ask, the WARN names the gate.
+    /// Invariants: at most one re-ask per interval while behind (the re-ask itself counts as progress), one WARN line
+    /// per wait (an unchanged epoch stays silent, so an epoch the mon never reaches cannot line-spam), none while
+    /// nothing is parked or asked (a current OSD never re-asks), none while a map is still in the pipeline (pending
+    /// commit, boot load, paused intake), 0 disables the check. Preboot and Booting are out of scope: their map
+    /// requests ride their own retries (`MOSDBoot` every `osd_mon_heartbeat_interval`, the preboot re-ask). A peer's
+    /// shared MOSDMap stays ignored (separate change).
+    pub(crate) fn map_reask_tick(&mut self) {
+        let iv = self.conf.u64("flashstore_map_reask_s", 30);
+        if iv == 0 {
+            return;
+        }
+        // a map still in the pipeline (a pending commit or boot load, intake paused at the byte budget) is already
+        // on its way: an ask now would only fetch epochs the mon client holds and discards silently
+        // (crates/monc/src/client.rs)
+        if self.maps_held() || self.map_intake_paused() {
+            return;
+        }
+        let w = self.pg_map_wait_all();
+        if w.parked_msgs == 0
+            && w.parked_creates == 0
+            && w.parked_scrub_cmds == 0
+            && w.parked_client_ops == 0
+            && w.latched == 0
+        {
+            self.pg.map_wait_since = None;
+            self.pg.map_reask_warn = None;
+            return; // current: the standing sub brings the next epoch
+        }
+        // the wait began at the first tick that saw it non-empty: a wait that begins long after the last map still
+        // earns its full interval — a message stamped past our map that parked a moment ago must not re-ask at
+        // once off the back of an hours-old map (adr 0022 am. 3)
+        if self.pg.map_wait_since.is_none() {
+            self.pg.map_wait_since = Some(self.now);
+        }
+        // behind only relative to our own map: something parked for an epoch we already hold, and an ask that epoch
+        // answers (a latch holds `have` — an ask for `have + 1` — so only a latch below it was answered; one at our
+        // own epoch is still outstanding, and with nothing parked it is a lost answer, not a gate), waits on the
+        // PG-move gate, which no mon subscription can open — the PG set admits the held map and releases it
+        let mine = self.epoch();
+        let gate = w.newest_parked <= mine && w.latched < mine;
+        // the wait runs from whichever is later: when it began, or its last progress — a map applied inside the
+        // wait postpones the re-ask, and the re-ask itself buys the next interval
+        let since = self
+            .pg
+            .map_wait_since
+            .unwrap_or(self.pg.map_progress_at)
+            .max(self.pg.map_progress_at);
+        if self.now.saturating_sub(since) < Duration::from_secs(iv) {
+            return;
+        }
+        let waited = self.now.saturating_sub(since);
+        // the newest map the mon client decoded but we did not apply yet is on its way too: start after whichever
+        // side is ahead, so the forced sub does not re-fetch what the mon client already holds
+        let have = mine.max(self.mc.osdmap().map_or(0, |m| m.epoch));
+        // one WARN per wait (the re-ask below repeats at the interval — the mon may have the epoch by then — but an
+        // unchanged (epoch, gate) stays silent)
+        let key = (have, gate);
+        let warn = self.pg.map_reask_warn != Some(key);
+        self.pg.map_reask_warn = Some(key);
+        if gate {
+            if warn {
+                let mut line = format!(
+                    "WARNING osdmap: {} peering message(s), {} mon create(s), {} scrub command(s) and {} client \
+                     op(s) parked for map epochs we already hold (have {mine}",
+                    w.parked_msgs, w.parked_creates, w.parked_scrub_cmds, w.parked_client_ops
+                );
+                if w.oldest_parked_ns > 0 {
+                    line.push_str(&format!(
+                        ", oldest for {}s",
+                        w.oldest_parked_ns / 1_000_000_000
+                    ));
+                }
+                line.push_str(
+                    "): waiting for the PG-move gate (the map is here, the PG set has not admitted it yet)",
+                );
+                self.logl(0, line);
+            }
+            return;
+        }
+        // the standing sub of an ACTIVE OSD stays standing (adr 0022 am. 1): the re-ask only moves its start
+        let flags = if self.state == State::Active {
+            0
+        } else {
+            messages::SubItem::ONETIME
+        };
+        self.pg.map_reasks += 1;
+        self.pg.map_progress_at = self.now;
+        self.pg.last_map_req = None;
+        self.pg.set.unlatch_map_req();
+        self.mc.resubscribe("osdmap", u64::from(have) + 1, flags);
+        if self.multi() {
+            self.xbcast(|| XMsg::MapReask);
+        }
+        if warn {
+            let mut line = format!(
+                "WARNING osdmap: no newer epoch for {}s (have {}, ",
+                waited.as_secs_f64().ceil(),
+                have
+            );
+            if w.latched > 0 {
+                line.push_str(&format!("map request latched at {}, ", w.latched));
+            }
+            if w.newest_parked > 0 {
+                line.push_str(&format!("newest parked epoch {}, ", w.newest_parked));
+            }
+            line.push_str(&format!(
+                "{} peering message(s), {} mon create(s), {} scrub command(s) and {} client op(s) parked",
+                w.parked_msgs, w.parked_creates, w.parked_scrub_cmds, w.parked_client_ops
+            ));
+            if w.oldest_parked_ns > 0 {
+                line.push_str(&format!(", oldest for {}s", w.oldest_parked_ns / 1_000_000_000));
+            }
+            line.push_str(&format!("): re-asking the mon for epochs after {have}"));
+            self.logl(0, line);
+        }
     }
 
     /// New mon session: re-send up_thru, pg_temp and pg_created (every core re-sends its own).
@@ -1398,21 +1896,46 @@ impl<B: Backend> Osd<B> {
         if self.pg.late.is_empty() {
             return;
         }
-        let acts = std::mem::take(&mut self.pg.late)
-            .into_iter()
-            .map(|(spg, token, txn)| Action::Persist { spg, token, txn })
-            .collect();
+        // both buffers keep their capacity: `late` here, the batch through `pg_exec`'s recycle
+        let mut acts = std::mem::take(&mut self.pg.acts_spare);
+        acts.extend(
+            self.pg
+                .late
+                .drain(..)
+                .map(|(spg, token, txn)| Action::Persist { spg, token, txn }),
+        );
         self.pg_exec(acts);
     }
 
-    pub(crate) fn pg_exec(&mut self, acts: Vec<Action>) {
+    /// A drained action batch goes back for reuse: to the PG set's output buffer, else to this core's spare.
+    fn recycle_acts(&mut self, v: Vec<Action>) {
+        let left = self.pg.set.recycle(v);
+        if self.pg.acts_spare.capacity() < left.capacity() {
+            self.pg.acts_spare = left;
+        }
+    }
+
+    /// PG input that arrived while the boot barrier was up (adr 0780) acts once its core installed the boot answer,
+    /// through the normal path: whatever a held message needs (old maps, a store or map request, a reply) is done as in
+    /// steady state, never dropped.
+    pub(crate) fn boot_replay(&mut self) {
+        if self.pg.dead {
+            return;
+        }
+        let now = self.pg_mono();
+        let acts = self.pg.set.boot_replay(now, &self.pg.store);
+        self.pg_exec(acts);
+    }
+
+    pub(crate) fn pg_exec(&mut self, mut acts: Vec<Action>) {
         if self.pg.dead {
             return;
         }
         self.settle_late(); // a held-back txn is never overtaken by a later one
 
-        // The batch runs in place; actions a commit adds go behind it (FIFO), as in one queue.
-        let mut it = acts.into_iter();
+        // The batch runs in place; actions a commit adds go behind it (FIFO), as in one queue. The drained vector is
+        // recycled ([`Self::recycle_acts`]).
+        let mut it = acts.drain(..);
         let mut q: VecDeque<Action> = VecDeque::new();
         let mut temps: BTreeMap<PgT, Vec<i32>> = BTreeMap::new();
         while let Some(a) = it.next().or_else(|| q.pop_front()) {
@@ -1448,6 +1971,19 @@ impl<B: Backend> Osd<B> {
                     }
                 }
                 Action::PgTemp { pgid, want } => {
+                    // `debug_osd` 10: the temporary acting set peering asks the mon for (an empty one clears it)
+                    let e = self.epoch();
+                    if want.is_empty() {
+                        dout!(self, Subsys::Osd, 10, "pg {} e{e} pg_temp cleared", pgid);
+                    } else {
+                        dout!(
+                            self,
+                            Subsys::Osd,
+                            10,
+                            "pg {} e{e} pg_temp requested {want:?}",
+                            pgid
+                        );
+                    }
                     temps.insert(pgid, want);
                 }
                 Action::PgCreated { pgid } => {
@@ -1464,9 +2000,17 @@ impl<B: Backend> Osd<B> {
                 Action::RequestMap { have } => self.pg_request_map(have),
                 Action::NeedOldMaps { from, to } => {
                     if self.is_control() {
-                        // answered in place, its actions queued behind the current ones (no nested pg_exec)
-                        let maps = self.pg_old_map_chain(from, to);
-                        q.extend(self.pg_old_maps_acts(from, maps));
+                        // resident: answered in place, its actions queued behind the current ones (no nested pg_exec);
+                        // else once the loads are in (form R)
+                        match self.map_load_try(from, to, false) {
+                            Ok(maps) => {
+                                let maps = crate::metaq::old_map_chain(from, maps);
+                                q.extend(self.pg_old_maps_acts(from, maps));
+                            }
+                            Err(l) => self.map_load_park(l, move |o, maps| {
+                                o.pg_old_maps_in(from, crate::metaq::old_map_chain(from, maps))
+                            }),
+                        }
                     } else {
                         self.xsend(0, XMsg::OldMapsReq { from, to });
                     }
@@ -1503,7 +2047,8 @@ impl<B: Backend> Osd<B> {
                         .pgs()
                         .any(|(s, _)| s.pgid == spg.pgid && *s != spg);
                     if !other {
-                        if self.pg.set.is_passive(spg.pgid.pool)
+                        if (self.pg.set.is_passive(spg.pgid.pool)
+                            || self.pg.set.guard_holds(spg.pgid))
                             && let Some(b) = self.pg.stats.get(&spg.pgid)
                             && let Some(b) = inactive_stat(b)
                         {
@@ -1513,6 +2058,8 @@ impl<B: Backend> Osd<B> {
                             self.pg.stats.remove(&spg.pgid);
                             self.pg.orphan_stats.remove(&spg.pgid);
                         }
+                        // a deleted PG never changes interval again: its in-flight sub-write bookkeeping goes now
+                        self.perf.ec_sw_pend.forget_pg(spg.pgid);
                     }
                     self.pg.created.remove(&spg.pgid);
                     self.pg.primary_logged.remove(&spg);
@@ -1524,6 +2071,10 @@ impl<B: Backend> Osd<B> {
                     result,
                 } => self.pg.done_q.push_back((spg, tid, version, result)),
                 Action::SubWritesAborted { keys, .. } => self.flow_aborted(&keys),
+                // the PG's interval ended: its in-flight sub-writes (both roles) can no longer match a reply
+                Action::IntervalChanged { pgid } => {
+                    self.perf.ec_sw_pend.forget_pg(pgid);
+                }
                 Action::Placement { pgid, shard } => {
                     self.xbcast(|| XMsg::Placement { pgid, shard });
                 }
@@ -1540,9 +2091,19 @@ impl<B: Backend> Osd<B> {
                     self.xsend(core as usize, XMsg::OpsReply(reply));
                 }
                 Action::LostMarked(d) => self.lost_marked(*d),
+                Action::DedupVerify {
+                    spg,
+                    soid,
+                    quarantine_inc,
+                } => {
+                    self.verify_start(spg, *soid, quarantine_inc);
+                }
+                Action::DedupVerifyCancel { spg } => self.verify_cancel(spg),
                 Action::ReadableChanged { .. } | Action::Resv(_) | Action::Latch { .. } => {}
             }
         }
+        drop(it);
+        self.recycle_acts(acts);
         for n in self.pg.store.take_notes() {
             self.log(format!("pg: {n}"));
         }
@@ -1661,6 +2222,9 @@ impl<B: Backend> Osd<B> {
         if pc == self.cl.spec.id {
             self.peer_transmit(None, tx);
         } else {
+            if crate::xcore::replica_reply(tx.hdr.0) {
+                self.mark_client_activity();
+            }
             let crate::flow::Tx {
                 to,
                 epoch,
@@ -1672,8 +2236,9 @@ impl<B: Backend> Osd<B> {
             } = tx;
             self.cl.fwd_peer_tx += 1;
             // the link core's map may be older than ours (maps reach the cores one by one): the target
-            // travels with the frame, it must not be judged by a map that does not know the peer yet
-            let target = self.peer_target(to);
+            // travels with the frame, it must not be judged by a map that does not know the peer yet. Its addresses
+            // are shared (no copy per frame)
+            let target = self.fwd_target(to);
             self.xsend(
                 pc,
                 XMsg::PeerWire {
@@ -1702,11 +2267,46 @@ impl<B: Backend> Osd<B> {
         ))
     }
 
+    /// [`Self::peer_target`] with the addresses shared: one allocation per OSD while its incarnation and addresses stay
+    /// the same in this core's maps, instead of one per forwarded frame.
+    pub(crate) fn fwd_target(&mut self, to: i32) -> Option<(u32, Arc<EntityAddrVec>)> {
+        let m = self.map.as_ref()?;
+        let up_from = m.osd_info.get(to as usize).map_or(0, |i| i.up_from);
+        let addrs = m.cluster_addrs.get(to as usize);
+        let same = |c: &(u32, u32, Arc<EntityAddrVec>)| {
+            c.1 == up_from && addrs.map_or(c.2.0.is_empty(), |a| *c.2 == *a)
+        };
+        match self.pg.fwd_targets.get_mut(&to) {
+            Some(c) if c.0 == m.epoch => {}
+            Some(c) if same(c) => c.0 = m.epoch,
+            _ => {
+                let a = Arc::new(addrs.cloned().unwrap_or_default());
+                self.pg.fwd_targets.insert(to, (m.epoch, up_from, a));
+            }
+        }
+        let c = &self.pg.fwd_targets[&to];
+        Some((c.1, c.2.clone()))
+    }
+
+    /// The link to OSD `to` when the cached peer connection is of exactly this incarnation and these addresses and is
+    /// open and registered: nothing in [`Self::peer_transmit`] would drop, close or replace it then. Addresses shared
+    /// with the link ([`Self::fwd_target`]) compare by identity.
+    fn peer_open_link(&self, to: i32, up_from: u32, addrs: &EntityAddrVec) -> Option<u64> {
+        let p = self.pg.peers.get(&to)?;
+        (p.up_from == up_from
+            && (std::ptr::eq(&*p.addrs, addrs) || *p.addrs == *addrs)
+            && self
+                .links
+                .get(&p.link)
+                .is_some_and(|l| l.conn.state() != msgr2::ConnState::Closed))
+        .then_some(p.link)
+    }
+
     /// Put an encoded PG message on the cluster link to OSD `to` (dial on demand, lossless peer connection). Runs on
     /// the core that owns that link.
     pub(crate) fn peer_transmit(
         &mut self,
-        target: Option<(u32, EntityAddrVec)>,
+        target: Option<(u32, Arc<EntityAddrVec>)>,
         tx: crate::flow::Tx,
     ) {
         let crate::flow::Tx {
@@ -1725,6 +2325,22 @@ impl<B: Backend> Osd<B> {
             self.pg.c.link_count("tx_drop_before_rebind");
             return;
         }
+        // steady state: the cached link of this incarnation and these addresses is open, so no address vector is
+        // copied; every other case takes the full checks below
+        let open = match &target {
+            Some((up_from, addrs)) => self.peer_open_link(to, *up_from, addrs),
+            None => self.map.as_ref().and_then(|m| {
+                let up_from = m.osd_info.get(to as usize).map_or(0, |i| i.up_from);
+                let addrs = m.cluster_addrs.get(to as usize)?;
+                m.is_up(to)
+                    .then(|| self.peer_open_link(to, up_from, addrs))
+                    .flatten()
+            }),
+        };
+        if let Some(id) = open {
+            self.send_raw_crc(id, tid, prio, hdr, segs, data_crc);
+            return;
+        }
         // `target`: incarnation and addresses as the sending PG core's map names them (frames forwarded from
         // another core); without it this core's own map decides
         let (up_from, addrs) = match target {
@@ -1739,7 +2355,7 @@ impl<B: Backend> Osd<B> {
                         .or_default() += 1;
                     return;
                 }
-                let Some(t) = self.peer_target(to) else {
+                let Some((up_from, addrs)) = self.peer_target(to) else {
                     *self
                         .pg
                         .c
@@ -1748,7 +2364,7 @@ impl<B: Backend> Osd<B> {
                         .or_default() += 1;
                     return;
                 };
-                t
+                (up_from, Arc::new(addrs))
             }
         };
         if self.pg.peers.get(&to).is_some_and(|p| p.up_from > up_from) {
@@ -1864,7 +2480,7 @@ impl<B: Backend> Osd<B> {
                 PeerConn {
                     link: id,
                     up_from,
-                    addrs,
+                    addrs: Arc::new(addrs),
                 },
             );
         }
@@ -1984,6 +2600,7 @@ impl<B: Backend> Osd<B> {
                             }
                         }
                     }
+                    op.priority = self.cl.raw_prio;
                     self.admit_client_op(
                         id,
                         tid,
@@ -2093,6 +2710,7 @@ impl<B: Backend> Osd<B> {
         match opwire::MOSDOp::decode_refused(m.header.version, &m.front, m.data_refused) {
             Ok(mut op) => {
                 op.ingress = m.ingress.clone();
+                op.priority = m.header.priority;
                 self.admit_client_op(id, tid, op, m.front.len());
             }
             Err(e) => self.fault_undecodable(id, "undecodable_client_op", "MOSDOp", e),
@@ -2102,13 +2720,17 @@ impl<B: Backend> Osd<B> {
     /// A client op arrived on link `id` (this core): run it here when this core owns the PG, else hand it over.
     pub(crate) fn admit_client_op(&mut self, id: u64, tid: u64, mut op: MOSDOp, bytes: usize) {
         let resumed = self.cl.resuming_conn.take() == Some(id);
+        if !resumed {
+            self.mark_client_activity();
+        }
         let shard = self.input_shard(op.pgid.pgid);
-        let local = self.pg.set.core_of(op.pgid.pgid) == self.cl.spec.id;
+        let dst = self.pg.set.core_of(op.pgid.pgid);
+        let local = dst == self.cl.spec.id;
         let why = if !resumed && op.ingress.0.is_none() && !self.cl.pending_input[shard].is_empty()
         {
             Some(HoldWhy::Fifo)
-        } else if self.cl.out.len() >= crate::xcore::XOUT_MAX || !self.cl.xout_wait.is_empty() {
-            Some(HoldWhy::Xout)
+        } else if self.cl.xout_waits(dst) {
+            Some(HoldWhy::Xout(dst))
         } else if local && !self.pg.store.admission_ready_for(op.pgid) {
             Some(HoldWhy::Store)
         } else {
@@ -2140,12 +2762,25 @@ impl<B: Backend> Osd<B> {
     }
 
     pub(crate) fn route_client_op(&mut self, id: u64, tid: u64, op: MOSDOp) {
-        if self.cl.xout_wait.is_empty() {
-            self.route_client_op_now(id, tid, op);
+        let dst = self.pg.set.core_of(op.pgid.pgid);
+        if dst != self.cl.spec.id && !self.cl.xout_wait[dst].is_empty() {
+            // older ops for this core wait for its lane: arrival order per destination
+            self.xout_push(dst, id, tid, op);
         } else {
-            // older ops wait for cross-core room: arrival order
-            self.cl.xout_wait.push_back((id, tid, op));
+            self.route_client_op_now(id, tid, op);
         }
+    }
+
+    /// Queue a client op for the lane of core `dst` (full, or older ops of that destination wait), with its queue
+    /// instant for the queue-wait histogram.
+    fn xout_push(&mut self, dst: usize, id: u64, tid: u64, op: MOSDOp) {
+        let at = self.now.as_nanos() as u64;
+        self.cl.xout_wait[dst].push_back(crate::xcore::OutWait {
+            conn: id,
+            tid,
+            op,
+            at,
+        });
     }
 
     fn route_client_op_now(&mut self, id: u64, tid: u64, op: MOSDOp) {
@@ -2153,22 +2788,23 @@ impl<B: Backend> Osd<B> {
             self.trace_ingress(id, tid, &op);
         }
         let pgid = op.pgid.pgid;
-        if self.pg.set.core_of(pgid) == self.cl.spec.id && !self.mig_busy(pgid) {
-            return self.pg_client_op(id, tid, op);
+        let dst = self.pg.set.core_of(pgid);
+        if dst == self.cl.spec.id && !self.mig_busy(pgid) {
+            return self.pg_client_op(id, tid, Box::new(op));
         }
         // not active: forwarded all the same, the owner core parks it (the state reaches the cores with a delay)
         // the map sharing belongs to the core that holds the connection (one MOSDMap per client, not per PG core)
         if self.state == State::Active && op.osdmap_epoch < self.epoch() {
             self.pg_share_map(id, op.osdmap_epoch);
         }
-        if self.cl.out.len() >= crate::xcore::XOUT_MAX {
-            // the owner core (or the ring to it) is not keeping up: backpressure like classic. The op waits in arrival
-            // order, new input of every link is held behind it (admit_client_op) until the queue drains
-            self.cl.xout_wait.push_back((id, tid, op));
+        if !self.cl.xout_room(dst) {
+            // core `dst` (or the ring to it) is not keeping up: backpressure like classic. The op waits for that lane
+            // in arrival order, new input for the same core is held behind it (admit_client_op) until it drains
+            self.xout_push(dst, id, tid, op);
             return;
         }
         let Some(info) = self.links.get(&id).and_then(|l| l.info.clone()) else {
-            return self.pg_drop_op("no connection info", id, tid, &op);
+            return self.pg_drop_op(opexec::DropReason::NoConnectionInfo, id, tid, &op);
         };
         self.pg_item(
             None,
@@ -2181,16 +2817,23 @@ impl<B: Backend> Osd<B> {
         );
     }
 
-    /// Forward the ops that waited for cross-core queue room, oldest first, while there is room.
+    /// Forward the ops that waited for room in a cross-core lane, oldest first per destination core. A full lane skips
+    /// only its own waiters, so it never blocks the ops bound for another core.
     pub(crate) fn drain_xout_wait(&mut self) -> bool {
         let mut work = false;
-        while self.cl.out.len() < crate::xcore::XOUT_MAX {
-            let Some((id, tid, op)) = self.cl.xout_wait.pop_front() else {
-                break;
-            };
-            work = true;
-            // room was checked above and nothing older waits: it cannot be queued again
-            self.route_client_op_now(id, tid, op);
+        for dst in 0..self.cl.xout_wait.len() {
+            while self.cl.xout_room(dst) {
+                let Some(w) = self.cl.xout_wait[dst].pop_front() else {
+                    break;
+                };
+                work = true;
+                // queue wait: the op waited here for room in the lane to its PG core (log2 us histogram)
+                let bytes = w.op.ops.iter().map(|o| o.indata.len() as u64).sum();
+                let at = self.now.as_nanos() as u64;
+                self.perf.op.h_qw.add(at.saturating_sub(w.at), bytes);
+                // room was checked above and nothing older for this destination waits: it cannot be queued again
+                self.route_client_op_now(w.conn, w.tid, w.op);
+            }
         }
         work
     }
@@ -2217,10 +2860,13 @@ impl<B: Backend> Osd<B> {
         if self.pg.tr.on() {
             self.trace_peer_in(&body);
         }
-        // while draining for shutdown the replies to our own in-flight writes must still get in (adr 0034 am. 1)
-        let draining =
-            self.drain_until.is_some() && self.done.is_none() && crate::xcore::pg_progress(&body);
-        if (self.state == State::Stopping && !draining) || self.pg.dead {
+        // stopping: a peer's sub-write goes on to its PG core, which decides and fences its shard on a refusal
+        // (`drain_pg_admits`); a refusal here would not be sticky for the shard's writes arriving on another link
+        if (self.state == State::Stopping
+            && !self.drain_admits(&body)
+            && !(crate::xcore::drain_serves(&body) && self.done.is_none()))
+            || self.pg.dead
+        {
             return;
         }
         let from = self
@@ -2238,15 +2884,19 @@ impl<B: Backend> Osd<B> {
             return;
         }
         let from = name.num as i32;
+        if !resumed && crate::xcore::replica_request(&body) {
+            self.mark_client_activity();
+        }
         if let Some(spg) = crate::xcore::data_spg(&body) {
             // own window and lane: never behind client writes, which hold theirs until peers acked (input_credits)
             let lane = self.peer_input_lane(spg.pgid);
-            let local = self.pg.set.core_of(spg.pgid) == self.cl.spec.id;
+            let dst = self.pg.set.core_of(spg.pgid);
+            let local = dst == self.cl.spec.id;
             // credited sub-writes of an croit-flashstore-osd peer (flow.rs): the sender bounds them below our window, so the link never
             // waits for the store or for another link's held input; the PG holds them for the store with their reservation
             let credited = self.flow_peer(from) && crate::flow::is_request(&body);
-            let why = if self.cl.out.len() >= crate::xcore::XOUT_MAX {
-                Some(HoldWhy::Xout)
+            let why = if self.cl.xout_lane_full(dst) {
+                Some(HoldWhy::Xout(dst))
             } else if credited {
                 None
             } else if !(ingress.0.is_some() || resumed || self.cl.pending_input[lane].is_empty()) {
@@ -2373,13 +3023,22 @@ impl<B: Backend> Osd<B> {
         body: Box<Body>,
         ingress: ingress::InputGuard,
     ) {
-        if self.pg.dead {
+        // a peer's sub-write reaching the PG core of a stopping OSD: this core's gate and the shard's fence decide
+        // (`drain_pg_admits`). Everything else keeps its delivery: several stops set Stopping without a drain window
+        // (fatal stop, not up, a worker that saw the State broadcast first), and replies to our own writes still land.
+        if self.pg.dead
+            || (self.state == State::Stopping
+                && crate::xcore::drain_serves(&body)
+                && !self.drain_pg_admits(&body))
+        {
             return;
         }
         if let Some(key) = crate::flow::reply_key(&body, from, tid) {
             self.flow_reply(key);
         }
         self.pg.c.peering_msgs_in += 1;
+        // point work for this core: listings stop listing whole (adr 0817)
+        self.pg.share.note_peer();
         let spg = peering::body_spg(&body);
         let before = self.perf.op.subop_in + self.perf.op.subop_push_in;
         self.sub_in(&body);
@@ -2387,6 +3046,20 @@ impl<B: Backend> Osd<B> {
         *self.pg.c.in_by_type.entry(body.msg_type()).or_default() += 1;
         let traced =
             (self.pg.tr.on() || self.pg.tr.live_n != 0) && self.trace_peer_pg(&body, from, tid);
+        // `debug_reserver` 10: the remote-reservation message of `from` this PG is about to answer (one line per
+        // message, before the PG acts on it)
+        if let Some((spg, epoch, backfill, ty)) = resv_msg(&body)
+            && let Some(word) = resv_word(backfill, ty)
+        {
+            dout!(
+                self,
+                Subsys::Reserver,
+                10,
+                "reserve remote {} e{epoch} osd.{} {word}",
+                spg.pgid,
+                from
+            );
+        }
         let now = self.pg_mono();
         let acts = {
             let _s = wprof::span(wprof::S::PeerIn);
@@ -2446,7 +3119,9 @@ impl<B: Backend> Osd<B> {
 
     /// Client op for a PG this core owns (`id` = connection, possibly on another core): map epoch rules, role
     /// classification (client-ops.md 5.1-5.4/5.10), then the op engine.
-    pub(crate) fn pg_client_op(&mut self, id: u64, tid: u64, op: MOSDOp) {
+    ///
+    /// The request stays in the box it arrived in (cross-core arrival, parked op): no re-boxing per op.
+    pub(crate) fn pg_client_op(&mut self, id: u64, tid: u64, op: Box<MOSDOp>) {
         #[cfg(test)]
         self.t.client_in.push(tid);
         // Not (yet) up in the map / no map: the client may already have connected (it learned of our boot from the mon
@@ -2480,11 +3155,11 @@ impl<B: Backend> Osd<B> {
         }
         if !in_acting {
             self.pg.c.misdirected_dropped += 1;
-            self.pg_drop_op("not in acting set", id, tid, &op);
+            self.pg_drop_op(opexec::DropReason::NotInActingSet, id, tid, &op);
             return; // silent drop; the shared map corrects the client
         }
         if self.pg.set.is_passive(pgid.pool) {
-            return self.pg_drop_op("passive pg", id, tid, &op);
+            return self.pg_drop_op(opexec::DropReason::PassivePg, id, tid, &op);
         }
         // These flags select paths that can bypass the engine's precheck. Enforce
         // its write-order contract before role dispatch (client-ops 16.8).
@@ -2501,7 +3176,7 @@ impl<B: Backend> Osd<B> {
                 .and_then(|m| m.pool(op.pgid.pgid.pool as i64))
             && p.is_erasure()
         {
-            return self.pg_direct_read(id, tid, op);
+            return self.pg_direct_read(id, tid, *op);
         }
         if !primary {
             let info = OpInfo::classify(&op.ops, op.flags, &|_, _| {
@@ -2523,7 +3198,7 @@ impl<B: Backend> Osd<B> {
                 }
                 _ => {
                     self.pg.c.misdirected_dropped += 1; // misdirected: drop silently
-                    self.pg_drop_op("not primary", id, tid, &op);
+                    self.pg_drop_op(opexec::DropReason::NotPrimary, id, tid, &op);
                 }
             }
             return;
@@ -2532,14 +3207,20 @@ impl<B: Backend> Osd<B> {
     }
 
     /// Count (and log, rate limited) a client op that is dropped without a reply.
-    pub(crate) fn pg_drop_op(&mut self, why: &'static str, id: u64, tid: u64, op: &MOSDOp) {
-        let n = self.pg.c.dropped_ops.entry(why).or_default();
+    pub(crate) fn pg_drop_op(&mut self, why: opexec::DropReason, id: u64, tid: u64, op: &MOSDOp) {
+        // the OSD-level counter (`client_ops_dropped_noreply_<reason>` in the counter dumps): monotonic per process and
+        // independent of the PGs' engines, so a re-created engine cannot hide a drop
+        self.perf.op.dropped_noreply[why.index()] += 1;
+        let n = self.pg.c.dropped_ops.entry(why.text()).or_default();
         *n += 1;
         if *n <= 5 || n.is_power_of_two() {
             let (e, ours) = (op.osdmap_epoch, self.epoch());
             self.log(format!(
-                "pg {}: client op dropped ({why}) op epoch {e} ours {ours} hash {:#x} [{} so far]",
-                op.pgid, op.hash, self.pg.c.dropped_ops[why]
+                "pg {}: client op dropped ({}) op epoch {e} ours {ours} hash {:#x} [{} so far]",
+                op.pgid,
+                why.text(),
+                op.hash,
+                self.pg.c.dropped_ops[why.text()]
             ));
         }
         // a dropped admitted attempt ends without a reply: vacate its terminal owner
@@ -2569,18 +3250,22 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    /// Wait for a map / for the OSD to be up / for the PG (`no_pg`); bounded (count and payload bytes), an overflow is a
-    /// counted drop (never silent). Order: one FIFO per core, re-run oldest first, so a client's ops on an object never
-    /// overtake each other (a new op that cannot run yet queues behind the waiting ones of its kind).
-    pub(crate) fn pg_park_op(&mut self, id: u64, tid: u64, op: MOSDOp, no_pg: bool) {
+    /// Wait for a map / for the OSD to be up / for the PG (`no_pg`). Never dropped for count or bytes: every waiting op
+    /// holds its ingress reservation, so the core's input window bounds the list and pauses the sockets when it is full
+    /// (the backpressure classic gets from its messenger throttles). Order: one FIFO per core, re-run oldest first, so a
+    /// client's ops on an object never overtake each other (a new op that cannot run yet queues behind the waiting ones
+    /// of its kind).
+    ///
+    /// The parked op keeps its ingress reservation (`op.ingress`) until it leaves `pg.parked`: re-run by
+    /// `pg_retry_parked` (map arrived), taken with its PG by `pg_take_parked`, or dropped by `pg_parked_conn_gone` when
+    /// its connection closes (via `pg_conn_gone`). So the reservation lifetime is bounded by the connection lifetime,
+    /// not by the epoch: a far-future epoch from a live connection holds its reservation while that connection lives,
+    /// as in classic Ceph.
+    pub(crate) fn pg_park_op(&mut self, id: u64, tid: u64, op: Box<MOSDOp>, no_pg: bool) {
         if self.state == State::Stopping {
-            return self.pg_drop_op("osd stopping", id, tid, &op);
+            return self.pg_drop_op(opexec::DropReason::OsdStopping, id, tid, &op);
         }
         let bytes: u64 = op.ops.iter().map(|o| o.indata.len() as u64).sum();
-        if self.pg.parked.len() >= MAX_PARKED_OPS || self.pg.parked_bytes + bytes > MAX_PARKED_BYTES
-        {
-            return self.pg_drop_op("park list full", id, tid, &op);
-        }
         let (seq, since) = match self.pg.reparking {
             Some(k) => k,
             None => {
@@ -2602,7 +3287,7 @@ impl<B: Backend> Osd<B> {
             epoch: op.osdmap_epoch,
             link: id,
             tid,
-            op: Box::new(op),
+            op,
             no_pg,
             seq,
             since,
@@ -2612,16 +3297,27 @@ impl<B: Backend> Osd<B> {
 
     /// Ops waiting (not up yet / map behind the op's epoch / PG not there yet), for status.
     pub(crate) fn pg_parked_len(&self) -> usize {
-        self.pg.parked.len()
+        self.pg.parked.len() + self.pg.qos_held.len()
+    }
+
+    /// Client ops held at the client limit (spec op-qos.md 3.6): this core's client queue for the QoS counters. Only a
+    /// `custom` profile with a client limit holds any.
+    pub(crate) fn qos_held_len(&self) -> usize {
+        self.pg.qos_held.len()
     }
 
     /// `(count older than the complaint time, age of the oldest in ns)` of the waiting ops: they are client ops in
     /// flight like the tracked ones (SLOW_OPS, classic tracks ops waiting for a map or a PG too).
     pub(crate) fn pg_parked_slow(&self, now: u64, complaint_ns: u64) -> (u64, u64) {
-        self.pg.parked.iter().fold((0, 0), |(n, old), p| {
-            let age = now.saturating_sub(p.since);
-            (n + u64::from(age >= complaint_ns), old.max(age))
-        })
+        let held = self.pg.qos_held.iter();
+        self.pg
+            .parked
+            .iter()
+            .chain(held)
+            .fold((0, 0), |(n, old), p| {
+                let age = now.saturating_sub(p.since);
+                (n + u64::from(age >= complaint_ns), old.max(age))
+            })
     }
 
     /// The waiting ops in the `dump_ops_in_flight` shape (`blocked_only`: older than the complaint time), with the reason
@@ -2633,18 +3329,23 @@ impl<B: Backend> Osd<B> {
         blocked_only: bool,
     ) -> Vec<(u64, serde_json::Value)> {
         let e = self.pg.set.epoch();
+        let held = self.pg.qos_held.iter().map(|p| (p, true));
         self.pg
             .parked
             .iter()
-            .filter(|p| {
+            .map(|p| (p, false))
+            .chain(held)
+            .filter(|(p, _)| {
                 !blocked_only || now.saturating_sub(p.since) >= self.tracker.lim.complaint_ns
             })
-            .map(|p| {
+            .map(|(p, held)| {
                 let (who, addr) = self
                     .conn_info(p.link)
                     .map(|i| (i.who, i.addr))
                     .unwrap_or_default();
-                let why = if p.epoch > e || self.map.is_none() {
+                let why = if held {
+                    "queued_for_pg" // classic's flag point of an op in the scheduler queue
+                } else if p.epoch > e || self.map.is_none() {
                     "waiting for map"
                 } else if self.state != State::Active {
                     "waiting for osd to be active"
@@ -2655,6 +3356,51 @@ impl<B: Backend> Osd<B> {
                 (p.since, rec.json_waiting(now, wall, why))
             })
             .collect()
+    }
+
+    /// Must a client op at message priority `prio` wait (spec op-qos.md 3.6)? Non-strict and above the client limit,
+    /// or behind a held op. Built-in profiles (no client limit, nothing held): one test, never.
+    pub(crate) fn pg_qos_must_hold(&self, prio: u32) -> bool {
+        let q = self.pg.set.qos();
+        let held = !self.pg.qos_held.is_empty();
+        (q.client_limited() || held)
+            && !self.pg.qos_releasing
+            && !q.strict(prio)
+            && (held || q.client_at() > self.pg_mono())
+    }
+
+    /// Hold client op `op` at the client limit (spec op-qos.md 3.6): it waits in the core's FIFO, never fails.
+    pub(crate) fn pg_qos_hold(&mut self, id: u64, tid: u64, op: Box<MOSDOp>) {
+        self.pg.set.qos_client_held();
+        self.pg.qos_held.push_back(Parked {
+            epoch: op.osdmap_epoch,
+            link: id,
+            tid,
+            bytes: op.ops.iter().map(|o| o.indata.len() as u64).sum(),
+            op,
+            no_pg: false,
+            seq: 0,
+            since: self.now.as_nanos() as u64,
+        });
+    }
+
+    /// Start the held client ops the client limit allows now, oldest first; each one is judged again from the start
+    /// (its PG may have moved or changed interval meanwhile) and charged when it runs, which moves the limit tag.
+    pub(crate) fn pg_qos_release(&mut self) {
+        let now = self.pg_mono();
+        // queue wait of the released ops: held at the client limit until now (log2 us histogram)
+        let at = self.now.as_nanos() as u64;
+        while !self.pg.qos_held.is_empty() && self.pg.set.qos().client_at() <= now {
+            let Some(p) = self.pg.qos_held.pop_front() else {
+                break;
+            };
+            self.perf.op.h_qw.add(at.saturating_sub(p.since), p.bytes);
+            if self.conn_alive(p.link) {
+                self.pg.qos_releasing = true;
+                self.reroute_op(p.link, p.tid, *p.op);
+                self.pg.qos_releasing = false;
+            }
+        }
     }
 
     /// Run the parked ops that can proceed (the OSD is active, its PG set at a map at least as new as the op's; an op
@@ -2671,7 +3417,10 @@ impl<B: Backend> Osd<B> {
         self.pg.parked_bytes = rest.iter().map(|p| p.bytes).sum();
         self.pg.parked = rest;
         let mut again = false;
+        let at = self.now.as_nanos() as u64;
         for p in ready {
+            // queue wait: this op waited for a map / the OSD to be up / its PG (log2 us histogram)
+            self.perf.op.h_qw.add(at.saturating_sub(p.since), p.bytes);
             if self.conn_alive(p.link) {
                 let n = self.pg.parked.len();
                 self.pg.reparking = Some((p.seq, p.since));
@@ -2688,20 +3437,32 @@ impl<B: Backend> Osd<B> {
     }
 
     /// The ops waiting here for PG `pgid` as `(link, tid, op)`, oldest first: the PG leaves this core (adr 0031 am. 8).
+    /// Ops held at the client limit come first: they passed the epoch checks, a parked op of the same client waits for
+    /// a newer map (spec op-qos.md 3.6, the order of a client's ops).
     pub(crate) fn pg_take_parked(&mut self, pgid: PgT) -> Vec<(u64, u64, MOSDOp)> {
+        let mut out = Vec::new();
+        if self.pg.qos_held.iter().any(|p| p.op.pgid.pgid == pgid) {
+            let (take, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pg.qos_held)
+                .into_iter()
+                .partition(|p| p.op.pgid.pgid == pgid);
+            self.pg.qos_held = keep.into();
+            out.extend(take.into_iter().map(|p| (p.link, p.tid, *p.op)));
+        }
         if !self.pg.parked.iter().any(|p| p.op.pgid.pgid == pgid) {
-            return Vec::new();
+            return out;
         }
         let (take, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pg.parked)
             .into_iter()
             .partition(|p| p.op.pgid.pgid == pgid);
         self.pg.parked_bytes = keep.iter().map(|p| p.bytes).sum();
         self.pg.parked = keep;
-        take.into_iter().map(|p| (p.link, p.tid, *p.op)).collect()
+        out.extend(take.into_iter().map(|p| (p.link, p.tid, *p.op)));
+        out
     }
 
     /// Connection `id` is gone: its waiting ops can never be answered.
     fn pg_parked_conn_gone(&mut self, id: u64) {
+        self.pg.qos_held.retain(|p| p.link != id);
         if self.pg.parked.iter().any(|p| p.link == id) {
             self.pg.parked.retain(|p| p.link != id);
             self.pg.parked_bytes = self.pg.parked.iter().map(|p| p.bytes).sum();
@@ -2724,7 +3485,7 @@ impl<B: Backend> Osd<B> {
                 (matches!(o.op, code::READ | code::SPARSE_READ) && o.extent().length > 0)
                     || o.op == code::GET_INTERNAL_VERSIONS
             });
-        if !plain || !self.conf.bool("ec_optimized_direct", false) {
+        if !plain || !self.pg.ec_direct {
             return eagain(self, &op);
         }
         // an op without a shard (v7 decode) addresses our own shard
@@ -2734,20 +3495,20 @@ impl<B: Backend> Osd<B> {
             return eagain(self, &op);
         };
         if pg.refusal().is_some() {
-            return self.pg_drop_op("passive pg", id, tid, &op);
+            return self.pg_drop_op(opexec::DropReason::PassivePg, id, tid, &op);
         }
         if pg.past_bounds_stopped() {
-            return self.pg_drop_op("past interval bounds stop", id, tid, &op);
+            return self.pg_drop_op(opexec::DropReason::PastIntervalBoundsStop, id, tid, &op);
         }
         let same_interval = pg.info().history.same_interval_since;
         if self.pg.dead
             || pg.client_op_stale(op.osdmap_epoch)
             || (!pg.is_primary() && op.osdmap_epoch < same_interval)
         {
-            return self.pg_drop_op("stale epoch", id, tid, &op);
+            return self.pg_drop_op(opexec::DropReason::StaleEpoch, id, tid, &op);
         }
         let Some(info) = self.conn_info(id) else {
-            return self.pg_drop_op("no connection info", id, tid, &op);
+            return self.pg_drop_op(opexec::DropReason::NoConnectionInfo, id, tid, &op);
         };
         if let Some(c) = &info.caps
             && !c.allows_op(&op, &[], &info.peer_addr, || {
@@ -2770,7 +3531,7 @@ impl<B: Backend> Osd<B> {
                 .is_some_and(|p| p.has_flag(osdmap::pool::flags::EIO))
         }) {
             if op.flags & flag::SUPPORTSPOOLEIO != 0 {
-                return self.pg_drop_op("pool EIO", id, tid, &op);
+                return self.pg_drop_op(opexec::DropReason::PoolEio, id, tid, &op);
             }
             return self.pg_reply_err(id, tid, &op, -errno::EIO);
         }
@@ -2828,12 +3589,16 @@ impl<B: Backend> Osd<B> {
         }
         let mut rep = MOSDOpReply::for_request_ops(&op, self.epoch(), ops);
         rep.user_version = res.user_version;
+        rep.attach_declined_results(&op);
         self.send_client_reply(id, tid, rep);
     }
 
     fn pg_reply_err(&mut self, id: u64, tid: u64, op: &MOSDOp, result: i32) {
         let mut r = MOSDOpReply::for_request(op, self.epoch());
         r.result = result;
+        // spec 3.4: an error reply produced before the reads execute carries DECLINED for every non-empty descriptor,
+        // so a bounced client need not fence. No descriptor, no results tail.
+        r.attach_declined_results(op);
         self.send_client_reply(id, tid, r);
         // an error reply is the admitted attempt's terminal proof on this session
         if let Some(retry) = op.placement_read {
@@ -2843,7 +3608,7 @@ impl<B: Backend> Osd<B> {
 
     /// Send the client the maps it lacks (client-ops 5.9; osd-lifecycle 3.9).
     pub(crate) fn pg_share_map(&mut self, id: u64, client_epoch: u32) {
-        if crate::copy::is_copy_conn(id) {
+        if crate::clientop::is_call_conn(id) {
             return;
         }
         if !self.link_is_local(id) {
@@ -2907,6 +3672,36 @@ impl<B: Backend> Osd<B> {
         self.send_link(id, m);
     }
 
+    /// A ping showed OSD `osd` at map epoch `peer_epoch`: send it the maps it lacks over our cluster link to it (classic
+    /// heartbeat messengers drop everything but MOSDPing; spec osd-lifecycle 3.9, 5.4). Runs on `peer_core(osd)`, which
+    /// owns the link and so the per-link projection: one share per epoch, not per ping. Only an authenticated, open
+    /// link of the incarnation the map names carries it; there is no dial for this (the PG traffic that makes a peer
+    /// matter dials it).
+    pub(crate) fn pg_share_peer_map(&mut self, osd: i32, peer_epoch: u32) {
+        let Some((up_from, addrs)) = self.peer_target(osd) else {
+            return;
+        };
+        let Some(link) = self
+            .pg
+            .peers
+            .get(&osd)
+            .filter(|p| p.up_from == up_from && *p.addrs == addrs)
+            .map(|p| p.link)
+        else {
+            return;
+        };
+        // `peer` is set when the handshake authenticated the peer (Event::Connected); a lossless link that faulted keeps
+        // its session and queue, so a share on it is ordered after what is already queued, never lost
+        let usable = self.links.get(&link).is_some_and(|l| {
+            l.msgr == MsgrId::Cluster
+                && l.peer.is_some()
+                && l.conn.state() != msgr2::ConnState::Closed
+        });
+        if usable {
+            self.pg_share_map(link, peer_epoch);
+        }
+    }
+
     /// A local link closed: forget its per-connection state and tell the cores it forwarded to.
     pub(crate) fn pg_link_closed(&mut self, id: u64, fwd: u64) {
         let me = self.cl.spec.id;
@@ -2920,6 +3715,7 @@ impl<B: Backend> Osd<B> {
 
     /// Per-connection state of `id` (a local link or a connection of another core) is obsolete.
     pub(crate) fn pg_conn_gone(&mut self, id: u64) {
+        self.listing.forget_link(id);
         self.pg_parked_conn_gone(id);
         self.engines_conn_closed(id);
         self.pg.proj.remove(&id);
@@ -3058,92 +3854,13 @@ impl<B: Backend> Osd<B> {
 }
 
 impl<B: Backend> Osd<B> {
-    /// Rebuild the stored maps `[from, to]` (at or after the newest full map <= `from`), oldest first. Control core.
-    pub(crate) fn pg_load_maps(&mut self, from: u32, to: u32) -> Vec<OsdMap> {
-        use crate::meta::MapKind;
-        let epochs = match self.store.as_ref().map(|s| s.map_epochs(to)) {
-            Some(Ok(epochs)) => epochs,
-            Some(Err(e)) => {
-                self.fatal(&format!("enumerate stored maps: {e}"));
-                return Vec::new();
-            }
-            None => return Vec::new(),
-        };
-        // Use actual stored epochs, including crash leftovers not yet indexed in the superblock.
-        // Probing each absent epoch makes rejoining after a large trimmed gap proportional to downtime.
-        let mut base = epochs
-            .iter()
-            .rev()
-            .copied()
-            .filter(|e| *e <= from)
-            .find(|e| self.meta_map(*e, MapKind::Full).is_some());
-        if base.is_none() {
-            // nothing at or below: first full above
-            base = epochs
-                .iter()
-                .copied()
-                .filter(|e| *e >= from)
-                .find(|e| self.meta_map(*e, MapKind::Full).is_some());
-        }
-        let Some(base) = base else { return Vec::new() };
-        let mut out: Vec<OsdMap> = Vec::new();
-        let mut remaining = epochs.into_iter().filter(|e| *e >= base).peekable();
-        while let Some(e) = remaining.next() {
-            let full = self
-                .meta_map(e, MapKind::Full)
-                .and_then(|b| OsdMap::decode_from(&b).ok());
-            let m = match full {
-                Some(m) => Some(m),
-                None => match (out.last(), self.meta_map(e, MapKind::Inc)) {
-                    (Some(p), Some(b)) => Incremental::decode_from(&b)
-                        .and_then(|i| p.apply_incremental_checked(&i))
-                        .ok(),
-                    _ => None,
-                },
-            };
-            match m {
-                Some(m) => out.push(m),
-                None => {
-                    // A hole in the stored history (epochs we never received, e.g. the mon jumped us over them at a
-                    // boot): continue at the next stored FULL map instead of stopping. Stopping left the PG set on a
-                    // map older than the PGs, and PGs of pools created since looked "deleted" and were removed (data loss).
-                    while remaining
-                        .peek()
-                        .is_some_and(|x| self.meta_map(*x, MapKind::Full).is_none())
-                    {
-                        remaining.next();
-                    }
-                    let next = remaining.peek().copied();
-                    self.log(format!(
-                        "pg: stored map {e} unusable{}",
-                        next.map_or(String::new(), |n| format!(", continuing at full map {n}"))
-                    ));
-                    match next {
-                        Some(_) => continue,
-                        None => break,
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// The persisted maps `[from, to]` for a PG created from a message of epoch `from` (older than the kept maps):
-    /// from the newest epoch <= `from` on (the start map and everything after it). Control core. Empty = trimmed.
-    fn pg_old_map_chain(&mut self, from: u32, to: u32) -> Vec<Arc<OsdMap>> {
-        let maps: Vec<Arc<OsdMap>> = self
-            .pg_load_maps(from, to)
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        let start = maps.iter().rposition(|m| m.epoch <= from).unwrap_or(0);
-        maps[start..].to_vec()
-    }
-
-    /// Control core: a worker asks for old maps (loaded from the meta store, decoded once, shared by Arc).
+    /// Control core: a worker asks for old maps (a form R load from the meta store, decoded once, shared by Arc); the
+    /// answer follows once the stored blobs are in.
     pub(crate) fn pg_serve_old_maps(&mut self, core: usize, from: u32, to: u32) {
-        let maps = self.pg_old_map_chain(from, to);
-        self.xsend(core, XMsg::OldMaps { from, maps });
+        self.map_load(from, to, false, move |o, maps| {
+            let maps = crate::metaq::old_map_chain(from, maps);
+            o.xsend(core, XMsg::OldMaps { from, maps });
+        });
     }
 
     /// The old maps arrived (or were found trimmed): the PG set creates the parked PGs.
@@ -3166,31 +3883,40 @@ impl<B: Backend> Osd<B> {
             return self.store_failed(&f);
         }
         let cur = self.epoch();
+        // Metadata only: duplicate logs are validated and retained by migration boot; other logs load at activation.
         let loaded: Vec<(SpgT, u32)> = spgs
             .iter()
-            .filter_map(|s| self.pg.store.load_pg(*s).map(|p| (*s, p.epoch)))
+            .filter_map(|s| self.pg.store.pg_epoch(*s).map(|e| (*s, e)))
             .collect();
         let lo = loaded.iter().map(|p| p.1).min().unwrap_or(cur).min(cur);
         if let Some(f) = self.pg.store.failed() {
             return self.store_failed(&f);
         }
         if self.multi() {
-            // every core reports the complete PGs its store holds; core 0 resolves copies on two cores and deferrals
-            // (mig.rs)
-            let pgs: Vec<crate::mig::BootPg> = loaded
-                .iter()
-                .map(|&(spg, epoch)| crate::mig::BootPg {
+            // Report metadata-complete PGs; core 0 validates duplicates before resolving copies. Every core holds its
+            // PG input from here until the boot answer loaded its PGs (adr 0780).
+            self.mig_boot_wait();
+            let mut pgs: Vec<crate::mig::BootPg> = Vec::with_capacity(loaded.len());
+            for &(spg, epoch) in &loaded {
+                // the generation picks the copy that survives: an unreadable one is a store failure, never 0
+                let generation = match self.pg.store.mig_gen(spg) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        return self
+                            .store_failed(&format!("migration generation of pg {spg}: {e}"));
+                    }
+                };
+                pgs.push(crate::mig::BootPg {
                     spg,
                     shard: self.pg.store.shard_of_pg(spg.pgid).unwrap_or(0),
-                    generation: self.pg.store.mig_gen(spg),
+                    generation,
                     epoch,
-                })
-                .collect();
+                });
+            }
             let lo = if pgs.is_empty() { u32::MAX } else { lo };
             if self.is_control() {
                 return self.boot_note(0, lo, pgs);
             }
-            self.cl.boot_wait = true;
             self.xsend(0, XMsg::MapsReq { lo, pgs });
             return;
         }
@@ -3213,7 +3939,20 @@ impl<B: Backend> Osd<B> {
     pub(crate) fn pg_boot_with(&mut self, maps: Vec<Arc<OsdMap>>) {
         let spgs = self.pg.store.list_pgs();
         if spgs.is_empty() {
+            // no stored PG, but the boot maps are the base every message routes on: a create that arrives during the
+            // barrier is replayed against them (adr 0780), so the dedup classic guard must already know its linked pools
+            let linked = maps
+                .last()
+                .map_or_else(BTreeSet::new, |m| self.pg_dedup_sets(m).linked_u64());
+            for m in maps {
+                self.pg.set.add_map(handle(m));
+            }
+            let acts = self
+                .pg
+                .set
+                .set_dedup_linked(self.pg_mono(), linked, &self.pg.store);
             self.pg.set.note_loaded();
+            self.pg_exec(local_only(acts));
             return;
         }
         if maps.is_empty() {
@@ -3234,26 +3973,19 @@ impl<B: Backend> Osd<B> {
                 self.epoch()
             ));
         }
+        // dedup classic guard: stored PGs it holds are parked, not loaded
+        let linked = maps
+            .last()
+            .map_or_else(BTreeSet::new, |m| self.pg_dedup_sets(m).linked_u64());
         for m in maps {
             self.pg.set.add_map(handle(m));
         }
         let now = self.pg_mono();
-        let acts = self.pg.set.load_pgs(now, &self.pg.store);
+        let mut acts = self.pg.set.set_dedup_linked(now, linked, &self.pg.store);
+        let loaded = std::mem::take(&mut self.cl.mig.boot_loaded);
+        acts.extend(self.pg.set.load_pgs_with(now, &self.pg.store, loaded));
         self.pg_drain_notices();
-        // before we are booted nobody should hear from us: keep local persistence/bookkeeping only
-        let acts: Vec<Action> = acts
-            .into_iter()
-            .filter(|a| {
-                !matches!(
-                    a,
-                    Action::Send(_)
-                        | Action::NeedUpThru { .. }
-                        | Action::PgTemp { .. }
-                        | Action::RequestMap { .. }
-                        | Action::NeedOldMaps { .. }
-                )
-            })
-            .collect();
+        let acts = local_only(acts);
         self.pg.c.pgs_loaded = self.pg.set.pgs().count() as u64;
         self.log(format!(
             "pg: loaded {} of {} stored PGs ({n} maps rebuilt from epoch {lo})",
@@ -3266,23 +3998,31 @@ impl<B: Backend> Osd<B> {
 
     /// Driver hook: the store has no IO in flight and nothing queued (see `PgStoreOps::io_quiet`), so the driver need
     /// not poll it before its next timer (the admin socket is polled at least once per deep-idle cap, 1 ms); a running
-    /// `bench` keeps the driver polling.
+    /// `bench` keeps the driver polling. A migration step that may run now keeps it polling too (`mig_store_poll`).
     pub fn store_quiet(&self) -> bool {
-        self.cmds.bench.is_none() && self.cl.compact_work.is_empty() && self.pg.store.io_quiet()
+        self.exit_ck != ExitCk::Running
+            && self.cl.compact_work.is_empty()
+            && !self.meta_runnable()
+            && !self.mig_runnable()
+            && self.pg.store.io_quiet()
     }
 
     /// Driver hook (idle iteration, store not quiet, no completion wake-up): time until a polled store device may complete
     /// a command (`Some(0)` = due: poll), `None` = no estimate (see `PgStoreOps::io_wait_hint`, adr 0004 am. 1).
     pub fn store_wait_hint(&mut self) -> Option<Duration> {
-        if self.cmds.bench.is_some() || !self.cl.compact_work.is_empty() {
+        if !self.cl.compact_work.is_empty() || self.meta_runnable() {
             return None;
         }
         self.pg.store.io_wait_hint()
     }
 
-    /// Driver hook (every loop iteration): reap durable PG transactions -> `on_commit`, detect store failure.
-    /// Returns true if anything happened (the driver then flushes output).
+    /// Store and dedup poll for drivers without a cross-core inbox.
     pub fn poll_store(&mut self, now: Duration) -> bool {
+        self.poll_store_completions(now) | self.poll_dedup_write(now)
+    }
+
+    /// Driver hook (before pumping the cross-core inbox): reap durable PG transactions and detect store failure.
+    pub fn poll_store_completions(&mut self, now: Duration) -> bool {
         if self.cl.compact_configured.is_none() {
             self.cl.compact_configured = Some(B::helpers_configured(&self.pg.store));
         }
@@ -3302,11 +4042,28 @@ impl<B: Backend> Osd<B> {
         }
         let relay_events = self.resume_event_pipes();
         let asok = self.cmds.has_asok() && self.poll_asok(now);
-        let bench = self.cmds.bench.is_some() && self.poll_bench();
         let purged = self.pg.set.purged_snaps_running() && self.poll_purged_scan();
+        let dedup = self.poll_dedup_ops();
         let store = self.poll_store_inner(now);
         let helpers = self.poll_compaction();
-        store | helpers | asok | bench | purged | queued_events | relay_events
+        let did = store | helpers | asok | purged | dedup | queued_events | relay_events;
+        #[cfg(feature = "lab-object-blocks")]
+        let did = did | self.poll_object_blocks();
+        did
+    }
+
+    /// Driver hook (after pumping the cross-core inbox): run at most one deferred record slice.
+    pub fn poll_dedup_write(&self, now: Duration) -> bool {
+        #[cfg(feature = "lab")]
+        if now < self.cmds.stall_until {
+            return false;
+        }
+        !self.pg.dead
+            && self.pg.store.dedup_write_pending()
+            && self
+                .pg
+                .set
+                .dedup_write_run(now.as_nanos() as u64, &self.pg.store)
     }
 
     /// Driver hook (end of every loop iteration, after receive, cross-core pump and timers, before the IO flush): the
@@ -3319,35 +4076,75 @@ impl<B: Backend> Osd<B> {
 
     fn poll_store_inner(&mut self, now: Duration) -> bool {
         let _s = wprof::span(wprof::S::Poll);
+        // scrub store ops the adapter timed against bluestore_log_scrub_op_age (a Cell read when nothing is slow)
+        let (slow_scrub, worst) = self.pg.store.take_slow_scrub_ops();
+        if slow_scrub > 0 {
+            let t = self.mnow().as_nanos() as u64;
+            self.note_slow_scrub_ops(slow_scrub, worst, t);
+        }
+        // device commands the store timed above flashstore_slow_io_ms (adr 0785)
+        let (slow_io, worst_io) = self.pg.store.take_slow_io();
+        if slow_io > 0 {
+            let t = self.mnow().as_nanos() as u64;
+            self.note_slow_io(slow_io, worst_io, t);
+        }
         self.pg.share.next_iteration();
+        self.pg.set.qos_iteration();
         #[cfg(feature = "lab")]
         if now < self.cmds.stall_until {
             return false; // LAB: completions stay queued in the store
         }
+        // this core's exit checkpoint (adr 0756 step 12): one step per store poll, its own device progress ends it. It
+        // runs before the dead-store gate, so a core whose store failed still reports the checkpoint skipped
+        let exit = self.exit_poll();
+        self.exit_stall_poll(now);
         if self.pg.dead {
-            return false;
+            return exit;
         }
         self.pre_reap();
-        let mut done = Vec::new();
+        let mut done = std::mem::take(&mut self.pg.done);
         self.pg.store.poll_commits(&mut done);
         // queued PG deletions (adr 0524): one non-blocking deletion txn at a time through the store queue; it never waits
         // for a page load or for durability, and a step costs the core at most one drain slice (`xcore::SLICE_NS`), like a
-        // listing pass (adr 0522): the clients of this core wait at most that long for a deletion. Background work (am. 1):
-        // back to back only after a gap without client demand on this core, else one step per gap (`RmPace`).
-        let removing = match self
-            .pg
-            .rm_pace
-            .due(self.perf.util.ops, self.pg.failsafe, now)
+        // listing pass (adr 0522). A step is best-effort work of the core's op QoS (adr 0752-op-qos-behaviour): it starts
+        // when admitted (back to back without client demand) and is charged by its objects; above the failsafe fill the
+        // deletion is what returns the space: it always runs. Nothing else paces it (am. 7): the store queues the next
+        // deletion txn only once the previous one is durable, so the completion drives the sequence; `osd_delete_sleep*`
+        // are not read for it (stock ignores them under mClock, and this OSD's deletion is completion-driven on every
+        // scheduler).
+        //
+        // Idle fast path (am. 8, `flashstore_delete_idle_fast`, default on): when a deletion is queued, the core had no client
+        // op, recovery unit or peer PG message (replica / EC sub-writes, log updates, peering) for `RM_IDLE_GAP_NS`, no
+        // write of its PGs is still committing, and the store has headroom for the deferred work a deletion leaves (LSM
+        // merge debt below half its soft threshold), the step runs without asking the best-effort limit and is not
+        // charged: the limit (classic `AtLimit::Wait`) only paces the deletion against other work, and on an idle core it
+        // left the device idle (~1k objects/s at the stock 1 MiB cost per object, whatever the store could do). The step
+        // bound, the one txn in flight and the completion pacing stay; any foreground input ends the fast path at the
+        // next step.
+        let mono = now.as_nanos() as u64;
+        let idle = self.pg.del.idle_fast
+            && !self.pg.failsafe
+            && self.pg.store.removal_progress().pgs > 0
+            && self.pg.set.qos().idle_for(mono, RM_IDLE_GAP_NS)
+            && !self.pg.set.writes_in_flight()
+            && self.pg.store.bg_calm();
+        let removing = if self.pg.failsafe
+            || idle
+            || self.pg.set.qos_may_delete(mono) == peering::qos::Admit::Go
         {
-            Some(paced) => {
-                let q = self.pg.store.step_removals(crate::xcore::SLICE_NS);
-                if q {
-                    self.pg.rm_pace.stepped(paced, now);
+            let objs = self.pg.store.step_removals(crate::xcore::SLICE_NS);
+            if objs > 0 {
+                if idle {
+                    self.perf.util.rm_steps[2] += 1;
+                } else {
+                    let paced = self.pg.set.qos().backlogged(peering::qos::Class::Client);
+                    self.pg.set.qos_charge_delete(objs, mono);
                     self.perf.util.rm_steps[usize::from(paced)] += 1;
                 }
-                q
             }
-            None => false,
+            objs > 0
+        } else {
+            false
         };
         if removing || self.pg.del.active() {
             self.pg_delete_progress(now);
@@ -3358,14 +4155,33 @@ impl<B: Backend> Osd<B> {
             self.pump();
             return true;
         }
-        #[cfg(feature = "elastic")]
+        // the meta writes this poll made durable and the map loads the store moved for (control core, adr 0756 step 5)
+        let meta = self.store.is_some() && {
+            self.set_now(now);
+            let r = self.meta_poll();
+            if r {
+                self.pump();
+            }
+            r
+        };
+        let fenced = self.dedup_fence_replies();
+        // dedup linking: UNREF queue records of this core's shards (unrefdrain.rs; one counter read when idle)
+        let drained = self.walk_poll::<crate::unrefdrain::UnrefWalk>(now) || fenced;
+        // dedup linking: masters with pending keys this core's shards record (pendresolve.rs)
+        let drained = self.walk_poll::<crate::pendresolve::PendWalk>(now) || drained;
         self.pool_forward();
+        // migration (adr 0756 step 7): import outcomes, headroom scans and export steps that waited for the store
+        let mig = self.mig_store_poll(now);
+        if self.pg.dead {
+            return true;
+        }
         // a tree page load finished: ops parked at a PG gate (cold object) may run (adr 0021 am. 8)
         let woke = self.pg.store.take_wake_set(&mut self.pg.wake);
         // listing continuations deferred by the core share (adr 0522) run in this iteration: no store wake names them
         let deferred = std::mem::take(&mut self.pg.share.pending);
-        if done.is_empty() && !woke && !deferred {
-            return removing;
+        if done.is_empty() && !woke && !deferred && !drained {
+            self.pg.done = done;
+            return removing | meta | mig | exit;
         }
         self.set_now(now);
         let t = self.pg_mono();
@@ -3375,17 +4191,36 @@ impl<B: Backend> Osd<B> {
         if !done.is_empty() {
             self.pg.c.commit_polls += 1;
             self.pg.c.commits += done.len() as u64;
+            // the first commit's batch is the PG set's own output buffer (no copy); later ones append to it
             let mut acts = Vec::new();
-            for (spg, token) in done {
+            for &(spg, token) in &done {
                 if let Some(el) = self.pg.persist_t.done(token, t) {
                     self.store_commit_done(el, t);
                 }
                 if self.pg.tr.live_n != 0 {
                     self.pg.tr.durable(token);
                 }
-                acts.extend(self.pg.set.on_commit(t, spg, token, &self.pg.store));
+                let mut more = self.pg.set.on_commit(t, spg, token, &self.pg.store);
+                if acts.is_empty() {
+                    std::mem::swap(&mut acts, &mut more);
+                } else {
+                    acts.append(&mut more);
+                }
+                self.recycle_acts(more);
             }
             self.pg_exec(acts);
+        }
+        done.clear();
+        self.pg.done = done;
+        if woke && self.pg.set.loads_waiting() {
+            // runtime PG loads queued as store work (adr 0756 step 13): their metadata pages arrived
+            let acts = self.pg.set.retry_loads(t, &self.pg.store);
+            if !acts.is_empty() {
+                self.pg_exec(acts);
+            }
+            if self.pg.dead {
+                return true;
+            }
         }
         if woke && self.pg.set.repops_waiting() {
             // repops held for the store (cold pages, adr 0021 am. 8): the loaded page
@@ -3424,6 +4259,8 @@ impl<B: Backend> Osd<B> {
             return;
         }
         self.pg.dead = true;
+        // a dead core's held-instance listings give up their residency leases (adr 0756 step 13 am. 22)
+        self.held_release_all();
         // a name this store cannot hold (no FEAT_LONG_NAME) comes back with every restart (the PG log entry, then the
         // recovery push): exit with "refused" so the unit does not loop, until the store is re-mkfs-ed (adr 0021 am. 30)
         let long_name = why.contains("NameTooLong");
@@ -3434,6 +4271,9 @@ impl<B: Backend> Osd<B> {
             );
         }
         self.logl(0, format!("FATAL: {why}; marking osd down and exiting"));
+        if let Some(l) = self.live {
+            l.fatal(self.cl.spec.id, why);
+        }
         self.fail_code = Some(if long_name {
             crate::release::EXIT_REFUSED
         } else {
@@ -3444,17 +4284,45 @@ impl<B: Backend> Osd<B> {
             self.xsend(0, XMsg::Fatal(why.to_owned()));
             return;
         }
-        self.begin_shutdown(true);
+        self.begin_fatal_shutdown(true, why);
+    }
+
+    /// Fail-stop that the unit must not restart (`RestartPreventExitStatus`, [`crate::release::EXIT_REFUSED`]): the boot
+    /// refused unresolved duplicate copies, so nothing may start over them (adr 0780). Control core only.
+    pub(crate) fn fail_stop_refused(&mut self, why: &str) {
+        if self.pg.dead {
+            return;
+        }
+        self.pg.dead = true;
+        self.logl(0, format!("FATAL: {why}; marking osd down and exiting"));
+        if let Some(l) = self.live {
+            l.fatal(self.cl.spec.id, why);
+        }
+        self.fail_code = Some(crate::release::EXIT_REFUSED);
+        self.begin_fatal_shutdown(true, why);
     }
 
     /// Drop stored maps nobody needs any more: below the mon's trim bound and the oldest map any PG (of any core)
     /// still needs.
     pub(crate) fn trim_stored_maps(&mut self) {
-        let _ = self.trim_maps_inner(false);
+        let _ = self.trim_maps_inner(false, |_, _| {});
     }
 
-    /// `force` skips the batching threshold (operator `trim stale osdmaps`). Returns the oldest epoch still stored.
-    pub(crate) fn trim_maps_inner(&mut self, force: bool) -> Result<Option<u32>, String> {
+    /// `force` skips the batching threshold (operator `trim stale osdmaps`). `then` gets the oldest epoch still stored
+    /// once the trim is durable (`None` = nothing trimmed; at once then). The trim is a queued meta write: the maps
+    /// leave the index at once (no rebuild reads them any more), their removal is durable after the writes before it.
+    /// While any worker core has not sent its first stats report its PG epochs are unknown (and it may hold boot
+    /// reports), so nothing is trimmed at all: a mon bound above those epochs would delete the maps its boot load asks
+    /// for. Single-core OSDs have no workers here and are unchanged.
+    pub(crate) fn trim_maps_inner(
+        &mut self,
+        force: bool,
+        then: impl FnOnce(&mut Self, Option<u32>) + 'static,
+    ) -> Result<(), String> {
+        if !self.workers_reported() {
+            then(self, None);
+            return Ok(());
+        }
         let min_pg = self
             .cl
             .stats
@@ -3470,16 +4338,22 @@ impl<B: Backend> Osd<B> {
             .min(min_pg)
             .min(self.epoch());
         if !force && bound < self.trimmed_to + 64 {
-            return Ok(None);
+            then(self, None);
+            return Ok(());
         }
-        let Some(store) = self.store.as_mut() else {
+        let Some(store) = self.store.as_ref() else {
             return Err("no meta store on this core".into());
         };
-        match store.trim_maps(bound) {
-            Ok(oldest) if oldest > 0 => {
-                self.trimmed_to = bound;
-                let keep: BTreeMap<u32, u32> = self
-                    .sb
+        use crate::meta::MetaQueue as _;
+        let oldest = store.trim_base(bound);
+        if oldest == 0 {
+            then(self, None);
+            return Ok(());
+        }
+        self.trimmed_to = bound;
+        let edit: crate::metaq::SbEdit =
+            std::rc::Rc::new(move |sb: &mut messages::OsdSuperblock| {
+                sb.mapc = sb
                     .mapc
                     .iter()
                     .filter(|(s, l)| **s + **l > oldest)
@@ -3488,15 +4362,14 @@ impl<B: Backend> Osd<B> {
                         (ns, *s + *l - ns)
                     })
                     .collect();
-                self.sb.mapc = keep;
-                Ok(Some(oldest))
-            }
-            Ok(_) => Ok(None),
-            Err(e) => {
-                self.log(format!("trim maps: {e}"));
-                Err(e.to_string())
-            }
-        }
+            });
+        self.meta_write(
+            "trim maps",
+            crate::meta::MetaWrite::Trim(oldest),
+            Some(edit),
+            move |o| then(o, Some(oldest)),
+        );
+        Ok(())
     }
 }
 
@@ -3537,8 +4410,11 @@ impl<B: Backend> Osd<B> {
                     "readable_until_ms": p.readable_until() / 1_000_000,
                     "lease": p.is_primary().then(|| p.lease_status(now)),
                     "now_ms": now / 1_000_000,
-                    "counters": format!("{:?}", p.counters()),
+                    "counters": peering_counters_json(p.counters()),
                     "engine": self.pg.eng.get(s).map(|e| e.dump_state()),
+                    "gate_depth": self.pg.eng.get(s).map(|e| e.gate_depth().0),
+                    "gate_depth_max": self.pg.eng.get(s).map(|e| e.gate_depth().1),
+                    "engine_counters": self.pg.eng.get(s).map(|e| engine_counters_json(&e.c)),
                 })
             })
             .collect();
@@ -3546,9 +4422,10 @@ impl<B: Backend> Osd<B> {
             "pgs": pgs,
             "peers": self.pg.peers.keys().collect::<Vec<_>>(),
             "dropped": self.pg.set.dropped,
+            "held_input": self.pg.set.held_input,
             "parked": self.pg.set.parked_msgs(),
             "declined": self.pg.set.decline_stats,
-            "counters": format!("{:?}", self.pg.c),
+            "counters": self.pg.c.to_json(),
             "store_diag": self.pg.store.diag(),
         })
     }
@@ -3621,6 +4498,7 @@ impl<B: Backend> Osd<B> {
         if self.pg.dead {
             return;
         }
+        self.mig_note_force(&m);
         let now = self.pg_mono();
         let acts = self.pg.set.force_command(now, m, &self.pg.store);
         self.pg_exec(acts);
@@ -3643,9 +4521,13 @@ impl<B: Backend> Osd<B> {
         let scrub_pgs = match pgid {
             None => Vec::new(),
             Some(s) => match parse_pgid(s) {
+                // an EC pgid names its acting primary's shard (the PG instance that scrubs)
                 Some(pgid) => vec![SpgT {
                     pgid,
-                    shard: denc::types::ShardId::NO_SHARD,
+                    shard: self
+                        .map
+                        .as_deref()
+                        .map_or(ShardId::NO_SHARD, |m| primary_shard(&self.pg.set, m, pgid)),
                 }],
                 None => return (-errno::EINVAL, format!("couldn't parse pgid '{s}'")),
             },
@@ -3673,8 +4555,50 @@ impl<B: Backend> Osd<B> {
         if self.pg.dead {
             return;
         }
+        self.mig_note_scrub(&m);
         let now = self.pg_mono();
         let acts = self.pg.set.scrub_command(now, m, &self.pg.store);
+        self.pg_exec(acts);
+    }
+
+    /// Apply one operator request (scrub / force recovery) that reached this core while its PG was between cores, to
+    /// the instances of `pgid` this core holds now (the destination after a core move, adr 0031 am. 8).
+    pub(crate) fn pg_cmd_apply(&mut self, pgid: PgT, cmd: crate::mig::PgCmd) {
+        use crate::mig::PgCmd;
+        if self.pg.dead {
+            return;
+        }
+        let now = self.pg_mono();
+        let spgs: Vec<SpgT> = self
+            .pg
+            .set
+            .pgs()
+            .filter(|(s, _)| s.pgid == pgid)
+            .map(|(s, _)| *s)
+            .collect();
+        let mut acts = Vec::new();
+        match cmd {
+            PgCmd::Scrub { deep, repair } => {
+                for spg in spgs {
+                    acts.extend(
+                        self.pg
+                            .set
+                            .request_scrub(now, spg, deep, repair, &self.pg.store),
+                    );
+                }
+            }
+            PgCmd::Force { options } => {
+                acts = self.pg.set.force_command(
+                    now,
+                    replwire::MOSDForceRecovery {
+                        fsid: self.id.cluster_fsid.0,
+                        forced_pgs: spgs,
+                        options,
+                    },
+                    &self.pg.store,
+                );
+            }
+        }
         self.pg_exec(acts);
     }
 
@@ -3741,6 +4665,45 @@ impl<B: Backend> Osd<B> {
     /// Broadcast the OSD-wide recovery reservation state to the other cores (spec scrub.md 12.1.3): only the budget
     /// owner sees its reservers. While reservations are held the state is repeated on every tick, so a core that just
     /// received PGs learns it as well.
+    /// Sum of the snap-trim queue lengths over all PGs of the OSD: this core plus the other cores' last report
+    /// (`osd_scrub_queued_snaptrims_limit`, spec scrub.md 12.1.3).
+    pub(crate) fn pg_snaptrims(&self) -> u64 {
+        self.pg.set.snap_trimq_len()
+            + self
+                .cl
+                .stats
+                .iter()
+                .flatten()
+                .map(|s| s.snap_trimq)
+                .sum::<u64>()
+    }
+
+    /// Broadcast the OSD-wide snap-trim queue length to every core: only the control core sees the other cores'
+    /// reports. While the limit is exceeded the state is repeated on every tick, so a core that just received PGs
+    /// learns it as well (like [`Self::sync_scrub_recovering`]). Runs once per tick, never per client op (the sum walks
+    /// every local PG).
+    pub(crate) fn sync_scrub_snaptrims(&mut self) {
+        if !self.multi() {
+            let n = self.pg.set.snap_trimq_len();
+            self.pg.set.set_scrub_snaptrims(n);
+            return;
+        }
+        // multi-core: only the control core aggregates; workers keep the broadcast value (their local total travels
+        // in `CoreStats.snap_trimq`)
+        if !self.is_control() {
+            return;
+        }
+        let n = self.pg_snaptrims();
+        self.pg.set.set_scrub_snaptrims(n);
+        let limit = self.conf.u64("osd_scrub_queued_snaptrims_limit", 500);
+        let over = limit > 0 && n > limit;
+        if n == self.scrub_snaptrims && !over {
+            return;
+        }
+        self.scrub_snaptrims = n;
+        self.xbcast(|| XMsg::ScrubSnapTrims(n));
+    }
+
     pub(crate) fn sync_scrub_recovering(&mut self) {
         if !self.is_control() || !self.multi() {
             return;
@@ -3838,15 +4801,21 @@ impl<B: Backend> Osd<B> {
             },
         );
         let data = t.encode_v9().map_err(|e| e.to_string())?;
-        self.pg.store.submit(
-            spg,
-            &peering::StoreTxn {
-                ops: vec![peering::StoreOp::ApplyTxn {
+        // queued as the PG's own store txn (its token, its persist path): never a blocking store write from the event
+        // loop (adr 0756 Decision 8)
+        let now = self.pg_mono();
+        let acts = self
+            .pg
+            .set
+            .with_pg(now, spg, &self.pg.store, |pg| {
+                pg.queue_store_ops(vec![peering::StoreOp::ApplyTxn {
                     middle: Default::default(),
                     data: data.into(),
-                }],
-            },
-        );
+                }])
+            })
+            .map(|(_, a)| a)
+            .unwrap_or_default();
+        self.pg_exec(acts);
         Ok(format!("flipped byte {off} of {oid} in {spg}"))
     }
 }
@@ -4035,10 +5004,11 @@ impl<B: Backend> Osd<B> {
                 "backfill_targets": [], "waiting_on_backfill": [],
                 "last_backfill_started": "MIN", "backfill_info": {}, "peer_backfill_info": [],
                 "backfills_in_flight": [], "recovering": [], "pg_backend": {}});
+            let drain = p.scrub_drain_peers();
             st["scrub"] = serde_json::json!({
                 "scrubber.epoch_start": "0", "scrubber.active": p.scrub_running(),
                 "scrubber.state": if p.scrub_running() { "ACTIVE" } else { "INACTIVE" },
-                "scrubber.waiting_on": 0, "scrubber.waiting_on_whom": []});
+                "scrubber.waiting_on": drain.len(), "scrubber.waiting_on_whom": drain});
             if let Some((osd, epoch)) = p.refused_full() {
                 st["refused_full"] = serde_json::json!({"osd": osd, "epoch": epoch});
             }
@@ -4093,29 +5063,52 @@ impl<B: Backend> Osd<B> {
             .sum()
     }
 
-    /// `(pool, data bytes, compressed physical bytes, compressed logical bytes)` over this core's PGs.
+    /// `(pool, data bytes, compressed physical bytes, compressed logical bytes, linked bytes, linked objects, stored
+    /// bytes)` over this core's PGs.
     /// Data = what this OSD's store holds for the PG (an EC shard holds ~1/k, a backfill target what it has received so
     /// far): the mgr divides the sum over all OSDs by the pool's raw-used rate (size, (k+m)/k). OMAP is reported separately
-    /// through primary PG deep-scrub stats: the store has no per-collection OMAP allocation estimator.
+    /// through primary PG deep-scrub stats: the store has no per-collection OMAP allocation estimator. Linked: the
+    /// logical bytes of dedup links among the data (stored, not allocated here: their data is the master's,
+    /// doc/spec/dedup-linking.md 8). Stored: the PG's logical `num_bytes` (head sizes + clone unique bytes, spec
+    /// replication.md 5.4) divided by the copies this OSD holds of it (1 for a replicated pool, one of `k` data shards for
+    /// an EC pool), which is the pool's user data; the store counters are not that value (a clone counts at its full size
+    /// there, an EC shard as a fragment of the objects).
     pub(crate) fn pg_pool_bytes_local(&self) -> Vec<PoolBytes> {
-        let mut m: std::collections::BTreeMap<i64, [i64; 3]> = Default::default();
-        for (s, _) in self.pg.set.pgs() {
-            let (_, b) = self.pg.store.object_stats(*s);
+        let mut m: std::collections::BTreeMap<i64, [i64; 6]> = Default::default();
+        // data shards per pool (1 for a replicated pool), resolved once per pool
+        let mut shards_of: std::collections::BTreeMap<i64, i64> = Default::default();
+        for (s, p) in self.pg.set.pgs() {
+            let pool = s.pgid.pool as i64;
+            let shards = *shards_of.entry(pool).or_insert_with(|| {
+                self.map
+                    .as_ref()
+                    .and_then(|map| map.pool(pool).map(|p| peering::map::ec_pool_info(map, p)))
+                    .flatten()
+                    .filter(|e| e.supported)
+                    .map_or(1, |e| i64::from(e.k).max(1))
+            });
+            let (_, data) = self.pg.store.object_stats(*s);
             let (cp, co) = self.pg.store.compress_stats(*s);
-            let e = m.entry(s.pgid.pool as i64).or_default();
-            e[0] += b as i64;
+            let e = m.entry(pool).or_default();
+            e[0] += data as i64;
             e[1] += cp as i64;
             e[2] += co as i64;
+            e[3] += self.pg.store.link_bytes(*s) as i64;
+            e[4] += self.pg.store.link_objs(*s) as i64;
+            e[5] += p.info().stats.stats.sum.num_bytes.max(0) / shards;
         }
-        m.into_iter().map(|(k, v)| (k, v[0], v[1], v[2])).collect()
+        m.into_iter()
+            .map(|(k, v)| (k, v[0], v[1], v[2], v[3], v[4], v[5]))
+            .collect()
     }
 
     /// Per-pool statfs of the whole OSD (all cores) for MPGStats. Classic semantics (`ceph df`): STORED = (data_stored +
-    /// omap_allocated) / rate, USED = allocated + omap_allocated. OMAP allocation is unavailable (zero); the OSD report
-    /// disables per-pool OMAP so the mgr falls back to primary PG scrub totals. Data allocation = data_stored.
+    /// omap_allocated) / rate, USED = allocated + omap_allocated. `data_stored` is the logical user data of the pool's
+    /// copies, `allocated`/`data` what the store holds. OMAP allocation is unavailable (zero); the OSD report disables
+    /// per-pool OMAP so the mgr falls back to primary PG scrub totals.
     pub(crate) fn pg_pool_statfs(&self) -> std::collections::BTreeMap<i64, messages::StoreStatfs> {
-        let mut m: std::collections::BTreeMap<i64, [i64; 3]> = Default::default();
-        for (k, b, cp, co) in self.pg_pool_bytes_local().into_iter().chain(
+        let mut m: std::collections::BTreeMap<i64, [i64; 5]> = Default::default();
+        for (k, b, cp, co, lb, _, stored) in self.pg_pool_bytes_local().into_iter().chain(
             self.cl
                 .stats
                 .iter()
@@ -4126,10 +5119,29 @@ impl<B: Backend> Osd<B> {
             e[0] += b;
             e[1] += cp;
             e[2] += co;
+            e[3] += lb;
+            e[4] += stored;
         }
         m.into_iter()
-            .map(|(k, [b, cp, co])| (k, pool_statfs(b, cp, co)))
+            .map(|(k, [b, cp, co, lb, stored])| (k, pool_statfs(b, cp, co, lb, stored)))
             .collect()
+    }
+
+    /// Pools whose PGs hold dedup links on any core (the classic guard's "pool holds links"): this core's linked
+    /// objects (nothing to read while its store never held a link), the other cores' last report.
+    pub(crate) fn pg_pools_with_links(&self) -> BTreeSet<i64> {
+        let mut m = BTreeSet::new();
+        if self.pg.store.may_hold_links() {
+            for (s, _) in self.pg.set.pgs() {
+                if self.pg.store.link_objs(*s) > 0 {
+                    m.insert(s.pgid.pool as i64);
+                }
+            }
+        }
+        for s in self.cl.stats.iter().flatten() {
+            m.extend(s.pool_bytes.iter().filter(|b| b.5 > 0).map(|b| b.0));
+        }
+        m
     }
 
     /// [`Self::pg_omap_bytes_local`] over all cores.
@@ -4170,8 +5182,12 @@ impl<B: Backend> Osd<B> {
 /// Options the compression observer re-reads: the store-wide dedup settings, the deep-scrub reformat engines and the
 /// OSD-wide `bluestore_compression_*` fallbacks of pools without their own (spec osd-lifecycle.md 9.2).
 pub(crate) const COMPRESSION_KEYS: &[&str] = &[
-    "flashstore_dedup_digest",
+    "flashstore_dedup_min_object_size",
     "flashstore_dedup_zero_objects",
+    "flashstore_dedup_write_records",
+    "flashstore_dedup_write_records_budget",
+    "flashstore_dedup_write_records_quiet_us",
+    "flashstore_dedup_write_records_slice_kib",
     "flashstore_deep_scrub_reformat",
     "bluestore_compression_mode",
     "bluestore_compression_algorithm",
@@ -4183,7 +5199,8 @@ pub(crate) const COMPRESSION_KEYS: &[&str] = &[
 ];
 
 /// Options the scrub observer re-reads: the scrub window, chunking, thresholds, reservations, snap trimming, PG log
-/// sizing, stats and recovery pacing (spec scrub.md, peering.md).
+/// sizing, stats, recovery pacing and the start batch of a PG deletion (spec scrub.md, peering.md). The
+/// `osd_delete_sleep*` options are not here: nothing reads them for pacing (adr 0524 am. 7).
 pub(crate) const SCRUB_CFG_KEYS: &[&str] = &[
     "osd_scrub_min_interval",
     "osd_deep_scrub_interval",
@@ -4198,9 +5215,19 @@ pub(crate) const SCRUB_CFG_KEYS: &[&str] = &[
     "osd_scrub_backoff_ratio",
     "osd_scrub_invalid_stats",
     "osd_scrub_priority",
+    "osd_requested_scrub_priority",
+    "osd_scrub_disable_reservation_queuing",
+    "osd_scrub_queued_snaptrims_limit",
+    "osd_blocked_scrub_grace_period",
+    "bluestore_log_scrub_op_age",
     "osd_scrub_chunk_min",
     "osd_scrub_chunk_max",
     "osd_scrub_sleep",
+    "osd_scrub_extended_sleep",
+    "osd_scrub_retry_delay",
+    "osd_scrub_retry_after_noscrub",
+    "osd_scrub_retry_new_interval",
+    "osd_scrub_retry_trimming",
     "flashstore_scrub_slice_bytes",
     "osd_shallow_scrub_chunk_min",
     "osd_shallow_scrub_chunk_max",
@@ -4209,14 +5236,17 @@ pub(crate) const SCRUB_CFG_KEYS: &[&str] = &[
     "flashstore_dedup_list",
     "osd_scrub_auto_repair",
     "osd_scrub_auto_repair_num_errors",
+    "flashstore_scrub_max_inconsistent_reports",
     "osd_max_object_size",
     "osd_deep_scrub_large_omap_object_key_threshold",
     "osd_deep_scrub_large_omap_object_value_sum_threshold",
     "osd_snap_trim_sleep",
     "osd_snap_trim_sleep_ssd",
+    "osd_target_transaction_size",
     "osd_max_trimming_pgs",
     "osd_pg_max_concurrent_snap_trims",
     "flashstore_delete_log_s",
+    "flashstore_delete_idle_fast",
     "osd_max_backfills",
     "osd_recovery_max_active",
     "osd_recovery_max_active_hdd",
@@ -4235,6 +5265,8 @@ pub(crate) const SCRUB_CFG_KEYS: &[&str] = &[
     "osd_max_pg_per_osd_hard_ratio",
     "osd_pg_stat_report_interval_max_seconds",
     "osd_pg_stat_report_interval_max_epochs",
+    "osd_stats_update_period_scrubbing",
+    "osd_stats_update_period_not_scrubbing",
     "osd_recovery_max_chunk",
     "osd_backfill_scan_min",
     "osd_backfill_scan_max",
@@ -4258,10 +5290,67 @@ pub(crate) const SCRUB_CFG_KEYS: &[&str] = &[
     "osd_recovery_sleep_degraded_ssd",
     "osd_recovery_sleep_degraded_hybrid",
     "osd_allow_recovery_below_min_size",
+    "osd_auto_mark_unfound_lost",
     "flashstore_peering_trace_ms",
+    // the op QoS scheduler (adr 0752-op-qos-behaviour): classic's mclock observer set (spec op-qos.md 3.5) and the
+    // per-item priorities / costs, read at use
+    "osd_mclock_profile",
+    "osd_mclock_scheduler_client_res",
+    "osd_mclock_scheduler_client_wgt",
+    "osd_mclock_scheduler_client_lim",
+    "osd_mclock_scheduler_background_recovery_res",
+    "osd_mclock_scheduler_background_recovery_wgt",
+    "osd_mclock_scheduler_background_recovery_lim",
+    "osd_mclock_scheduler_background_best_effort_res",
+    "osd_mclock_scheduler_background_best_effort_wgt",
+    "osd_mclock_scheduler_background_best_effort_lim",
+    "osd_mclock_max_capacity_iops_ssd",
+    "osd_mclock_max_sequential_bandwidth_ssd",
+    "osd_recovery_max_single_start",
+    "osd_recovery_priority",
+    "osd_recovery_cost",
+    "osd_snap_trim_priority",
+    "osd_snap_trim_cost",
+    "osd_scrub_cost",
+    "osd_scrub_event_cost",
+    "osd_pg_delete_priority",
+    "osd_pg_delete_cost",
+    "osd_client_op_priority",
 ];
 
 impl<B: Backend> Osd<B> {
+    /// This core's op QoS for `dump_op_pq_state` (adr 0752-op-qos-behaviour): the scheduler, its class settings (bytes/s,
+    /// 0 = none) and per class the units waiting now, the units charged with their cost, and the phase split of charges
+    /// and holds (spec op-qos.md 5.3). The queue lengths and phase counters carry the names of the perf loggers
+    /// (`mclock_<class>_queue_len`, `qos_<class>_*`).
+    pub(crate) fn qos_state(&self) -> serde_json::Value {
+        let q = self.pg.set.qos();
+        let c = q.cfg();
+        let mut waiting = self.pg.set.qos_waiting_by_class();
+        // client ops are never queued: the ones waiting for the client limit are this core's client queue
+        waiting[peering::qos::Class::Client as usize] = self.pg.qos_held.len() as u64;
+        let classes: Vec<serde_json::Value> = peering::qos::Class::ALL
+            .iter()
+            .map(|k| {
+                let (s, cl) = (q.stats[*k as usize], c.class[*k as usize]);
+                serde_json::json!({"class": k.name(), "res": cl.res, "wgt": cl.wgt, "lim": cl.lim,
+                    "queue_len": waiting[*k as usize],
+                    "ops": s.ops, "cost": s.cost, "held": s.held,
+                    "by_res": s.by_res, "by_weight": s.by_wgt,
+                    "held_limit": s.held_limit, "held_weight": s.held_wgt})
+            })
+            .collect();
+        serde_json::json!({
+            "scheduler": if c.mclock { "mclock_scheduler" } else { "wpq" },
+            "cut_off": c.cut_off,
+            "min_cost": c.min_cost,
+            "recovery_max_single_start": c.single_start,
+            "strict_ops": q.strict,
+            "waiting": self.pg.set.qos_waiting(),
+            "classes": classes,
+        })
+    }
+
     /// `bluestore_compression_*` changed: hand the pools' effective options to the store again.
     pub(crate) fn pg_reapply_compression(&mut self) {
         if let Some(m) = self.osdmap().cloned() {
@@ -4337,9 +5426,33 @@ impl<B: Backend> Osd<B> {
         s.priority = c
             .u64("osd_scrub_priority", s.priority.max(0) as u64)
             .min(i32::MAX as u64) as i32;
+        s.disable_reservation_queuing = c.bool(
+            "osd_scrub_disable_reservation_queuing",
+            s.disable_reservation_queuing,
+        );
+        s.queued_snaptrims_limit =
+            c.u64("osd_scrub_queued_snaptrims_limit", s.queued_snaptrims_limit);
+        s.blocked_grace = c.u64(
+            "osd_blocked_scrub_grace_period",
+            s.blocked_grace / peering::types::SEC,
+        ) * peering::types::SEC;
+        s.requested_priority = c
+            .u64(
+                "osd_requested_scrub_priority",
+                s.requested_priority.max(0) as u64,
+            )
+            .min(i32::MAX as u64) as i32;
         s.chunk_min = c.u64("osd_scrub_chunk_min", s.chunk_min as u64) as usize;
         s.chunk_max = c.u64("osd_scrub_chunk_max", s.chunk_max as u64) as usize;
         s.sleep = (c.f64("osd_scrub_sleep", 0.0).max(0.0) * 1e9) as u64;
+        s.extended_sleep = (c.f64("osd_scrub_extended_sleep", 0.0).max(0.0) * 1e9) as u64;
+        // per-cause retry delays (spec scrub.md 6.2, 12.2 G11): int seconds with schema min 1, so a 0 that would
+        // retry on every tick is clamped to 1 s
+        let retry = |name: &str, dflt: u64| c.u64(name, dflt).max(1) * peering::types::SEC;
+        s.retry = retry("osd_scrub_retry_delay", 30);
+        s.retry_after_noscrub = retry("osd_scrub_retry_after_noscrub", 60);
+        s.retry_new_interval = retry("osd_scrub_retry_new_interval", 10);
+        s.retry_trimming = retry("osd_scrub_retry_trimming", 10);
         s.slice_bytes = c
             .u64("flashstore_scrub_slice_bytes", s.slice_bytes)
             .max(store::BLK as u64);
@@ -4355,6 +5468,12 @@ impl<B: Backend> Osd<B> {
         s.auto_repair = c.bool("osd_scrub_auto_repair", s.auto_repair);
         s.auto_repair_num_errors =
             c.u64("osd_scrub_auto_repair_num_errors", s.auto_repair_num_errors);
+        s.max_inconsistent_reports = c
+            .u64(
+                "flashstore_scrub_max_inconsistent_reports",
+                s.max_inconsistent_reports as u64,
+            )
+            .max(1) as usize;
         s.max_object_size = c.u64("osd_max_object_size", s.max_object_size);
         s.large_omap_keys = c.u64(
             "osd_deep_scrub_large_omap_object_key_threshold",
@@ -4372,20 +5491,41 @@ impl<B: Backend> Osd<B> {
             c.f64("osd_snap_trim_sleep_ssd", 0.0)
         };
         let (maxp, conc) = (
-            c.u64("osd_max_trimming_pgs", 2) as usize,
-            c.u64("osd_pg_max_concurrent_snap_trims", 2) as usize,
+            // one trimming PG per PG core (adr 0031 am. 13): the default was replaced at start, this is the fallback
+            c.u64("osd_max_trimming_pgs", self.cl.spec.n.max(1) as u64) as usize,
+            c.u64(
+                "osd_pg_max_concurrent_snap_trims",
+                crate::config::TRIM_CONCURRENT_DEFAULT,
+            ) as usize,
         );
         self.pg
             .set
             .set_snap_trim(maxp, conc, (sleep.max(0.0) * 1e9) as u64);
         self.pg.del.log_every = Duration::from_secs(c.u64("flashstore_delete_log_s", 10).max(1));
+        self.pg.del.idle_fast = c.bool("flashstore_delete_idle_fast", true);
+        // Objects per deletion txn at the start (spec peering.md 7.5): the step adapts the batch to its own slice, this
+        // is the batch before the first step measured anything (adr 0524 am. 6). A zero target removes one object per
+        // txn, never nothing: a deletion must not stop for good.
+        B::set_remove_batch(
+            &self.pg.store,
+            c.u64(
+                "osd_target_transaction_size",
+                storeadapt::REMOVE_BATCH as u64,
+            )
+            .max(1) as usize,
+        );
         // replica-side reservation slots: `osd_max_backfills` (was hard-wired to 1; the central/lab value never reached the reserver)
         let lim = c.recovery_limits();
         self.pg.set.set_max_backfills(lim.max_backfills);
         // recovery ops in flight, OSD-wide (the owner core keeps the limit, adr 0031 am. 10) and the reservers' minimum priority
         self.pg.set.set_recovery_max_active(lim.recovery_max_active);
+        // the op scheduler: queue type and cut-off as latched after the startup config (mon db), the rest re-read (spec op-qos.md 1, 3.5)
+        let (mclock, cut_off) = c.op_queue(crate::osd::op_queue_coin());
+        self.pg
+            .set
+            .set_qos(c.qos_cfg(mclock, cut_off, self.cl.spec.n));
         self.pg.set.set_recovery_message_priority(
-            c.get("osd_op_queue") == Some("mclock_scheduler"),
+            mclock,
             c.u64("osd_recovery_op_priority", 3)
                 .min(u64::from(u16::MAX)) as u16,
         );
@@ -4415,14 +5555,30 @@ impl<B: Backend> Osd<B> {
         let secs = c
             .f64("osd_pg_stat_report_interval_max_seconds", 5.0)
             .max(0.0);
+        let scrubbing = c.f64("osd_stats_update_period_scrubbing", 15.0).max(0.0);
+        let idle = c
+            .f64("osd_stats_update_period_not_scrubbing", 120.0)
+            .max(0.0);
         let epochs = c
             .f64("osd_pg_stat_report_interval_max_epochs", 500.0)
             .max(0.0);
-        self.pg.set.set_stats_report(
+        self.pg.set.set_stats_periods(
+            (scrubbing * 1e9) as u64,
+            (idle * 1e9) as u64,
             (secs * 1e9) as u64,
+        );
+        self.pg.set.set_stats_report(
             epochs.min(f64::from(u32::MAX)) as u32,
             c.u64("osd_recovery_max_chunk", 8 << 20),
         );
+        // bluestore_log_scrub_op_age: a scrub store op at or above this age is counted as slow (0 = off)
+        self.pg
+            .store
+            .set_scrub_op_age((c.f64("bluestore_log_scrub_op_age", 5.0).max(0.0) * 1e9) as u64);
+        // flashstore_slow_io_ms: a device command at or above this latency is counted as slow (0 = off, adr 0785)
+        self.pg
+            .store
+            .set_slow_io_ms(c.u64("flashstore_slow_io_ms", 1000));
         // deep scrub read sizes of this core's store (classic ReplicatedBackend::be_deep_scrub)
         self.pg.store.set_deep_scrub_reads(
             c.u64("osd_deep_scrub_stride", 4 << 20),
@@ -4457,6 +5613,9 @@ impl<B: Backend> Osd<B> {
         self.pg
             .set
             .set_allow_recovery_below_min_size(c.bool("osd_allow_recovery_below_min_size", true));
+        self.pg
+            .set
+            .set_auto_mark_unfound_lost(c.bool("osd_auto_mark_unfound_lost", false));
         // dev escape: the required past-interval bounds check (peering.md 3.8)
         self.pg
             .set
@@ -4495,12 +5654,7 @@ impl<B: Backend> Osd<B> {
             return;
         }
         if let Some((secs, n)) = self.pg.del.sample(now, p.objs_done) {
-            let rate = self.pg.del.rate;
-            let eta = p.objs_left.checked_div(rate).unwrap_or(0);
-            self.log(format!(
-                "pg deletion: {} PGs queued, ~{} objects left, {rate} objects/s ({n} in {secs:.0} s), eta ~{eta} s",
-                p.pgs, p.objs_left
-            ));
+            self.log(delete_progress_line(u64::from(p.pgs), p.objs_left, secs, n));
         }
     }
 
@@ -4918,6 +6072,18 @@ mod query_tests {
     }
 
     #[test]
+    fn delete_progress_line_shows_a_fractional_rate_and_an_honest_eta() {
+        // a window that deleted nothing: no rate, no eta (never "eta ~0 s")
+        let l = delete_progress_line(2, 96_000, 10.0, 0);
+        assert!(l.contains("eta unknown"), "{l}");
+        assert!(!l.contains("eta ~0"), "{l}");
+        // 25 objects in 10 s: 2.5 objects/s (truncating it to 2 made a slow deletion look stuck)
+        let l = delete_progress_line(1, 500, 10.0, 25);
+        assert!(l.contains("2.5 objects/s"), "{l}");
+        assert!(l.contains("eta ~200 s"), "{l}"); // 500 objects * 10 s / 25
+    }
+
+    #[test]
     fn delete_progress_samples_the_rate() {
         let s = Duration::from_secs;
         let mut d = DelProgress::default();
@@ -4947,7 +6113,7 @@ mod query_tests {
 /// Mon command for one OSD's metadata. `id` MUST be a JSON integer: the mon answers a string with EINVAL
 /// ("bad or missing field 'id'"), which made every peer look classic forever (live-found 2026-10-10).
 /// `ceph_version_short` of a classic OSD that predates the tracker 74943 fix (first known fixed release 21.1.2, the
-/// submodule pin). Unparsable = not reported.
+/// upstream reference pin). Unparsable = not reported.
 pub(crate) fn isa_cache_bug_version(v: &str) -> bool {
     let mut it = v.split('.').map(|x| x.parse::<u32>());
     match (it.next(), it.next(), it.next()) {
@@ -4979,15 +6145,25 @@ mod peer_meta_tests {
 }
 
 /// One pool's MPGStats `pool_stat` entry from its data and omap bytes on this OSD (see `Osd::pg_pool_statfs`).
-/// Per pool: `(pool, data bytes, compressed physical bytes, compressed logical bytes)`.
-pub(crate) type PoolBytes = (i64, i64, i64, i64);
+/// Per pool: `(pool, data bytes, compressed physical bytes, compressed logical bytes, punched linked bytes, linked
+/// objects, stored bytes)`.
+pub(crate) type PoolBytes = (i64, i64, i64, i64, i64, i64, i64);
 
-/// `comp` / `comp_orig`: physical and logical bytes of the pool's compressed extents (adr 0059 am. 1); allocated = data
-/// with the compressed part at its physical size.
-pub(crate) fn pool_statfs(data: i64, comp: i64, comp_orig: i64) -> messages::StoreStatfs {
+/// `stored` = the pool's user data this OSD holds (head sizes + clone unique bytes over its copies, spec replication.md
+/// 5.4); `data` = what its store holds (clones are full objects there), which is what USED reports. `comp` / `comp_orig`:
+/// physical and logical bytes of the pool's compressed extents (adr 0059 am. 1); `linked`: logical bytes of punched dedup
+/// links (like data compressed to nothing: stored, not allocated; doc/spec/dedup-linking.md 8). Allocated = data with
+/// the compressed part at its physical size, without the links.
+pub(crate) fn pool_statfs(
+    data: i64,
+    comp: i64,
+    comp_orig: i64,
+    linked: i64,
+    stored: i64,
+) -> messages::StoreStatfs {
     messages::StoreStatfs {
-        allocated: (data - comp_orig + comp).max(0),
-        data_stored: data,
+        allocated: (data - comp_orig + comp - linked).max(0),
+        data_stored: stored,
         data_compressed: comp,
         data_compressed_allocated: comp,
         data_compressed_original: comp_orig,
@@ -5065,6 +6241,33 @@ mod list_share_tests {
         s.next_iteration(); // no new point demand
         assert!(s.turn(false));
     }
+
+    /// adr 0817: listings list whole only while no point or control work arrived in the last loop iteration or this
+    /// one so far; listing requests are no such work; the tests' `one_per_iteration` mode never lists whole.
+    #[test]
+    fn listings_alone_only_without_point_demand() {
+        let mut s = ListShare::default();
+        s.next_iteration();
+        assert!(s.alone(), "idle core");
+        s.note_message(true);
+        assert!(s.alone(), "listing requests are not demand");
+        s.note_message(false);
+        assert!(!s.alone(), "a point op arrived in this iteration");
+        s.next_iteration();
+        assert!(!s.alone(), "the last iteration had a point op");
+        s.next_iteration();
+        assert!(s.alone(), "a quiet iteration later");
+        s.note_peer();
+        assert!(!s.alone(), "a peer PG message arrived in this iteration");
+        assert!(s.turn(false), "the share itself ignores peer messages");
+        s.ran();
+        s.next_iteration();
+        assert!(!s.alone(), "the last iteration had a peer PG message");
+        s.next_iteration();
+        assert!(s.alone(), "a quiet iteration after it");
+        s.one_per_iteration = true;
+        assert!(!s.alone(), "test mode: messages always wait");
+    }
 }
 
 /// `pg_pool_t` option key of `deep_scrub_reformat` (fork `wip-ifed-dedup`, dedup-reformat.md 2; string).
@@ -5096,38 +6299,6 @@ mod reformat_conf_tests {
         assert_eq!(reformat_fallback(c, 4), "");
         assert_eq!(reformat_fallback("", 1), "");
         assert_eq!(reformat_fallback("garbage", 1), "");
-    }
-}
-
-#[cfg(test)]
-mod rm_pace_tests {
-    use super::RmPace;
-    use std::time::Duration;
-
-    const MS: Duration = Duration::from_millis(1);
-
-    #[test]
-    fn free_without_client_demand_paced_with_it() {
-        let mut p = RmPace::default();
-        // no client op ever: back to back
-        assert_eq!(p.due(0, false, MS), Some(false));
-        p.stepped(false, MS);
-        assert_eq!(p.due(0, false, 2 * MS), Some(false));
-        // a client op arrives: one step now, then one per gap
-        assert_eq!(p.due(1, false, 3 * MS), Some(true));
-        p.stepped(true, 3 * MS);
-        assert_eq!(p.due(2, false, 4 * MS), None);
-        assert_eq!(p.due(3, false, 12 * MS), None);
-        assert_eq!(p.due(4, false, 13 * MS), Some(true));
-        // a due step that queued nothing (txn in flight, cold page) keeps its turn
-        assert_eq!(p.due(4, false, 14 * MS), Some(true));
-        p.stepped(true, 14 * MS);
-        // clients quiet for a gap since their last op (13 ms): back to back again
-        assert_eq!(p.due(4, false, 22 * MS), None);
-        assert_eq!(p.due(4, false, 23 * MS), Some(false));
-        // above the failsafe fill: back to back under client demand
-        assert_eq!(p.due(5, true, 24 * MS), Some(false));
-        assert_eq!(p.due(5, false, 25 * MS), Some(true));
     }
 }
 
@@ -5212,5 +6383,54 @@ mod map_share_tests {
             "at least the newest epoch"
         );
         assert_eq!(map_share_first(0, 3, 40), 1);
+    }
+}
+
+#[cfg(test)]
+mod resv_tests {
+    use super::*;
+
+    /// The words of the `debug_reserver` 10 line for both reservation protocols (their type code points differ), and a
+    /// type neither side sends gets no line.
+    #[test]
+    fn reservation_words_follow_the_message_types() {
+        use replwire::{MBackfillReserve as B, MRecoveryReserve as R};
+        assert_eq!(resv_word(true, B::REQUEST), Some("requested"));
+        assert_eq!(resv_word(false, R::REQUEST), Some("requested"));
+        assert_eq!(resv_word(true, B::GRANT), Some("granted"));
+        assert_eq!(resv_word(false, R::GRANT), Some("granted"));
+        assert_eq!(
+            resv_word(true, B::REJECT_TOOFULL),
+            Some("rejected (toofull)")
+        );
+        assert_eq!(resv_word(true, B::RELEASE), Some("released"));
+        assert_eq!(resv_word(false, R::RELEASE), Some("released"));
+        assert_eq!(resv_word(true, B::REVOKE_TOOFULL), Some("revoked"));
+        assert_eq!(resv_word(true, B::REVOKE), Some("revoked"));
+        assert_eq!(resv_word(false, R::REVOKE), Some("revoked"));
+        assert_eq!(resv_word(true, 99), None, "no line for a type nobody sends");
+        // only reservation messages carry a reservation's pgid: everything else gets no line
+        assert_eq!(
+            resv_msg(&Body::Repl(replwire::ReplMsg::BackfillReserve(B::reply(
+                SpgT::default(),
+                7,
+                B::REQUEST
+            )))),
+            Some((SpgT::default(), 7, true, B::REQUEST))
+        );
+        assert_eq!(
+            resv_msg(&Body::Repl(replwire::ReplMsg::RecoveryReserve(R::reply(
+                SpgT::default(),
+                9,
+                R::GRANT
+            )))),
+            Some((SpgT::default(), 9, false, R::GRANT))
+        );
+        assert_eq!(
+            resv_msg(&Body::Repl(replwire::ReplMsg::ForceRecovery(
+                Default::default()
+            ))),
+            None
+        );
     }
 }

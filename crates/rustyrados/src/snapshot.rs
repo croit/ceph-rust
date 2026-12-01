@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -144,6 +144,9 @@ struct Pending {
     charge: u64,
     wire_tid: Option<u64>,
     handed_off: bool,
+    /// Reached a monitor session at least once: a resend goes out unchanged, without the local
+    /// admission checks that only the first dispatch may repeat.
+    ever_sent: bool,
     reply: Option<SnapshotReply>,
     terminal: bool,
 }
@@ -262,7 +265,13 @@ impl SnapshotQueue {
     pub fn outstanding(&self) -> usize {
         self.slots.len() - self.free.len()
     }
-    pub(crate) fn can_wait(&self, now: u64, epoch: u32) -> bool {
+    /// The request already reached a monitor session: it is a resend, not a first hand-off.
+    pub(crate) fn ever_sent(&self, token: SnapshotToken) -> bool {
+        self.live(token).is_ok_and(|p| p.ever_sent)
+    }
+    /// `monitor_ready` false admits a request that was never handed off: no dispatch can send it
+    /// until the monitor is back, and its own deadline still bounds the sleep.
+    pub(crate) fn can_wait(&self, now: u64, epoch: u32, monitor_ready: bool) -> bool {
         now >= self.now
             && now <= MAX_TIME
             && epoch >= self.epoch
@@ -271,10 +280,12 @@ impl SnapshotQueue {
                 || self.slots.iter().flatten().all(|p| {
                     !p.terminal
                         && p.deadline > now
-                        && p.handed_off
                         && match &p.reply {
                             Some(reply) => reply.epoch > epoch,
-                            None => p.wire_tid.is_some(),
+                            None => {
+                                p.handed_off && p.wire_tid.is_some()
+                                    || (!p.handed_off && !monitor_ready)
+                            }
                         }
                 }))
     }
@@ -397,6 +408,7 @@ impl SnapshotQueue {
             charge,
             wire_tid: None,
             handed_off: false,
+            ever_sent: false,
             reply: None,
             terminal: false,
         });
@@ -469,6 +481,7 @@ impl SnapshotQueue {
             return Err(SnapshotQueueError::AlreadySent);
         }
         self.slots[token.slot].as_mut().unwrap().handed_off = true;
+        self.slots[token.slot].as_mut().unwrap().ever_sent = true;
         if wire_tid == 0 || wire_tid <= self.last_wire_tid {
             return self.fail(SnapshotQueueError::Identity);
         }
@@ -587,13 +600,17 @@ impl SnapshotQueue {
         self.cursor = (self.cursor + count) % self.slots.len();
         Ok(finished)
     }
+    /// Stock Objecter resends pool operations on the new session. Handed-off entries without a
+    /// reply return to the unsent state with their original deadline; a late reply for the old
+    /// wire tid is ignored because the entry carries no correlation until the resend.
     pub fn monitor_lost(&mut self) {
         for i in 0..self.slots.len() {
-            if let Some(p) = self.slots[i].as_ref().filter(|p| !p.terminal) {
+            if let Some(p) = self.slots[i].as_mut().filter(|p| !p.terminal) {
                 if time::is_due(p.deadline, self.now) {
                     self.finish(i, End::Deadline);
                 } else if p.handed_off && p.reply.is_none() {
-                    self.finish(i, End::Failure(SnapshotQueueError::MonitorLost));
+                    p.handed_off = false;
+                    p.wire_tid = None;
                 }
             }
         }
@@ -626,14 +643,15 @@ impl SnapshotQueue {
         p.terminal = true;
         if matches!(end, End::Deadline) {
             diag::diag!(
-                "WARNING TIMEOUT pool snapshot request exceeded {}s (deadline_us={} handed_off={})",
+                "WARNING TIMEOUT pool snapshot request exceeded {}s (deadline_us={} possibly_sent={})",
                 time::budget_seconds(p.deadline.saturating_sub(p.started)),
                 p.deadline,
-                p.handed_off
+                p.ever_sent
             );
         }
         let reply = p.reply.take();
-        let possibly_sent = p.handed_off;
+        // Sticky: a lost session or a deferred resend never hides that the request may have run.
+        let possibly_sent = p.ever_sent;
         let outcome = match end {
             End::Reply => SnapshotOutcome::Completed(reply.expect("verified map-barrier reply")),
             End::Deadline => SnapshotOutcome::Deadline {
@@ -789,8 +807,9 @@ mod tests {
         assert_eq!(q.charged_bytes(), 0);
     }
     #[test]
-    fn pool_delete_targets_id_with_empty_name_and_never_replays_after_loss() {
+    fn pool_delete_targets_id_with_empty_name_and_resends_after_loss() {
         let mut q = admin_queue();
+        q.progress(1, 4, 0).unwrap();
         let token = q
             .submit_pool_admin(PoolAdminRequest::Delete { pool: 7 }, 100)
             .unwrap();
@@ -802,17 +821,32 @@ mod tests {
         assert!(m.name.is_empty());
         q.mark_sent(token, 1).unwrap();
         q.monitor_lost();
+        // Stock resends the pool operation on the new session with a fresh correlation.
+        assert_eq!(q.poll_into(&mut [None]), 0);
+        assert_eq!(q.next_unsent(), Some(token));
+        let m = q.prepare(token).unwrap();
+        assert_eq!(
+            (m.pool, m.operation, m.snapid, m.crush_rule),
+            (7, PoolOperation::DeletePool, 0, 0)
+        );
+        q.mark_sent(token, 2).unwrap();
+        let fsid = q.fsid;
+        let reply = |result| MPoolOpReply {
+            version: 1,
+            fsid,
+            result,
+            epoch: 4,
+            response_data: vec![],
+        };
+        // A reply to the lost session's correlation answers nothing.
+        assert!(!q.on_reply(1, reply(-2), 2, 4).unwrap());
+        assert!(q.on_reply(2, reply(0), 2, 4).unwrap());
         let mut out = [None];
         assert_eq!(q.poll_into(&mut out), 1);
         assert!(matches!(
             &out[0].as_ref().unwrap().outcome,
-            SnapshotOutcome::Failed {
-                error: SnapshotQueueError::MonitorLost,
-                possibly_sent: true,
-                ..
-            }
+            SnapshotOutcome::Completed(SnapshotReply { result: 0, .. })
         ));
-        assert!(q.next_unsent().is_none());
     }
     #[test]
     fn compatible_pool_names_reach_binary_handoff_and_keep_remote_errors() {
@@ -963,11 +997,36 @@ mod tests {
             .unwrap();
         assert_eq!(q.prepare(token).unwrap().name, b"snap");
     }
+    /// RADOS-6: a request that reached a session once reports possibly_sent through a lost session
+    /// and the deadline of its deferred resend.
+    #[test]
+    fn possibly_sent_survives_monitor_loss_and_the_deferred_resend() {
+        let mut q = admin_queue();
+        q.progress(1, 4, 0).unwrap();
+        let token = q
+            .submit_pool_admin(PoolAdminRequest::Delete { pool: 7 }, 10)
+            .unwrap();
+        q.prepare(token).unwrap();
+        q.mark_sent(token, 1).unwrap();
+        q.monitor_lost();
+        assert_eq!(q.poll_into(&mut [None]), 0);
+        // The resend is still unsent when the original deadline fires.
+        q.progress(10, 4, 2).unwrap();
+        let mut out = [None];
+        assert_eq!(q.poll_into(&mut out), 1);
+        assert!(matches!(
+            &out[0].as_ref().unwrap().outcome,
+            SnapshotOutcome::Deadline {
+                possibly_sent: true,
+                ..
+            }
+        ));
+    }
     #[test]
     fn wait_hint_distinguishes_handoff_future_map_and_unvisited_or_retained_result() {
         let mut q = queue();
         q.progress(1, 4, 0).unwrap();
-        assert!(q.can_wait(1, 4));
+        assert!(q.can_wait(1, 4, true));
         let token = q
             .submit(
                 SnapshotRequest {
@@ -977,10 +1036,10 @@ mod tests {
                 100,
             )
             .unwrap();
-        assert!(!q.can_wait(1, 4));
+        assert!(!q.can_wait(1, 4, true));
         q.mark_sent(token, 1).unwrap();
-        assert!(q.can_wait(1, 4));
-        assert!(!q.can_wait(100, 4));
+        assert!(q.can_wait(1, 4, true));
+        assert!(!q.can_wait(100, 4, true));
         q.on_reply(
             1,
             MPoolOpReply {
@@ -994,19 +1053,19 @@ mod tests {
             4,
         )
         .unwrap();
-        assert!(q.can_wait(2, 4));
-        assert!(!q.can_wait(3, 6));
+        assert!(q.can_wait(2, 4, true));
+        assert!(!q.can_wait(3, 6, true));
         q.progress(3, 6, 0).unwrap();
-        assert!(!q.can_wait(3, 6));
+        assert!(!q.can_wait(3, 6, true));
         q.progress(3, 6, 1).unwrap();
-        assert!(!q.can_wait(3, 6));
+        assert!(!q.can_wait(3, 6, true));
         let mut out = [None];
         assert_eq!(q.poll_into(&mut out), 1);
         assert_eq!(out[0].as_ref().unwrap().token, token);
-        assert!(q.can_wait(3, 6));
-        assert!(!q.can_wait(2, 6));
-        assert!(!q.can_wait(3, 5));
-        assert!(!q.can_wait(MAX_TIME + 1, 6));
+        assert!(q.can_wait(3, 6, true));
+        assert!(!q.can_wait(2, 6, true));
+        assert!(!q.can_wait(3, 5, true));
+        assert!(!q.can_wait(MAX_TIME + 1, 6, true));
         let next = q
             .submit(
                 SnapshotRequest {
@@ -1017,9 +1076,9 @@ mod tests {
             )
             .unwrap();
         q.cancel(next).unwrap();
-        assert!(!q.can_wait(3, 6));
+        assert!(!q.can_wait(3, 6, true));
         assert_eq!(q.poll_into(&mut [None]), 1);
-        assert!(q.can_wait(3, 6));
+        assert!(q.can_wait(3, 6, true));
     }
     #[test]
     fn token_exhaustion_rejects_before_credit_and_invalid_accepted_wire_id_is_possibly_sent() {

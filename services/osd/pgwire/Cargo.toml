@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 denc = { path = "../../../crates/denc" }
 messages = { path = "../../../crates/messages" }
+osdmap = { path = "../../../crates/osdmap" }
 
 [dev-dependencies]
 serde_json = "1.0.151"

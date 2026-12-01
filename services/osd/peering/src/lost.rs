@@ -11,7 +11,7 @@
 
 use crate::pg::*;
 use crate::plog::MissingSet;
-use crate::primary::RepOp;
+use crate::primary::{PeerSet, RepOp};
 use crate::store::PgStoreOps;
 use crate::types::*;
 use denc::types::{Eversion, Hobject, PgShard, SpgT};
@@ -136,8 +136,20 @@ impl Pg {
                     .is_some_and(|i| *oid <= i.last_backfill)
         };
         let rv = self.revert_of(oid, need);
+        // A non-acting peer is a source only once we know its missing set (classic `add_source_info`): its notify's
+        // `last_update` alone does not say whether it holds `oid`. A peer whose `last_complete` covers `need` holds
+        // everything up to it, missing set or not.
+        let known = |p: &PgShard| {
+            self.prim.peer_missing.contains_key(p)
+                || self
+                    .prim
+                    .peer_info
+                    .get(p)
+                    .is_some_and(|i| i.last_complete >= need)
+        };
         let ok = |p: &PgShard, known_complete: bool| {
             usable(p)
+                && (known_complete || known(p))
                 && rv.is_none_or(|rv| {
                     // a revert: a peer still missing the object helps only if it holds the old version to revert to
                     self.prim
@@ -200,9 +212,9 @@ impl Pg {
         n
     }
 
-    /// Shards holding `oid` at `need` (classic missing_loc, spec ec-unfound-lost.md 1.2), sorted. Replicated: the
-    /// recovery sources of our missing object (a revert we can do in place counts us), else us and the members that do
-    /// not miss it. EC: the members holding a current copy plus the activated strays holding `need`.
+    /// Recovery locations for `oid` (spec ec-unfound-lost.md 1.2), sorted. EC includes
+    /// current members and activated strays whose peering evidence covers the recovery generation.
+    /// Replicated recovery also counts a revert the primary can apply in place.
     pub(crate) fn locations_of(&self, oid: &Hobject, need: Eversion) -> Vec<PgShard> {
         let mut v: Vec<PgShard> = if self.pool.is_erasure {
             let mut v: Vec<PgShard> = self
@@ -216,7 +228,13 @@ impl Pg {
                 self.prim
                     .stray_src
                     .iter()
-                    .filter(|p| self.is_stray_shard(**p) && self.stray_has(**p, oid, need))
+                    .filter(|p| {
+                        p.shard.0 >= 0
+                            && self.is_stray_shard(**p)
+                            && self
+                                .ec_stray_need(oid, need, p.shard.0 as u32)
+                                .is_some_and(|v| self.stray_has(**p, oid, v))
+                    })
                     .copied(),
             );
             v
@@ -517,6 +535,58 @@ impl Pg {
         store: &impl PgStoreOps,
     ) -> LostReply {
         self.now = now;
+        let r = self.lost_mark_checked(mode);
+        self.after_event(store);
+        r
+    }
+
+    /// `osd_auto_mark_unfound_lost` (spec unfound-lost.md 5): the mode the primary gives the unfound objects up with
+    /// when the operator let it act on its own, `None` when it must not. Exactly the command's preconditions, nothing
+    /// else: primary and active, recovery stopped with everything left unfound (the `recovery_unfound` rest state,
+    /// nothing in flight), every possible holder probed, gone from the map or declared lost, no marking in flight.
+    /// Replicated: the command's revert; EC: delete, its only mode.
+    fn auto_mark_lost_mode(&mut self) -> Option<LostMode> {
+        if !self.cfg.auto_mark_unfound_lost
+            || !self.rec.unfound_hold
+            || !self.unfound_possible()
+            || self.prim.lost.is_some()
+            || !self.all_unfound_are_queried_or_lost()
+        {
+            return None;
+        }
+        // walks every missing object: last, and it also says there is one
+        if !self.only_unfound_left() {
+            return None;
+        }
+        Some(if self.pool.is_erasure {
+            LostMode::Delete
+        } else {
+            LostMode::Revert
+        })
+    }
+
+    /// The automatic mark at the end of an event (spec unfound-lost.md 5): the option is on and the command's
+    /// preconditions hold, so the objects are given up through the command's own path, with a loud line naming the PG
+    /// and the count. Runs no housekeeping: the caller's event is still in progress.
+    pub(crate) fn auto_mark_lost_step(&mut self) {
+        let Some(mode) = self.auto_mark_lost_mode() else {
+            return;
+        };
+        let unfound = self.unfound();
+        let n = unfound.len();
+        if n == 0 {
+            return;
+        }
+        // the operator did not run the command: every automatic marking is one visible line
+        self.notes.push(format!(
+            "WARNING pg {}: osd_auto_mark_unfound_lost is marking {n} unfound objects lost ({mode:?})",
+            self.spg
+        ));
+        self.lost_write(mode, &unfound);
+    }
+
+    /// The command's checks (spec ec-unfound-lost.md 3, in its order) and, when they pass, the log update.
+    fn lost_mark_checked(&mut self, mode: LostMode) -> LostReply {
         if self.pool.is_erasure && mode == LostMode::Revert {
             return LostReply::Now(Err((EINVAL, "mode must be 'delete' for ec pool".into())));
         }
@@ -543,6 +613,12 @@ impl Pg {
                 "a mark_unfound_lost of this pg is still committing; retry".into(),
             )));
         }
+        self.lost_write(mode, &unfound)
+    }
+
+    /// One LOST_REVERT / LOST_DELETE per unfound object (ascending) into our log and the recovery set (spec 3.1-3.4).
+    /// No checks, no housekeeping: [`Self::mark_unfound_lost`] and [`Self::auto_mark_lost_step`] share it.
+    fn lost_write(&mut self, mode: LostMode, unfound: &[UnfoundObj]) -> LostReply {
         let epoch = self.map.epoch();
         let mtime = self.wall();
         // EC: a write planned but not generated yet already owns its versions
@@ -552,7 +628,7 @@ impl Pg {
             self.log.head()
         };
         let mut entries: Vec<LogEntry> = Vec::with_capacity(unfound.len());
-        for u in &unfound {
+        for u in unfound {
             v = Eversion::new(epoch, v.version + 1);
             let prev = if mode == LostMode::Revert {
                 self.newest_available(&u.oid)
@@ -566,7 +642,7 @@ impl Pg {
             };
             // classic constructor defaults: user_version 0, no reqid, clean_regions fully clean
             let mut e = LogEntry::new(op, u.oid.clone(), v, u.need);
-            e.mtime = mtime;
+            e.mtime = mtime.to_wire();
             e.reverting_to = prev;
             e.clean_regions = ObjectCleanRegions::default();
             if self.pool.is_erasure {
@@ -609,7 +685,6 @@ impl Pg {
             self.spg,
             unfound.len()
         ));
-        self.after_event(store);
         LostReply::Later(tid)
     }
 
@@ -639,7 +714,7 @@ impl Pg {
         let pct = self.pg_committed_to;
         self.append_log(entries.clone(), Eversion::default(), pct, false, false);
         let logbl = denc::to_vec(&entries).expect("encode entries");
-        let mut waiting = BTreeSet::new();
+        let mut waiting = PeerSet::default();
         let peers: Vec<PgShard> = self
             .prim
             .acting_recovery_backfill
@@ -857,6 +932,16 @@ mod unfound_hold_tests {
     /// Primary of a size-2 pool whose `count` missing objects nobody holds: everything left is unfound, the PG waits
     /// in NotRecovering (`recovery_unfound`) with the unfound hold set.
     fn held_pg(count: usize) -> (Pg, PgShard, MemStore) {
+        let map = SynthMap::new(4)
+            .with_pool(1, 2, 1, 1)
+            .with_osd(0, 1)
+            .with_osd(1, 1)
+            .into_handle();
+        held_pg_on(map, count)
+    }
+
+    /// [`held_pg`] on a caller-built map (a test adds a third, up OSD as a possible holder of its own).
+    fn held_pg_on(map: crate::map::MapHandle, count: usize) -> (Pg, PgShard, MemStore) {
         let spg = SpgT {
             pgid: PgT::new(1, 0),
             shard: ShardId::NO_SHARD,
@@ -865,11 +950,6 @@ mod unfound_hold_tests {
             osd: 1,
             shard: ShardId::NO_SHARD,
         };
-        let map = SynthMap::new(4)
-            .with_pool(1, 2, 1, 1)
-            .with_osd(0, 1)
-            .with_osd(1, 1)
-            .into_handle();
         let mut pg = Pg::blank(Arc::new(Config::new(0)), spg, map, pgwire::PgInfo::new(spg));
         pg.acting = vec![0, 1];
         pg.up = pg.acting.clone();
@@ -983,10 +1063,76 @@ mod unfound_hold_tests {
         );
     }
 
+    /// PEER-4: a stray whose missing set we never fetched (only its notify, `last_update >= need`) is not a holder: its
+    /// info does not say whether it holds the object (stock adds a source only after `add_source_info` saw that peer's
+    /// missing set). The object stays unfound and the stray stays in `might_have_unfound` until its set arrives.
+    #[test]
+    fn a_stray_without_its_missing_set_is_not_a_holder() {
+        let spg = SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId::NO_SHARD,
+        };
+        let stray = PgShard {
+            osd: 2,
+            shard: ShardId::NO_SHARD,
+        };
+        let need = Eversion::new(1, 1);
+        let oid = Hobject::new(b"o", SnapId::NOSNAP, 0, 1, b"");
+        let map = SynthMap::new(4)
+            .with_pool(1, 2, 1, 1)
+            .with_osd(0, 1)
+            .with_osd(1, 1)
+            .with_osd(2, 1)
+            .into_handle();
+        let mut pg = Pg::blank(Arc::new(Config::new(0)), spg, map, pgwire::PgInfo::new(spg));
+        pg.acting = vec![0, 1];
+        pg.up = pg.acting.clone();
+        pg.acting_primary = 0;
+        pg.up_primary = 0;
+        pg.st = St::Primary(PSt::Active(ASt::NotRecovering));
+        pg.state = pgs::ACTIVE | pgs::RECOVERY_UNFOUND;
+        pg.missing
+            .add(oid.clone(), need, Eversion::default(), false);
+        // the stray notified (up to date, no missing set of its own probed yet)
+        pg.prim.peer_info.insert(
+            stray,
+            pgwire::PgInfo {
+                last_update: need,
+                last_backfill: Hobject::MAX(),
+                ..pgwire::PgInfo::new(spg)
+            },
+        );
+        pg.prim.might_have_unfound.insert(stray);
+        pg.prim.stray_set.insert(stray);
+        assert_eq!(
+            pg.unfound()
+                .iter()
+                .map(|u| u.oid.clone())
+                .collect::<Vec<_>>(),
+            vec![oid.clone()],
+            "an unprobed stray does not hide the object"
+        );
+        assert_eq!(
+            pg.might_have_unfound(),
+            vec![(stray, "not queried")],
+            "it stays a possible holder until its missing set arrives"
+        );
+        // its missing set arrives and says it misses the object too: still unfound, no longer a possible holder
+        let mut misses = MissingSet::new(true);
+        misses.add(oid.clone(), need, Eversion::default(), false);
+        pg.prim.peer_missing.insert(stray, misses);
+        assert_eq!(pg.unfound().len(), 1, "the stray misses it as well");
+        assert!(pg.might_have_unfound().is_empty());
+        // it holds the object (its missing set is empty): it is a source now
+        pg.prim.peer_missing.insert(stray, MissingSet::new(true));
+        assert!(pg.unfound().is_empty(), "the stray can supply it");
+        assert_eq!(pg.missing_locations(&oid), vec![stray]);
+    }
+
     /// Measurement, not a gate: the cost of the per-event unfound check on a PG with a large unfound set
     /// (`cargo test -p peering --lib the_unfound_hold_cost -- --ignored --nocapture`).
     #[test]
-    #[ignore]
+    #[ignore = "T4: measurement: cost of the unfound check on a PG with a large unfound set"]
     fn the_unfound_hold_cost() {
         const OBJECTS: usize = 20_000;
         const EVENTS: usize = 200;
@@ -1000,5 +1146,96 @@ mod unfound_hold_tests {
             t.elapsed(),
             pg.rec.unfound_walks
         );
+    }
+
+    /// Lost entries of the PG log (`LOST_REVERT` / `LOST_DELETE`), oldest first.
+    fn lost_entries(pg: &Pg) -> Vec<Eversion> {
+        pg.log
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.op, LogOp::LOST_REVERT | LogOp::LOST_DELETE))
+            .map(|e| e.version)
+            .collect()
+    }
+
+    /// `osd_auto_mark_unfound_lost` is off by default (spec unfound-lost.md 5): an unfound-held PG marks nothing, no
+    /// matter how often it runs an event.
+    #[test]
+    fn auto_mark_is_off_by_default() {
+        let (mut pg, _peer, store) = held_pg(2);
+        assert!(!pg.cfg.auto_mark_unfound_lost);
+        assert_eq!(pg.auto_mark_lost_mode(), None);
+        for _ in 0..5 {
+            pg.after_event(&store);
+        }
+        assert!(pg.prim.lost.is_none(), "no marking without the option");
+        assert!(lost_entries(&pg).is_empty(), "the log holds no lost entry");
+        assert!(pg.state & pgs::RECOVERY_UNFOUND != 0, "still resting");
+    }
+
+    /// The option on with every precondition of the command met: the primary marks the objects lost through the
+    /// command's own path (replicated: revert, which deletes here because nobody holds an older version), loudly.
+    #[test]
+    fn auto_mark_reverts_once_every_source_is_probed_or_lost() {
+        let (mut pg, _peer, store) = held_pg(2);
+        Arc::make_mut(&mut pg.cfg).auto_mark_unfound_lost = true;
+        assert_eq!(pg.auto_mark_lost_mode(), Some(LostMode::Revert));
+        pg.after_event(&store);
+        assert_eq!(lost_entries(&pg).len(), 2, "one entry per unfound object");
+        assert!(pg.prim.lost.is_some(), "the marking is in flight");
+        assert!(
+            pg.notes
+                .iter()
+                .any(|n| n.contains("osd_auto_mark_unfound_lost is marking 2 unfound objects lost")),
+            "every automatic marking names the PG and the count: {:?}",
+            pg.notes
+        );
+        // one marking at a time: a second event starts nothing while the first commits
+        pg.after_event(&store);
+        assert_eq!(lost_entries(&pg).len(), 2);
+    }
+
+    /// One possible holder nobody probed blocks the automatic mark exactly like the command (spec 5, condition 3);
+    /// once the map says that OSD is lost, the next event marks.
+    #[test]
+    fn auto_mark_waits_for_an_unprobed_source() {
+        let stray = PgShard {
+            osd: 2,
+            shard: ShardId::NO_SHARD,
+        };
+        let map = |lost_at: u32| {
+            let mut m = SynthMap::new(4)
+                .with_pool(1, 2, 1, 1)
+                .with_osd(0, 1)
+                .with_osd(1, 1)
+                .with_osd(2, 1);
+            m.osds.get_mut(&2).unwrap().lost_at = lost_at;
+            m.into_handle()
+        };
+        // up, not lost, never probed: the object may still be there, so nothing is given up
+        let (mut pg, _peer, store) = held_pg_on(map(0), 1);
+        Arc::make_mut(&mut pg.cfg).auto_mark_unfound_lost = true;
+        pg.prim.might_have_unfound.insert(stray);
+        assert!(pg.might_have_unfound().iter().any(|(p, _)| *p == stray));
+        assert_eq!(pg.auto_mark_lost_mode(), None, "a source is still unprobed");
+        pg.after_event(&store);
+        assert!(pg.prim.lost.is_none());
+        assert!(lost_entries(&pg).is_empty());
+        // `ceph osd lost`: it is no source any more, and the same PG marks on its next event
+        let (mut pg, _peer, store) = held_pg_on(map(5), 1);
+        Arc::make_mut(&mut pg.cfg).auto_mark_unfound_lost = true;
+        pg.prim.might_have_unfound.insert(stray);
+        assert_eq!(pg.auto_mark_lost_mode(), Some(LostMode::Revert));
+        pg.after_event(&store);
+        assert_eq!(lost_entries(&pg).len(), 1);
+    }
+
+    /// An erasure pool takes the only mode it has: delete (spec 5, spec ec-unfound-lost.md 3).
+    #[test]
+    fn auto_mark_deletes_on_an_ec_pool() {
+        let (mut pg, _peer, _store) = held_pg(1);
+        Arc::make_mut(&mut pg.cfg).auto_mark_unfound_lost = true;
+        pg.pool.is_erasure = true;
+        assert_eq!(pg.auto_mark_lost_mode(), Some(LostMode::Delete));
     }
 }

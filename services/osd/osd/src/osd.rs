@@ -9,15 +9,19 @@ use crate::auth::{DaemonAuthClient, DaemonAuthServer, KeyStore, PeerAuth};
 use crate::backend::Backend;
 use crate::config::{ConfigDb, Level};
 use crate::hb::Hb;
-use crate::meta::{Identity, MapKind, MetaStore};
+use crate::loglevel::{Subsys, Want, dout};
+use crate::meta::{Identity, MapKind, MetaStore, MetaWrite};
 use crate::mgrc::MgrState;
+use crate::netct::queued_bytes;
 use crate::perf::Perf;
 use crate::pgs::PgHost;
 use crate::xcore::{Cl, ConnInfo, CoreSpec, XMsg, link_core};
 use bytes::Bytes;
 use cephx::CryptoKey;
 use cephx::none::ENTITY_OSD as ENTITY_OSD_BIT;
-use denc::types::{EntityAddr, EntityAddrVec, EntityName, UTime, Uuid};
+#[cfg(test)]
+use denc::types::UTime;
+use denc::types::{EntityAddr, EntityAddrVec, EntityName, Time, Uuid};
 use messages::Message;
 use messages::{AnyMessage, Header2, MOSDMap, OsdSuperblock};
 use monc::{MonClient, MonEvent};
@@ -38,7 +42,8 @@ use std::time::Duration;
 
 /// Connection ids of the embedded MonClient are `MON_BASE | id`.
 pub(crate) const MON_BASE: u64 = 1 << 62;
-const TICK: Duration = Duration::from_secs(1);
+/// The OSD's own 1 s tick (timers, PG sweep, lost-wake checks).
+pub(crate) const TICK: Duration = Duration::from_secs(1);
 /// The 1 s tick moves the wall anchor FORWARD when the system clock is ahead of our wall clock by more than this.
 const REANCHOR_NS: u64 = 100_000_000;
 /// Log lines kept for the driver when it polls slower than they are produced (the oldest are dropped).
@@ -131,12 +136,15 @@ pub(crate) fn meta_growth_failure_json(f: &peering::store::MetaGrowthFailure) ->
     })
 }
 
-/// One log line as the OSD emits it: `prio` is the level (`debug_osd` scale: 0 = always, higher = chattier), `text`
-/// the message body. Derefs to the text so callers that only print it stay simple.
+/// One log line as the OSD emits it: `prio` is the level (`debug_<subsys>` scale: 0 = always, higher = chattier),
+/// `text` the message body. `ring_only` marks a line the gather level kept but the log level did not
+/// (`debug_<subsys>` `N/M`): it goes to the recent ring only. Derefs to the text so callers that only print it stay
+/// simple.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
     pub prio: u8,
     pub text: String,
+    pub ring_only: bool,
 }
 
 impl std::ops::Deref for LogLine {
@@ -199,6 +207,12 @@ pub struct OsdConfig {
     /// OSD then answers a source-pull PUT by reading the client's READ-only
     /// memory window instead of receiving the bytes inline.
     pub source_pull: bool,
+    /// The transport's listeners place a new connection by the CPU that handled its SYN (`--steer cpu`) instead of
+    /// the kernel's 4-tuple hash; reported by `dump_net_cores` only.
+    pub net_steer_cpu: bool,
+    /// The cluster listener hands an inbound peer connection to core `source port % n` (peer OSD steering, adr 0054);
+    /// reported by `dump_net_cores` only.
+    pub net_port_steer: bool,
 }
 
 /// The four listeners the driver binds.
@@ -250,6 +264,34 @@ impl State {
     }
 }
 
+/// This core's exit checkpoint (adr 0756 step 12): asked once at shutdown, driven by the core's store polls, reported
+/// to core 0 once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitCk {
+    /// Shutdown did not reach the store step.
+    Idle,
+    /// The store checkpoints its target; this core's poll drives it (`Osd::exit_poll`).
+    Running,
+    /// Ended (checkpointed or skipped) and reported.
+    Done,
+}
+
+/// This core's shutdown gate for the replica side of peers' in-flight writes ([`crate::xcore::drain_serves`], adr 0034
+/// am. 16). Monotonic: opened at most once (by a graceful drain), closed for good. Like a classic OSD it stays open
+/// through the MOSDMarkMeDown ack wait (we are up and acting until the map says otherwise; the store is live until the
+/// exit checkpoint). A PG's log must never skip an entry: every refused log write fences its PG shard
+/// (`PgHost::drain_fenced`), so no later one of that shard is applied, on any core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainGate {
+    /// No shutdown yet.
+    Unopened,
+    /// The drain window runs: sub-writes are served.
+    Open,
+    /// A map marks us down, fatal stop, mark-down ack or its timeout (exit checkpoint), stopping without a drain
+    /// window: never served again.
+    Closed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum MsgrId {
     Public = 0,
@@ -277,7 +319,7 @@ pub(crate) enum Purpose {
     Hb(i32),
     /// Outgoing cluster-messenger link to a peer OSD (PG traffic).
     Peer(i32),
-    /// Outgoing public-messenger client link to OSD `i32` (source reads of copy-from, copy.rs).
+    /// Outgoing public-messenger client link to OSD `i32` (OSD client ops, clientop.rs).
     Copy(i32),
 }
 
@@ -293,7 +335,7 @@ impl Purpose {
 
 /// One dial problem already logged (`Osd::dial_warned`): per peer, family and direction, so a reconnect loop logs each
 /// once while an operator still sees every broken peer (the old purpose-only key hid all peers behind the first one), a
-/// one-NIC flap is deduplicated per heartbeat direction (front vs back, CS-5247 / CS-5002), and an entry leaves when the
+/// one-NIC flap is deduplicated per heartbeat direction (front vs back, CS-XXXX / CS-XXXX), and an entry leaves when the
 /// peer answers or leaves the map. The set is bounded by the peers of the map, not by address incarnations (a restarting
 /// peer gets a new nonce, not a new entry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -350,10 +392,35 @@ pub(crate) struct Link {
     /// Pre-auth handshake transcript bytes this link holds in its messenger's budget (`Cl::preauth_used`): charged as
     /// the transcript grows, released at authentication (READY) or when the link leaves the table.
     pub preauth_charged: u64,
+    /// A refused dedup linking call on this link was logged (once per link, dedupsrc.rs).
+    pub dedup_refused: bool,
     /// The source-pull PUT (adr 0665) whose RDMA READ is outstanding. Its READ is the
     /// op's data arriving: like an inline op whose data segment is still on the wire, it holds the link's ordered
     /// input, so no later message of this session is taken before it (`actor_input_ready`).
     pub pull: Option<PendingPull>,
+    /// Bytes the transport may still receive into the current receive loan of this link (segment buffer,
+    /// [`Osd::rx_direct_take`] / [`Osd::rx_secure_take`]): counted into `dump_net_cores`'s `rx_bytes` when the filled
+    /// buffer comes back, because those bytes never pass [`Osd::on_bytes`]. 0 = no loan out.
+    pub rx_loan: usize,
+}
+
+impl Link {
+    /// The peer OSD this link serves when it is a cluster-messenger link to an OSD (`None` otherwise): the rule behind
+    /// [`Osd::cluster_peer_osd`] and the peer classification of `dump_net_cores` (`netct.rs`).
+    pub(crate) fn cluster_peer_osd(&self) -> Option<i32> {
+        if self.msgr != MsgrId::Cluster {
+            return None;
+        }
+        match self.purpose {
+            Purpose::Peer(o) => Some(o),
+            Purpose::Accepted => self
+                .peer
+                .as_ref()
+                .filter(|p| p.name.ty == EntityName::OSD)
+                .map(|p| p.name.num as i32),
+            _ => None,
+        }
+    }
 }
 
 /// One source-pull PUT held between admission and the completed RDMA READ.
@@ -424,11 +491,15 @@ pub struct Osd<B: Backend> {
     pub(crate) fail_code: Option<i32>,
     /// Epoch below which stored maps were last trimmed.
     pub(crate) trimmed_to: u32,
+    /// Queued meta store work (writes with continuations, form R map loads; adr 0756 step 5).
+    pub(crate) mq: crate::metaq::MetaQ<B>,
     pub(crate) id: Identity,
     pub(crate) sb: OsdSuperblock,
     /// Driver time: one process-wide origin shared by every core, so PG lease stamps of all cores and the heartbeat
     /// mono stamps are one clock (adr 0683).
     pub(crate) now: Duration,
+    /// Driver origin for fresh reads at client activity marks. Simulated drivers supply time via `now`.
+    clock_origin: Option<store::fastclock::Mono>,
     /// Unix nanoseconds at `now == 0`.
     pub(crate) wall_origin_ns: u64,
     /// System clock source (tests inject).
@@ -440,6 +511,9 @@ pub struct Osd<B: Backend> {
     /// log: logged once at `start`, the constructor has no logger yet.
     startup_warnings: Vec<String>,
     pub(crate) msgr: [Msgr; 6],
+    /// Outbound objecter sessions use the public network but never the listener's
+    /// registry: a reverse request from the same OSD must not replace them.
+    pub(crate) objecter: Msgr,
     pub(crate) links: FastMap<u64, Link>,
     pub(crate) output_ready: msgr2::OutputQueue,
     pub(crate) event_ready: msgr2::EventQueue,
@@ -458,6 +532,9 @@ pub struct Osd<B: Backend> {
     pub(crate) init_cmd: Option<(u64, InitCmd)>,
     /// Send time and next `WARNING TIMEOUT` deadline of the outstanding init CRUSH command (NT-cs-restart-02).
     pub(crate) init_cmd_wait: Option<(Duration, Duration)>,
+    /// Repeat gate of the `WARNING TIMEOUT ingress wait` lines, one per ingress pool (control core, every 1 s tick;
+    /// [`ingress_wait_tick`](Self::ingress_wait_tick)).
+    pub(crate) ingress_wait: Vec<crate::ingress_wait::IngressWaitWarn>,
     pub(crate) map: Option<Arc<OsdMap>>,
     pub(crate) boot_epoch: u32,
     pub(crate) up_epoch: u32,
@@ -485,9 +562,14 @@ pub struct Osd<B: Backend> {
     pub(crate) tracker: crate::optrack::OpTracker,
     /// Command plumbing: admin socket, scattered commands (tell.rs).
     pub(crate) cmds: crate::tell::CmdState,
-    /// `debug_osd` log level (first number), refreshed every tick and on config changes.
-    pub(crate) log_level: u8,
+    pub(crate) listing: crate::dedupthrottle::ListingThrottle,
+    /// Single-entry per-core ownership memo: (pool, map epoch, ownership by PG seed).
+    pub(crate) dedup_primary_memo: Option<(i64, u32, Arc<[bool]>)>,
+    /// `debug_<subsys>` log levels of this core, one atomic per subsystem (refreshed by `Osd::obs_log`).
+    pub(crate) levels: crate::loglevel::Levels,
     pub(crate) tick_at: Duration,
+    /// Last `WARNING tick rescued` line (`self.now`, at most one per [`TICK`]) and the frames it counted.
+    pub(crate) tick_pump_warn: Option<Duration>,
     pub(crate) last_beacon: Option<Duration>,
     pub(crate) last_mon_report: Duration,
     pub(crate) last_lonely: Duration,
@@ -500,10 +582,23 @@ pub struct Osd<B: Backend> {
     pub(crate) shutdown_deadline: Option<Duration>,
     /// Shutdown drain (adr 0034 am. 1): in-flight client ops may finish until this instant, then the core is done.
     pub(crate) drain_until: Option<Duration>,
+    /// Shutdown gate for peers' sub-writes ([`DrainGate`]).
+    pub(crate) drain_gate: DrainGate,
     /// `osd_shutdown_drain_timeout` as accepted by `drain_begin` (the drain window, for the timeout context).
     pub(crate) drain_limit: Duration,
     pub(crate) shutdown_notify: bool,
-    pub(crate) drain_logged: bool,
+    /// Client ops released without a reply while stopping: their primary PG changed interval, so they could only run
+    /// after peering again (`pg_engine_sync`). Logged once by the exit checkpoint.
+    pub(crate) drain_released: usize,
+    /// This core's exit checkpoint (adr 0756 step 12): requested once when shutdown reaches the store step, driven by
+    /// this core's store polls, reported to core 0 once.
+    pub(crate) exit_ck: ExitCk,
+    /// Core 0: one entry per core (`Some` = reported), `Ok(())` = checkpointed, `Err` = the reason it was skipped.
+    pub(crate) exit_rep: Vec<Option<Result<(), String>>>,
+    /// Instant this core reached the exit checkpoint phase ([`Osd::exit_begin`]), `None` before (adr 0756 step 7).
+    pub(crate) exit_since: Option<Duration>,
+    /// Core 0: instant of its last `WARNING STALL shutdown exit checkpoint` line, `None` = none yet.
+    pub(crate) exit_warned: Option<Duration>,
     pub(crate) done: Option<i32>,
     pub(crate) io: VecDeque<IoCmd>,
     pub(crate) logs: VecDeque<LogLine>,
@@ -511,6 +606,9 @@ pub struct Osd<B: Backend> {
     pub(crate) stat_seq: u64,
     pub(crate) last_full_sent: Option<u32>,
     pub(crate) cfg_seen: bool,
+    /// `osd_recovery_delay_start` the recovery deadline was last armed from (`Osd::arm_recovery_delay`): the
+    /// deadline moves only when this effective value does, so `set_recovery_delay` keeps its own deferral.
+    pub(crate) rec_delay_conf: f64,
     /// `osd_memory_target` of the last "applies at the next start" note, 0 = none ([`crate::memory::restart_note`]).
     pub(crate) mem_noted: u64,
     /// `(osd_client_message_size_cap, osd_max_write_size)` of the last note about what croit-flashstore-osd enforces of the client
@@ -518,12 +616,20 @@ pub struct Osd<B: Backend> {
     pub(crate) msg_cap_noted: Option<(u64, usize)>,
     /// `ms_crc_data` of the last loud note about msgr2 frame integrity, `None` until the first config.
     pub(crate) crc_data_noted: Option<bool>,
+    /// `ms_osd_compression_algorithm` value of the last note about unusable algorithm names, `None` until the first.
+    pub(crate) compress_noted: Option<String>,
     /// Last values of the recovery QoS options ([`Osd::recovery_qos_guard`]); empty until the first config.
     pub(crate) qos_seen: std::collections::BTreeMap<String, String>,
+    /// The capacity `config set` of the boot bench in flight (mon tid, value; [`Osd::qos_capacity_set_reply`]).
+    pub(crate) qos_capacity_tid: Option<(u64, String)>,
+    /// The boot capacity bench in progress ([`Osd::qos_capacity_bench`]).
+    pub(crate) cap_bench: Option<crate::qosbench::CapBench>,
     /// Last values of the no-effect options ([`crate::config::NO_EFFECT`], [`Osd::no_effect_guard`]).
     pub(crate) no_effect_seen: std::collections::BTreeMap<String, String>,
     /// Any recovery reservation held OSD-wide as last broadcast to the other cores (spec scrub.md 12.1.3).
     pub(crate) scrub_recovering: bool,
+    /// Snap-trim queue length over all PGs as last broadcast to the other cores (spec scrub.md 12.1.3).
+    pub(crate) scrub_snaptrims: u64,
     pub(crate) last_boot: Duration,
     pub(crate) pg: PgHost<B::Pg>,
     /// Multi-core state (adr 0031).
@@ -560,6 +666,8 @@ pub(crate) struct TestHooks {
     pub peer_in: Vec<u64>,
     /// Tids of the client ops taken by `pg_client_op`, in order.
     pub client_in: Vec<u64>,
+    /// Meta-store map reads (`meta_map`): a map share must be served from memory.
+    pub map_reads: std::cell::Cell<u64>,
     /// Dialled links authenticate with AuthNone (a test peer has no cephx keys).
     pub dial_auth_none: bool,
 }
@@ -737,8 +845,9 @@ impl<B: Backend> Osd<B> {
                 sb.mapc.clear();
             }
         }
-        // fixed once at start, before any mon traffic (spec osd-lifecycle.md 1.4): a bad location refuses the start
-        let crush_loc = crate::crushloc::resolve(
+        // fixed once at start, before any mon traffic (spec osd-lifecycle.md 1.4): a bad location refuses the start, a
+        // location whose host= is not this host (or has none) is sent as configured and named loudly
+        let (crush_loc, loc_warnings) = crate::crushloc::resolve(
             |k| {
                 crate::config::local_get(&cfg.local_config, k)
                     .map(str::to_owned)
@@ -750,6 +859,7 @@ impl<B: Backend> Osd<B> {
         let mut o = Self::build(cfg, Some(store), id, sb, map, pg_store, spec)?;
         o.crush_loc = crush_loc;
         o.startup_warnings.extend(startup_notes);
+        o.startup_warnings.extend(loc_warnings);
         Ok(o)
     }
 
@@ -798,9 +908,8 @@ impl<B: Backend> Osd<B> {
         }
         let store_id = crate::storeid::StoreIdentity::from_conf(&conf)?;
         conf.set_default_unchecked("osd_objectstore", store_id.as_str());
-        // `ms_crc_data` (spec msgr2.md 4.3): read when a connection is created, so a runtime change reaches only
-        // connections made afterwards (refreshed in `refresh_obs_conf`)
-        let crc_data = conf.bool("ms_crc_data", true);
+        // the flash trim concurrency is self-tuned from the cores this OSD runs (adr 0031 am. 13, adr 0037 am. 4)
+        conf.set_trim_defaults(spec.n);
         let map = map.map(Arc::new);
         // own secret: `key` > `keyfile` > `keyring` search list (default `$osd_data/keyring`), else the key mkfs
         // recorded on the device; none at all = an OSD without a key: cephx is unusable, see `AuthLists::without_cephx`
@@ -836,35 +945,43 @@ impl<B: Backend> Osd<B> {
         let cluster_addrs = mk_addr(&cfg.cluster_ips, cfg.cluster_port, nonce);
         let hb_front_addrs = mk_addr(&cfg.public_ips, cfg.hb_front_port, nonce);
         let hb_back_addrs = mk_addr(&cfg.cluster_ips, cfg.hb_back_port, nonce);
-        let mut mcfg = monc::Config::new(&format!("osd.{}", id.whoami), key.clone());
-        mcfg.mon_host = cfg.mon_host.clone();
-        mcfg.wall_origin = Duration::from_nanos(wall_origin_ns);
-        mcfg.seed = splitmix(&mut rng);
-        mcfg.hostname = cfg.hostname.clone();
-        mcfg.fsid = id.cluster_fsid;
-        mcfg.crc_data = crc_data;
-        // `mon_client_*` (file over the mon config fetched at boot); later changes: `Osd::obs_monc`
-        crate::monboot::apply_mon_client(&mut mcfg, |k| {
-            conf.get(k)
-                .or_else(|| crate::monboot::boot().get(k).map(String::as_str))
-        });
-        let (mut auth_lists, mut auth_warnings) =
-            crate::auth::AuthLists::from_local(&cfg.local_config);
-        if let Some(m) = crate::auth::mon_session_modes(&cfg.local_config) {
-            auth_warnings.extend(
-                m.unknown
-                    .into_iter()
-                    .map(|w| crate::auth::mode_warning("ms_mon_cluster_mode", &w)),
-            );
-            mcfg.modes = m.modes;
+        // the `osd.N` mon session: one builder with the config bootstrap (spec osd-lifecycle.md 2.7), so `ms_crc_data`,
+        // `ms_connection_idle_timeout`, the auth method lists and the mon client timers are the same in both sessions
+        let sess = crate::monboot::osd_session(
+            crate::monboot::SessionInputs {
+                whoami: i64::from(id.whoami),
+                key: key.clone(),
+                fsid: id.cluster_fsid,
+                mon_host: cfg.mon_host.clone(),
+                hostname: &cfg.hostname,
+                wall_origin: Duration::from_nanos(wall_origin_ns),
+                seed: splitmix(&mut rng),
+                my_addrs: Some(public_addrs.clone()),
+                local: &cfg.local_config,
+            },
+            // `mon_client_*` (file over the mon config fetched at boot); later changes: `Osd::obs_monc`
+            |k| {
+                conf.get(k)
+                    .or_else(|| crate::monboot::boot().get(k).map(String::as_str))
+            },
+        )?;
+        let crate::monboot::OsdSession {
+            cfg: mcfg,
+            auth: auth_lists,
+            warnings: auth_warnings,
+        } = sess;
+        // `ms_crc_data` (spec msgr2.md 4.3): read when a connection is created, so a runtime change reaches only
+        // connections made afterwards (refreshed in `refresh_obs_conf`)
+        let crc_data = mcfg.crc_data;
+        // `ms_osd_compress_*` / `ms_compress_secure` (spec msgr2-compression.md 2): the OSD's own messengers. Mode `none`
+        // (the default) advertises nothing, so an existing cluster sees no change on the wire.
+        let (compress, compress_warnings) = conf.msgr_compress();
+        for w in &compress_warnings {
+            eprintln!("WARNING {w}");
         }
-        // the method lists from the local config until the layered config exists (refreshed on every config change,
-        // `refresh_obs_conf`): toward the mon an OSD offers `auth_cluster_required`
-        if key.is_none() {
-            auth_lists = auth_lists.without_cephx(id.whoami, &mut auth_warnings)?;
-        }
-        mcfg.methods = auth_lists.cluster.clone();
-        mcfg.my_addrs = Some(public_addrs.clone());
+        let compression =
+            compress.mode != msgr2::compress::Mode::None && !compress.algorithms.is_empty();
+        let idle_timeout = mcfg.idle_timeout;
         let mut mc = MonClient::new(mcfg);
         let output_ready = msgr2::OutputQueue::default();
         mc.set_output_queue(&output_ready, MON_BASE);
@@ -872,21 +989,17 @@ impl<B: Backend> Osd<B> {
             mc.set_osdmap(OsdMap::clone(m));
         }
         let name = EntityName::osd(i64::from(id.whoami));
-        // `ms_connection_idle_timeout` (seconds, local config like `ms_mon_cluster_mode`): fixed at start, as in classic
-        let idle_timeout =
-            crate::config::local_get(&cfg.local_config, "ms_connection_idle_timeout")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|s| *s > 0)
-                .map(std::time::Duration::from_secs);
         let mk =
             |a: &EntityAddrVec, p: PolicyTable, rdma: bool, placement: bool, rng: &mut u64| Msgr {
                 cfg: msgr2::Config {
                     // connections of one peer can be accepted on another core (own session table): do not idle 15 s for them
                     wait_backoff: std::time::Duration::from_millis(300),
-                    idle_timeout: idle_timeout.unwrap_or(msgr2::Config::DEFAULT_IDLE_TIMEOUT),
+                    idle_timeout,
                     rdma,
                     placement,
                     crc_data,
+                    compression,
+                    compress: compress.clone(),
                     // Advertised only where the OSD can serve it: RDMA is up and
                     // every usable device runs READ-capable QPs. The per-peer
                     // READ depths are still negotiated on top of that.
@@ -942,6 +1055,20 @@ impl<B: Backend> Osd<B> {
                 &mut rng,
             ),
         ];
+        // The public messenger serves clients: bind every client session, lossy and lossless alike, to the cephx global
+        // id that authenticated the connection, so another authenticated client cannot adopt or replace it by claiming
+        // the victim's visible address vector (lossless: with its cookie and sequences) and receive its owed replies
+        // (msgr2 `bind_client_identity`; the MDS frontend does the same). A client reconnecting with the same identity
+        // resumes as in classic. The OSD-to-OSD and heartbeat messengers are not client-facing and keep their own
+        // entity checks.
+        msgr[MsgrId::Public as usize].cfg.bind_client_identity = true;
+        let objecter = mk(
+            &public_addrs,
+            PolicyTable::uniform(msgr2::Policy::lossy_client(msgr2::OSDREPLYMUX)),
+            rdma,
+            false,
+            &mut rng,
+        );
         // peer OSD sessions live on `peer_core(osd)`: connections landing elsewhere are handed over (pipe.rs)
         if spec.net > 1 {
             msgr[MsgrId::Cluster as usize].cfg.home = msgr2::Home::new(spec.id, spec.net);
@@ -951,7 +1078,8 @@ impl<B: Backend> Osd<B> {
         keys.set_lists(auth_lists);
         let pg = PgHost::new(id.whoami, pg_store, map.as_ref(), spec.owner());
         pg.set.set_cluster_trim(sb.cluster_osdmap_trim_lower_bound);
-        Ok(Self {
+        let cores = spec.n;
+        let mut o = Self {
             cfg,
             conf,
             store_id,
@@ -959,9 +1087,11 @@ impl<B: Backend> Osd<B> {
             store,
             fail_code: None,
             trimmed_to: 0,
+            mq: Default::default(),
             id,
             sb,
             now: Duration::ZERO,
+            clock_origin: None,
             wall_origin_ns,
             sys_clock: system_unix_ns,
             rng,
@@ -969,6 +1099,7 @@ impl<B: Backend> Osd<B> {
             keys,
             startup_warnings: auth_warnings,
             msgr,
+            objecter,
             links: FastMap::default(),
             output_ready,
             event_ready: Default::default(),
@@ -989,6 +1120,7 @@ impl<B: Backend> Osd<B> {
             },
             init_cmd: None,
             init_cmd_wait: None,
+            ingress_wait: Vec::new(),
             map,
             boot_epoch: 0,
             up_epoch: 0,
@@ -1004,8 +1136,11 @@ impl<B: Backend> Osd<B> {
             rdma: Default::default(),
             tracker: Default::default(),
             cmds: Default::default(),
-            log_level: 1,
+            listing: Default::default(),
+            dedup_primary_memo: None,
+            levels: crate::loglevel::Levels::new(),
             tick_at: Duration::ZERO,
+            tick_pump_warn: None,
             last_beacon: None,
             last_mon_report: Duration::ZERO,
             last_lonely: Duration::ZERO,
@@ -1015,9 +1150,14 @@ impl<B: Backend> Osd<B> {
             last_collect_pgs: Vec::new(),
             shutdown_deadline: None,
             drain_until: None,
+            drain_gate: DrainGate::Unopened,
             drain_limit: Duration::from_secs_f64(DRAIN_TIMEOUT_SECS),
             shutdown_notify: false,
-            drain_logged: false,
+            drain_released: 0,
+            exit_ck: ExitCk::Idle,
+            exit_rep: vec![None; cores],
+            exit_since: None,
+            exit_warned: None,
             done: None,
             io: VecDeque::new(),
             logs: VecDeque::new(),
@@ -1025,12 +1165,17 @@ impl<B: Backend> Osd<B> {
             stat_seq: 0,
             last_full_sent: None,
             cfg_seen: false,
+            rec_delay_conf: 0.0,
             mem_noted: 0,
             msg_cap_noted: None,
             crc_data_noted: None,
+            compress_noted: None,
             qos_seen: std::collections::BTreeMap::new(),
+            qos_capacity_tid: None,
+            cap_bench: None,
             no_effect_seen: std::collections::BTreeMap::new(),
             scrub_recovering: false,
+            scrub_snaptrims: 0,
             last_boot: Duration::ZERO,
             pg,
             cl: Cl::new(spec),
@@ -1039,7 +1184,10 @@ impl<B: Backend> Osd<B> {
             live: None,
             #[cfg(test)]
             t: TestHooks::default(),
-        })
+        };
+        // the configured `debug_<subsys>` levels apply from the first line (the tick re-reads them on every change)
+        o.obs_log();
+        Ok(o)
     }
 
     // ---------------------------------------------------------------- accessors
@@ -1106,21 +1254,45 @@ impl<B: Backend> Osd<B> {
         })
     }
 
-    /// Log at level 1 (always shown at the default `debug_osd = 1/5`).
+    /// Log at level 1 of the `osd` subsystem (always shown at the default `debug_osd = 1/5`).
     pub(crate) fn log(&mut self, s: impl Into<String>) {
         self.logl(1, s);
     }
 
-    /// Log at `level` (0 = always, higher = chattier); dropped when `debug_osd` is lower.
+    /// Log at `level` of the `osd` subsystem: written when `debug_osd`'s N allows it, kept in the recent ring when its
+    /// M does (stock `N/M`).
     pub(crate) fn logl(&mut self, level: u8, s: impl Into<String>) {
-        if level > self.log_level {
+        let want = self.levels.want(Subsys::Osd, level);
+        if want == Want::No {
             return;
         }
-        let mut text = s.into();
+        self.push_log(level, s.into(), want == Want::Ring);
+    }
+
+    /// Is a message of `sub` at `level` wanted at all (written or gathered)? The gate of the
+    /// [`dout!`](crate::loglevel::dout) macro.
+    pub(crate) fn dout_wanted(&self, sub: Subsys, level: u8) -> bool {
+        self.levels.want(sub, level) != Want::No
+    }
+
+    /// The emit step of [`dout!`](crate::loglevel::dout): the text is already built.
+    pub(crate) fn dlog(&mut self, sub: Subsys, level: u8, text: String) {
+        let want = self.levels.want(sub, level);
+        if want == Want::No {
+            return;
+        }
+        self.push_log(level, text, want == Want::Ring);
+    }
+
+    fn push_log(&mut self, level: u8, mut text: String, ring_only: bool) {
         if self.cl.spec.id > 0 {
             text = format!("[core {}] {text}", self.cl.spec.id);
         }
-        self.logs.push_back(LogLine { prio: level, text });
+        self.logs.push_back(LogLine {
+            prio: level,
+            text,
+            ring_only,
+        });
         if self.logs.len() > LOG_KEEP {
             self.logs.pop_front();
         }
@@ -1140,13 +1312,20 @@ impl<B: Backend> Osd<B> {
         self.tid
     }
 
-    pub(crate) fn wall(&self) -> UTime {
+    pub(crate) fn wall(&self) -> Time {
         let t = self.wall_origin_ns + self.now.as_nanos() as u64;
-        UTime::new((t / 1_000_000_000) as u32, (t % 1_000_000_000) as u32)
+        let sec = i64::try_from(t / 1_000_000_000).unwrap_or(i64::MAX);
+        let nsec = u32::try_from(t % 1_000_000_000).unwrap_or(0);
+        Time::new(sec, nsec)
     }
 
     pub(crate) fn mnow(&self) -> Duration {
         self.now
+    }
+
+    pub(crate) fn mark_client_activity(&mut self) {
+        let now = self.clock_origin.map_or(self.now, |t0| t0.elapsed());
+        self.pg.set.mark_client_activity(now.as_nanos() as u64);
     }
 
     pub(crate) fn rand(&mut self) -> u64 {
@@ -1156,7 +1335,17 @@ impl<B: Backend> Osd<B> {
     pub(crate) fn set_now(&mut self, now: Duration) {
         if now > self.now {
             self.now = now;
+            // the store's device pass clock (adr 0785): the commands this pass submits are stamped here, so a
+            // completion's latency is measured from this clock and never from before an idle wait
+            self.pg.store.note_pass(now.as_nanos() as u64);
         }
+    }
+
+    /// Driver hook (start of every loop pass, after the idle wait and before the op path submits): the store's device
+    /// pass clock (`adr 0785`, [`Self::set_now`]). Drivers that do not go through `set_now` before processing a
+    /// message call this once per pass.
+    pub fn note_pass(&mut self, now: Duration) {
+        self.pg.store.note_pass(now.as_nanos() as u64);
     }
 
     pub(crate) fn fatal(&mut self, why: &str) {
@@ -1168,6 +1357,12 @@ impl<B: Backend> Osd<B> {
 
     // ---------------------------------------------------------------- driver API
 
+    /// Begin startup using a live monotonic clock with the driver's process-wide origin.
+    pub fn start_with_clock(&mut self, origin: store::fastclock::Mono) {
+        self.clock_origin = Some(origin);
+        self.start(origin.elapsed());
+    }
+
     /// Begin startup. `now` uses the driver's process-wide origin, shared by every core.
     pub fn start(&mut self, now: Duration) {
         if self.cfg.wall_from_clock
@@ -1178,17 +1373,16 @@ impl<B: Backend> Osd<B> {
         self.set_now(now);
         self.pg.set.set_wall_base(self.wall_origin_ns);
         self.pg_apply_scrub_cfg();
+        // `osd_recovery_delay_start`: recovery and backfill starts wait this many seconds after the OSD start (stock
+        // reads the option once at startup); `set_recovery_delay` overrides the deadline afterwards. Boot has only the
+        // local layers here, so the mon config re-arms the deadline when it lands (`Osd::obs_recovery_delay`).
+        self.arm_recovery_delay();
+        self.obs_ec_direct();
+        self.start_wal_tail_loss();
         self.tick_at = now + TICK;
         self.last_mon_report = now;
         if !self.is_control() {
             return self.worker_start();
-        }
-        // scratch objects of a bench the last run did not finish (crash)
-        if let Some(s) = self.store.as_mut() {
-            use crate::meta::MetaStore as _;
-            if let Err(e) = s.bench_cleanup(crate::meta::BENCH_SLOTS) {
-                self.logl(0, format!("WARNING bench scratch cleanup failed: {e}"));
-            }
         }
         for w in std::mem::take(&mut self.startup_warnings) {
             self.logl(0, w);
@@ -1236,10 +1430,7 @@ impl<B: Backend> Osd<B> {
             target,
             now,
         );
-        conn.set_frame_gate(self.frame_gate(m));
-        conn.set_data_probe(self.data_probe(m));
-        conn.set_prewrite(self.pre.min);
-        conn.set_rx_place(true);
+        self.set_rx_settings(&mut conn, m);
         conn.set_output_queue(&self.output_ready, id);
         conn.set_event_queue(&self.event_ready, id);
         conn.set_timer_queue(&self.timer_ready, id);
@@ -1264,10 +1455,13 @@ impl<B: Backend> Osd<B> {
                 placement: Default::default(),
                 preauth_charged: 0,
                 pull: None,
+                rx_loan: 0,
+                dedup_refused: false,
             },
         );
         // the server banner is the transcript's first bytes: charged at once, not at the first received byte
         self.sync_preauth(id);
+        dout!(self, Subsys::Ms, 10, "link {id}: accepted {peer} ({m:?})");
         self.pump();
         id
     }
@@ -1282,12 +1476,14 @@ impl<B: Backend> Osd<B> {
     }
 
     /// Charge the pre-auth transcript bytes `conn` holds now to its messenger's budget (releasing what it no longer
-    /// holds: authentication, a reset transport). `Some((held, limit))`: the transcript exceeded the budget of its
-    /// messenger; the caller closes the link loudly (the peer retries), so an unauthenticated peer can never pin more
-    /// than one share, let alone starve the accepts of another listener.
-    fn charge_preauth(&mut self, conn: u64) -> Option<(u64, u64)> {
+    /// holds: authentication, a reset transport). True = the messenger's aggregate is over its budget;
+    /// [`sync_preauth`](Self::sync_preauth) closes the largest holder of that messenger for the room. False = `conn`
+    /// left the table or its messenger stays within the budget.
+    fn charge_preauth(&mut self, conn: u64) -> bool {
         let limit = self.cl.preauth_limit;
-        let l = self.links.get_mut(&conn)?;
+        let Some(l) = self.links.get_mut(&conn) else {
+            return false;
+        };
         let held = l.conn.preauth_bytes() as u64;
         let used = &mut self.cl.preauth_used[l.msgr as usize];
         if held >= l.preauth_charged {
@@ -1300,13 +1496,17 @@ impl<B: Backend> Osd<B> {
             *used = used.saturating_sub(l.preauth_charged - held);
         }
         l.preauth_charged = held;
-        (*used > limit).then_some((held, limit))
+        *used > limit
     }
 
     /// Reconcile the pre-auth charge of `id` with the transcript its connection holds now (it grows with the banner at
     /// creation, with every handshake frame, and drops to zero at a transport reset): called after every connection
-    /// state change. True = the transcript exceeded its messenger's budget and the link was closed loudly (the peer
-    /// retries). An authenticated link holds nothing and costs one branch.
+    /// state change. Over the budget of its messenger, the largest holder of that messenger pays for the room and is
+    /// closed: an unauthenticated peer parks many transcripts just under the cap, so closing the link that tips the
+    /// total would let the holders starve every new, legitimate handshake. Ties go to the oldest link (link ids are
+    /// allocated monotonically, `alloc_link_id`), and the newcomer goes only when it is itself the largest holder. Each
+    /// closed link frees its bytes, so the loop repeats while the aggregate stays over the limit. True = `id` was closed
+    /// loudly (the peer retries). An authenticated link holds nothing and costs one branch.
     fn sync_preauth(&mut self, id: u64) -> bool {
         let Some(l) = self.links.get(&id) else {
             return false;
@@ -1314,17 +1514,41 @@ impl<B: Backend> Osd<B> {
         if l.preauth_charged == 0 && l.conn.preauth_bytes() == 0 {
             return false;
         }
-        let Some((held, limit)) = self.charge_preauth(id) else {
+        if !self.charge_preauth(id) {
+            return false;
+        }
+        let Some((m, mine)) = self.links.get(&id).map(|l| (l.msgr, l.preauth_charged)) else {
             return false;
         };
-        let m = self.links.get(&id).map(|l| l.msgr);
-        if let Some(m) = m {
+        let limit = self.cl.preauth_limit;
+        loop {
+            let used = self.cl.preauth_used[m as usize];
+            if used <= limit {
+                return false;
+            }
+            // the largest pre-auth holder of this messenger; ties go to the oldest link (smallest id), so a newcomer
+            // never displaces an equally large one
+            let (mut holder, mut held) = (id, mine);
+            for (&i, l) in self.links.iter() {
+                let charge = l.preauth_charged;
+                if l.msgr == m && charge != 0 && (charge > held || (charge == held && i < holder)) {
+                    holder = i;
+                    held = charge;
+                }
+            }
+            if holder == id {
+                self.log(format!(
+                    "link {id} closed: pre-auth handshake buffer of {held} B exceeds the {limit} B budget of {m:?}"
+                ));
+                self.close_link(id);
+                return true;
+            }
             self.log(format!(
-                "link {id} closed: pre-auth handshake buffer of {held} B exceeds the {limit} B budget of {m:?}"
+                "link {holder} closed: pre-auth handshake buffer of {held} B is the largest holder of the {m:?} budget \
+                 ({used} B of {limit} B), a new handshake needs the room"
             ));
+            self.close_link(holder);
         }
-        self.close_link(id);
-        true
     }
 
     /// A link authenticated (READY): its handshake transcript is gone, so its budget share is free again.
@@ -1617,6 +1841,7 @@ impl<B: Backend> Osd<B> {
 
     fn placement_outcome(&mut self, conn: u64, what: &str, sent: bool) {
         if sent {
+            self.mark_client_activity();
             if let Some(l) = self.links.get_mut(&conn)
                 && l.placement.is_empty()
             {
@@ -1724,6 +1949,17 @@ impl<B: Backend> Osd<B> {
         }
     }
 
+    /// Give a link the owning core's receive settings: its messenger's frame gate (this core's parker), the public
+    /// write-size probe, the pre-write threshold and placement. Accept, dial and handoff all call this, so a
+    /// handed-off link cannot keep the landing core's gate (its parker would wake a core that holds no link of it,
+    /// and the frame it refused would never be retried).
+    pub(crate) fn set_rx_settings(&self, conn: &mut Connection, m: MsgrId) {
+        conn.set_frame_gate(self.frame_gate(m));
+        conn.set_data_probe(self.data_probe(m));
+        conn.set_prewrite(self.pre.min);
+        conn.set_rx_place(true);
+    }
+
     /// Header-time admission of a link's message frames: client frames on the public messenger, peer frames on the
     /// cluster messenger (the two pools of the memory envelope); heartbeats and the rest carry no bulk data.
     fn frame_gate(&self, m: MsgrId) -> Option<ingress::FrameGate> {
@@ -1761,10 +1997,23 @@ impl<B: Backend> Osd<B> {
             .is_some_and(|l| l.conn.awaiting_credit())
     }
 
-    /// Every entry that can run the decoder (`on_bytes`, the direct and secure receive returns) calls this afterwards: a
-    /// link that now waits at a message header is queued for [`resume_frames`](Self::resume_frames) (a parked link
-    /// that nobody retries would stay unread forever).
-    fn note_frame_wait(&mut self, conn: u64) {
+    /// Run one decoder entry on the link `conn` (`on_bytes` with or without a relay guard, a returned receive buffer)
+    /// and then queue the link for the frame-gate retry if it now waits at a message header
+    /// ([`note_frame_wait`](Self::note_frame_wait)). Every path that feeds a link on its owning core goes through here,
+    /// so no path can leave a parked link out of [`resume_frames`](Self::resume_frames). True when the link exists.
+    pub(crate) fn rx_decode(&mut self, conn: u64, decode: impl FnOnce(&mut Connection)) -> bool {
+        let Some(l) = self.links.get_mut(&conn) else {
+            return false;
+        };
+        decode(&mut l.conn);
+        self.note_frame_wait(conn);
+        true
+    }
+
+    /// Every entry that can run the decoder calls this afterwards (through [`rx_decode`](Self::rx_decode)): a link
+    /// that now waits at a message header is queued for [`resume_frames`](Self::resume_frames) (a parked link that
+    /// nobody retries would stay unread forever).
+    pub(crate) fn note_frame_wait(&mut self, conn: u64) {
         let Some(pool) = self
             .links
             .get(&conn)
@@ -1812,14 +2061,14 @@ impl<B: Backend> Osd<B> {
     /// Bytes received on `conn`.
     pub fn on_bytes(&mut self, conn: u64, data: &[u8], now: Duration) {
         self.set_now(now);
+        self.net_rx(conn, data.len());
         if conn & MON_BASE != 0 {
             self.mc.on_bytes(conn & !MON_BASE, data, now);
         } else {
-            let Some(l) = self.links.get_mut(&conn) else {
+            if !self.rx_decode(conn, |c| c.on_bytes(data, now)) {
                 self.pipe_rx(conn, data);
                 return;
-            };
-            l.conn.on_bytes(data, now);
+            }
             if self.sync_preauth(conn) {
                 self.pump();
                 return;
@@ -1830,7 +2079,6 @@ impl<B: Backend> Osd<B> {
             if l.pre_due() {
                 self.pre_scan(conn);
             }
-            self.note_frame_wait(conn);
             let Some(l) = self.links.get(&conn) else {
                 return;
             };
@@ -1877,9 +2125,11 @@ impl<B: Backend> Osd<B> {
     /// Transport input pauses behind decoded events until their actor has accepted them.
     /// The actor pump uses its separate pending-input gate, so paused transport
     /// cannot prevent already decoded events or monitor progress from resuming.
+    /// Monitor input also pauses while map events wait behind a commit: reading further map messages would grow the
+    /// held queue without bound ([`Self::map_intake_paused`]).
     pub fn input_ready(&self, conn: u64) -> bool {
         if conn & MON_BASE != 0 {
-            return !self.event_pump_pending;
+            return !self.event_pump_pending && !self.map_intake_paused();
         }
         self.actor_input_ready(conn)
             && self
@@ -1900,10 +2150,11 @@ impl<B: Backend> Osd<B> {
             .is_none_or(|link| link.pending_input.is_none() && link.pull.is_none())
     }
 
-    /// Held input, a pipe source or a message header that waits for ingress space could go on now. The idle core's
-    /// re-check after it announced its sleep, pure (no parking): the retry paths parked every refused input since the
-    /// last [`ingress::Parker::arm`]; a release before the announcement is seen here, one after it pokes the core
-    /// (`set_core_waker`), and a release that drained a registration in between disarmed the parker.
+    /// Held input, a pipe source or a message header that waits for ingress space could go on now. Part of the idle
+    /// core's re-check after it announced its sleep ([`core_idle`](Self::core_idle)), pure (no parking): the retry paths
+    /// parked every refused input since the last [`ingress::Parker::arm`]; a release before the announcement is seen
+    /// here, one after it pokes the core (`set_core_waker`), and a release that drained a registration in between
+    /// disarmed the parker.
     pub fn input_resumable(&self) -> bool {
         self.cl.waker.as_ref().is_some_and(|p| !p.armed())
             || self.pipes.rx_pending.iter().any(|c| {
@@ -1913,7 +2164,7 @@ impl<B: Backend> Osd<B> {
                         .is_some_and(|d| p.input.ready(0, d.len()))
                 })
             })
-            || (!self.cl.xout_wait.is_empty() && self.cl.out.len() < crate::xcore::XOUT_MAX)
+            || self.cl.xout_resumable()
             || (self.cl.pending_count > 0
                 && self.cl.pending_input.iter().any(|q| {
                     q.front()
@@ -1924,6 +2175,19 @@ impl<B: Backend> Osd<B> {
                     .get(id)
                     .is_some_and(|l| l.conn.awaiting_credit() && l.conn.credit_ready())
             })
+    }
+
+    /// The core has nothing left that it can run without new input: the one idle re-check a driver loop runs right
+    /// before it announces its ring sleep (`rt::knet::KCore`). Covers held input that could go on now
+    /// ([`input_resumable`](Self::input_resumable)), work another thread handed in
+    /// ([`handed_work`](Self::handed_work)), decoded events the actor pump still owes (`event_pump_pending`) and relay
+    /// queues a decoded-event budget yield left to resume (`pipes.rx_resume`). A signal missing here strands that work
+    /// until the sleep cap; nothing else re-polls it, so every driver loop must use this test and not a subset.
+    pub fn core_idle(&self) -> bool {
+        !self.input_resumable()
+            && !self.handed_work()
+            && !self.event_pump_pending
+            && self.pipes.rx_resume.is_empty()
     }
 
     /// Only resume_inputs may remove a retained head; the transport cannot expose the next event first. `park`: see
@@ -1968,12 +2232,15 @@ impl<B: Backend> Osd<B> {
             }
             PendingInput::Op { .. } => false,
         };
+        let dst = self.pg.set.core_of(spg.pgid);
+        // peer data waits for its lane alone; a client op also takes its turn behind the ops already waiting for it
+        let xout = match input {
+            PendingInput::Op { .. } => self.cl.xout_waits(dst),
+            PendingInput::Peer { .. } => self.cl.xout_lane_full(dst),
+        };
         (guarded || self.input_room(&self.cl.ingress, window, bytes, park))
-            && (credited
-                || self.pg.set.core_of(spg.pgid) != self.cl.spec.id
-                || self.pg.store.admission_ready_for(spg))
-            && self.cl.out.len() < crate::xcore::XOUT_MAX
-            && self.cl.xout_wait.is_empty()
+            && (credited || dst != self.cl.spec.id || self.pg.store.admission_ready_for(spg))
+            && !xout
     }
 
     pub(crate) fn hold_input(
@@ -2055,7 +2322,7 @@ impl<B: Backend> Osd<B> {
             p.arm();
         }
         let mut work = self.resume_pipe_sources();
-        if !self.cl.xout_wait.is_empty() {
+        if self.cl.xout_wait.iter().any(|q| !q.is_empty()) {
             self.set_now(now);
             work |= self.drain_xout_wait();
         }
@@ -2127,7 +2394,13 @@ impl<B: Backend> Osd<B> {
 
     /// Lend the segment buffer of `conn` to the transport; it comes back through [`Osd::rx_direct_put`].
     pub fn rx_direct_take(&mut self, conn: u64) -> Option<(msgr2::SegBuf, msgr2::BlockCrcs)> {
-        self.links.get_mut(&conn)?.conn.rx_direct_take_seg()
+        let want = self.rx_direct_want(conn);
+        let l = self.links.get_mut(&conn)?;
+        let taken = l.conn.rx_direct_take_seg();
+        if taken.is_some() {
+            l.rx_loan = want;
+        }
+        taken
     }
 
     /// The transport filled the lent buffer (`crcs` = its block crcs over all of it, adr 0061 am. 4).
@@ -2139,21 +2412,16 @@ impl<B: Backend> Osd<B> {
         now: Duration,
     ) {
         self.set_now(now);
-        let Some(l) = self.links.get_mut(&conn) else {
+        self.net_rx_loan(conn);
+        if !self.rx_decode(conn, |c| c.rx_direct_put_seg(v, crcs, now)) {
             return; // the link is gone: the buffer is dropped
-        };
-        l.conn.rx_direct_put_seg(v, crcs, now);
-        if l.pre_due() {
+        }
+        if self.links.get(&conn).is_some_and(|l| l.pre_due()) {
             self.pre_scan(conn);
         }
-        self.note_frame_wait(conn);
-        let Some(l) = self.links.get(&conn) else {
-            return;
-        };
-        if !l.conn.has_events() {
-            return;
+        if self.links.get(&conn).is_some_and(|l| l.conn.has_events()) {
+            self.pump();
         }
-        self.pump();
     }
 
     /// Positive socket receive progress while the transport owns a frame buffer.
@@ -2180,17 +2448,22 @@ impl<B: Backend> Osd<B> {
 
     /// Lend initialized decoder ciphertext storage; authentication still happens on return.
     pub fn rx_secure_take(&mut self, conn: u64) -> Option<msgr2::SecureRxBuffer> {
-        self.links.get_mut(&conn)?.conn.rx_secure_take()
+        let want = self.rx_secure_want(conn);
+        let l = self.links.get_mut(&conn)?;
+        let taken = l.conn.rx_secure_take();
+        if taken.is_some() {
+            l.rx_loan = want;
+        }
+        taken
     }
 
     /// Complete ciphertext receive. Stale/closed sessions reject the loan in msgr2.
     pub fn rx_secure_put(&mut self, conn: u64, buffer: msgr2::SecureRxBuffer, now: Duration) {
         self.set_now(now);
-        let Some(l) = self.links.get_mut(&conn) else {
+        self.net_rx_loan(conn);
+        if !self.rx_decode(conn, |c| c.rx_secure_put(buffer, now)) {
             return;
-        };
-        l.conn.rx_secure_put(buffer, now);
-        self.note_frame_wait(conn);
+        }
         if self.links.get(&conn).is_some_and(|l| l.conn.has_events()) {
             self.pump();
         }
@@ -2198,7 +2471,7 @@ impl<B: Backend> Osd<B> {
 
     /// Bytes to write to `conn`.
     pub fn poll_output(&mut self, conn: u64) -> Vec<u8> {
-        if conn & MON_BASE != 0 {
+        let v = if conn & MON_BASE != 0 {
             self.mc.poll_output(conn & !MON_BASE)
         } else if let Some(runs) = self.pipe_tx(conn) {
             runs.concat()
@@ -2207,27 +2480,34 @@ impl<B: Backend> Osd<B> {
                 .get_mut(&conn)
                 .map(|l| l.conn.poll_output())
                 .unwrap_or_default()
-        }
+        };
+        self.net_tx(conn, v.len());
+        v
     }
 
     /// Like [`poll_output`](Self::poll_output) as an ordered list of shared runs: large message payloads are not
     /// copied into the output (the driver sends each run by reference).
     pub fn poll_output_chunks(&mut self, conn: u64) -> Vec<bytes::Bytes> {
+        let mut runs = VecDeque::new();
+        self.poll_output_into(conn, &mut runs);
+        runs.into()
+    }
+
+    /// Pending output of `conn` pushed into `out`, the transport's send state: the OSD send path hands the runs over
+    /// without a `Vec` of its own per batch (MSGR-6). Same output, same order, same write receipt.
+    pub fn poll_output_into(&mut self, conn: u64, out: &mut VecDeque<Bytes>) {
+        let before = out.len();
         if conn & MON_BASE != 0 {
             let v = self.mc.poll_output(conn & !MON_BASE);
-            if v.is_empty() {
-                Vec::new()
-            } else {
-                vec![v.into()]
+            if !v.is_empty() {
+                out.push_back(v.into());
             }
-        } else if let Some(runs) = self.pipe_tx(conn) {
-            runs
-        } else {
-            self.links
-                .get_mut(&conn)
-                .map(|l| l.conn.poll_output_chunks())
-                .unwrap_or_default()
+        } else if !self.pipe_tx_into(conn, out)
+            && let Some(l) = self.links.get_mut(&conn)
+        {
+            l.conn.poll_output_chunks_into(out);
         }
+        self.net_tx(conn, queued_bytes(out, before));
     }
 
     /// Ids of live connections (a driver may poll them all for output).
@@ -2272,7 +2552,21 @@ impl<B: Backend> Osd<B> {
         }
         add(self.pg_next_timer());
         add(self.scatter_deadline());
+        add(self.listing.deadline());
+        add(self.manual_compact_deadline());
         t
+    }
+
+    /// Cap an idle wait if deferred records are still waiting out the client quiet period.
+    /// The store poll checks the gate on every pass, so this is only needed before sleeping.
+    pub fn dedup_write_deadline(&self, now: Duration) -> Option<Duration> {
+        if self.pg.dead {
+            return None;
+        }
+        self.pg
+            .set
+            .dedup_write_deadline(now.as_nanos() as u64, &self.pg.store)
+            .map(Duration::from_nanos)
     }
 
     /// Run due timers.
@@ -2306,6 +2600,8 @@ impl<B: Backend> Osd<B> {
             self.pg_timer(false);
         }
         self.scatter_expire();
+        self.listing_poll();
+        self.poll_manual_compaction(now);
         if self.shutdown_deadline.is_some_and(|d| d <= now) {
             let limit = self.conf.f64("osd_mon_shutdown_timeout", 5.0);
             self.logl(
@@ -2317,11 +2613,63 @@ impl<B: Backend> Osd<B> {
             self.finish_shutdown();
         }
         self.drain_poll();
-        if now >= self.tick_at {
+        // the 1 s tick and the pump after it: snapshot the output that no queued wake would carry out *before* the tick
+        // queues its own (the counters are documented on [`crate::perf::OpPerf::tick_pump_rescues`])
+        let ticked = now >= self.tick_at;
+        let mut stranded: Vec<(u64, usize)> = Vec::new();
+        if ticked {
             self.tick_at = now + TICK;
+            self.take_stranded_output(&mut stranded);
             self.tick();
         }
         self.pump();
+        if ticked {
+            self.note_tick_pump(&stranded);
+        }
+    }
+
+    /// Prepared output frames of links that no queued output wake would carry out (`frames`, per conn): the 1 s
+    /// tick-driven pump counts the ones its own new frames carry out ([`Self::note_tick_pump`]).
+    fn take_stranded_output(&self, out: &mut Vec<(u64, usize)>) {
+        out.extend(self.links.iter().filter_map(|(&id, l)| {
+            // a queued notification is the wake that sends it; `unwritten_messages` counts the frames
+            let frames = l.conn.unwritten_messages();
+            (frames != 0 && !l.conn.output_woken()).then_some((id, frames))
+        }));
+    }
+
+    /// Count what the 1 s tick-driven pump rescued: a link whose frames had no queued output wake when the tick fired and
+    /// that the pump queued new frames for. That new wake makes the transport poll the connection (the output pass after
+    /// the pump, or the send completion if one is in flight) and then pull every frame it holds, the ones that had no
+    /// wake included. A link the pump queued nothing for keeps its frames (nothing polls it): not a rescue. The counters
+    /// always advance; the WARNING is rate-limited to [`TICK`].
+    fn note_tick_pump(&mut self, stranded: &[(u64, usize)]) {
+        let (mut rescues, mut frames, mut first) = (0u64, 0u64, None);
+        for &(id, before) in stranded {
+            let Some(l) = self.links.get(&id) else {
+                continue;
+            };
+            if l.conn.unwritten_messages() > before {
+                rescues += 1;
+                frames += before as u64;
+                first.get_or_insert(id);
+            }
+        }
+        if frames == 0 {
+            return;
+        }
+        self.perf.op.tick_pump_rescues += rescues;
+        self.perf.op.tick_pump_frames += frames;
+        let Some(id) = first else { return };
+        if self
+            .tick_pump_warn
+            .is_some_and(|t| self.now.saturating_sub(t) < TICK)
+        {
+            return;
+        }
+        self.tick_pump_warn = Some(self.now);
+        let line = format!("WARNING tick rescued {frames} queued frames (conn {id})");
+        self.logl(0, line);
     }
 
     // ---------------------------------------------------------------- link plumbing
@@ -2450,6 +2798,9 @@ impl<B: Backend> Osd<B> {
                     data_crc,
                 },
             );
+            if ty == MOSDOpReply::MSG_TYPE {
+                self.mark_client_activity();
+            }
             return true;
         }
         #[cfg(test)]
@@ -2465,7 +2816,7 @@ impl<B: Backend> Osd<B> {
         let Some(l) = self.links.get_mut(&id) else {
             return false;
         };
-        l.conn.send_message(msgr2::Message {
+        let sent = l.conn.send_message(msgr2::Message {
             msg_type: ty,
             tid,
             priority,
@@ -2479,7 +2830,11 @@ impl<B: Backend> Osd<B> {
             data_crc: data_crc.crc,
             data_more: data_crc.more,
             data_off: data_crc.data_off,
-        })
+        });
+        if sent && (ty == MOSDOpReply::MSG_TYPE || crate::xcore::replica_reply(ty)) {
+            self.mark_client_activity();
+        }
+        sent
     }
 
     /// Dial a peer through messenger `m`.
@@ -2506,7 +2861,11 @@ impl<B: Backend> Osd<B> {
         } else {
             h
         };
-        let ms = &self.msgr[m as usize];
+        let ms = if m == MsgrId::Public && matches!(purpose, Purpose::Copy(_)) {
+            &self.objecter
+        } else {
+            &self.msgr[m as usize]
+        };
         let mut conn = Connection::client(
             id,
             ms.cfg.clone(),
@@ -2516,10 +2875,7 @@ impl<B: Backend> Osd<B> {
             peer_addrs.clone(),
             target,
         );
-        conn.set_frame_gate(self.frame_gate(m));
-        conn.set_data_probe(self.data_probe(m));
-        conn.set_prewrite(self.pre.min);
-        conn.set_rx_place(true);
+        self.set_rx_settings(&mut conn, m);
         conn.set_output_queue(&self.output_ready, id);
         conn.set_event_queue(&self.event_ready, id);
         conn.set_timer_queue(&self.timer_ready, id);
@@ -2544,6 +2900,8 @@ impl<B: Backend> Osd<B> {
                 placement: Default::default(),
                 preauth_charged: 0,
                 pull: None,
+                rx_loan: 0,
+                dedup_refused: false,
             },
         );
         if self.sync_preauth(id) {
@@ -2605,29 +2963,8 @@ impl<B: Backend> Osd<B> {
             MsgrId::HbFrontCli => false,
             _ => return String::new(),
         };
-        let ips = if back {
-            &self.cfg.cluster_ips
-        } else {
-            &self.cfg.public_ips
-        };
-        let iface_key = if back { "back_iface" } else { "front_iface" };
-        let local = ips
-            .iter()
-            .map(|ip| ip.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let iface = self
-            .cfg
-            .sys_metadata
-            .get(iface_key)
-            .map(String::as_str)
-            .unwrap_or("");
         let dir = if back { "back" } else { "front" };
-        if iface.is_empty() {
-            format!(" on {dir} path (local {local})")
-        } else {
-            format!(" on {dir} path (local {local} on {iface})")
-        }
+        format!(" on {dir} path ({})", self.hb_local_desc(back))
     }
 
     /// A peer none of whose advertised families we bind: loud, once per peer (it is retried every round).
@@ -2738,14 +3075,15 @@ impl<B: Backend> Osd<B> {
             Purpose::Mgr => self.mgr_link_lost(id),
             Purpose::Hb(o) => self.hb_link_lost(o, id),
             Purpose::Peer(o) => self.pg_peer_link_gone(o, id),
-            Purpose::Copy(o) => self.copy_link_gone(o, id),
+            Purpose::Copy(o) => self.client_link_gone(o, id),
             Purpose::Accepted => self.pg_link_closed(id, fwd),
         }
     }
 
     // ---------------------------------------------------------------- pump
 
-    /// Drain every component until quiet.
+    /// Drain every component until quiet. The mon session runs the one shared step ([`crate::monloop`]); its events
+    /// and the link events share one work slice, so a burst of either cannot starve the other.
     pub(crate) fn pump(&mut self) {
         // inside the send-first window the driver applies the held-back txn after it moved the repops; every PG entry
         // point below settles it before it touches the store (`pg_run`, `pg_exec`, `poll_store`, ...)
@@ -2753,41 +3091,19 @@ impl<B: Backend> Osd<B> {
             self.settle_late();
         }
         self.event_pump_pending = false;
-        let mut events = 0usize;
         // work slice (adr 0006 am. 4): learned like the PG-core inbox, no clock read per event; what the events hand on is
         // each source core's minimum share of the next inbox drain (am. 6)
-        let budget = self.slice.budget();
-        let mut slice = 0usize;
+        let mut pass = crate::monloop::Pass::new(128, self.slice.budget());
         for _ in 0..1000 {
             let mut progress = false;
-            while let Some(c) = self.mc.poll_io() {
-                progress = true;
-                match c {
-                    monc::IoCmd::Dial { conn, target } => self.io.push_back(IoCmd::Dial {
-                        conn: conn | MON_BASE,
-                        target,
-                        src: target
-                            .ip()
-                            .and_then(|ip| Self::src_for(&self.cfg.public_ips, ip)),
-                    }),
-                    monc::IoCmd::Close { conn } => self.io.push_back(IoCmd::Close {
-                        conn: conn | MON_BASE,
-                    }),
+            let st = crate::monloop::step(self, &mut pass);
+            progress |= st.progress;
+            if st.flow == crate::monloop::Flow::Cut {
+                if pass.spent >= pass.budget {
+                    self.note_slice_cut();
                 }
-            }
-            while let Some(ev) = self.mc.poll_event() {
-                progress = true;
-                self.on_mon_event(ev);
-                events += 1;
-                slice += crate::xcore::SLICE_MIN;
-                self.slice.add_link(crate::xcore::SLICE_MIN);
-                if events >= 128 || slice >= budget {
-                    if slice >= budget {
-                        self.note_slice_cut();
-                    }
-                    self.event_pump_pending = true;
-                    return;
-                }
+                self.event_pump_pending = true;
+                return;
             }
             while let Some(id) = self.event_ready.pop() {
                 if !self.actor_input_ready(id)
@@ -2815,13 +3131,13 @@ impl<B: Backend> Osd<B> {
                         _ => 0,
                     }
                     .max(crate::xcore::SLICE_MIN);
-                    slice += w;
+                    pass.spent += w;
                     self.slice.add_link(w);
                     self.on_link_event(id, ev);
-                    events += 1;
+                    pass.events += 1;
                     connection_events += 1;
-                    if events >= 128 || slice >= budget {
-                        if slice >= budget {
+                    if pass.full() {
+                        if pass.spent >= pass.budget {
                             self.note_slice_cut();
                         }
                         // The readiness token was consumed. Retained events must
@@ -2843,6 +3159,7 @@ impl<B: Backend> Osd<B> {
             for s in self
                 .msgr
                 .iter()
+                .chain(std::iter::once(&self.objecter))
                 .flat_map(|m| m.table.take_superseded())
                 .collect::<Vec<_>>()
             {
@@ -2891,6 +3208,8 @@ impl<B: Backend> Osd<B> {
                         p.name
                     ));
                 }
+                // first authentication of this link (a lossless reconnect can reach READY again on the same connection)
+                let first = self.links.get(&id).is_some_and(|l| l.peer.is_none());
                 if let Some(l) = self.links.get_mut(&id) {
                     l.peer = Some(p);
                 }
@@ -2930,8 +3249,18 @@ impl<B: Backend> Osd<B> {
                     self.take_over_input(id, name);
                     self.pg_peer_link(o, true);
                 }
+                // an inbound peer connection that reached its steered core (the peer's session core is this one, so
+                // nothing is relayed; a mis-steered one is counted in `handoff_link` instead)
+                if first
+                    && purpose == Purpose::Accepted
+                    && let Some(o) = self.cluster_peer_osd(id)
+                    && self.cl.spec.peer_core(o) == self.core_id()
+                {
+                    self.perf.net.in_direct += 1;
+                }
             }
             Event::Message(m) => {
+                self.net_msg(id);
                 // Refused payloads and placement middles bypass on_link_message.
                 if m.header.msg_type == opwire::MOSDOp::MSG_TYPE
                     && let Err(e) = check_wire_compat(
@@ -3046,6 +3375,8 @@ impl<B: Backend> Osd<B> {
             }
             Event::KeepaliveAck { .. } => {}
             Event::Handoff { owner, .. } => self.handoff_link(id, owner),
+            // the OSD never sets `Config::park_unknown_reconnect`
+            Event::ReconnectElsewhere { .. } => {}
             Event::RdmaPrepare => self.io.push_back(IoCmd::RdmaPrepare { conn: id }),
             Event::RdmaOffer { endpoint } => {
                 self.io.push_back(IoCmd::RdmaAccept { conn: id, endpoint })
@@ -3150,20 +3481,8 @@ impl<B: Backend> Osd<B> {
     }
 
     /// The peer OSD of a cluster-messenger link (dialled or accepted), if known.
-    fn cluster_peer_osd(&self, id: u64) -> Option<i32> {
-        let l = self.links.get(&id)?;
-        if l.msgr != MsgrId::Cluster {
-            return None;
-        }
-        match l.purpose {
-            Purpose::Peer(o) => Some(o),
-            Purpose::Accepted => l
-                .peer
-                .as_ref()
-                .filter(|p| p.name.ty == EntityName::OSD)
-                .map(|p| p.name.num as i32),
-            _ => None,
-        }
+    pub(crate) fn cluster_peer_osd(&self, id: u64) -> Option<i32> {
+        self.links.get(&id)?.cluster_peer_osd()
     }
 
     /// Parse the caps of a newly authenticated public-messenger client. `false` = refuse the connection.
@@ -3287,6 +3606,7 @@ impl<B: Backend> Osd<B> {
         }
         op.source_pull = Some(m.middle.to_vec());
         op.ingress = m.ingress.clone();
+        self.mark_client_activity();
         Ok((
             op,
             descriptor,
@@ -3346,7 +3666,7 @@ impl<B: Backend> Osd<B> {
         if purpose == Purpose::Mgr {
             self.mgr_ready(id);
         } else if let Purpose::Copy(o) = purpose {
-            self.copy_link_ready(o, id);
+            self.client_link_ready(o, id);
         }
     }
 
@@ -3373,7 +3693,26 @@ impl<B: Backend> Osd<B> {
                     ..
                 },
                 Purpose::Copy(o),
-            ) => self.copy_link_message(id, o, tid, *ty, *version, segments),
+            ) => self.client_link_message(id, o, tid, *ty, *version, segments),
+            // answers to dedup linking source calls (clientop.rs)
+            (AnyMessage::MOSDDedupProbeReply(m), Purpose::Copy(o)) => {
+                let r = crate::dedupsrc::probe_reply(m.clone());
+                self.client_link_answer(o, tid, crate::clientop::CallRep::Src(r))
+            }
+            (AnyMessage::MOSDDedupConvertReply(m), Purpose::Copy(o)) => {
+                let r = opexec::engine::SrcReply {
+                    r: m.r,
+                    ..Default::default()
+                };
+                self.client_link_answer(o, tid, crate::clientop::CallRep::Src(r))
+            }
+            (AnyMessage::MOSDDedupResolveReply(m), Purpose::Copy(o)) => {
+                let r = opexec::engine::SrcReply {
+                    r: m.r,
+                    ..Default::default()
+                };
+                self.client_link_answer(o, tid, crate::clientop::CallRep::Src(r))
+            }
             (_, Purpose::Copy(_)) => {} // maps and the like a classic OSD sends its clients: not needed
             (AnyMessage::MOSDPing(p), _) => self.on_ping(id, p.clone()),
             (
@@ -3408,6 +3747,15 @@ impl<B: Backend> Osd<B> {
             }
             (AnyMessage::MCommand(c), _) => self.on_tell(id, tid, c.clone()),
             (AnyMessage::MOSDDedupList(m), _) => self.on_dedup_list(id, tid, m.clone()),
+            (AnyMessage::MOSDDedupProbe(m), _) => {
+                self.on_dedup_call(id, tid, crate::dedupsrc::LinkCall::Probe(m.clone()))
+            }
+            (AnyMessage::MOSDDedupConvert(m), _) => {
+                self.on_dedup_call(id, tid, crate::dedupsrc::LinkCall::Convert(m.clone()))
+            }
+            (AnyMessage::MOSDDedupResolve(m), _) => {
+                self.on_dedup_call(id, tid, crate::dedupsrc::LinkCall::Resolve(m.clone()))
+            }
             (AnyMessage::MMonCommand(c), _) => self.on_legacy_mon_command(id, tid, c.clone()),
             (AnyMessage::MOSDMap(m), _) => {
                 self.log(format!(
@@ -3444,11 +3792,20 @@ impl<B: Backend> Osd<B> {
                 self.pending_version = None;
             }
             MonEvent::AuthFailed(w) => self.log(format!("mon auth failed: {w}")),
-            MonEvent::MonMapUpdated { epoch } => self.log(format!("monmap epoch {epoch}")),
-            MonEvent::OsdMap { map, msg, .. } => self.on_osdmap_event(map, &msg),
+            MonEvent::MonMapUpdated { epoch } => {
+                dout!(self, Subsys::Monc, 10, "monc: monmap epoch {epoch}");
+                self.log(format!("monmap epoch {epoch}"));
+            }
+            MonEvent::ForeignMonMap { .. } => {} // The diagnostic reports the drop.
+            MonEvent::OsdMap { map, msg, .. } => self.on_osdmap_event(map, *msg),
             MonEvent::Config(c) => {
                 for e in self.conf.apply_mon(&c) {
                     self.logl(0, format!("WARNING mon config: {e}; ignored"));
+                }
+                // options whose value this daemon does not read (`not_applicable` / `missing`), set on the mon to a
+                // non-default value: one line each, on the config change, never on an op path (adr 0021 am. 85)
+                for line in crate::optclass::mon_warnings(&self.conf) {
+                    self.logl(0, line);
                 }
                 self.publish_conf();
                 self.conf_changed();
@@ -3482,7 +3839,11 @@ impl<B: Backend> Osd<B> {
                 self.refresh_keys();
                 self.init_advance();
             }
-            MonEvent::Message { msg, .. } => self.on_mon_message(*msg),
+            MonEvent::Message { msg, .. } => {
+                // `dump_net_cores`: a monitor message decoded on this core (the mon client has no link id)
+                self.perf.net.msg(crate::netct::Kind::Mon);
+                self.on_mon_message(*msg)
+            }
             MonEvent::Diag(s) => self.log(format!("monc: {s}")),
         }
     }
@@ -3526,8 +3887,9 @@ impl<B: Backend> Osd<B> {
     /// waiting for an epoch, YOU_DIED, `get_latest_osdmap`) asks from `start` but keeps it standing, else the
     /// one-shot would replace the standing sub in the table and at the mon, and after its answer this OSD would get
     /// new epochs only through a random mon push or a heartbeat YOU_DIED (seconds; a primary marked down while
-    /// alive then sends MOSDMarkMeDead late and the new primary waits for its read lease that long).
-    pub(crate) fn mon_sub(&mut self, what: &str, start: u64, flags: u8) {
+    /// alive then sends MOSDMarkMeDead late, and the new primary waits for its read lease that long).
+    /// `true` = the entry was queued (a monc session sends it; a deduped ask changed nothing).
+    pub(crate) fn mon_sub(&mut self, what: &str, start: u64, flags: u8) -> bool {
         let flags = if what == "osdmap" && self.state == State::Active {
             flags & !messages::SubItem::ONETIME
         } else {
@@ -3535,7 +3897,7 @@ impl<B: Backend> Osd<B> {
         };
         #[cfg(test)]
         self.t.subs.push((what.to_owned(), start, flags));
-        self.mc.subscribe(what, start, flags);
+        self.mc.subscribe(what, start, flags)
     }
 
     /// The mon session negotiated `method`: after NONE every authorizer of this daemon is a NONE authorizer with the gid
@@ -3643,11 +4005,17 @@ impl<B: Backend> Osd<B> {
                 Init::WaitAuth | Init::Done => return,
                 Init::WaitKeys { since, attempts } => {
                     if self.keys.have_rotating() {
-                        self.log(if self.keys.none_authorizer().is_some() {
-                            "auth none: no rotating keys needed"
-                        } else {
-                            "rotating keys ready"
-                        });
+                        dout!(
+                            self,
+                            Subsys::Auth,
+                            1,
+                            "{}",
+                            if self.keys.none_authorizer().is_some() {
+                                "auth none: no rotating keys needed"
+                            } else {
+                                "rotating keys ready"
+                            }
+                        );
                         self.init = Init::WaitConfig { since: self.now };
                         continue;
                     }
@@ -3682,6 +4050,11 @@ impl<B: Backend> Osd<B> {
                         );
                     }
                     if self.cfg_seen || waited {
+                        // the startup options of the op scheduler are fixed now, with the mon config db applied
+                        // (classic reads them after fetching it); the other cores get the latch with the config
+                        self.conf.latch_op_queue(op_queue_coin());
+                        self.publish_conf();
+                        self.pg_apply_scrub_cfg();
                         self.init = Init::CrushClass;
                         continue;
                     }
@@ -3717,7 +4090,7 @@ impl<B: Backend> Osd<B> {
                     }
                     if self.init_cmd.is_none() {
                         let c = self.crush_create_or_move_cmd();
-                        self.log(format!("crush: {c}"));
+                        dout!(self, Subsys::Crush, 1, "crush: {c}");
                         self.send_init_cmd(&c, InitCmd::Loc);
                     }
                     self.warn_init_cmd();
@@ -3764,6 +4137,54 @@ impl<B: Backend> Osd<B> {
         self.init_cmd_wait = Some((since, self.now + Self::CRUSH_WAIT_WARN_EVERY));
     }
 
+    /// Name the frame that has waited longest at its header for ingress pool space: one `WARNING TIMEOUT ingress wait`
+    /// line per pool once the head waiter has waited [`INGRESS_WAIT_WARN`](crate::ingress_wait::INGRESS_WAIT_WARN), then
+    /// one per period while the same frame stays at the head. A frame there sends no deadline (its pool bounds the
+    /// wait), so a pool held by a slow or wedged core is otherwise silent (NET-3). Diagnostics only: no timer acts,
+    /// nothing is admitted, ordered or woken differently.
+    ///
+    /// The pools are process-wide, so the control core alone names them: every core runs the tick.
+    fn ingress_wait_tick(&mut self, now: Duration) {
+        if !self.is_control() {
+            return;
+        }
+        let stats = self.cl.ingress.pool_stats();
+        self.ingress_wait.resize(stats.len(), Default::default());
+        for (i, s) in stats.iter().enumerate() {
+            let Some(head) = s.head_wait else {
+                self.ingress_wait[i].idle();
+                continue;
+            };
+            let pool = crate::ingress_wait::INGRESS_POOLS
+                .get(i)
+                .copied()
+                .unwrap_or("unknown");
+            // `debug_throttle`: the pools are the throttlers of this OSD, so a pool with a waiting frame is the state
+            // worth a line; the loud timeout line below stays independent of it
+            dout!(
+                self,
+                Subsys::Throttle,
+                10,
+                "throttle: pool {pool} used {}/{} bytes, {} frames waiting",
+                s.used,
+                s.limit,
+                s.waiters
+            );
+            if !self.ingress_wait[i].due(head, now) {
+                continue;
+            }
+            let line = crate::ingress_wait::ingress_wait_line(
+                pool,
+                head,
+                s.waiters,
+                s.used,
+                s.limit,
+                now.as_nanos() as u64,
+            );
+            self.logl(0, line);
+        }
+    }
+
     fn crush_create_or_move_cmd(&self) -> String {
         let w = self.conf.f64("osd_crush_initial_weight", -1.0);
         let weight = if w >= 0.0 {
@@ -3786,7 +4207,7 @@ impl<B: Backend> Osd<B> {
     }
 
     fn on_mon_cmd_reply(&mut self, tid: u64, r: i32, rs: String, data: Vec<u8>) {
-        if self.pg_on_peer_meta(tid, r, &data) {
+        if self.pg_on_peer_meta(tid, r, &data) || self.qos_capacity_set_reply(tid, r) {
             return;
         }
         let Some((t, kind)) = self.init_cmd else {
@@ -3828,9 +4249,14 @@ impl<B: Backend> Osd<B> {
         self.mon_sub("osd_pg_creates", 0, 0);
         self.mon_sub("mgrmap", 0, 0);
         self.bind_epoch = self.epoch();
+        // first round one second out, not "due now": at init done the peer set is still empty, a round now would run
+        // over no peers (the mark-down rebind pings its rebuilt set at once instead)
         self.hb.next_round = Some(self.now + Duration::from_secs(1));
         self.log(format!("init done; bind_epoch {}", self.bind_epoch));
-        self.start_boot();
+        // classic's last init step: the op QoS capacity bench, before the boot handshake (its end starts the boot)
+        if !self.qos_capacity_bench() {
+            self.start_boot();
+        }
     }
 
     // ---------------------------------------------------------------- 1 s tick
@@ -3892,8 +4318,9 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    /// A full map the mon sent does not decode: asking again returns the same bytes, and up at a stale epoch the OSD
-    /// would hold its PGs (classic aborts). Mark down and exit 1 so the PGs move and the operator sees the failure.
+    /// A full map the mon sent does not decode: the client re-requests that epoch once per tick, but while the mon
+    /// keeps returning the same bytes an OSD up at a stale epoch would hold its PGs (classic aborts). Mark down and
+    /// exit 1 so the PGs move and the operator sees the failure.
     fn stop_on_undecodable_osdmap(&mut self, (e, err): (u32, String)) {
         self.logl(
             0,
@@ -3903,7 +4330,8 @@ impl<B: Backend> Osd<B> {
         self.begin_shutdown(true);
     }
 
-    fn tick(&mut self) {
+    /// The 1 s periodic pass of this core (the driver's tick; tests drive it directly).
+    pub(crate) fn tick(&mut self) {
         let now = self.now;
         if let Some(l) = self.live {
             l.beat(self.cl.spec.id);
@@ -3921,6 +4349,7 @@ impl<B: Backend> Osd<B> {
         self.slow_ops_note();
         self.mig_tick();
         self.rdma_notice_tick();
+        self.poll_wal_tail_loss();
         // control core: its counter sample for the admin dumps (workers ship theirs with the stats below)
         self.sample_counters();
         if !self.is_control() {
@@ -3944,9 +4373,16 @@ impl<B: Backend> Osd<B> {
                 < Duration::from_secs(self.conf.u64("osd_max_markdown_period", 600))
         });
         self.pg_tick();
+        self.ingress_wait_tick(now);
         match self.state {
             State::Active | State::WaitingForHealthy => {
                 self.heartbeat_check();
+                // a failure detected on this tick leaves on this tick (osd-lifecycle 7.2): the mon can act on it at once
+                // instead of up to osd_mon_report_interval later. The interval below keeps the periodic work (withdrawals,
+                // fullness); a still-pending failure is never repeated, only a requeue after a new mon session sends it
+                if self.state == State::Active {
+                    self.flush_new_failures();
+                }
                 let report_due = now.saturating_sub(self.last_mon_report)
                     >= Duration::from_secs(self.conf.u64("osd_mon_report_interval", 5));
                 // every tick, not only every report interval: a fast writer crosses nearfull -> hard NoSpace in
@@ -3954,6 +4390,11 @@ impl<B: Backend> Osd<B> {
                 self.update_local_failsafe();
                 self.pg_sync_num_pgs();
                 self.check_fullness(report_due);
+                // the mon re-ask of a map wait that stopped progressing (adr 0022 am. 3). Scope: this arm only —
+                // Preboot and Booting park map waits too, but their requests ride their own retries (the preboot
+                // re-ask; `MOSDBoot` again after `osd_mon_heartbeat_interval`), and a worker core's map wait reaches
+                // this check through its `CoreStats` report
+                self.map_reask_tick();
                 // the mon ignores failure reports from an OSD that is down (osd-lifecycle 7.2): report only while up
                 if report_due {
                     self.last_mon_report = now;
@@ -4108,28 +4549,40 @@ impl<B: Backend> Osd<B> {
     }
 
     fn on_purged_snaps(&mut self, r: messages::MMonGetPurgedSnapsReply) {
-        if self.state != State::Preboot || r.last < self.sb.purged_snaps_last {
+        if self.state != State::Preboot || r.last < self.sb_next().purged_snaps_last {
             return;
         }
-        self.sb.purged_snaps_last = r.last;
-        if let Err(e) = self
-            .store
-            .as_mut()
-            .map_or(Ok(()), |s| s.store_superblock(&self.sb))
-        {
-            return self.fatal(&format!("store superblock: {e}"));
-        }
-        if r.last < self.sb.current_epoch {
-            self.request_purged_snaps();
-        } else {
-            self.start_boot();
-        }
+        let last = r.last;
+        let edit: crate::metaq::SbEdit =
+            Rc::new(move |sb: &mut OsdSuperblock| sb.purged_snaps_last = last);
+        let sb = self.sb_with(&edit);
+        // the next request or the boot once the stamp is durable
+        self.meta_write(
+            "store superblock",
+            MetaWrite::Superblock(sb),
+            Some(edit),
+            move |o| {
+                if o.state != State::Preboot {
+                    return;
+                }
+                if last < o.sb.current_epoch {
+                    o.request_purged_snaps();
+                } else {
+                    o.start_boot();
+                }
+            },
+        );
     }
 
     pub(crate) fn send_boot(&mut self) {
         let Some(map) = self.map.as_ref() else {
             return;
         };
+        if self.is_control() && !self.boot_input_ready() {
+            // a core still holds its PG input: the mon would mark us up and could send Create2 before the boot answer
+            // loaded that core's stored PGs (adr 0780). The preboot/boot timer retries (on_timer).
+            return;
+        }
         let admission = crate::release::boot_admission_warning(map.require_osd_release);
         let m = messages::MOSDBoot {
             version: u64::from(map.epoch),
@@ -4139,10 +4592,22 @@ impl<B: Backend> Osd<B> {
             boot_epoch: self.boot_epoch,
             hb_front_addrs: self.hb_front_addrs.clone(),
             metadata: self.boot_metadata(),
-            // the dedup listing request (croit fork, adr 0593-dedup-deep-scrub-reformat): advertised only when served
+            // the dedup listing request (upstream reference, adr 0593-dedup-deep-scrub-reformat), the dedup linking
+            // source calls (adr 0774-dedup-linking) and EC source linking (adr 0777-ec-dedup-source-linking): advertised
+            // only when served
             osd_features: crate::release::CLAIMED_FEATURES
                 | if self.conf.bool("flashstore_dedup_list", false) {
                     messages::FEATUREMASK_OSD_DEDUP_LIST
+                } else {
+                    0
+                }
+                | if self.conf.bool("flashstore_dedup_link", false) {
+                    messages::FEATUREMASK_OSD_DEDUP_LINK
+                        | if self.conf.bool("flashstore_dedup_ec_link", false) {
+                            messages::FEATUREMASK_OSD_DEDUP_ECLINK
+                        } else {
+                            0
+                        }
                 } else {
                     0
                 },
@@ -4166,7 +4631,13 @@ impl<B: Backend> Osd<B> {
     /// `new` = the map at the event's epoch (NOT the MonClient's newest: several MOSDMaps may have been handled before
     /// their events are drained; persisting the newest under an older event's epoch, and then skipping the later events
     /// as old, left holes in the stored history = PGs removed at the next boot).
-    pub(crate) fn on_osdmap_event(&mut self, new: Arc<OsdMap>, msg: &MOSDMap) {
+    ///
+    /// The map is persisted, then acted on (adr 0756 step 5): the commit is a queued meta write, its continuation
+    /// ([`Self::map_durable`]) applies the map; events arriving meanwhile wait behind it, in order.
+    pub(crate) fn on_osdmap_event(&mut self, new: Arc<OsdMap>, msg: MOSDMap) {
+        let Some((new, msg)) = self.map_hold(new, msg) else {
+            return;
+        };
         if msg.fsid != self.id.cluster_fsid {
             self.log("MOSDMap with foreign fsid ignored");
             return;
@@ -4216,49 +4687,58 @@ impl<B: Backend> Osd<B> {
         if !msg.maps.contains_key(&epoch) {
             match new.encode_full() {
                 Ok(b) => {
-                    if self.multi() {
-                        full_blob = Some(b.clone());
-                    }
+                    // kept for map sharing on every core (no store read on the share path), not only for the workers
+                    full_blob = Some(b.clone());
                     blobs.push((epoch, MapKind::Full, b))
                 }
                 Err(e) => return self.fatal(&format!("re-encode osdmap {epoch}: {e}")),
             }
         }
         let first_new = stored.iter().copied().min().unwrap_or(epoch);
-        for e in stored {
-            add_epoch(&mut self.sb.mapc, e);
-        }
-        add_epoch(&mut self.sb.mapc, epoch);
-        self.sb.current_epoch = epoch;
-        self.sb.cluster_osdmap_trim_lower_bound = self
-            .sb
-            .cluster_osdmap_trim_lower_bound
-            .max(msg.cluster_osdmap_trim_lower_bound);
+        let (trim_lb, boot_epoch) = (msg.cluster_osdmap_trim_lower_bound, self.boot_epoch);
+        let edit: crate::metaq::SbEdit = Rc::new(move |sb: &mut OsdSuperblock| {
+            for &e in &stored {
+                add_epoch(&mut sb.mapc, e);
+            }
+            add_epoch(&mut sb.mapc, epoch);
+            sb.current_epoch = epoch;
+            sb.cluster_osdmap_trim_lower_bound = sb.cluster_osdmap_trim_lower_bound.max(trim_lb);
+            if sb.purged_snaps_last == first_new.saturating_sub(1) {
+                sb.purged_snaps_last = epoch;
+            }
+            if boot_epoch != 0 && boot_epoch >= sb.mounted {
+                sb.mounted = boot_epoch;
+                sb.clean_thru = epoch;
+            }
+        });
+        let sb = self.sb_with(&edit);
+        self.meta_write_map(MetaWrite::Maps(blobs, sb), edit, move |o| {
+            o.map_durable(prev_epoch, new, msg, full_blob)
+        });
+    }
+
+    /// The map commit of `new` is durable (and the superblock names it): act on it.
+    fn map_durable(
+        &mut self,
+        prev_epoch: u32,
+        new: Arc<OsdMap>,
+        msg: MOSDMap,
+        full_blob: Option<Vec<u8>>,
+    ) {
+        let epoch = new.epoch;
+        // a new epoch applied is map-wait progress: the re-ask timer restarts from here (adr 0022 am. 3)
+        self.pg.map_progress_at = self.now;
         // required past-interval bounds use the mon's trim floor (peering.md 3.8)
         self.pg
             .set
             .set_cluster_trim(self.sb.cluster_osdmap_trim_lower_bound);
-        if self.sb.purged_snaps_last == first_new.saturating_sub(1) {
-            self.sb.purged_snaps_last = epoch;
-        }
-        if self.boot_epoch != 0 && self.boot_epoch >= self.sb.mounted {
-            self.sb.mounted = self.boot_epoch;
-            self.sb.clean_thru = epoch;
-        }
-        if let Err(e) = self
-            .store
-            .as_mut()
-            .map_or(Ok(()), |s| s.commit_maps(&blobs, &self.sb))
-        {
-            return self.fatal(&format!("persist maps: {e}"));
-        }
         self.trim_stored_maps();
         self.mc.subscription_got("osdmap", u64::from(epoch));
         // the map at `prev_epoch`, which the PG side needs for the incremental chain: the one we replace here
         let old = self.map.replace(new.clone());
-        self.after_map(old.clone(), msg);
-        let chain = self.pg_decode_chain(prev_epoch, old.clone(), new, msg);
-        self.publish_map(prev_epoch, old.clone(), msg, full_blob, &chain);
+        self.after_map(old.clone(), &msg);
+        let chain = self.pg_decode_chain(prev_epoch, old.clone(), new, &msg);
+        self.publish_map(prev_epoch, old.clone(), &msg, full_blob, &chain);
         self.pg_maps(old, chain);
     }
 
@@ -4313,16 +4793,21 @@ impl<B: Backend> Osd<B> {
                 0,
                 format!("osd.{me} {ACTIVE_MARKER} (up_from {up_from}, map {epoch})"),
             );
-            if self.boot_epoch != 0 && self.boot_epoch >= self.sb.mounted {
-                self.sb.mounted = self.boot_epoch;
-                self.sb.clean_thru = epoch;
-                if let Err(e) = self
-                    .store
-                    .as_mut()
-                    .map_or(Ok(()), |s| s.store_superblock(&self.sb))
-                {
-                    return self.fatal(&format!("store superblock: {e}"));
-                }
+            let boot_epoch = self.boot_epoch;
+            if boot_epoch != 0 && boot_epoch >= self.sb_next().mounted {
+                let edit: crate::metaq::SbEdit = Rc::new(move |sb: &mut OsdSuperblock| {
+                    if boot_epoch >= sb.mounted {
+                        sb.mounted = boot_epoch;
+                        sb.clean_thru = epoch;
+                    }
+                });
+                let sb = self.sb_with(&edit);
+                self.meta_write(
+                    "store superblock",
+                    MetaWrite::Superblock(sb),
+                    Some(edit),
+                    |_| {},
+                );
             }
             self.hb_cancel_all_failures();
             // standing osdmap subscription for robustness (spec 2.4 / U3)
@@ -4452,6 +4937,9 @@ impl<B: Backend> Osd<B> {
         self.rebind();
         // fresh peers (no PG peers): the health gate waits until enough of them answer on back and front
         self.hb_update_peers();
+        // ping the fresh set now: the gate needs replies, and a round deferred to the tick or the randomized grid is a
+        // second-scale delay of the MOSDBoot the mon waits for (spec 5.2/5.3, the loop pings before it sleeps)
+        self.hb_round();
         self.start_boot();
         self.mon_sub(
             "osdmap",
@@ -4803,18 +5291,31 @@ impl<B: Backend> Osd<B> {
     /// Start a graceful shutdown (SIGINT/SIGTERM): tell the mon we go down, wait for the ack.
     /// Supervise this core's progress (liveness.rs): beat every tick; core 0 publishes the limits and drops heartbeat
     /// pings while any core is unhealthy.
+    /// Beat `l` from this core's loop; called on the core's thread, which also publishes its blocking store waits there
+    /// (named by the liveness warnings).
     pub fn set_liveness(&mut self, l: &'static crate::liveness::Liveness) {
         self.live = Some(l);
+        if let Some(slot) = l.wait_slot(self.cl.spec.id) {
+            store::sio::bind_wait_slot(slot);
+        }
+    }
+
+    /// The liveness slot this core publishes its loop phase and its entry time to (`liveness::note_phase`), for the
+    /// runtime loop that drives it (`rt`'s `knet::KCore`); `None` = not supervised (tests, tools).
+    pub fn phase_slot(&self) -> Option<&'static std::sync::atomic::AtomicU64> {
+        self.live.and_then(|l| l.phase_slot(self.cl.spec.id))
     }
 
     pub fn shutdown(&mut self, now: Duration) {
         self.set_now(now);
         if !self.is_control() {
-            // workers follow core 0 (it tells the mon); stop right away when asked directly
+            // workers follow core 0 (it tells the mon); stop right away when asked directly. Core 0 stops the process
+            // once every core reported its exit checkpoint, so this path is the forced stop of a failing OSD: nothing
+            // here waits for a device
             self.state = State::Stopping;
+            self.drain_gate = DrainGate::Closed;
             if self.done.is_none() {
                 self.done = Some(self.fail_code.unwrap_or(0));
-                self.checkpoint_on_exit();
             }
             return;
         }
@@ -4822,11 +5323,48 @@ impl<B: Backend> Osd<B> {
         self.pump();
     }
 
+    /// Graceful shutdown (SIGINT/SIGTERM, and a stop that still has work to finish): refuse new ops, drain the running
+    /// ones (bounded), then mark down (adr 0034 am. 1).
+    pub(crate) fn begin_shutdown(&mut self, notify: bool) {
+        self.begin_stop(notify, Stop::Graceful);
+    }
+
+    /// Fatal shutdown (store failure, fail-stop, refused boot): the store cannot complete the accepted work, so a drain
+    /// window would only stall the mark-down — mark down at once, then wait for the ack (osd-lifecycle 7.5, adr 0034
+    /// am. 10).
+    pub(crate) fn begin_fatal_shutdown(&mut self, notify: bool, why: &str) {
+        self.begin_stop(notify, Stop::Fatal(why));
+    }
+
     /// Shutdown order (adr 0034 am. 1): refuse new ops (state Stopping) -> drain the running ones (bounded) -> MOSDMarkMeDown
     /// with ack -> exit. Draining BEFORE the mark-down keeps the PG intervals alive while ops finish (the new map would cancel
-    /// them); clients resend whatever was never acked.
-    pub(crate) fn begin_shutdown(&mut self, notify: bool) {
-        if self.state == State::Stopping || self.done.is_some() {
+    /// them); clients resend whatever was never acked. A `Stop::Fatal` stop skips the drain: an op the store cannot
+    /// finish was never acked, and waiting for it only delays the mark-down — it also cuts a drain that is already
+    /// running short (one mark-down, the fatal exit code kept).
+    fn begin_stop(&mut self, notify: bool, stop: Stop<'_>) {
+        if self.done.is_some() {
+            return;
+        }
+        if self.state == State::Stopping {
+            if matches!(stop, Stop::Fatal(_)) {
+                // a failed store applies nothing more: no peer sub-write is served from here on
+                self.drain_close();
+            }
+            // graceful -> fatal escalation: a drain that is still waiting for ops can never end well when the store
+            // failed, so it ends now instead of at its deadline. Awaiting the ack or already exiting: nothing to do
+            // (one mark-down, the fatal `fail_code` stays as the fail-stop set it).
+            if let Stop::Fatal(why) = stop
+                && self.drain_until.is_some()
+                && self.shutdown_deadline.is_none()
+                && self.exit_ck == ExitCk::Idle
+            {
+                self.drain_until = None;
+                self.log(format!("shutdown: drain cut short by a fatal stop ({why})"));
+                self.listing_abort_queued();
+                if !self.shutdown_notify || !self.send_mark_me_down() {
+                    self.finish_shutdown();
+                }
+            }
             return;
         }
         let was_up = self.map.as_ref().is_some_and(|m| m.is_up(self.id.whoami));
@@ -4840,9 +5378,21 @@ impl<B: Backend> Osd<B> {
         // Notification policy does not govern completion of work already accepted while up.
         if was_up && matches!(was_state, State::Active | State::Booting) {
             if self.multi() {
-                self.xbcast(|| XMsg::Shutdown);
+                let drain = stop == Stop::Graceful;
+                self.xbcast(|| XMsg::Shutdown { drain });
             }
-            self.drain_begin();
+            match stop {
+                Stop::Graceful => self.drain_begin(),
+                Stop::Fatal(_) => {
+                    // no drain window (drain_until stays None, so no later poll starts one): mark down now and wait
+                    // for the ack exactly as the graceful path does after its drain
+                    self.drain_close();
+                    self.listing_abort_queued();
+                    if !self.shutdown_notify || !self.send_mark_me_down() {
+                        self.finish_shutdown();
+                    }
+                }
+            }
         } else {
             self.finish_shutdown();
         }
@@ -4878,29 +5428,166 @@ impl<B: Backend> Osd<B> {
 
     pub(crate) fn finish_shutdown(&mut self) {
         self.state = State::Stopping;
+        self.drain_close();
+        self.listing_abort_queued();
         self.shutdown_deadline = None;
         self.bench_abort();
-        if self.done.is_none() {
-            self.done = Some(self.fail_code.unwrap_or(0));
-            if self.multi() {
-                self.xbcast(|| XMsg::Shutdown);
+        if self.done.is_none() && self.exit_ck == ExitCk::Idle {
+            if self.multi() && self.is_control() {
+                // workers stop serving and run their own exit checkpoint; the process ends when every core reported it
+                self.xbcast(|| XMsg::Shutdown { drain: false });
+                self.xbcast(|| XMsg::ExitCheckpoint);
             }
-            self.checkpoint_on_exit();
+            self.exit_begin();
         }
-        self.log("shutdown complete");
     }
 
-    /// A clean exit checkpoints this core's store (review M2): the next start replays nothing.
-    fn checkpoint_on_exit(&mut self) {
-        if self.done != Some(0) {
+    /// Ask this core's store for its exit checkpoint and take its first step (adr 0756 step 12): the core's loop drives
+    /// it through the store's poll (`exit_poll`), one device-progress step at a time. Never blocks, and runs once.
+    pub(crate) fn exit_begin(&mut self) {
+        self.drain_close();
+        if self.exit_ck != ExitCk::Idle || self.done.is_some() {
             return;
         }
-        match self.pg.store.checkpoint_on_exit() {
+        let n = self.drain_released;
+        if n > 0 {
+            self.logl(
+                0,
+                format!("shutdown: released {n} client op(s) of PGs whose interval changed while stopping (no reply, the client resends)"),
+            );
+        }
+        self.exit_since.get_or_insert(self.now);
+        match self.pg.store.request_exit_checkpoint() {
+            Ok(()) => {
+                self.exit_ck = ExitCk::Running;
+                self.exit_poll();
+            }
+            Err(e) => self.exit_end(Err(e)),
+        }
+    }
+
+    /// One step of this core's exit checkpoint, every store poll: the store's own progress ends it (`Ok(true)` =
+    /// every shard checkpointed its target and none is active); no timer, no wait. `true` = it changed here.
+    pub(crate) fn exit_poll(&mut self) -> bool {
+        if self.exit_ck != ExitCk::Running {
+            return false;
+        }
+        match self.pg.store.exit_checkpoint() {
+            Ok(false) => false,
+            Ok(true) => {
+                self.exit_end(Ok(()));
+                true
+            }
+            Err(e) => {
+                self.exit_end(Err(e));
+                true
+            }
+        }
+    }
+
+    /// Core 0: the exit checkpoint phase has run longer than the store's stall period, so name the cores that have not
+    /// reported yet, once per period (adr 0756 step 7). Diagnostics only: nothing here ends the wait, skips a core or
+    /// retries a device step.
+    pub(crate) fn exit_stall_poll(&mut self, now: Duration) {
+        let Some(since) = self.exit_since else {
+            return;
+        };
+        if self.done.is_some() || !self.is_control() {
+            return;
+        }
+        let period = Duration::from_nanos(store::obj::STALL_NS);
+        if now.saturating_sub(since) < period
+            || self
+                .exit_warned
+                .is_some_and(|w| now.saturating_sub(w) < period)
+        {
+            return;
+        }
+        let me = self.cl.spec.id;
+        let waiting: Vec<String> = self
+            .exit_rep
+            .iter()
+            .enumerate()
+            .take(self.cl.spec.n)
+            .filter(|(i, s)| {
+                if *i == me {
+                    self.exit_ck != ExitCk::Done
+                } else {
+                    s.is_none()
+                }
+            })
+            .map(|(i, _)| i.to_string())
+            .collect();
+        // `exit_reports_done` ends the process as soon as every core reported, so the wait always names a core
+        debug_assert!(!waiting.is_empty());
+        self.exit_warned = Some(now);
+        self.logl(
+            0,
+            format!(
+                "WARNING STALL shutdown exit checkpoint waiting for cores [{}] ({}s)",
+                waiting.join(", "),
+                now.saturating_sub(since).as_secs()
+            ),
+        );
+    }
+
+    /// The exit checkpoint of this core ended, exactly once: log what happened and report it to core 0, which stops the
+    /// process after every core reported (or one failed); a single-core OSD ends here.
+    fn exit_end(&mut self, r: Result<(), String>) {
+        if self.exit_ck == ExitCk::Done {
+            return;
+        }
+        self.exit_ck = ExitCk::Done;
+        match &r {
             Ok(()) => self.log("shutdown: store checkpointed"),
             Err(e) => self.logl(
                 0,
                 format!("shutdown: store checkpoint skipped: {e} (next start replays the WAL)"),
             ),
+        }
+        if self.is_control() {
+            // core 0's own checkpoint may end last: the process ends when every core reported
+            self.exit_reports_done(false);
+        } else {
+            self.xsend(0, XMsg::ExitDone(r.err()));
+            self.log("shutdown complete");
+        }
+    }
+
+    /// Core 0: a core reported its exit checkpoint (`Ok(())` = checkpointed, `Err` = skipped for that reason). The
+    /// process stops once every core reported, or at once when one failed (loudly: its WAL is replayed at the next start).
+    pub(crate) fn exit_report(&mut self, from: usize, r: Option<String>) {
+        let failed = r.is_some();
+        if let Some(slot) = self.exit_rep.get_mut(from) {
+            *slot = Some(match &r {
+                None => Ok(()),
+                Some(e) => Err(e.clone()),
+            });
+        }
+        if let Some(e) = &r {
+            self.logl(
+                0,
+                format!(
+                    "shutdown: core {from}: store checkpoint skipped: {e}; stopping the process (its store replays the \
+                     WAL at the next start)"
+                ),
+            );
+        }
+        self.exit_reports_done(failed);
+    }
+
+    /// Core 0: end the process once every core reported its exit checkpoint, `failed` = a report just failed (which ends
+    /// the wait at once: a store that cannot checkpoint keeps its WAL for the next start).
+    fn exit_reports_done(&mut self, failed: bool) {
+        let all = self.exit_ck == ExitCk::Done
+            && self
+                .exit_rep
+                .iter()
+                .enumerate()
+                .all(|(i, s)| i == self.cl.spec.id || s.is_some());
+        if (failed || all) && self.done.is_none() {
+            self.done = Some(self.fail_code.unwrap_or(0));
+            self.log("shutdown complete");
         }
     }
 
@@ -4927,23 +5614,85 @@ impl<B: Backend> Osd<B> {
             }
         };
         self.drain_until = Some(self.now.saturating_add(self.drain_limit));
+        if self.drain_gate == DrainGate::Unopened {
+            self.drain_gate = DrainGate::Open;
+        }
+        self.listing_abort_queued();
         self.log("shutdown: draining in-flight ops");
         self.drain_poll();
     }
 
-    /// Log the oldest unfinished ops of this core and the state of their PGs (drain window over).
-    fn drain_diag(&mut self) {
+    /// Close this core's [`DrainGate`] for good; the control core tells the workers ([`XMsg::DrainEnd`]).
+    pub(crate) fn drain_close(&mut self) {
+        if self.drain_gate == DrainGate::Closed {
+            return;
+        }
+        self.drain_gate = DrainGate::Closed;
+        if self.multi() && self.is_control() {
+            self.xbcast(|| XMsg::DrainEnd);
+        }
+    }
+
+    /// A new map while stopping: once it marks us down we are no longer acting anywhere, the gate closes (every core
+    /// sees the map itself; core 0 also broadcasts the close).
+    pub(crate) fn drain_map_check(&mut self) {
+        if self.state == State::Stopping
+            && self.drain_gate != DrainGate::Closed
+            && self.map.as_ref().is_some_and(|m| !m.is_up(self.id.whoami))
+        {
+            self.drain_close();
+        }
+    }
+
+    /// PG-core verdict on a peer's sub-write / recovery message while stopping (`drain_serves` bodies): a log write
+    /// ([`crate::xcore::drain_log_write`]) of a fenced shard is refused; a refusal of a log write fences its shard
+    /// until the process exits (carried along a PG core move, `XMsg::MigHandoff`), so its PG log never gets a hole.
+    pub(crate) fn drain_pg_admits(&mut self, body: &peering::Body) -> bool {
+        let fence = crate::xcore::drain_log_write(body)
+            .then(|| peering::body_spg(body))
+            .flatten();
+        if fence.is_some_and(|s| self.pg.drain_fenced.contains(&s)) {
+            return false;
+        }
+        if self.drain_admits(body) {
+            return true;
+        }
+        if let Some(s) = fence {
+            self.pg.drain_fenced.insert(s);
+        }
+        false
+    }
+
+    /// Shutdown drain (adr 0034 am. 16): may this stopping core still take peer PG message `body`? Replies to our own
+    /// in-flight writes ([`crate::xcore::pg_progress`]) until the process ends; the replica side of a peer's in-flight
+    /// write ([`crate::xcore::drain_serves`]) only while this core's [`DrainGate`] is open (drain and mark-down ack
+    /// wait, not marked down yet): we are still up and acting, and several OSDs stopping at once would otherwise wait
+    /// for each other's discarded sub-writes.
+    pub(crate) fn drain_admits(&self, body: &peering::Body) -> bool {
+        if self.drain_until.is_none() || self.done.is_some() {
+            return false;
+        }
+        crate::xcore::pg_progress(body)
+            || (self.drain_gate == DrainGate::Open && crate::xcore::drain_serves(body))
+    }
+
+    /// Log the oldest unfinished ops of this core and the state of their PGs (drain window over; level 0, it fires only
+    /// after the drain timed out).
+    pub(crate) fn drain_diag(&mut self) {
         let now = self.now.as_nanos() as u64;
         let spgs: Vec<_> = self.tracker.live_spgs().into_iter().take(2).collect();
         for s in spgs {
             if let Some(p) = self.pg.set.pg(s) {
-                self.log(format!(
-                    "shutdown: pg {}.{} {} {}",
-                    s.pgid.pool,
-                    s.pgid.seed,
-                    p.repops_diag(),
-                    p.state_string()
-                ));
+                self.logl(
+                    0,
+                    format!(
+                        "shutdown: pg {}.{} {} {}",
+                        s.pgid.pool,
+                        s.pgid.seed,
+                        p.repops_diag(),
+                        p.state_string()
+                    ),
+                );
             }
         }
         for (_, j) in self
@@ -4957,7 +5706,7 @@ impl<B: Backend> Osd<B> {
                 .unwrap_or("")
                 .trim_start_matches("osd_op(")
                 .to_owned();
-            self.log(format!("shutdown: unfinished {d}"));
+            self.logl(0, format!("shutdown: unfinished {d}"));
         }
     }
 
@@ -4969,7 +5718,8 @@ impl<B: Backend> Osd<B> {
         let Some(until) = self.drain_until else {
             return;
         };
-        if self.done.is_some() || self.shutdown_deadline.is_some() {
+        // past the drain: the mark-down is out or the store step runs (adr 0756 step 12)
+        if self.done.is_some() || self.shutdown_deadline.is_some() || self.exit_ck != ExitCk::Idle {
             return;
         }
         let mut left = self.tracker.len();
@@ -4978,10 +5728,6 @@ impl<B: Backend> Osd<B> {
         if self.multi() {
             DRAIN_LEFT[me].store(left, Relaxed);
             if !self.is_control() {
-                if self.now >= until && left > 0 && !self.drain_logged {
-                    self.drain_logged = true;
-                    self.drain_diag();
-                }
                 return;
             }
             for (i, s) in DRAIN_LEFT.iter().enumerate().take(self.cl.spec.n) {
@@ -5008,6 +5754,10 @@ impl<B: Backend> Osd<B> {
                     ),
                 );
                 self.drain_diag();
+                if self.multi() {
+                    // workers log theirs on core 0's verdict, not on their own clock against its deadline
+                    self.xbcast(|| XMsg::DrainDiag);
+                }
             }
             if !self.shutdown_notify || !self.send_mark_me_down() {
                 self.finish_shutdown();
@@ -5016,8 +5766,52 @@ impl<B: Backend> Osd<B> {
     }
 }
 
+/// The daemon side of the one mon step ([`crate::monloop`]): the client's socket actions go to the io_uring driver,
+/// which also feeds input, pulls output on writability and runs the client's timer (`Osd::on_timer`), so the step
+/// only sees this side's actions and events.
+impl<B: Backend> crate::monloop::MonSession for Osd<B> {
+    fn mon(&mut self) -> &mut MonClient {
+        &mut self.mc
+    }
+
+    fn mon_act(&mut self, c: monc::IoCmd) {
+        match c {
+            monc::IoCmd::Dial { conn, target } => {
+                let src = target
+                    .ip()
+                    .and_then(|ip| Self::src_for(&self.cfg.public_ips, ip));
+                self.io.push_back(IoCmd::Dial {
+                    conn: conn | MON_BASE,
+                    target,
+                    src,
+                });
+            }
+            monc::IoCmd::Close { conn } => self.io.push_back(IoCmd::Close {
+                conn: conn | MON_BASE,
+            }),
+        }
+    }
+
+    fn mon_event(&mut self, ev: MonEvent, pass: &mut crate::monloop::Pass) -> crate::monloop::Flow {
+        self.on_mon_event(ev);
+        pass.events += 1;
+        pass.spent += crate::xcore::SLICE_MIN;
+        self.slice.add_link(crate::xcore::SLICE_MIN);
+        crate::monloop::Flow::More
+    }
+}
+
 /// `osd_shutdown_drain_timeout` default in seconds (adr 0034 am. 1).
 const DRAIN_TIMEOUT_SECS: f64 = 5.0;
+
+/// How a shutdown treats the ops already accepted (`Osd::begin_stop`, adr 0034 am. 1 / am. 10): a graceful stop
+/// drains them for up to `osd_shutdown_drain_timeout`, a fatal one (with its reason) has nothing that can finish and
+/// marks the OSD down at once, cutting a running drain short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop<'a> {
+    Graceful,
+    Fatal(&'a str),
+}
 
 /// Shutdown drain slots (ops left per core, `usize::MAX` = has not reported yet), see `Osd::drain_poll`.
 pub(crate) static DRAIN_LEFT: [std::sync::atomic::AtomicUsize; 64] =
@@ -5160,3 +5954,8 @@ mod tests {
 
 #[cfg(test)]
 mod core_tests;
+
+/// The process's draw for `debug_random` (`osd_op_queue`, `osd_op_queue_cut_off`): one per process, the same on every core.
+pub(crate) fn op_queue_coin() -> bool {
+    std::process::id() & 1 == 1
+}

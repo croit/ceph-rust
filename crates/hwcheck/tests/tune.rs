@@ -98,6 +98,14 @@ fn fixture(tag: &str) -> Root {
     )
     .unwrap();
     r.w("sys/bus/pci/devices/0000:41:00.0/numa_node", "0");
+    // the driver of the NIC's PCI function, and the boot the fixture pretends to run on (the IRQ undo record is bound
+    // to both: a `--revert` after a reboot or after a driver rebind must refuse it)
+    symlink(
+        "../../../bus/pci/drivers/bnxt_en",
+        r.0.join("sys/bus/pci/devices/0000:41:00.0/driver"),
+    )
+    .unwrap();
+    r.w("proc/sys/kernel/random/boot_id", "boot-a");
     r.w(
         "proc/interrupts",
         "           CPU0       CPU1\n 40:          1          0  PCI-MSIX-0000:41:00.0   0-edge      eth0-TxRx-0\n 41:          0          1  PCI-MSIX-0000:41:00.0   1-edge      eth0-TxRx-1\n",
@@ -220,6 +228,177 @@ fn dry_run_apply_idempotent_revert() {
     assert_eq!(r.r("proc/irq/41/smp_affinity_list"), "4");
 }
 
+/// Every recorded IRQ undo operation is bound to the boot it was applied on and to the device that owned the interrupt
+/// then (item 14). After a reboot the same IRQ number is another interrupt, and a driver rebind or another card moves
+/// it to another device: such a record is refused — typed, loud, never written to /proc — while the records of the same
+/// boot and device replay as before.
+#[test]
+fn irq_undo_records_are_bound_to_their_boot_and_device() {
+    use hwcheck::action::HostSys;
+    use hwcheck::tune::{Refusal, RevertError, State, revert};
+    let r = fixture("irqguard");
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sim = || Sim {
+        root: r.0.clone(),
+        log: log.clone(),
+    };
+    let sys = || HostSys::new(&r.0, sim());
+    let sf = r.0.join("state.json");
+    let sfs = sf.to_str().unwrap();
+    // apply the IRQ fix: the record carries this boot and this device
+    assert_eq!(
+        cli_with(
+            &args(&r, &["--apply", "--state", sfs, "--check", "net.eth0.irq"]),
+            sim()
+        ),
+        0
+    );
+    assert_eq!(
+        (
+            r.r("proc/irq/40/smp_affinity_list"),
+            r.r("proc/irq/41/smp_affinity_list")
+        ),
+        ("0".to_string(), "1".to_string())
+    );
+    let doc = fs::read_to_string(&sf).unwrap();
+    assert!(
+        doc.contains("\"schema\":2") || doc.contains("\"schema\": 2"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("boot-a") && doc.contains("0000:41:00.0 bnxt_en"),
+        "{doc}"
+    );
+    assert_eq!(
+        State::open(&sf).map(|_| ()),
+        Ok(()),
+        "the file it wrote loads"
+    );
+
+    // 1. another boot: refused loudly, nothing written, exit 1
+    r.w("proc/sys/kernel/random/boot_id", "boot-b");
+    let out = revert(&mut sys(), &sf)
+        .unwrap()
+        .expect("the state file it wrote reverts");
+    assert_eq!(out.rows.len(), 2, "{:?}", out.rows);
+    for row in &out.rows {
+        let Some(RevertError::Refused(refusal)) = &row.error else {
+            panic!("{row:?}");
+        };
+        let Refusal::ForeignBoot {
+            entry,
+            recorded,
+            current,
+        } = refusal
+        else {
+            panic!("{refusal:?}");
+        };
+        assert!(entry.contains("net.eth0.irq"), "{entry}");
+        assert!(
+            entry.contains("/proc/irq/4"),
+            "the entry names its operation: {entry}"
+        );
+        assert_eq!((recorded.as_str(), current.as_str()), ("boot-a", "boot-b"));
+        assert!(
+            refusal.message().contains("was recorded on boot boot-a"),
+            "{refusal:?}"
+        );
+    }
+    assert_eq!(
+        (
+            r.r("proc/irq/40/smp_affinity_list"),
+            r.r("proc/irq/41/smp_affinity_list")
+        ),
+        ("0".to_string(), "1".to_string()),
+        "a refused record is never written to /proc"
+    );
+    assert_eq!(
+        cli_with(&args(&r, &["--revert", sfs]), sim()),
+        1,
+        "refused = failure"
+    );
+
+    // 2. same boot, another device behind the IRQ (the driver was rebound)
+    r.w("proc/sys/kernel/random/boot_id", "boot-a");
+    fs::remove_file(r.0.join("sys/bus/pci/devices/0000:41:00.0/driver")).unwrap();
+    symlink(
+        "../../../bus/pci/drivers/nvme",
+        r.0.join("sys/bus/pci/devices/0000:41:00.0/driver"),
+    )
+    .unwrap();
+    let out = revert(&mut sys(), &sf)
+        .unwrap()
+        .expect("the state file it wrote reverts");
+    for row in &out.rows {
+        let Some(RevertError::Refused(Refusal::DeviceChanged {
+            irq,
+            recorded,
+            current,
+            ..
+        })) = &row.error
+        else {
+            panic!("{row:?}");
+        };
+        assert!(matches!(*irq, 40 | 41), "{irq}");
+        assert_eq!(recorded.as_deref(), Some("0000:41:00.0 bnxt_en"));
+        assert_eq!(current.as_deref(), Some("0000:41:00.0 nvme"));
+    }
+    assert_eq!(
+        (
+            r.r("proc/irq/40/smp_affinity_list"),
+            r.r("proc/irq/41/smp_affinity_list")
+        ),
+        ("0".to_string(), "1".to_string()),
+        "a refused record is never written to /proc"
+    );
+    assert_eq!(cli_with(&args(&r, &["--revert", sfs]), sim()), 1);
+
+    // 3. same boot and device: the record replays
+    fs::remove_file(r.0.join("sys/bus/pci/devices/0000:41:00.0/driver")).unwrap();
+    symlink(
+        "../../../bus/pci/drivers/bnxt_en",
+        r.0.join("sys/bus/pci/devices/0000:41:00.0/driver"),
+    )
+    .unwrap();
+    assert_eq!(cli_with(&args(&r, &["--revert", sfs]), sim()), 0);
+    assert_eq!(
+        (
+            r.r("proc/irq/40/smp_affinity_list"),
+            r.r("proc/irq/41/smp_affinity_list")
+        ),
+        ("3".to_string(), "4".to_string())
+    );
+}
+
+/// A state file of the older layout records bare `/proc/irq/<n>` paths: it is refused with an explicit message (never
+/// silently replayed, never silently ignored) and nothing is written.
+#[test]
+fn older_state_layout_is_refused_loudly() {
+    use hwcheck::action::HostSys;
+    use hwcheck::tune::{State, revert};
+    let r = fixture("oldschema");
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sf = r.0.join("old.json");
+    fs::write(
+        &sf,
+        r#"{"schema": 1, "created": 0, "entries": [{"check": "net.eth0.irq", "command": "echo 3 > /proc/irq/40/smp_affinity_list", "prior": "", "revert": [{"write": "proc/irq/40/smp_affinity_list", "value": "3"}]}]}"#,
+    )
+    .unwrap();
+    let e = State::open(&sf).unwrap_err();
+    assert!(e.contains("schema 1") && e.contains("schema 2"), "{e}");
+    assert!(e.contains("writes a fresh record"), "{e}");
+    let mut h = HostSys::new(
+        &r.0,
+        Sim {
+            root: r.0.clone(),
+            log,
+        },
+    );
+    let e = revert(&mut h, &sf).unwrap_err();
+    assert!(e.contains("schema 1"), "{e}");
+    assert_eq!(r.r("proc/irq/40/smp_affinity_list"), "3", "nothing written");
+}
+
 #[test]
 fn usage_errors_exit_2() {
     let r = fixture("usage");
@@ -273,8 +452,8 @@ fn usage_errors_exit_2() {
     assert_eq!(cli_with(&["--format".into(), "yaml".into()], sim()), 2);
     assert_eq!(
         cli_with(&args(&r, &["--revert", "/nonexistent/state.json"]), sim()),
-        1,
-        "missing state file is a failure"
+        0,
+        "missing state file: nothing to revert, exit 0"
     );
 }
 

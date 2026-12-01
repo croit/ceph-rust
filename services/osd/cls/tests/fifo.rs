@@ -10,7 +10,7 @@ use cls::errno::*;
 use cls::fifo::*;
 use cls::mem::{MemStore, Obj};
 use common::*;
-use denc::types::UTime;
+use denc::types::Time;
 
 // ------------------------------------------------ hand-assembled wire pieces
 fn env_(v: u8, c: u8, body: &[u8]) -> Vec<u8> {
@@ -150,7 +150,7 @@ fn info_bytes(
 
 const M: &str = "fifo.meta";
 const P: &str = "fifo.part";
-const NOW: UTime = UTime::new(1_800_000_000, 5000);
+const NOW: Time = Time::new(1_800_000_000, 5000);
 
 fn mk() -> MemStore {
     let mut s = MemStore::new();
@@ -559,8 +559,8 @@ fn init_part_bytes_and_idempotence() {
             &512u64.to_le_bytes(),
             &0u64.to_le_bytes(),
             &0u64.to_le_bytes(),
-            &NOW.sec.to_le_bytes(),
-            &NOW.nsec.to_le_bytes(),
+            &NOW.to_wire().sec.to_le_bytes(),
+            &NOW.to_wire().nsec.to_le_bytes(),
         ]),
     );
     assert_eq!(o.data, want);
@@ -611,7 +611,10 @@ fn push_framing_and_counts() {
     let eh = env_(
         1,
         1,
-        &cat(&[&NOW.sec.to_le_bytes(), &NOW.nsec.to_le_bytes()]),
+        &cat(&[
+            &NOW.to_wire().sec.to_le_bytes(),
+            &NOW.to_wire().nsec.to_le_bytes(),
+        ]),
     );
     assert_eq!(eh.len(), 14);
     let mut want = Vec::new();
@@ -629,7 +632,7 @@ fn push_framing_and_counts() {
         (h.min_ofs, h.last_ofs, h.next_ofs, h.min_index, h.max_index),
         (512, 512 + 63, 512 + 63 + 60, 0, 2)
     );
-    assert_eq!(h.max_time, NOW);
+    assert_eq!(h.max_time, NOW.to_wire());
     // errors
     err(
         &mut s,
@@ -681,7 +684,7 @@ fn list_pagination_skip_one() {
     );
     assert_eq!(l.entries[0].data, vec![b'a'; 10]);
     assert_eq!(l.entries[1].data, vec![b'b'; 10]);
-    assert_eq!(l.entries[0].mtime, NOW);
+    assert_eq!(l.entries[0].mtime, NOW.to_wire());
     assert!(l.more && l.full_part && l.tag.is_empty());
     // resume after the last seen entry (op.ofs = last ofs): skip one
     let l = list(&mut s, 580, 2);

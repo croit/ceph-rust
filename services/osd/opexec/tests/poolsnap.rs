@@ -10,6 +10,7 @@ use common::*;
 use denc::types::{Hobject, SnapId};
 use opexec::Engine;
 use opwire::{MOSDOp, MOSDOpReply, NOSNAP, OsdOp, SNAPDIR, errno, flag as mflag};
+use peering::snaps::iv_from_pairs;
 use replwire::{SnapContext, SnapSet};
 
 fn go(pg: &mut TPg, eng: &mut Engine, tid: u64, op: MOSDOp) -> MOSDOpReply {
@@ -81,7 +82,7 @@ fn writes_use_the_pool_snap_context_not_the_clients() {
     pool_snaps(&mut pg, 2, &[2, 1]);
     let mut w = mk(vec![OsdOp::writefull(b"v3".to_vec())]);
     w.snap_seq = 99;
-    w.snaps = vec![5, 99];
+    w.snaps = vec![5, 99].into();
     assert_eq!(go(&mut pg, &mut eng, 3, w).result, 0);
     let ss = snapset(&pg);
     assert_eq!((ss.seq, ss.clones.clone()), (2, vec![SnapId(1), SnapId(2)]));
@@ -107,7 +108,7 @@ fn without_pool_snap_mode_a_garbage_client_snapc_is_rejected() {
     let mut eng = engine(&pg);
     let mut w = mk(vec![OsdOp::writefull(b"v".to_vec())]);
     w.snap_seq = 1;
-    w.snaps = vec![5];
+    w.snaps = vec![5].into();
     assert_eq!(go(&mut pg, &mut eng, 1, w).result, -errno::EINVAL);
 }
 
@@ -192,7 +193,7 @@ fn a_removed_pool_snap_is_hidden_and_no_longer_cloned_for() {
     assert_eq!(read_at(&mut pg, &mut eng, 3, 1).ops[0].outdata, &b"v1"[..]);
     // rmsnap 1: the pool context loses it (seq stays), the mon queues it for trimming: reads no longer see it
     pool_snaps(&mut pg, 1, &[]);
-    pg.removed = vec![(1, 1)];
+    pg.removed = iv_from_pairs(&[(1, 1)]);
     assert_eq!(read_at(&mut pg, &mut eng, 4, 1).result, -errno::ENOENT);
     // a later write makes no clone (no live snap newer than the SnapSet)
     go(

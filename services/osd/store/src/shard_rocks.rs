@@ -12,7 +12,15 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub(super) struct RocksDrv {
     pub client: Client,
+    /// Poll time of the oldest op in the active table (`None`: empty).
+    buffered_since: Option<u64>,
 }
+
+/// Batch at least this much (or the soft table limit's half) per DB write:
+/// each write has a fixed worker/owner cost, whatever its size (ADR 0747).
+const FREEZE_BYTES: usize = 1 << 20;
+/// ... or what the active table collected within this time.
+const FREEZE_AGE_NS: u64 = 20_000_000;
 
 fn sources<'a>(o: &'a Buffers, over: Option<&'a Memtable>) -> [Option<&'a Memtable>; 3] {
     [over, Some(&o.active), o.frozen.as_deref()]
@@ -48,9 +56,17 @@ pub(super) fn mount(
         op.apply_rocks(&mut buffers.active, *lsn);
     }
     if client.watermark > o.man.flushed_lsn && !client.read_only {
+        // Everything a reopened DB holds is persisted (tables or its old WAL).
         client.flushed = Some(client.watermark);
     }
-    Ok((RocksDrv { client }, o, buffers))
+    Ok((
+        RocksDrv {
+            client,
+            buffered_since: None,
+        },
+        o,
+        buffers,
+    ))
 }
 
 impl<D: BlockDev> Shard<D> {
@@ -61,8 +77,34 @@ impl<D: BlockDev> Shard<D> {
         if r.client.poll() {
             self.wake = true;
         }
+        // Applied: readable from the DB, so the frozen table goes now. Its native
+        // records stay until the batch is persisted and published (`flushed`).
+        if let Some(lsn) = r.client.take_applied() {
+            let mem = self.state.rocks_mem.as_mut().expect("RocksDB buffers");
+            if mem.frozen.as_ref().is_some_and(|f| f.lsn_hi() == lsn) {
+                mem.frozen = None;
+            }
+        }
         if let Some(e) = r.client.failure.clone() {
             self.fail(e);
+        }
+        if self.failed.is_none() && !r.client.read_only && r.client.unpersisted() {
+            // Native ring pressure (or a floor holding much of the ring): persist
+            // now rather than at the next size/idle trigger.
+            let marker = self
+                .state
+                .olsm
+                .as_ref()
+                .expect("RocksDB manifest")
+                .man
+                .flushed_lsn;
+            let pressure = self.ol.as_ref().is_some_and(|d| d.want_freeze);
+            if pressure
+                || self.floor_blocks_at(marker.saturating_add(1)) * 100
+                    >= self.dir.wal_blocks * self.cfg.ckpt_wal_pct as u64
+            {
+                r.client.request_persist();
+            }
         }
         if self.failed.is_none() && !r.client.read_only {
             if let Some(lsn) = r.client.flushed {
@@ -92,9 +134,33 @@ impl<D: BlockDev> Shard<D> {
                     Err((e, _)) => self.fail(e),
                 }
             }
+            let o = self.state.rocks_mem.as_ref().expect("RocksDB buffers");
+            if o.active.is_empty() {
+                r.buffered_since = None;
+                if o.frozen.is_none()
+                    && !r.client.unpersisted()
+                    && let Some(d) = self.ol.as_mut()
+                {
+                    // Nothing left that holds the ring: pressure is answered.
+                    d.want_freeze = false;
+                }
+            } else {
+                r.buffered_since.get_or_insert(self.poll_now);
+            }
             if r.client.flushed.is_none() && !r.client.busy() {
+                let soft = self.ol.as_ref().map_or(usize::MAX, |d| d.mt_soft);
                 let o = self.state.rocks_mem.as_mut().expect("RocksDB buffers");
-                if o.frozen.is_none() && !o.active.is_empty() {
+                // Larger batches: freeze on size, age or pressure, not on every
+                // idle worker turn (ADR 0747). ACKs never wait for this.
+                let due = o.active.bytes() >= FREEZE_BYTES.min(soft / 2)
+                    || r.buffered_since
+                        .is_some_and(|t| self.poll_now.saturating_sub(t) >= FREEZE_AGE_NS)
+                    || self.ol.as_ref().is_some_and(|d| d.want_freeze);
+                if o.frozen.is_none() && !o.active.is_empty() && due {
+                    r.buffered_since = None;
+                    if let Some(d) = self.ol.as_mut() {
+                        d.want_freeze = false;
+                    }
                     o.freeze();
                     let f = o.frozen.as_ref().expect("just frozen");
                     r.client
@@ -196,6 +262,13 @@ impl<D: BlockDev> Shard<D> {
             .expect("selected")
             .client
             .scan_admission(session)
+    }
+
+    /// The current read session waits for a credit another session of this core holds ([`Client::credit_blocked`]).
+    pub(crate) fn rocks_credit_blocked(&self) -> bool {
+        self.rocks
+            .as_ref()
+            .is_some_and(|r| r.client.credit_blocked())
     }
 
     pub(crate) fn rocks_session_admitted(&self, session: (u64, u64)) -> bool {

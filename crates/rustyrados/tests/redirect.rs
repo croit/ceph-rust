@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 use bytes::Bytes;
@@ -55,7 +55,11 @@ fn submit(q: &mut ObjectQueue, kind: usize) -> RequestToken {
                 context: RequestContext {
                     snapid: if kind == 2 { 17 } else { opwire::NOSNAP },
                     snap_sequence: if kind == 2 { 0 } else { 23 },
-                    snapshots: if kind == 2 { vec![] } else { vec![19, 11] },
+                    snapshots: if kind == 2 {
+                        Vec::new().into()
+                    } else {
+                        vec![19, 11].into()
+                    },
                     ..Default::default()
                 },
                 operations: if kind == 2 {
@@ -172,6 +176,30 @@ fn redirects_retain_all_request_kinds_and_allocate_distinct_wire_identities() {
         assert_eq!(q.charged_bytes(), 0);
     }
 }
+#[test]
+fn a_redirect_for_the_sent_attempt_after_a_same_route_force_resend_redispatches() {
+    // The force-resend map keeps pool, PG, primary and session, so the redrive clears the route of the next dispatch
+    // and the sent attempt is the only attempt there is. Its redirect must still allocate the follow-up wire identity
+    // and resubmit; it must not be answered NotDispatched (which ends the client with Protocol).
+    let mut q = ObjectQueue::with_retry_limit(2, 4096, 12, 3).unwrap();
+    let token = submit(&mut q, 0);
+    q.set_deadline_us(token, 1000, 1000).unwrap();
+    let first = q.dispatch(token, route(8)).unwrap();
+    q.retry(token).unwrap();
+    let old_wire = first.wire_tid();
+    let Ok(ReplyAction::Redirected { wire_tid }) =
+        q.reply_for_recovery(token, 2, 3, redirect(&first))
+    else {
+        panic!("a redirect for the sent attempt keeps recovery ownership after a redrive");
+    };
+    assert!(wire_tid > old_wire);
+    let next = q.dispatch(token, route(7)).unwrap();
+    assert_eq!(next.token, token);
+    assert_eq!(next.wire_tid(), wire_tid);
+    assert_eq!(next.message.retry_attempt, 1);
+    assert!(q.is_pending(token));
+}
+
 #[test]
 fn redirect_preserves_cancellation_and_original_deadline() {
     for expire in [false, true] {

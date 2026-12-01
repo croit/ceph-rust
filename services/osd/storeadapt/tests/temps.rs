@@ -37,7 +37,7 @@ fn touch_txn(s: SpgT, objs: &[Hobject]) -> StoreTxn {
 #[test]
 fn list_temps_finds_exactly_the_temp_objects() {
     for pool in [0u64, 3] {
-        let (_d, mut ad, _sim) = new_adapter(256, 1, 11);
+        let (_d, ad, _sim) = new_adapter(256, 1, 11);
         let mut mem = MemStore::new();
         let s = spg(pool, 0);
         ad.submit_create(s);
@@ -73,7 +73,7 @@ fn list_temps_finds_exactly_the_temp_objects() {
             .collect();
         objs.extend(temps.iter().cloned());
         let t = touch_txn(s, &objs);
-        ad.submit(s, &t);
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
         mem.submit(s, &t);
         let mut want = temps.clone();
         want.sort();

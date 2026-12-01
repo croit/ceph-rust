@@ -66,6 +66,61 @@ impl SnapSet {
     pub fn should_whiteout(&self, snapc: &SnapContext) -> bool {
         !self.clones.is_empty() || snapc.snaps.first().is_some_and(|&s| s > self.seq)
     }
+
+    /// The unique bytes of clone `c`: `clone_size[c] - |clone_overlap[c]|`, the bytes it no longer shares with the next
+    /// newer object (spec replication.md 5.4 "Stats of clones"); 0 for a clone this SnapSet does not list. The overlap is
+    /// clamped to the clone's size, so media that grew after the clone counts it whole.
+    pub fn clone_bytes(&self, c: SnapId) -> u64 {
+        let size = self.clone_size.get(&c).copied().unwrap_or(0);
+        let shared = self.clone_overlap.get(&c).map_or(0, crate::interval::total);
+        size.saturating_sub(shared)
+    }
+
+    /// [`SnapSet::clone_bytes`] over every clone this SnapSet lists.
+    pub fn clones_bytes(&self) -> u64 {
+        self.clones
+            .iter()
+            .fold(0u64, |n, c| n.saturating_add(self.clone_bytes(*c)))
+    }
+}
+
+/// Bytes a head counts in the PG's `num_bytes`: its `oi.size`; a whiteout head holds no data (spec replication.md 5.4).
+pub fn head_bytes(oi: Option<&crate::ObjectInfo>) -> u64 {
+    oi.filter(|o| !o.is_whiteout()).map_or(0, |o| o.size)
+}
+
+/// One object's share of the PG's logical stats (spec replication.md 5.4): its head plus its clones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjStat {
+    /// `num_bytes`: head size plus the clones' unique bytes.
+    pub bytes: u64,
+    /// `num_object_clones`: the clones the SnapSet lists.
+    pub clones: u64,
+}
+
+/// Signed change of the PG's `num_bytes` and `num_object_clones` one accepted write or trim step causes (adr 0781).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatDelta {
+    pub bytes: i64,
+    pub clones: i64,
+}
+
+/// The PG's stats share of one object. The counter of every transition and the scrub's recount both derive the value
+/// from this one rule.
+pub fn obj_stat(oi: Option<&crate::ObjectInfo>, ss: &SnapSet) -> ObjStat {
+    ObjStat {
+        bytes: head_bytes(oi).saturating_add(ss.clones_bytes()),
+        clones: ss.clones.len() as u64,
+    }
+}
+
+/// `new - old`, each field clamped at `i64::MAX` instead of wrapping.
+pub fn stat_delta(new: ObjStat, old: ObjStat) -> StatDelta {
+    let d = |n: u64, o: u64| n.min(i64::MAX as u64) as i64 - o.min(i64::MAX as u64) as i64;
+    StatDelta {
+        bytes: d(new.bytes, old.bytes),
+        clones: d(new.clones, old.clones),
+    }
 }
 
 impl Encode for SnapSet {

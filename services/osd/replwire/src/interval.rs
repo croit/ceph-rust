@@ -73,6 +73,30 @@ fn insert_candidates(
     s.range(first..=end)
 }
 
+/// Remove `[off, off+len)`, splitting the intervals it overlaps.
+pub fn erase(s: &mut IntervalSet, off: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = off.saturating_add(len);
+    let first = s.range(..=off).next_back().map_or(off, |(&a, _)| a);
+    let hits: Vec<(u64, u64)> = s
+        .range(first..end)
+        .filter(|(a, l)| a.saturating_add(**l) > off)
+        .map(|(a, l)| (*a, *l))
+        .collect();
+    for (a, l) in hits {
+        s.remove(&a);
+        let ae = a.saturating_add(l);
+        if a < off {
+            s.insert(a, off - a);
+        }
+        if ae > end {
+            s.insert(end, ae - end);
+        }
+    }
+}
+
 /// `s ∩ [lo, hi)` for disjoint intervals.
 pub fn intersect_range(s: &IntervalSet, lo: u64, hi: u64) -> IntervalSet {
     let mut r = IntervalSet::new();
@@ -156,6 +180,24 @@ mod tests {
         assert_eq!(s[&16380], 6);
         assert_eq!(s.len(), 4096);
     }
+    #[test]
+    fn erase_splits_and_joins() {
+        let mut s = IntervalSet::from([(10, 10), (30, 5), (50, 5)]);
+        erase(&mut s, 15, 20); // cuts 10..20 into 10..15, eats 30..35
+        assert_eq!(
+            s.iter().map(|(a, l)| (*a, *l)).collect::<Vec<_>>(),
+            [(10, 5), (50, 5)]
+        );
+        erase(&mut s, 12, 3); // inside one interval: split
+        assert_eq!(
+            s.iter().map(|(a, l)| (*a, *l)).collect::<Vec<_>>(),
+            [(10, 2), (50, 5)]
+        );
+        erase(&mut s, 0, 0); // nothing to do
+        erase(&mut s, 0, u64::MAX); // everything, no overflow
+        assert!(s.is_empty());
+    }
+
     #[test]
     fn ops() {
         let mut s = IntervalSet::new();

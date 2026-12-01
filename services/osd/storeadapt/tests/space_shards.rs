@@ -58,8 +58,8 @@ fn physical_data_accounting_after_reclaim() {
             } else {
                 t.write(CollT::Pg(s), &g, 0, &data);
             }
-            st.commit(&t).unwrap();
-            st.checkpoint().unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
+            st.checkpoint(&store::Mounting::for_tests()).unwrap();
         });
         let raw = adapter.with_store(|st| st.statfs());
         let physical = raw.real_used_bytes.saturating_sub(raw.real_meta_bytes);
@@ -99,9 +99,9 @@ fn internal_metadata_uses_the_formats_meta_page_size() {
             let h = Hobject::new(format!("o{i}").as_bytes(), SnapId::NOSNAP, i, 1, b"");
             let mut t = store::obj::OTxn::new();
             t.write(c, &Ghobject::new(h, Ghobject::NO_GEN, s.shard), 0, &data);
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
         }
-        st.checkpoint().unwrap();
+        st.checkpoint(&store::Mounting::for_tests()).unwrap();
     });
     let raw = adapter.with_store(|st| st.shards[0].sh.statfs());
     assert_eq!(raw.meta_bpp, 1, "a 4 KiB page is one block");

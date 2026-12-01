@@ -9,7 +9,7 @@
 //! Semantics (match `peering::MemStore` / replication.md 1.6):
 //! * Implicit create: `Touch`, `Write`, `Zero`, `SetAttrs`, `OmapSetKeys`, `OmapSetHeader`.
 //! * No-op on a missing object: `Truncate`, `Remove`, `RmAttr(s)`, `OmapRmKeys`, `OmapRmKeyRange`, `OmapClear`,
-//!   `MoveRename`.
+//!   `MoveRename`, `LinkPunch`.
 //! * `Clone` / `CloneRange` of a missing source: `Err(NoEnt)` (the txn is not applied).
 //! * `Clone` and `MoveRename` replace an existing destination.
 //! * Any other missing collection: `Err(NoColl)`.
@@ -18,18 +18,28 @@ use denc::types::{CollT, Ghobject};
 pub type Bytes<'a> = super::dirty::Data<'a>;
 
 /// A sorted key/value run: `n` entries of a `map<string,bufferlist>` encoding after its count ([`denc::SortedKv`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct KvRunData<'a> {
     n: u32,
     ents: Bytes<'a>,
+    validated: bool,
 }
 
+// Provenance is an optimization, not part of the logical transaction value.
+impl PartialEq for KvRunData<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.n == other.n && self.ents == other.ents
+    }
+}
+impl Eq for KvRunData<'_> {}
+
 impl<'a> KvRunData<'a> {
-    /// `ents` = the entries of a [`denc::SortedKv`] (validated by its constructor).
+    /// Borrowed entries; `SortedKv::trusted` may be unchecked, so staging validates these.
     pub fn new(run: denc::SortedKv<'a>) -> Self {
         KvRunData {
             n: run.len() as u32,
             ents: Bytes::Borrowed(run.entries()),
+            validated: false,
         }
     }
     /// Owned run from a map encoding (count included); `None` unless its keys are strictly ascending.
@@ -41,8 +51,13 @@ impl<'a> KvRunData<'a> {
         Some(KvRunData {
             n,
             ents: Bytes::Shared(enc.slice(4..)),
+            validated: true,
         })
     }
+    pub(crate) fn validated(&self) -> bool {
+        self.validated
+    }
+
     pub fn view(&self) -> denc::SortedKv<'_> {
         denc::SortedKv::trusted(self.n as usize, &self.ents)
     }
@@ -52,15 +67,13 @@ impl<'a> KvRunData<'a> {
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
-    /// `(entries, blob)` of an omap LSM put (`olsm::wire::OOp::Put` has the same entry encoding); a run held as shared
-    /// bytes is taken by reference, a borrowed one is copied once.
+    /// `(entries, blob)` of an omap LSM put (`olsm::wire::OOp::Put` has the same entry encoding), always an exact copy:
+    /// the memtable keeps slices of the blob until its flush and charges their lengths, so the blob must not be a view
+    /// of a larger buffer (a shared run is a slice of its message's receive buffer, adr 0175: a kept view retains the
+    /// whole buffer outside the charge). Borrowed runs (the synchronous path) were copied here before as well; a shared
+    /// run comes only from a parked input rebuilt from its owners (backpressure path).
     pub fn blob(&self) -> (u32, bytes::Bytes) {
-        let b = match &self.ents {
-            Bytes::Shared(b) => b.clone(),
-            Bytes::Owned(v) => bytes::Bytes::copy_from_slice(v),
-            Bytes::Borrowed(s) => bytes::Bytes::copy_from_slice(s),
-        };
-        (self.n, b)
+        (self.n, bytes::Bytes::copy_from_slice(&self.ents))
     }
     /// Entry bytes (keys and values with their length prefixes).
     pub fn bytes(&self) -> usize {
@@ -94,14 +107,52 @@ pub enum TOp<'a> {
         cid: CollT,
         oid: Ghobject,
     },
+    /// Delete the pending index record of `oid` ([`super::dedup::pend_key`]) unless the object, looked up in `cid`, holds
+    /// [`super::onode::PEND_ATTR`] (a missing object or collection: deleted). Store-local (the OSD's pending resolver), the
+    /// txn holds no other op; decided and staged at once, so no txn setting the attr can slip in between.
+    PendDel {
+        cid: CollT,
+        oid: Ghobject,
+    },
+    /// Free the local data of a dedup link (adr 0777-ec-dedup-source-linking 5, 10), decided on the txn's staged state:
+    /// when `oid` exists and holds [`super::onode::LINK_ATTR`] (`F_LINK`) but is not punched yet (`F_LINKP`), zero
+    /// `[0, size)` (every block freed, the partial last one too; size kept) and set `F_LINKP`; otherwise nothing. Counts
+    /// as a data change (data version, dedup record) only when it applies.
+    LinkPunch {
+        cid: CollT,
+        oid: Ghobject,
+    },
+    /// Store-local incident rows; routed with the PG or to the incident's original shard.
+    WalTailLoss {
+        shard: u32,
+        changes: Vec<crate::wal_tail_loss::Change>,
+    },
     /// Dedup info records (adr 0593-dedup-deep-scrub-reformat, `super::dedup`) of device shard `shard`: at most one range
-    /// delete, then puts, then deletes, of `D` keys only (any other key is refused). Records are hints: the caller writes them through
+    /// delete, then puts, then deletes, of `D` keys only (deletes also of `U` / `P` keys; any other key is refused). Records are hints: the caller writes them through
     /// [`super::Store::try_local`] (staged now or dropped).
     DedupKv {
         shard: u32,
         puts: Vec<(Vec<u8>, Vec<u8>)>,
         dels: Vec<Vec<u8>>,
         del_range: Option<(Vec<u8>, Vec<u8>)>,
+    },
+    /// Atomically record a scrubbed object if its data state still matches. Same-key rescrubs keep the incarnation iff
+    /// data state and `ev` are unchanged. `ev` = `(epoch, version)` of the object's eversion for an EC record, `(0, 0)`
+    /// for a replicated one (doc/spec/dedup-collection.md 12.6).
+    DedupRecord {
+        cid: CollT,
+        oid: Ghobject,
+        alg: super::dedup::DigestAlg,
+        digest: Vec<u8>,
+        ts_ns: u64,
+        ev: (u32, u64),
+        expect: super::DataVersion,
+    },
+    /// Fence a named incarnation; delete its pointer only if it still names this record. Leaves the inexact flag.
+    DedupRecordDel {
+        shard: u32,
+        key: Vec<u8>,
+        incarnation: u64,
     },
     /// Store-local rewrite of unchanged data (adr 0593-dedup-deep-scrub-reformat, deep-scrub reformat engines): `data`
     /// are the object's bytes at `off` as read; they are written again (new allocation, the txn's `comp`) only if the
@@ -165,7 +216,8 @@ pub enum TOp<'a> {
         len: u64,
         dst_off: u64,
     },
-    /// Move `oid` of `cid` to `doid` of `dcid` (same shard); keeps the onode (data is not copied).
+    /// Move `oid` of `cid` to `doid` of `dcid` (same shard); keeps the onode (data is not copied). A link moved to a
+    /// generation other than `NO_GEN` (a stash) queues its UNREF in a marked txn ([`OTxn::unref`]).
     MoveRename {
         cid: CollT,
         oid: Ghobject,
@@ -227,6 +279,7 @@ impl TOp<'_> {
             RmColl { cid } => RmColl { cid },
             SetCollBits { cid, bits } => SetCollBits { cid, bits },
             SetCollDvTrack { cid, on } => SetCollDvTrack { cid, on },
+            WalTailLoss { shard, changes } => WalTailLoss { shard, changes },
             DedupKv {
                 shard,
                 puts,
@@ -238,7 +291,35 @@ impl TOp<'_> {
                 dels,
                 del_range,
             },
+            DedupRecord {
+                cid,
+                oid,
+                alg,
+                digest,
+                ts_ns,
+                ev,
+                expect,
+            } => DedupRecord {
+                cid,
+                oid,
+                alg,
+                digest,
+                ts_ns,
+                ev,
+                expect,
+            },
+            DedupRecordDel {
+                shard,
+                key,
+                incarnation,
+            } => DedupRecordDel {
+                shard,
+                key,
+                incarnation,
+            },
             Touch { cid, oid } => Touch { cid, oid },
+            PendDel { cid, oid } => PendDel { cid, oid },
+            LinkPunch { cid, oid } => LinkPunch { cid, oid },
             Reformat {
                 cid,
                 oid,
@@ -317,6 +398,7 @@ impl TOp<'_> {
                 run: KvRunData {
                     n: run.n,
                     ents: b(run.ents),
+                    validated: run.validated,
                 },
             },
             OmapRmKeys { cid, oid, keys } => OmapRmKeys {
@@ -360,8 +442,13 @@ impl TOp<'_> {
             | RmColl { .. }
             | SetCollBits { .. }
             | SetCollDvTrack { .. }
-            | DedupKv { .. } => [None, None],
+            | WalTailLoss { .. }
+            | DedupKv { .. }
+            | DedupRecordDel { .. } => [None, None],
             Touch { cid, oid }
+            | PendDel { cid, oid }
+            | LinkPunch { cid, oid }
+            | DedupRecord { cid, oid, .. }
             | Reformat { cid, oid, .. }
             | Write { cid, oid, .. }
             | Zero { cid, oid, .. }
@@ -389,6 +476,9 @@ impl TOp<'_> {
             | SetCollBits { cid, .. }
             | SetCollDvTrack { cid, .. }
             | Touch { cid, .. }
+            | PendDel { cid, .. }
+            | LinkPunch { cid, .. }
+            | DedupRecord { cid, .. }
             | Reformat { cid, .. }
             | Write { cid, .. }
             | Zero { cid, .. }
@@ -405,17 +495,23 @@ impl TOp<'_> {
             | OmapRmKeyRange { cid, .. }
             | OmapClear { cid, .. }
             | OmapSetHeader { cid, .. } => [Some(cid), None],
-            DedupKv { .. } => [None, None],
+            WalTailLoss { .. } | DedupKv { .. } | DedupRecordDel { .. } => [None, None],
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OTxn<'a> {
+    /// Local write-cache admission tickets, applied after all object ops.
+    pub cache_writes: Vec<(CollT, Ghobject, u64)>,
     pub ops: Vec<TOp<'a>>,
     /// System-class txn: may use the meta and data reserves (ADR 0021 amendment 6). Set for work that was already
     /// admitted (`Store::write_room`) or must always succeed (PG state, replica applies).
     pub sys: bool,
+    /// Sorted eligible input op indices. `None` denotes direct client object operations;
+    /// adapters must supply explicit indices, including an empty list for internal work.
+    /// Independent of allocation/WAL reserve privileges.
+    pub debt_ops: Option<Vec<usize>>,
     /// The caller asserts this txn starts freeing space (PG removal marker; adr 0021 S4): staged as a pure shrink when it
     /// adds nothing but PG bookkeeping (pgmeta omap), like a txn with a remove op.
     pub frees: bool,
@@ -425,6 +521,13 @@ pub struct OTxn<'a> {
     /// Payload buffers the writes of this txn borrow from, with their receive-pass block crcs when known (adr 0061
     /// am. 4): staging writes them to the device by reference and reuses the crcs (no copy, no crc pass).
     pub payloads: Payloads,
+    /// Queue UNREF (dedup linking, doc/spec/dedup-linking.md 8): every link this txn removes (`RmAttr` / `RmAttrs` of the
+    /// link attr, removal of a linked object, also as the replaced destination of `Clone` / `MoveRename`, rename of a
+    /// linked object into a stash generation) appends an UNREF queue record (`super::dedup::T_UNREF`) to the same shard
+    /// txn. Set only for PG-log-driven unlinks (a PG op txn on the primary and every replica / shard, a removal step of a
+    /// PG whose pool is gone); recovery pushes, stray and merge-source removals leave it off (the authoritative copy
+    /// still holds the link).
+    pub unref: bool,
 }
 
 /// [`OTxn::payloads`]: a hint, not content (always equal).
@@ -439,13 +542,36 @@ impl PartialEq for Payloads {
 impl Eq for Payloads {}
 
 impl<'a> OTxn<'a> {
+    /// Only native client-object omap mutations can incur structural debt.
+    pub fn debt_op(&self, index: usize) -> bool {
+        if self
+            .debt_ops
+            .as_ref()
+            .is_some_and(|ops| ops.binary_search(&index).is_err())
+        {
+            return false;
+        }
+        matches!(&self.ops[index],
+            TOp::OmapSetKeys { cid: CollT::Pg(_), oid, .. }
+            | TOp::OmapSetRun { cid: CollT::Pg(_), oid, .. }
+            | TOp::OmapRmKeys { cid: CollT::Pg(_), oid, .. }
+            | TOp::OmapRmKeyRange { cid: CollT::Pg(_), oid, .. }
+            | TOp::OmapClear { cid: CollT::Pg(_), oid }
+            | TOp::Remove { cid: CollT::Pg(_), oid }
+            | TOp::Clone { cid: CollT::Pg(_), dst: oid, .. }
+            | TOp::MoveRename { dcid: CollT::Pg(_), doid: oid, .. } if !oid.is_pgmeta())
+    }
+
     /// Keep immutable write owners when translating a queued input once.
     pub(crate) fn shared(self, owners: &[bytes::Bytes]) -> OTxn<'static> {
         OTxn {
+            cache_writes: self.cache_writes,
             sys: self.sys,
+            debt_ops: self.debt_ops,
             frees: self.frees,
             comp: self.comp,
             payloads: self.payloads,
+            unref: self.unref,
             ops: self
                 .ops
                 .into_iter()
@@ -466,13 +592,32 @@ impl<'a> OTxn<'a> {
             })
             .collect()
     }
+    /// Owned continuation of a parked txn. The write bytes stay views of the allocations they were borrowed from: the
+    /// txn's payload owners (adr 0061 am. 4) are handed to `Data::retained`, so a parked write is still written by
+    /// reference and its receive-pass block crcs still apply; only bytes outside a payload are copied. The payload
+    /// hints travel with them (their owners keep those allocations alive).
     pub(crate) fn owned(&self) -> OTxn<'static> {
+        let owners = super::budget::payload_owners(
+            self.payloads
+                .0
+                .iter()
+                .map(|p| p.owner.clone())
+                .collect::<Vec<_>>(),
+        );
         OTxn {
-            ops: self.ops.clone().into_iter().map(TOp::into_owned).collect(),
+            ops: self
+                .ops
+                .clone()
+                .into_iter()
+                .map(|op| op.into_retained(&owners))
+                .collect(),
+            cache_writes: self.cache_writes.clone(),
             sys: self.sys,
+            debt_ops: self.debt_ops.clone(),
             frees: self.frees,
             comp: self.comp,
-            payloads: Payloads::default(),
+            payloads: self.payloads.clone(),
+            unref: self.unref,
         }
     }
 
@@ -510,6 +655,14 @@ impl<'a> OTxn<'a> {
 
     pub fn new() -> Self {
         OTxn::default()
+    }
+    /// Internal work starts with no eligible mutations. Translators explicitly tag
+    /// client/repop operations when composing them with bookkeeping. Does not grant reserves.
+    pub fn internal() -> Self {
+        Self {
+            debt_ops: Some(Vec::new()),
+            ..Self::default()
+        }
     }
     pub fn push(&mut self, op: TOp<'a>) -> &mut Self {
         self.ops.push(op);

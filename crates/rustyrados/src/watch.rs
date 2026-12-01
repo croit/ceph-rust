@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -76,7 +76,7 @@ impl ContextualControlRequest {
     pub(crate) fn charge(&self) -> Option<u64> {
         self.operation
             .charge()?
-            .checked_add((self.context.snapshots.capacity() as u64).checked_mul(8)?)
+            .checked_add((self.context.snapshots.len() as u64).checked_mul(8)?)
     }
     pub fn validate(&self) -> Result<(), AdmissionError> {
         self.operation.validate()?;
@@ -273,10 +273,36 @@ struct Entry {
     suspended: bool,
     removing: bool,
     faulted: bool,
+    /// A failure was reported since the last successful reconnect or delivery: it gates the next
+    /// report, while `error` is the one the application has not polled yet.
+    reported: bool,
     error: Option<WatchError>,
     notify_id: Option<u64>,
     final_seen: bool,
     charge: u64,
+}
+
+impl Entry {
+    /// Whether `osd`/`session` is this registration's current ingress source: its route matches and it still takes
+    /// input (not faulted, not suspended or on its way out).
+    fn accepts_source(&self, osd: i32, session: u64) -> bool {
+        !self.faulted
+            && !self.suspended
+            && self
+                .route
+                .is_some_and(|r| r.osd == osd && r.session == session)
+    }
+    /// Record a failure of this entry; true when this call queued it, so the caller pushes the slot
+    /// for [`WatchRegistry::poll_error`]. An error the application has not polled yet keeps its
+    /// slot (a later fault only refreshes its code), and one already reported since the last
+    /// reconnect or delivery is not repeated.
+    fn set_error(&mut self, reason: WatchError) -> bool {
+        if self.reported {
+            return false;
+        }
+        self.reported = true;
+        self.error.replace(reason).is_none()
+    }
 }
 
 /// Single-owner event broker. No callbacks or automatic ACKs; errors reserve one bit
@@ -285,11 +311,15 @@ struct Entry {
 pub struct WatchRegistry {
     domain: u64,
     slots: Vec<Option<Entry>>,
+    /// cookie -> slot: WATCH_NOTIFY ingest and cookie lookups cost one hash, not a scan of the watches.
+    by_cookie: foldhash::HashMap<u64, usize>,
     /// Occupied `slots`: the idle checks an owner runs every turn are O(1) without watches.
     occupied: usize,
-    /// Entries holding an untaken `error`: the error poll and the pending check an owner runs every turn are O(1)
-    /// until a watch faults (the slots are scanned only while one is set).
+    /// Entries holding an untaken `error`: the error poll and the pending check an owner runs every turn are O(1).
     errors: usize,
+    /// Slots in first-fault order, one entry per error this registry recorded: the error poll takes the oldest
+    /// without scanning and skips entries that were cleared or removed since (amortized O(1) per poll).
+    error_slots: std::collections::VecDeque<usize>,
     events: VecDeque<(u64, Option<u64>, WatchEvent)>,
     event_clock: u64,
     event_sequence: u64,
@@ -300,6 +330,10 @@ pub struct WatchRegistry {
     max_event_capacity: Option<u64>,
     elastic_registrations: bool,
     elastic_events: bool,
+    /// Test-only count of slot visits of the per-event paths ([`Self::ingest`], [`Self::handle_for_cookie`],
+    /// [`Self::poll_error`]): one per call whatever the watch count.
+    #[cfg(test)]
+    probes: std::cell::Cell<usize>,
     _owner: PhantomData<Rc<()>>,
 }
 impl WatchRegistry {
@@ -365,8 +399,13 @@ impl WatchRegistry {
         Some(Self {
             domain,
             slots: (0..capacity).map(|_| None).collect(),
+            by_cookie: foldhash::HashMap::with_capacity_and_hasher(
+                capacity,
+                foldhash::fast::RandomState::default(),
+            ),
             occupied: 0,
             errors: 0,
+            error_slots: VecDeque::new(),
             events: VecDeque::with_capacity(event_limit),
             event_sequence: 0,
             event_clock: 0,
@@ -377,6 +416,8 @@ impl WatchRegistry {
             max_event_capacity,
             elastic_registrations: false,
             elastic_events: false,
+            #[cfg(test)]
+            probes: std::cell::Cell::new(0),
             _owner: PhantomData,
         })
     }
@@ -469,6 +510,7 @@ impl WatchRegistry {
         let charge = charge.unwrap();
         self.charged += charge;
         self.occupied += 1;
+        self.by_cookie.insert(cookie, slot);
         self.slots[slot] = Some(Entry {
             handle,
             target,
@@ -479,6 +521,7 @@ impl WatchRegistry {
             suspended: false,
             removing: false,
             faulted: false,
+            reported: false,
             error: None,
             notify_id: None,
             final_seen: false,
@@ -501,10 +544,13 @@ impl WatchRegistry {
             .map(|e| &e.target)
     }
     pub fn handle_for_cookie(&self, cookie: u64) -> Option<WatchHandle> {
+        #[cfg(test)]
+        self.probes.set(self.probes.get() + 1);
+        let slot = *self.by_cookie.get(&cookie)?;
         self.slots
-            .iter()
-            .flatten()
-            .find(|e| e.handle.cookie == cookie)
+            .get(slot)
+            .and_then(Option::as_ref)
+            .filter(|e| e.handle.cookie == cookie)
             .map(|e| e.handle)
     }
     pub fn route(&self, handle: WatchHandle) -> Option<ReadRoute> {
@@ -534,11 +580,25 @@ impl WatchRegistry {
             .and_then(Option::as_ref)
             .is_some_and(|e| e.handle == handle && !e.faulted && !e.removing)
     }
+    /// Whether `osd`/`session` is `handle`'s current ingress source: an event or a server DISCONNECT from any other
+    /// OSD or session (a route the watch already left, a removed or suspended registration) is stale.
+    pub fn accepts_source(&self, handle: WatchHandle, osd: i32, session: u64) -> bool {
+        self.slots
+            .get(handle.slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.handle == handle && e.accepts_source(osd, session))
+    }
     pub fn fault_all(&mut self, reason: WatchError) {
-        for e in self.slots.iter_mut().flatten().filter(|e| !e.faulted) {
+        for (slot, entry) in self.slots.iter_mut().enumerate() {
+            let Some(e) = entry.as_mut().filter(|e| !e.faulted) else {
+                continue;
+            };
             e.connected = false;
             e.faulted = true;
-            self.errors += usize::from(e.error.replace(reason).is_none());
+            if e.set_error(reason) {
+                self.errors += 1;
+                self.error_slots.push_back(slot);
+            }
         }
         for (_, _, event) in self.events.drain(..) {
             self.charged -= event.charge();
@@ -546,12 +606,18 @@ impl WatchRegistry {
         }
     }
     pub fn fault(&mut self, handle: WatchHandle, reason: WatchError) -> Result<(), WatchError> {
-        let e = self.entry(handle)?;
-        if !e.faulted {
+        let first = {
+            let e = self.entry(handle)?;
+            if e.faulted {
+                return Ok(());
+            }
             e.connected = false;
             e.faulted = true;
-            let first = e.error.replace(reason).is_none();
-            self.errors += usize::from(first);
+            e.set_error(reason)
+        };
+        if first {
+            self.errors += 1;
+            self.error_slots.push_back(handle.slot);
         }
         Ok(())
     }
@@ -629,15 +695,21 @@ impl WatchRegistry {
         Ok(())
     }
     pub fn fault_unsuspended_route(&mut self, osd: i32, session: u64, reason: WatchError) {
-        for e in self.slots.iter_mut().flatten().filter(|e| {
-            e.route
-                .is_some_and(|r| r.osd == osd && r.session == session)
-                && !e.faulted
-                && !e.suspended
-        }) {
+        for (slot, entry) in self.slots.iter_mut().enumerate() {
+            let Some(e) = entry.as_mut().filter(|e| {
+                e.route
+                    .is_some_and(|r| r.osd == osd && r.session == session)
+                    && !e.faulted
+                    && !e.suspended
+            }) else {
+                continue;
+            };
             e.connected = false;
             e.faulted = true;
-            self.errors += usize::from(e.error.replace(reason).is_none());
+            if e.set_error(reason) {
+                self.errors += 1;
+                self.error_slots.push_back(slot);
+            }
         }
     }
     /// Local ingress cutoff after UNWATCH admission, preserving payloads and first error.
@@ -714,16 +786,13 @@ impl WatchRegistry {
         msg: MWatchNotify,
         time: Option<u64>,
     ) -> Result<bool, WatchError> {
-        let Some(slot) = self
-            .slots
-            .iter()
-            .position(|e| e.as_ref().is_some_and(|e| e.handle.cookie == msg.cookie))
-        else {
+        #[cfg(test)]
+        self.probes.set(self.probes.get() + 1);
+        let Some(slot) = self.by_cookie.get(&msg.cookie).copied() else {
             return Ok(false);
         };
         let e = self.slots[slot].as_mut().unwrap();
-        if e.route.is_none_or(|r| r.osd != osd || r.session != session) || e.faulted || e.suspended
-        {
+        if !e.accepts_source(osd, session) {
             return Ok(false);
         }
         if msg.msg_ver != 1 {
@@ -733,8 +802,10 @@ impl WatchRegistry {
             notify::DISCONNECT if e.kind == WatchKind::Watch => {
                 e.connected = false;
                 e.faulted = true;
-                let first = e.error.replace(WatchError::Disconnected).is_none();
-                self.errors += usize::from(first);
+                if e.set_error(WatchError::Disconnected) {
+                    self.errors += 1;
+                    self.error_slots.push_back(slot);
+                }
                 return Ok(true);
             }
             notify::NOTIFY
@@ -807,27 +878,62 @@ impl WatchRegistry {
         Ok(true)
     }
     pub fn fault_route(&mut self, osd: i32, session: u64, reason: WatchError) {
-        for e in self.slots.iter_mut().flatten().filter(|e| {
-            e.route
-                .is_some_and(|r| r.osd == osd && r.session == session)
-                && !e.faulted
-        }) {
+        for (slot, entry) in self.slots.iter_mut().enumerate() {
+            let Some(e) = entry.as_mut().filter(|e| {
+                e.route
+                    .is_some_and(|r| r.osd == osd && r.session == session)
+                    && !e.faulted
+            }) else {
+                continue;
+            };
             e.connected = false;
             e.faulted = true;
-            self.errors += usize::from(e.error.replace(reason).is_none());
+            if e.set_error(reason) {
+                self.errors += 1;
+                self.error_slots.push_back(slot);
+            }
+        }
+    }
+    /// Report a non-terminal watch error (stock `last_error`): delivery, route and generation stay
+    /// live so notifications keep arriving, and a later successful reconnect clears it.
+    pub fn report_error(
+        &mut self,
+        handle: WatchHandle,
+        reason: WatchError,
+    ) -> Result<(), WatchError> {
+        let e = self.entry(handle)?;
+        if e.removing {
+            return Err(WatchError::Stale);
+        }
+        if e.set_error(reason) {
+            self.errors += 1;
+            self.error_slots.push_back(handle.slot);
+        }
+        Ok(())
+    }
+    /// A successful reconnect re-arms error reporting. An error the application has not polled yet
+    /// stays queued: only [`Self::poll_error`] takes it, exactly once.
+    pub fn clear_error(&mut self, handle: WatchHandle) {
+        if let Ok(e) = self.entry(handle) {
+            e.reported = false;
         }
     }
     pub fn poll_error(&mut self) -> Option<(WatchHandle, WatchError)> {
-        if self.errors == 0 {
-            return None;
+        // Stale indices (a cleared, removed or already delivered error) are consumed here: the queue
+        // stays bounded by the pending errors instead of growing with every error/clear cycle.
+        while let Some(slot) = self.error_slots.pop_front() {
+            #[cfg(test)]
+            self.probes.set(self.probes.get() + 1);
+            let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+                continue;
+            };
+            if let Some(error) = entry.error.take() {
+                entry.reported = false;
+                self.errors -= 1;
+                return Some((entry.handle, error));
+            }
         }
-        let taken = self
-            .slots
-            .iter_mut()
-            .flatten()
-            .find_map(|e| e.error.take().map(|error| (e.handle, error)));
-        self.errors -= usize::from(taken.is_some());
-        taken
+        None
     }
     pub fn poll(&mut self) -> Option<WatchEvent> {
         let (_, _, event) = self.events.pop_front()?;
@@ -847,6 +953,9 @@ impl WatchRegistry {
             }
         });
         let entry = self.slots[handle.slot].take().unwrap();
+        self.by_cookie.remove(&handle.cookie());
+        // The slot is recycled at once; a queued index of its error would outlive the registration.
+        self.error_slots.retain(|&slot| slot != handle.slot);
         self.occupied -= 1;
         self.errors -= usize::from(entry.error.is_some());
         self.charged -= entry.charge;
@@ -904,6 +1013,125 @@ mod tests {
         assert_eq!(registry.event_watermark(), mark);
         assert!(registry.poll().is_some());
         assert!(registry.poll().is_none());
+    }
+    /// RADOS-7: repeated error/clear cycles must not grow the slot index behind the pending errors,
+    /// and stale indices of removed or delivered errors are consumed by the poll.
+    #[test]
+    fn error_and_clear_cycles_keep_the_error_slot_queue_bounded() {
+        let mut r = WatchRegistry::new(2, 1, 4096).unwrap();
+        let handle = r
+            .reserve(
+                Target {
+                    pool: 1,
+                    object: vec![1],
+                    namespace: vec![],
+                    locator: vec![],
+                },
+                ReadRoute {
+                    direct_read: false,
+                    base_pool: 1,
+                    osd: 2,
+                    session: 3,
+                    pg: Default::default(),
+                    hash: 0,
+                    epoch: 1,
+                    features: 0,
+                    generation: 1,
+                    pool: crate::PoolRoute::Replicated,
+                },
+                WatchKind::Watch,
+            )
+            .unwrap();
+        for _ in 0..1000 {
+            r.report_error(handle, WatchError::Disconnected).unwrap();
+            r.clear_error(handle);
+        }
+        assert!(
+            r.error_slots.len() <= 1,
+            "one unpolled error keeps one slot, not one per cycle: {}",
+            r.error_slots.len()
+        );
+        assert_eq!(r.poll_error(), Some((handle, WatchError::Disconnected)));
+        assert!(r.error_slots.is_empty());
+        // An error taken with its entry leaves a stale index that the next poll consumes.
+        r.report_error(handle, WatchError::Disconnected).unwrap();
+        r.remove(handle).unwrap();
+        assert_eq!(r.poll_error(), None);
+        assert!(r.error_slots.is_empty());
+    }
+    /// A removed registration takes its queued error index with it: reserve -> fault -> remove, repeated without a
+    /// poll, must not grow the queue (the slot is recycled long before the index surfaces).
+    #[test]
+    fn removing_a_faulted_watch_leaves_no_error_index_behind() {
+        let mut r = WatchRegistry::new(1, 1, 4096).unwrap();
+        let route = ReadRoute {
+            direct_read: false,
+            base_pool: 1,
+            osd: 2,
+            session: 3,
+            pg: Default::default(),
+            hash: 0,
+            epoch: 1,
+            features: 0,
+            generation: 1,
+            pool: crate::PoolRoute::Replicated,
+        };
+        let target = Target {
+            pool: 1,
+            object: vec![1],
+            namespace: vec![],
+            locator: vec![],
+        };
+        for _ in 0..64 {
+            let handle = r.reserve(target.clone(), route, WatchKind::Watch).unwrap();
+            r.fault(handle, WatchError::Disconnected).unwrap();
+            r.remove(handle).unwrap();
+            assert!(
+                r.error_slots.is_empty(),
+                "a removed registration keeps no error index"
+            );
+        }
+        assert_eq!(r.poll_error(), None);
+    }
+    /// RADOS-4: a successful reconnect does not erase an error the application has not polled; it
+    /// only re-arms reporting, so the queued error is delivered exactly once.
+    #[test]
+    fn a_reported_error_survives_a_reconnect_until_it_is_polled() {
+        let mut r = WatchRegistry::new(2, 1, 4096).unwrap();
+        let handle = r
+            .reserve(
+                Target {
+                    pool: 1,
+                    object: vec![1],
+                    namespace: vec![],
+                    locator: vec![],
+                },
+                ReadRoute {
+                    direct_read: false,
+                    base_pool: 1,
+                    osd: 2,
+                    session: 3,
+                    pg: Default::default(),
+                    hash: 0,
+                    epoch: 1,
+                    features: 0,
+                    generation: 1,
+                    pool: crate::PoolRoute::Replicated,
+                },
+                WatchKind::Watch,
+            )
+            .unwrap();
+        r.report_error(handle, WatchError::Disconnected).unwrap();
+        // The reconnect (a successful RECONNECT clears the lifecycle's last_error) re-arms reporting.
+        r.clear_error(handle);
+        assert!(r.has_pending_events());
+        assert_eq!(r.poll_error(), Some((handle, WatchError::Disconnected)));
+        assert_eq!(r.poll_error(), None);
+        assert!(!r.has_pending_events());
+        // A failure after the poll is reported again.
+        r.report_error(handle, WatchError::Disconnected).unwrap();
+        assert_eq!(r.poll_error(), Some((handle, WatchError::Disconnected)));
+        assert_eq!(r.poll_error(), None);
     }
     #[test]
     fn error_count_tracks_set_taken_and_removed_errors() {
@@ -1308,5 +1536,39 @@ mod compatible_resource_tests {
         assert_eq!(r.entry(h).unwrap().notify_id, None);
         assert_eq!(r.event_bytes, 0);
         assert!(r.poll().is_none());
+    }
+
+    /// 4096 watches: a WATCH_NOTIFY, a cookie lookup and an error poll each visit exactly one slot, so the
+    /// per-event cost is the same as with a single watch (the scans were O(watches) per event).
+    #[test]
+    fn per_event_work_does_not_grow_with_the_watch_count() {
+        for count in [1usize, 4096] {
+            let mut r = WatchRegistry::new(count, 1, 1 << 24).unwrap();
+            let handles: Vec<WatchHandle> = (0..count)
+                .map(|_| r.reserve(target(), route(), WatchKind::Watch).unwrap())
+                .collect();
+            for n in 0..count.min(64) {
+                let handle = handles[(n * 73) % count];
+                let probes = r.probes.get();
+                assert_eq!(r.handle_for_cookie(handle.cookie()), Some(handle));
+                let notify = MWatchNotify {
+                    msg_ver: 1,
+                    opcode: notify::NOTIFY,
+                    cookie: handle.cookie(),
+                    notify_id: 1,
+                    ..Default::default()
+                };
+                assert_eq!(r.on_event(2, 3, notify), Ok(true));
+                assert!(r.poll().is_some());
+                assert!(r.poll_error().is_none());
+                assert_eq!(r.probes.get() - probes, 2);
+            }
+            r.fault(handles[0], WatchError::Disconnected).unwrap();
+            let probes = r.probes.get();
+            assert_eq!(r.poll_error().map(|(handle, _)| handle), Some(handles[0]));
+            assert_eq!(r.probes.get() - probes, 1);
+            assert!(r.poll_error().is_none());
+            assert_eq!(r.handle_for_cookie(handles[0].cookie()), Some(handles[0]));
+        }
     }
 }

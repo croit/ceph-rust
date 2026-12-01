@@ -70,6 +70,10 @@ fn ec_map_sc(
     acting: [i32; 3],
     sub_chunks: u32,
 ) -> peering::MapHandle {
+    ec_synth_map(epoch, overwrites, acting, sub_chunks).into_handle()
+}
+
+fn ec_synth_map(epoch: u32, overwrites: bool, acting: [i32; 3], sub_chunks: u32) -> SynthMap {
     let mut m = SynthMap::new(epoch);
     for o in [PRIM, OTHER, ME, 4] {
         m = m.with_osd(o, 1);
@@ -92,7 +96,7 @@ fn ec_map_sc(
     for seed in 0..16 {
         m.up_override.insert(PgT::new(POOL, seed), acting.to_vec());
     }
-    m.into_handle()
+    m
 }
 
 /// One OSD (this one) plus the classic primary model.
@@ -104,6 +108,7 @@ struct H {
     tid: u64,
     epoch: u32,
     notices: Vec<String>,
+    fatals: Vec<(SpgT, &'static str)>,
 }
 
 impl H {
@@ -116,8 +121,15 @@ impl H {
     }
 
     fn with_sc(overwrites: bool, acting: [i32; 3], sub_chunks: u32) -> H {
+        H::with_map(ec_map_sc(5, overwrites, acting, sub_chunks), false)
+    }
+
+    fn with_map(map: peering::MapHandle, optimized: bool) -> H {
         let mut cfg = Config::new(ME);
         cfg.ec_enable = ec::EcEnable::All;
+        if optimized {
+            cfg.ec_enable_optimized = ec::EcEnable::All;
+        }
         let mut h = H {
             set: PgSet::new(cfg),
             store: MemStore::new(),
@@ -126,12 +138,11 @@ impl H {
             tid: 100,
             epoch: 5,
             notices: vec![],
+            fatals: vec![],
         };
-        let acts = h.set.handle_map(
-            h.now,
-            ec_map_sc(5, overwrites, acting, sub_chunks),
-            &h.store,
-        );
+        // an EC shard read outside a refusable run would wait for the device in the daemon (adr 0756 step 8)
+        h.store.nb_strict.set(true);
+        let acts = h.set.handle_map(h.now, map, &h.store);
         h.run(acts);
         h
     }
@@ -142,8 +153,8 @@ impl H {
         while let Some(a) = q.pop_front() {
             match a {
                 Action::Send(s) => self.sent.push(*s),
+                Action::Fatal { spg, why } => self.fatals.push((spg, why)),
                 Action::Persist { spg, token, txn } => {
-                    use peering::PgStoreOps;
                     self.store.submit(spg, &txn);
                     let more = self.set.on_commit(self.now, spg, token, &self.store);
                     q.extend(more);
@@ -154,9 +165,14 @@ impl H {
     }
 
     fn msg(&mut self, body: impl Into<Body>) {
+        let a = self.msg_actions(body);
+        self.run(a);
+    }
+
+    fn msg_actions(&mut self, body: impl Into<Body>) -> Vec<Action> {
         self.tid += 1;
         self.now += 1000;
-        let a = self.set.handle_msg(
+        self.set.handle_msg(
             self.now,
             Inbound {
                 ingress: Default::default(),
@@ -166,8 +182,7 @@ impl H {
                 body: Box::new(body.into()),
             },
             &self.store,
-        );
-        self.run(a);
+        )
     }
 
     fn take(&mut self) -> Vec<peering::Send> {
@@ -285,20 +300,24 @@ impl H {
 
     /// Activation of an already up to date (or rewound) shard: MOSDPGInfo2 with the auth `last_update`.
     fn activate_info(&mut self, last_update: Eversion) {
+        let m = self.activation_info(last_update);
+        self.msg(Body::Peering(m.into()));
+    }
+
+    fn activation_info(&self, last_update: Eversion) -> MOSDPGInfo2 {
         let mut info = PgInfo::new(spg_me());
         info.history = self.history();
         info.last_epoch_started = self.epoch;
         info.last_update = last_update;
         info.last_complete = last_update;
-        let m = MOSDPGInfo2 {
+        MOSDPGInfo2 {
             spgid: spg_me(),
             epoch_sent: self.epoch,
             min_epoch: self.epoch,
             info,
             lease: None,
             lease_ack: None,
-        };
-        self.msg(Body::Peering(PeeringMsg::from(m)));
+        }
     }
 
     fn write_op(
@@ -310,6 +329,20 @@ impl H {
         trim_to: Eversion,
         backfill: bool,
     ) -> u64 {
+        let (tid, acts) = self.write_actions(at, entry, txn, pct, trim_to, backfill);
+        self.run(acts);
+        tid
+    }
+
+    fn write_actions(
+        &mut self,
+        at: Eversion,
+        entry: LogEntry,
+        txn: Vec<u8>,
+        pct: Eversion,
+        trim_to: Eversion,
+        backfill: bool,
+    ) -> (u64, Vec<Action>) {
         let tid = self.tid + 1000;
         let m = MOSDECSubOpWrite {
             pgid: spg_me(),
@@ -326,12 +359,12 @@ impl H {
                 tid,
                 reqid: Default::default(),
                 soid: entry.soid.clone(),
-                stats: Default::default(),
+                stats: default_stats(),
                 txn_middle: Bytes::new(),
                 txn_data: Bytes::from(txn),
                 at_version: at,
                 trim_to,
-                log_entries: vec![entry],
+                logbl: denc::to_vec(&vec![entry]).expect("entries").into(),
                 temp_added: Default::default(),
                 temp_removed: Default::default(),
                 updated_hit_set_history: None,
@@ -341,8 +374,7 @@ impl H {
             min_epoch: self.epoch,
             trace: [0; 3],
         };
-        self.msg(Body::Ec(m.into()));
-        tid
+        (tid, self.msg_actions(Body::Ec(m.into())))
     }
 
     /// Dummy roll-forward op (no entries, no transaction), ec.md 11.1 step 5.
@@ -363,12 +395,12 @@ impl H {
                 tid,
                 reqid: Default::default(),
                 soid: Hobject::default(),
-                stats: Default::default(),
+                stats: default_stats(),
                 txn_middle: Bytes::new(),
                 txn_data: Bytes::from(Transaction::new().encode_v9().unwrap()),
                 at_version: Eversion::default(),
                 trim_to,
-                log_entries: vec![],
+                logbl: Bytes::from_static(&EMPTY_LOG),
                 temp_added: Default::default(),
                 temp_removed: Default::default(),
                 updated_hit_set_history: None,
@@ -991,7 +1023,6 @@ fn subread_and_l0_hinfo_check() {
     assert_eq!(r.buffers_read[&o][1].1.as_ref(), &A[10..30]);
 
     // corrupt the shard bytes underneath: the whole-shard read fails the recorded hash
-    use peering::PgStoreOps;
     let mut st = h.store.clone();
     let bad = txn(|t, c| {
         let live = t.obj(&gh(&o, LIVE));
@@ -1024,7 +1055,6 @@ fn subread_and_l0_hinfo_check() {
 /// L1 overwrite metadata legitimately clears hashes; whole-shard reads must not run the L0 validator.
 #[test]
 fn subread_l1_accepts_cleared_hash_vector() {
-    use peering::PgStoreOps;
     let mut h = H::new(true);
     h.activate_empty();
     h.take();
@@ -1322,6 +1352,79 @@ fn foreign_and_stale_subops_are_dropped() {
     assert!(!h.store.objects(spg_me()).contains_key(&o));
 }
 
+/// A well-formed denc envelope whose body the `pg_stat_t` decoder refuses (a `struct_compat` above ours): an
+/// undecodable `stats` of a sub-write, still a legal opaque envelope on the wire.
+fn undecodable_stats() -> Bytes {
+    let mut e = vec![pgwire::PgStat::STRUCT_V, pgwire::PgStat::STRUCT_COMPAT + 1];
+    e.extend_from_slice(&0u32.to_le_bytes());
+    e.into()
+}
+
+fn temp_obj(name: &str) -> Hobject {
+    Hobject {
+        pool: Hobject::temp_pool(POOL as i64),
+        ..obj(name)
+    }
+}
+
+/// An EC sub-write whose `stats` do not decode fail-stops (classic throws, the OSD goes down) but only after the whole
+/// message is decoded: the temp set and the pending transaction are untouched, so a bad message changes no state before
+/// the fatal action (prime safety).
+#[test]
+fn ec_sub_write_undecodable_stats_mutates_nothing() {
+    let mut h = H::new(true);
+    h.activate_empty();
+    h.take();
+    // both temp sets of the sub-write would mutate: one inserts, one removes (and queues a RemoveObject, not applied)
+    let (added, removed) = (temp_obj("staged"), temp_obj("consumed"));
+    let temps_before = h.pg().temps().clone();
+    let txn_before = h.pg().pending_txn().len();
+    let m = MOSDECSubOpWrite {
+        pgid: spg_me(),
+        map_epoch: h.epoch,
+        op: ECSubWrite {
+            from: PgShard {
+                osd: PRIM,
+                shard: ShardId(0),
+            },
+            tid: 4242,
+            stats: undecodable_stats(),
+            txn_data: Bytes::from(Transaction::new().encode_v9().unwrap()),
+            logbl: Bytes::from_static(&EMPTY_LOG),
+            temp_added: [added].into(),
+            temp_removed: [removed].into(),
+            backfill_or_async_recovery: true,
+            ..Default::default()
+        },
+        min_epoch: h.epoch,
+        trace: [0; 3],
+    };
+    h.msg(Body::Ec(m.into()));
+    assert_eq!(
+        h.fatals,
+        vec![(spg_me(), "ec write: pg stats do not decode")]
+    );
+    assert_eq!(
+        h.pg().temps(),
+        &temps_before,
+        "temps changed before the fatal"
+    );
+    assert_eq!(
+        h.pg().pending_txn().len(),
+        txn_before,
+        "ops queued before the fatal: {:?}",
+        h.pg().pending_txn()
+    );
+    assert!(
+        !h.pg()
+            .pending_txn()
+            .iter()
+            .any(|o| matches!(o, peering::StoreOp::RemoveObject(_))),
+        "a temp removal was queued before the fatal"
+    );
+    assert!(h.take().is_empty(), "a refused sub-write is never acked");
+}
+
 /// The kill switch is off by default: a supported pool is as passive as an unsupported one (bit for bit).
 #[test]
 fn kill_switch_off_is_silent() {
@@ -1342,6 +1445,96 @@ fn kill_switch_off_is_silent() {
     h.run(acts);
     h.activate_empty();
     assert!(h.set.pg(spg_me()).is_some());
+}
+
+#[test]
+fn delayed_commit_after_ec_reload_cannot_ack_replacement_write() {
+    check_delayed_commit_after_reload(H::new(true));
+}
+
+#[test]
+fn delayed_commit_after_optimized_ec_reload_cannot_ack_replacement_write() {
+    let mut map = ec_synth_map(5, true, [PRIM, ME, OTHER], 1);
+    let pool = map.pools.get_mut(&POOL).unwrap();
+    pool.ec_optimizations = true;
+    let ec = std::sync::Arc::make_mut(pool.ec.as_mut().unwrap());
+    ec.optimized = true;
+    ec.chunk_mapping = vec![0, 1, 2];
+    ec.nonprimary = vec![1];
+    ec.plugin = "isa".into();
+    ec.technique = "reed_sol_van".into();
+    check_delayed_commit_after_reload(H::with_map(map.into_handle(), true));
+}
+
+fn check_delayed_commit_after_reload(mut h: H) {
+    h.set.note_loaded();
+    h.activate_empty();
+    h.take();
+
+    let reload = |h: &mut H| {
+        let acts = h.set.set_ec_enable(h.now, ec::EcEnable::Off, &h.store);
+        h.run(acts);
+        assert!(h.set.pg(spg_me()).is_none());
+        let acts = h.set.set_ec_enable(h.now, ec::EcEnable::All, &h.store);
+        h.run(acts);
+        assert_eq!(h.pg().machine_state(), St::Stray);
+        let info = h.activation_info(h.pg().info().last_update);
+        let acts = h.msg_actions(Body::Peering(info.into()));
+        assert_eq!(h.pg().machine_state(), St::ReplicaActive);
+        acts
+    };
+    let write = |h: &mut H, o: &Hobject, v: Eversion| {
+        let e = entry(
+            o,
+            v,
+            Eversion::default(),
+            mod_desc(|b| {
+                b.create();
+            }),
+        );
+        h.write_actions(
+            v,
+            e,
+            create_txn(o, v, &A),
+            Eversion::default(),
+            Eversion::default(),
+            false,
+        )
+    };
+
+    // Both instances go through the same reload and equal-head activation so that their first
+    // writes would get the same token with the original per-PG counter.
+    let activation = reload(&mut h);
+    let old = obj("old");
+    let (_, old_write) = write(&mut h, &old, ev(5, 1));
+    h.run(activation);
+    let [Action::Persist { spg, token, txn }] = old_write.as_slice() else {
+        panic!("expected one old write transaction: {old_write:?}");
+    };
+    h.store.submit(*spg, txn); // visible at reload, but the PG callback is delayed
+    assert!(h.store.object(*spg, &old).is_some());
+    h.take();
+
+    let activation = reload(&mut h);
+    let new = obj("new");
+    let (tid, new_write) = write(&mut h, &new, ev(5, 2));
+    assert!(matches!(new_write.as_slice(), [Action::Persist { .. }]));
+    let is_committed = |s: &peering::Send| matches!(&s.body, Body::Ec(EcMsg::WriteReply(r)) if r.op.tid == tid && r.op.committed);
+    let pending = h.pg().in_flight_persists();
+    let acts = h.set.on_commit(h.now, *spg, *token, &h.store);
+    h.run(acts);
+    assert!(h.store.object(*spg, &new).is_none());
+    assert!(
+        !h.take().iter().any(is_committed),
+        "the retired PG's completion acknowledged the replacement write"
+    );
+    assert_eq!(h.pg().in_flight_persists(), pending);
+
+    h.run(activation);
+    h.run(new_write);
+    assert!(h.store.object(*spg, &new).is_some());
+    assert_eq!(h.take().iter().filter(|s| is_committed(s)).count(), 1);
+    assert!(h.fatals.is_empty(), "{:?}", h.fatals);
 }
 
 /// An EC PG led by this OSD (a pg_temp can make us primary despite primary-affinity 0): frozen, silent, and peers'
@@ -1426,7 +1619,6 @@ fn activation_collects_leaked_stash() {
         false,
     );
     // a leak: stash generation 77 that no entry mentions
-    use peering::PgStoreOps;
     let leak = txn(|t, c| {
         let s = t.obj(&gh(&o, 77));
         t.push(c, TxnOp::Touch { oid: s });
@@ -1448,6 +1640,102 @@ fn activation_collects_leaked_stash() {
     let st = h.store.stash(spg_me());
     assert_eq!(st.len(), 1, "{:?}", st.keys().collect::<Vec<_>>());
     assert!(st.keys().all(|(_, g)| *g == 2));
+}
+
+/// adr 0756 step 13: the activation's stash GC listing is form R. Cold, it waits as PG state — nothing removed, the PG
+/// in the store-wait set, the refused batch under one residency lease — and the store wake lists again and collects the
+/// leak; the strict store (on in `H`) would panic on a listing that waited inside the core.
+#[test]
+fn a_cold_stash_listing_waits_as_state_and_collects() {
+    let mut h = H::new(true);
+    h.activate_empty();
+    let o = obj("a");
+    let (v1, v2) = (ev(5, 1), ev(5, 2));
+    let e1 = entry(
+        &o,
+        v1,
+        Eversion::default(),
+        mod_desc(|b| {
+            b.create();
+        }),
+    );
+    h.write_op(
+        v1,
+        e1,
+        create_txn(&o, v1, &A),
+        Eversion::default(),
+        Eversion::default(),
+        false,
+    );
+    let e2 = entry(
+        &o,
+        v2,
+        v1,
+        mod_desc(|b| {
+            b.set_attrs(&old_attrs(&o, v1, C));
+            b.rollback_extents(2, &[(0, C)]);
+        }),
+    );
+    h.write_op(
+        v2,
+        e2,
+        overwrite_txn(&o, v2, &B),
+        v1,
+        Eversion::default(),
+        false,
+    );
+    // a leak: stash generation 77 that no entry mentions
+    let leak = txn(|t, c| {
+        let s = t.obj(&gh(&o, 77));
+        t.push(c, TxnOp::Touch { oid: s });
+    });
+    h.store.submit(
+        spg_me(),
+        &peering::StoreTxn {
+            ops: vec![peering::StoreOp::ApplyTxn {
+                middle: Bytes::new(),
+                data: leak.into(),
+            }],
+        },
+    );
+    assert_eq!(h.store.stash(spg_me()).len(), 2);
+    h.new_epoch(true, 3);
+    h.take();
+    // the activation's listing needs a store load that does not complete: it waits as state
+    h.store.read_waits.set(u32::MAX);
+    h.activate_info(v2);
+    h.take();
+    assert!(h.set.repops_waiting(), "the PG is in the store-wait set");
+    assert_eq!(
+        h.store.stash(spg_me()).len(),
+        2,
+        "nothing removed while the listing waits"
+    );
+    assert_eq!(
+        h.store.leases.borrow().len(),
+        1,
+        "the waiting batch holds one residency lease"
+    );
+    // the loads complete: the listing runs again and removes the leak, the entry's stash stays
+    h.store.read_waits.set(0);
+    let acts = h.set.retry_repops(h.now, &h.store);
+    h.run(acts);
+    h.take();
+    let st = h.store.stash(spg_me());
+    assert_eq!(st.len(), 1, "{:?}", st.keys().collect::<Vec<_>>());
+    assert!(st.keys().all(|(_, g)| *g == 2));
+    assert!(!h.set.repops_waiting(), "the wait ended");
+    assert!(
+        h.store.leases.borrow().is_empty(),
+        "the completed listing released its lease"
+    );
+    assert!(
+        h.notices
+            .iter()
+            .any(|n| n.contains("EC stash GC removed 1 leaked stash objects")),
+        "{:?}",
+        h.notices
+    );
 }
 
 /// pg_num increase: the shard PG splits like a replica: objects (and their stash) move to the child by hash, the
@@ -1784,7 +2072,6 @@ fn shard_pg_merge_keeps_our_shard() {
     h.take();
     assert!(h.set.pg(src).is_some(), "source PG active on our shard");
     let moved = Hobject::new(b"m", SnapId::NOSNAP, 0x0b, POOL as i64, b"");
-    use peering::PgStoreOps;
     let t = {
         let mut t = Transaction::new();
         let c = t.coll(&denc::types::CollT::Pg(src));
@@ -1857,7 +2144,6 @@ fn subread_empty_object_without_hinfo() {
     h.activate_empty();
     h.take();
     let (empty, full) = (obj("empty"), obj("full"));
-    use peering::PgStoreOps;
     let t = txn(|t, c| {
         let e = t.obj(&gh(&empty, LIVE));
         t.push(c, TxnOp::Touch { oid: e });
@@ -1959,7 +2245,6 @@ fn clay_subchunk_gather_reads() {
     let o = obj("clay");
     let data: Vec<u8> = (0..3 * C).map(|i| (i * 7 + i / 1000) as u8).collect();
     let d = leak(data.clone());
-    use peering::PgStoreOps;
     let t = txn(|t, c| {
         let live = t.obj(&gh(&o, LIVE));
         t.push(

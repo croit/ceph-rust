@@ -446,6 +446,7 @@ fn ec_opt_primary_rollback_delete_preserves_acknowledged_omap() {
         &mut ops,
         acknowledged,
         ctx,
+        &mut Vec::new(),
     )
     .unwrap();
     assert!(

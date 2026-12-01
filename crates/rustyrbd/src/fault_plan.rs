@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Shared crash model for the in-memory testkit stores (journal, migration).
@@ -64,7 +64,10 @@ impl FaultPlan {
 
     /// Count one durable mutation; fails past the crash point or at the
     /// configured failure.
-    pub(crate) fn record(&self) -> Result<(), i32> {
+    ///
+    /// A testkit store calls this at the start of every mutation it performs;
+    /// the call is the single gate for crash and live-failure models.
+    pub fn record(&self) -> Result<(), i32> {
         let before = self.mutations.fetch_add(1, Ordering::Relaxed);
         if before >= self.crash_after || self.fail_at == Some(before) {
             return Err(CRASH_ERRNO);

@@ -83,12 +83,12 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("admit: {e:?}"))?;
         if deadline_case {
             client
-                .set_deadline_us(token, client.monotonic_us() + 100_000)
+                .set_deadline_us(token, client.monotonic_us() + 100_000, 100_000)
                 .map_err(|e| format!("set deadline: {e:?}"))?;
         }
         if automatic {
             client
-                .set_deadline_us(token, client.monotonic_us() + 10_000_000)
+                .set_deadline_us(token, client.monotonic_us() + 10_000_000, 10_000_000)
                 .map_err(|e| format!("set recovery deadline: {e:?}"))?;
         }
         let dispatch = client

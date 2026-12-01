@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -335,6 +335,7 @@ fn keepalive() {
     events(&mut s);
     c.send_keepalive(t(5_000));
     exchange(&mut c, &mut s, t(5_001), &mut rng, 100);
+    // the peer echoes the caller's stamp: the ACK must carry the stamp that was sent, not a different clock
     assert!(events(&mut c).contains(&Event::KeepaliveAck { sec: 5, nsec: 0 }));
     // idle timeout faults the client; lossless_peer = standby when nothing is queued
     assert_eq!(c.next_timer(), Some(t(5_001 + 900_000)));
@@ -757,6 +758,47 @@ fn authenticated_frame_retains_ingress_ownership_and_faults_release_it() {
             }
         }
     }
+}
+
+/// OQ 140: a peer frame above the input lease's limit faults that connection (loud, `FrameTooLarge`), never aborts the
+/// core; a second connection fed through the same credits is unaffected.
+#[test]
+fn frame_above_the_input_limit_faults_only_its_connection() {
+    let credits = ingress::IngressCredits::with_limits(1, 4, 512);
+    let mut pairs = Vec::new();
+    for seed in [911, 912] {
+        let (_a, _b, mut client, mut server) =
+            secure_pair(vec![MODE_CRC], vec![MODE_CRC], &[9; 16], &[9; 16], 0);
+        exchange(&mut client, &mut server, t(1), &mut Rng(seed), 4096);
+        events(&mut client);
+        events(&mut server);
+        pairs.push((client, server));
+    }
+    let [(c0, s0), (c1, s1)] = &mut pairs[..] else {
+        unreachable!()
+    };
+    c0.send_message(msg(77, 42, 1024)); // front 1024 > limit 512
+    let wire = c0.poll_output();
+    let guard = ingress::InputGuard(credits.reserve(0, 64));
+    s0.on_bytes_guarded(&wire, t(2), guard);
+    let got = events(s0);
+    assert!(
+        got.iter().any(|e| matches!(
+            e,
+            Event::Fault(FaultReason::Frame(Error::FrameTooLarge(512)))
+        )),
+        "{got:?}"
+    );
+    assert!(msgs(&got).is_empty());
+    assert!(credits.idle());
+    // the other connection takes a frame within the limit
+    c1.send_message(msg(78, 42, 100));
+    let wire = c1.poll_output();
+    let guard = ingress::InputGuard(credits.reserve(0, 64));
+    s1.on_bytes_guarded(&wire, t(2), guard);
+    let got = events(s1);
+    assert_eq!(msgs(&got).len(), 1, "{got:?}");
+    assert!(!got.iter().any(|e| matches!(e, Event::Fault(_))));
 }
 
 #[test]

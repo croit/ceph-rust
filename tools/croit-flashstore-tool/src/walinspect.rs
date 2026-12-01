@@ -3,9 +3,9 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! `wal-inspect (--id N | --dev SPEC) [--shard N] [--preview-loss]`: READ-ONLY decode of each shard's write-ahead
 //! log ring without mounting and without writing. Reports, per unit, the lsn, acked_lsn, store_id, epoch and validity
-//! (crc ok / torn / foreign), per record the txn op summary (collection/PG, object, op kind, bytes), and where replay
-//! would stop and why (torn tail, data crc mismatch, WalLost witness). `--preview-loss` also lists the records a
-//! `--accept-wal-loss` cut would drop (the WalLost txns). OFFLINE like `fsck` (exit 3 while the OSD runs).
+//! (crc ok / torn / foreign), per record the txn op summary (collection/PG, object, op kind, bytes), and the raw
+//! ring's stop reason (torn unit, data CRC mismatch, unreadable WAL or data, or a WalLost witness).
+//! `--preview-loss` lists the decodable records behind the cut. OFFLINE like `fsck` (exit 3 while the OSD runs).
 //! Exit: 0 = the WAL would replay cleanly, 1 = it would refuse to mount (WalLost / undecodable / newer incarnation),
 //! 2 usage, 3 refused.
 use crate::flag;
@@ -13,7 +13,7 @@ use denc::types::Ghobject;
 use outfmt::Format;
 use serde_json::{Value, json};
 use store::dev::MonoClock;
-use store::layout::{ShardDir, read_root, read_super, wal_store_id};
+use store::layout::{ShardDir, read_root, wal_store_id};
 use store::sio::Sio;
 use store::wal::{self, StopReason, UnitValidity};
 
@@ -34,6 +34,8 @@ fn reason_str(r: StopReason) -> &'static str {
         StopReason::Torn => "torn",
         StopReason::Foreign => "foreign",
         StopReason::DataCrc => "data_crc",
+        StopReason::UnreadableWal => "unreadable_wal",
+        StopReason::UnreadableData => "unreadable_data",
         StopReason::Undecodable => "undecodable",
         StopReason::NewerIncarnation => "newer_incarnation",
         StopReason::RunWindow => "run_window",
@@ -185,34 +187,44 @@ pub fn run(a: &[String], f: Format) -> i32 {
     };
     let (spec, ctrl) = match crate::ops::device(a) {
         Ok(x) => x,
-        Err(c) => return c,
-    };
-    let mut dev = match ctrl.open_queue() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("croit-flashstore-tool: wal-inspect: {e}");
-            return 1;
+        Err((m, c)) => {
+            return crate::ops::fail_doc(
+                f,
+                &m,
+                c,
+                json!({"dev": crate::ops::device_label(a), "shards": []}),
+                Some("type"),
+            );
         }
     };
-    let mut clk = MonoClock::default();
-    let (sb, dirs) = match read_super(&mut dev, &mut clk) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("croit-flashstore-tool: wal-inspect: superblock: {e}");
-            return 1;
-        }
+    // Every failure behind the open device prints one document and keeps the stderr line and exit code of the plain
+    // format: the success layout (`dev`, `shards`) plus `ok:false` and `error`.
+    let fail = |m: String, code: i32| {
+        crate::ops::fail_doc(
+            f,
+            &m,
+            code,
+            json!({"dev": &spec, "shards": []}),
+            Some("type"),
+        )
     };
-    drop(dev);
+    let (sb, dirs) = match crate::devopen::read_sb(&ctrl) {
+        Ok(p) => (p.sb, p.dirs),
+        Err(e) => return fail(format!("wal-inspect: superblock: {e}"), 1),
+    };
     let selected: Vec<&ShardDir> = match shard {
         Some(n) => {
             let n = n as u32;
             match dirs.iter().find(|d| d.shard == n) {
                 Some(d) => vec![d],
                 None => {
-                    return crate::usage_err(&format!(
-                        "--shard {n}: no such shard (the store has {} shard(s))",
-                        sb.shards
-                    ));
+                    return fail(
+                        format!(
+                            "--shard {n}: no such shard (the store has {} shard(s))",
+                            sb.shards
+                        ),
+                        2,
+                    );
                 }
             }
         }
@@ -224,30 +236,20 @@ pub fn run(a: &[String], f: Format) -> i32 {
     for d in selected {
         let mut q = match ctrl.open_queue() {
             Ok(q) => q,
-            Err(e) => {
-                eprintln!("croit-flashstore-tool: wal-inspect: shard {}: {e}", d.shard);
-                return 1;
-            }
+            Err(e) => return fail(format!("wal-inspect: shard {}: {e}", d.shard), 1),
         };
         let mut clk = MonoClock::default();
         let root = match read_root(&mut q, &mut clk, d) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!(
-                    "croit-flashstore-tool: wal-inspect: shard {}: root: {e}",
-                    d.shard
-                );
-                return 1;
+                return fail(format!("wal-inspect: shard {}: root: {e}", d.shard), 1);
             }
         };
         let store_id = wal_store_id(&sb, d.shard);
         let mut io = Sio::new(&mut q, &mut clk);
         let rep = match wal::inspect(&mut io, d, &root, store_id, &wal::ReplayCfg::default()) {
             Ok(r) => r,
-            Err(e) => {
-                eprintln!("croit-flashstore-tool: wal-inspect: shard {}: {e}", d.shard);
-                return 1;
-            }
+            Err(e) => return fail(format!("wal-inspect: shard {}: {e}", d.shard), 1),
         };
         all_ok &= mount_ok(&rep.stop);
         reports.push((d.shard, root, rep));
@@ -307,27 +309,37 @@ pub fn run(a: &[String], f: Format) -> i32 {
                 println!("  stop: {}", stop_plain(&rep.stop));
                 if preview {
                     match rep.stop.acked_lsn {
-                        None => {
-                            println!("  --accept-wal-loss would drop nothing (no acked txn lost)")
-                        }
-                        Some(acked) => {
+                        Some(acked) => println!(
+                            "  --accept-wal-loss drops every txn from lsn {} on (acked up to {acked}); {} decodable:",
+                            rep.stop.lsn,
+                            rep.dropped.len(),
+                        ),
+                        None if matches!(
+                            rep.stop.reason,
+                            StopReason::Torn
+                                | StopReason::DataCrc
+                                | StopReason::UnreadableWal
+                                | StopReason::UnreadableData
+                        ) =>
+                        {
                             println!(
-                                "  --accept-wal-loss drops every txn from lsn {} on (acked up to {acked}); {} decodable:",
+                                "  ring scan stops at lsn {}; acknowledgement unknown, {} decodable:",
                                 rep.stop.lsn,
-                                rep.dropped.len()
-                            );
-                            for r in &rep.dropped {
-                                let ops: Vec<String> = r.ops.iter().map(op_plain).collect();
-                                println!("    txn {}: {}", r.lsn, ops.join(", "));
-                            }
+                                rep.dropped.len(),
+                            )
                         }
+                        None => println!("  no positively witnessed WAL loss"),
+                    }
+                    for r in &rep.dropped {
+                        let ops: Vec<String> = r.ops.iter().map(op_plain).collect();
+                        println!("    txn {}: {}", r.lsn, ops.join(", "));
                     }
                 }
             }
         }
         Format::Json | Format::JsonPretty => {
             let doc = json!({
-                "dev": spec,
+                "dev": &spec,
                 "shards": reports
                     .iter()
                     .map(|(s, root, rep)| shard_doc(*s, root, rep, preview))

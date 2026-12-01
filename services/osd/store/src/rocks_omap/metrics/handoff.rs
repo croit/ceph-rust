@@ -227,7 +227,7 @@ mod tests {
         let tick = |n| base + Duration::from_nanos(n);
         let mut trace = Handoff::dequeued_with(&p, Some(tick(10)), || tick(17)).unwrap();
         trace.ready_with(&p, || tick(30));
-        let (mut tx, mut rx) = rtrb::RingBuffer::new(1);
+        let (mut tx, mut rx) = spsc::channel_power_of_two(1);
         tx.push(Response::unprofiled(Completion::Failed(err("occupant"))))
             .unwrap();
         let mut response = Response {
@@ -236,7 +236,7 @@ mod tests {
         };
         for n in [31, 32] {
             response = match push_response_with(&mut tx, response, &p, || tick(n)) {
-                Err(rtrb::PushError::Full(response)) => response,
+                Err(response) => response,
                 Ok(()) => panic!("full ring accepted response"),
             };
             assert_eq!(response.handoff.as_ref().unwrap().ready, Some(tick(30)));

@@ -9,6 +9,7 @@
 
 use crate::snaps::MapOp;
 use crate::store::ShardOp;
+use denc::dedup::LINK_ATTR;
 use denc::types::Hobject;
 use ec::moddesc::{ModOp, extent_set_has, parse};
 use pgwire::LogEntry;
@@ -140,24 +141,48 @@ pub fn rollback_entry(ctx: &EcCtx, e: &LogEntry) -> Result<Rollback, RollErr> {
                 size: ctx.shard_size(*old_size),
             }),
             ModOp::SetAttrs(attrs) if ctx.opt && ctx.np => {
-                // nonprimary shard (spec 6.2): only `_`, only if the entry wrote us; the restored OI names our own
-                // older version when `shard_versions` says we lag
+                // nonprimary shard (spec 6.2): only `_` and `dedup_link`, only if the entry wrote us; the restored OI
+                // names our own older version when `shard_versions` says we lag
                 if !ctx.written(e) {
                     continue;
                 }
-                let Some(old) = attrs
-                    .iter()
-                    .find(|(k, _)| k.as_slice() == b"_")
-                    .and_then(|(_, v)| v.clone())
-                else {
-                    continue;
+                let old = |key: &[u8]| {
+                    attrs
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == key)
+                        .map(|(_, v)| v)
                 };
-                let oi = np_object_info(&old, ctx.shard).map_err(RollErr::Unparsable)?;
-                r.shard_ops.push(ShardOp::SetAttrs {
-                    soid: soid.clone(),
-                    generation: LIVE,
-                    attrs: vec![(b"_".to_vec(), Some(oi))],
-                });
+                let oi = old(b"_").cloned().flatten();
+                let mut out = Vec::new();
+                if let Some(oi) = &oi {
+                    out.push((
+                        b"_".to_vec(),
+                        Some(np_object_info(oi, ctx.shard).map_err(RollErr::Unparsable)?),
+                    ));
+                }
+                match old(LINK_ATTR) {
+                    // a link goes back only onto a shard that holds bytes of the restored object
+                    Some(Some(v)) => {
+                        let oi = oi.as_deref().ok_or_else(|| {
+                            RollErr::Unparsable("dedup_link without object_info".into())
+                        })?;
+                        let size = denc::from_slice::<replwire::ObjectInfo>(oi)
+                            .map_err(|x| RollErr::Unparsable(format!("object_info: {x}")))?
+                            .size;
+                        if ctx.shard_size(size) > 0 {
+                            out.push((LINK_ATTR.to_vec(), Some(v.clone())));
+                        }
+                    }
+                    Some(None) => out.push((LINK_ATTR.to_vec(), None)),
+                    None => {}
+                }
+                if !out.is_empty() {
+                    r.shard_ops.push(ShardOp::SetAttrs {
+                        soid: soid.clone(),
+                        generation: LIVE,
+                        attrs: out,
+                    });
+                }
             }
             ModOp::SetAttrs(attrs) => r.shard_ops.push(ShardOp::SetAttrs {
                 soid: soid.clone(),
@@ -266,6 +291,24 @@ pub fn cleanup_entry(ctx: &EcCtx, e: &LogEntry) -> Result<Vec<ShardOp>, RollErr>
             generation: g,
         })
         .collect())
+}
+
+/// Rule P join test (adr 0777-ec-dedup-source-linking 5): may `e` have set a dedup link, i.e. does its `mod_desc` hold a
+/// SETATTRS record with `dedup_link` absent as old value, or is that unknown (unparsable)? A `mod_desc` that does not
+/// contain the attr name names no `dedup_link` in any record: rejected by one substring search (`memchr::memmem`),
+/// without parsing.
+pub fn sets_link(e: &LogEntry) -> bool {
+    let bl = &e.mod_desc.bl;
+    if memchr::memmem::find(bl, LINK_ATTR).is_none() {
+        return false;
+    }
+    match parse(bl) {
+        Ok(ops) => ops.iter().any(|op| {
+            matches!(op, ModOp::SetAttrs(a)
+                if a.iter().any(|(k, v)| k.as_slice() == LINK_ATTR && v.is_none()))
+        }),
+        Err(_) => true,
+    }
 }
 
 #[cfg(test)]
@@ -604,5 +647,105 @@ mod tests {
         assert_eq!(attrs[0].1.as_deref(), Some(old.as_slice()));
         // NP shard whose shard_versions entry equals the version: bytes unchanged
         assert_eq!(np_object_info(&old, 0).unwrap(), old);
+    }
+
+    /// SETATTRS with `dedup_link` on a nonprimary shard (adr 0777-ec-dedup-source-linking 3): written -> `_` and the
+    /// link restored (set or removed), a set only where the restored object has bytes; unwritten -> nothing.
+    #[test]
+    fn opt_np_setattrs_link() {
+        let oi_of = |size| {
+            let mut oi = replwire::ObjectInfo::new(Hobject::default());
+            oi.version = Eversion::new(5, 20);
+            oi.size = size;
+            denc::to_vec(&oi).unwrap()
+        };
+        let rec = |oi: Option<Vec<u8>>, link: Option<Vec<u8>>| {
+            let mut a = vec![(LINK_ATTR.to_vec(), link)];
+            if let Some(oi) = oi {
+                a.insert(0, (b"_".to_vec(), Some(oi)));
+            }
+            a.push((b"snapset".to_vec(), Some(b"s".to_vec())));
+            let mut b = ModDescBuilder::new();
+            b.set_attrs(&a);
+            let (bl, v, _) = b.finish();
+            entry(21, bl, v)
+        };
+        let np_attrs =
+            |e: &LogEntry| match rollback_entry(&octx(1), e).unwrap().shard_ops.as_slice() {
+                [] => None,
+                [ShardOp::SetAttrs { attrs, .. }] => Some(attrs.clone()),
+                o => panic!("{o:?}"),
+            };
+        let big = oi_of(8192);
+        // CONVERT rollback: the link goes
+        let conv = rec(Some(big.clone()), None);
+        assert_eq!(
+            np_attrs(&written(conv.clone(), &[0, 1, 2, 3])),
+            Some(vec![
+                (b"_".to_vec(), Some(big.clone())),
+                (LINK_ATTR.to_vec(), None)
+            ])
+        );
+        assert_eq!(np_attrs(&written(conv.clone(), &[0, 2, 3])), None);
+        // promote rollback: the link comes back
+        let prom = rec(Some(big.clone()), Some(b"L".to_vec()));
+        assert_eq!(
+            np_attrs(&written(prom.clone(), &[0, 1, 2, 3])),
+            Some(vec![
+                (b"_".to_vec(), Some(big.clone())),
+                (LINK_ATTR.to_vec(), Some(b"L".to_vec()))
+            ])
+        );
+        assert_eq!(np_attrs(&written(prom, &[0, 2, 3])), None);
+        // forced write of a small object (shard 1 holds no byte): `_` only, never a link
+        let small = oi_of(100);
+        let prom = rec(Some(small.clone()), Some(b"L".to_vec()));
+        assert_eq!(
+            np_attrs(&written(prom, &[0, 1, 2, 3])),
+            Some(vec![(b"_".to_vec(), Some(small))])
+        );
+        // PC shard: every key
+        let r = rollback_entry(&octx(2), &written(conv, &[0, 1, 2, 3])).unwrap();
+        let ShardOp::SetAttrs { attrs, .. } = &r.shard_ops[0] else {
+            panic!("{r:?}")
+        };
+        assert_eq!(attrs.len(), 3);
+        // a link set without the object_info it belongs to cannot be placed
+        assert!(matches!(
+            rollback_entry(
+                &octx(1),
+                &written(rec(None, Some(b"L".to_vec())), &[0, 1, 2, 3])
+            ),
+            Err(RollErr::Unparsable(_))
+        ));
+    }
+
+    /// Rule P join test: a SETATTRS with `dedup_link` absent as old value (CONVERT) sets a link; one with an old value
+    /// (unlink), other records and an unparsable `mod_desc` naming the attr are told apart without a store access.
+    #[test]
+    fn sets_link_tells_convert_from_unlink() {
+        let md = |f: &dyn Fn(&mut ModDescBuilder)| {
+            let mut b = ModDescBuilder::new();
+            f(&mut b);
+            let (bl, ver, _) = b.finish();
+            entry(1, bl, ver)
+        };
+        let conv = md(&|b| {
+            b.set_attrs(&[(b"_".to_vec(), Some(vec![1])), (LINK_ATTR.to_vec(), None)]);
+        });
+        assert!(sets_link(&conv));
+        let unlink = md(&|b| {
+            b.set_attrs(&[(LINK_ATTR.to_vec(), Some(b"L".to_vec()))]);
+        });
+        assert!(!sets_link(&unlink));
+        let write = md(&|b| {
+            b.set_attrs(&[(b"_".to_vec(), Some(vec![1]))]);
+            b.append(10);
+        });
+        assert!(!sets_link(&write));
+        let mut bad = conv.mod_desc.bl.clone();
+        bad.truncate(bad.len() - 1);
+        assert!(sets_link(&entry(1, bad, conv.mod_desc.version)));
+        assert!(!sets_link(&entry(1, vec![0xff; 3], 2)));
     }
 }

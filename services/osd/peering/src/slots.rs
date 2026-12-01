@@ -1139,6 +1139,41 @@ mod owner_tests {
         assert_eq!(out.iter().map(|o| o.0).collect::<Vec<_>>(), vec![3, 4]);
     }
 
+    /// adr 0031 am. 13 / adr 0037 am. 4: the all-flash Trim budget default is the OSD's PG cores (8 at the benchmark
+    /// ceiling): eight PGs hold a Trim slot, a ninth waits (FIFO) and is granted when one releases; a raised limit
+    /// answers the waiting PG (runtime `config set osd_max_trimming_pgs`).
+    #[test]
+    fn trim_budget_of_a_flash_osd_holds_one_pg_per_core() {
+        let n = crate::types::Config::new(0).max_trimming_pgs;
+        assert_eq!(n, 8, "the all-flash default is one trimming PG per core");
+        let mut s = Slots::new(1, 1, n);
+        let mut out = Vec::new();
+        for c in 0..n as u32 {
+            s.apply(req(c, SlotPool::Trim, c, ASK), &mut out);
+        }
+        assert_eq!(out.len(), n, "every request got a slot: {out:?}");
+        assert_eq!(s.trimming_pgs(), n, "the budget is the core count");
+        out.clear();
+        s.apply(req(n as u32, SlotPool::Trim, n as u32, ASK), &mut out);
+        assert!(out.is_empty(), "the ninth PG waits: {out:?}");
+        s.apply(req(0, SlotPool::Trim, 0, SlotOp::Release), &mut out);
+        assert_eq!(
+            (out[0].0, out[0].1.spg),
+            (n as u32, spg(n as u32)),
+            "the waiting PG is granted"
+        );
+        assert_eq!(s.trimming_pgs(), n, "still one slot per core");
+        // a runtime `config set` (the limit answers queued requests): a raised limit grants the next waiting PG
+        out.clear();
+        s.apply(
+            req(n as u32 + 1, SlotPool::Trim, n as u32 + 1, ASK),
+            &mut out,
+        );
+        assert!(out.is_empty());
+        s.set_max_trimming(n + 1, &mut out);
+        assert_eq!((out[0].0, out[0].1.spg), (n as u32 + 1, spg(n as u32 + 1)));
+    }
+
     /// A PG that asks again under the other kind keeps one slot of that kind: a later preemption reaches the PG under the
     /// new pool and takes the slot (no budget overrun).
     #[test]

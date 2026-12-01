@@ -26,6 +26,55 @@ pub(super) struct ParkedOld {
 pub(super) const PARK_MAX: usize = 1024;
 
 impl PgSet {
+    /// The map-wait state of this core ([`MapWait`]): what is parked for a map epoch we do not have, for how long,
+    /// and the peering ask latch. `now` is the caller's monotonic clock, the one the park sites were stamped with.
+    pub fn map_wait(&self, now: Mono) -> MapWait {
+        let clamp = |n: usize| n.min(u32::MAX as usize) as u32;
+        MapWait {
+            newest_parked: self
+                .waiting_map
+                .keys()
+                .chain(self.waiting_create.keys())
+                .chain(self.parked_scrub_cmds.iter().map(|m| &m.epoch))
+                .max()
+                .copied()
+                .unwrap_or(0),
+            parked_msgs: clamp(self.waiting_map.values().map(Vec::len).sum()),
+            parked_creates: clamp(self.waiting_create.values().map(Vec::len).sum()),
+            parked_scrub_cmds: clamp(self.parked_scrub_cmds.len()),
+            oldest_parked_ns: self
+                .parked_at
+                .values()
+                .map(|at| now.saturating_sub(*at))
+                .max()
+                .unwrap_or(0),
+            latched: self.map_req,
+            parked_client_ops: 0,
+        }
+    }
+
+    /// Drop the peering map request latch ([`Self::request_map`]): the next parked message or create asks again. The
+    /// map re-ask calls this after forcing the subscription (adr 0022 am. 3); nothing else may — the latch is what
+    /// keeps one ask per epoch while it holds.
+    pub fn unlatch_map_req(&mut self) {
+        self.map_req = 0;
+    }
+
+    /// The first message, create or scrub command parked for map epoch `e` stamps that epoch's wait clock.
+    pub(super) fn note_parked(&mut self, e: u32, now: Mono) {
+        self.parked_at.entry(e).or_insert(now);
+    }
+
+    /// Stamps of epochs whose queue fully released go (the next park of that epoch starts it again); an epoch that
+    /// still parks anything keeps its stamp.
+    pub(super) fn parked_at_check(&mut self) {
+        self.parked_at.retain(|e, _| {
+            self.waiting_map.contains_key(e)
+                || self.waiting_create.contains_key(e)
+                || self.parked_scrub_cmds.iter().any(|m| m.epoch == *e)
+        });
+    }
+
     /// Remember a map without advancing PGs (startup: feed the retained maps oldest first).
     pub fn add_map(&mut self, m: MapHandle) {
         let e = m.epoch();
@@ -71,6 +120,11 @@ impl PgSet {
 
     /// A new osdmap epoch: advance every PG (AdvMap per epoch, then ActMap).
     pub fn handle_map(&mut self, now: Mono, m: MapHandle, store: &impl PgStoreOps) -> Vec<Action> {
+        // maps are held until the boot loaded this core's PGs (adr 0780: no map before every stored copy is resolved)
+        debug_assert!(
+            !self.boot_input_held(),
+            "osdmap applied before the boot PG load"
+        );
         // every pool with a PG here before this map may lose it to the gate in this map: remember it (am. 1 point 7)
         // (a pool the current map no longer has is deleted: a PG still deleting there needs no guard, `forget_pg`)
         for k in self.pgs.keys() {
@@ -100,7 +154,11 @@ impl PgSet {
             self.place_split_children(&before, store);
         }
         self.prune_withheld();
+        // dedup classic guard: forget the PGs this map holds, reload the ones it releases (before they advance), and
+        // again after the advance for split children
+        self.guard_pass(now, store, true);
         self.advance_all(now, store);
+        self.guard_pass(now, store, false);
         self.create_ec_primary_instances(now, store);
         self.act_all(now, store);
         // release messages that were waiting for this epoch
@@ -121,6 +179,9 @@ impl PgSet {
         for c in cmds {
             self.scrub_command_inner(now, c, store);
         }
+        // after the scrub loop, not before it: a command the new map released leaves the queue here (it was
+        // re-run above), and a stamp of an epoch only its scrub commands held must not survive that
+        self.parked_at_check();
         self.trim_maps();
         self.decline_trim();
         let actions = self.finish_at(now, store);
@@ -129,6 +190,10 @@ impl PgSet {
             .retain(|pool, _| !deleted.contains(pool));
         self.passive_seen.retain(|pool| !deleted.contains(pool));
         self.held_pools.retain(|pool| !deleted.contains(pool));
+        if !deleted.is_empty() {
+            self.unloaded_push_acks
+                .retain(|spg, _| !deleted.contains(&spg.pgid.pool));
+        }
         actions
     }
 
@@ -231,6 +296,10 @@ impl PgSet {
         maps: Vec<MapHandle>,
         store: &impl PgStoreOps,
     ) -> Vec<Action> {
+        // nothing parks a create before the boot load, so nothing can ask for its maps either
+        if self.boot_input_dropped() {
+            return vec![];
+        }
         self.old_out.remove(&from);
         let chunk_end = maps.iter().map(|m| m.epoch()).max();
         for m in maps {
@@ -246,8 +315,8 @@ impl PgSet {
             let Some(mut p) = self.parked_old.remove(&spg) else {
                 continue;
             };
-            if self.pgs.contains_key(&spg) {
-                // the PG came to exist meanwhile (mon create, merge placeholder): it wins, the replay is moot
+            if self.pgs.contains_key(&spg) || self.detached.contains(&spg) {
+                // A live or fenced stored copy takes precedence over the replay's empty PG.
                 self.drop_msg("old-map replay: pg exists meanwhile");
                 self.route_after(p.after, now, store);
                 continue;
@@ -342,7 +411,7 @@ impl PgSet {
 
     /// Put the held PGs into the set; returns their keys. A PG that exists in the set meanwhile (created from a
     /// message, by the mon, as a merge placeholder) wins: the held copy (empty, created from a message) and its
-    /// deferred actions are dropped, never written over the live one.
+    /// deferred actions are dropped. A stored copy fenced during a move also wins over the replay.
     fn join_held(
         &mut self,
         hold: BTreeMap<SpgT, Pg>,
@@ -350,14 +419,14 @@ impl PgSet {
     ) -> BTreeSet<SpgT> {
         let mut joined = BTreeSet::new();
         for (k, pg) in hold {
-            if self.pgs.contains_key(&k) {
+            if self.pgs.contains_key(&k) || self.detached.contains(&k) {
                 self.drop_msg("old-map replay: pg exists meanwhile");
                 self.trace
-                    .push(format!("replay {k}: live pg wins, held copy dropped"));
+                    .push(format!("replay {k}: existing pg wins, held copy dropped"));
                 deferred.retain(|a| !action_pgids(a).contains(&k.pgid));
                 continue;
             }
-            self.pgs.insert(k, pg);
+            self.install_pg(pg);
             joined.insert(k);
         }
         joined
@@ -373,9 +442,9 @@ impl PgSet {
         store: &impl PgStoreOps,
     ) {
         let known: BTreeSet<SpgT> = self.pgs.keys().copied().collect();
+        self.adv_limit = chunk_end;
         let only = self.join_held(std::mem::take(&mut p.hold), &mut p.deferred);
         let hold = &mut p.hold;
-        self.adv_limit = chunk_end;
         self.advance_set(Some((&only, &known)), now, store);
         self.adv_limit = u32::MAX;
         let mine: Vec<SpgT> = self
@@ -401,6 +470,12 @@ impl PgSet {
             ..
         } = p;
         let Some(cur) = self.cur.clone() else { return };
+        if self.loading.contains_key(&spg) {
+            // its stored state is loading (adr 0756 step 13): the message waits for it instead of creating a second one
+            self.wait_for_pg(spg, m);
+            self.route_after(after, now, store);
+            return;
+        }
         if self.pgs.contains_key(&spg) || !self.should_exist(&*cur, spg) {
             self.drop_msg("create info for pg we are not part of");
             self.route_after(after, now, store);

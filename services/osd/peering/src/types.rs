@@ -164,18 +164,27 @@ pub struct Config {
     pub max_scrubs: usize,
     /// Epochs per old-map request (a parked create replays the persisted maps in chunks of this many).
     pub old_map_chunk: u32,
-    /// PGs trimming snaps at once (osd_max_trimming_pgs).
+    /// PGs trimming snaps at once (osd_max_trimming_pgs). The daemon derives the default from its PG cores at start
+    /// (adr 0031 am. 13); this is the all-flash fallback of a store built without one.
     pub max_trimming_pgs: usize,
     /// Clones trimmed per round and PG (osd_pg_max_concurrent_snap_trims) and the pause between rounds in ns
-    /// (osd_snap_trim_sleep).
+    /// (osd_snap_trim_sleep). All-flash default: 8 steps per round (adr 0037 am. 4).
     pub snap_trim_concurrent: usize,
     pub snap_trim_sleep_ns: u64,
     pub async_recovery_min_cost: u64,
     pub force_auth_primary_missing_objects: u64,
     pub allow_recovery_below_min_size: bool,
-    /// Stats publish interval (osd_pg_stat_report_interval_max_seconds); 0 = no idle re-publish timer (every PG event
-    /// publishes).
+    /// `osd_auto_mark_unfound_lost`: the primary gives unfound objects up on its own, once every possible source is
+    /// probed, gone or declared lost (spec unfound-lost.md 5). Default off.
+    pub auto_mark_unfound_lost: bool,
+    /// Bound on how long an unchanged primary PG may keep its published stats (osd_pg_stat_report_interval_max_seconds);
+    /// 0 = no idle re-publish timer (every PG event publishes).
     pub stats_interval: Mono,
+    /// Stats re-publish period of an unchanged primary PG that is scrubbing, actively or blocked
+    /// (`osd_stats_update_period_scrubbing`, spec scrub.md 12.1.9).
+    pub stats_period_scrubbing: Mono,
+    /// Same for a primary PG that does not scrub (`osd_stats_update_period_not_scrubbing`).
+    pub stats_period_idle: Mono,
     /// An unchanged primary PG re-publishes once the map moved more than this many epochs past its last report
     /// (osd_pg_stat_report_interval_max_epochs).
     pub stats_epochs: u32,
@@ -188,6 +197,10 @@ pub struct Config {
     pub recovery_sleep: Mono,
     /// Same for a DEGRADED PG (`osd_recovery_sleep_degraded`, else `_degraded_ssd`).
     pub recovery_sleep_degraded: Mono,
+    /// Operator deferral of recovery and backfill starts (`set_recovery_delay`, `osd_recovery_delay_start`): no round
+    /// starts before this monotonic time; 0 = none. Shared by the PGs of one `PgSet` (classic
+    /// `osd_recovery_delay_start`, one value per OSD).
+    pub rec_delay: Arc<AtomicU64>,
     /// OSD-wide (per core) recovery pace: no invocation starts work before this monotonic time; shared by the PGs
     /// of one `PgSet` (classic `do_recovery` schedule time).
     pub rec_sched: Arc<AtomicU64>,
@@ -261,18 +274,22 @@ impl Config {
             max_backfills: 1,
             max_scrubs: 3,
             old_map_chunk: 32,
-            max_trimming_pgs: 2,
-            snap_trim_concurrent: 2,
+            max_trimming_pgs: 8,
+            snap_trim_concurrent: 8,
             snap_trim_sleep_ns: 0,
             async_recovery_min_cost: 100,
             force_auth_primary_missing_objects: 100,
             allow_recovery_below_min_size: true,
+            auto_mark_unfound_lost: false,
             stats_interval: 5 * SEC,
+            stats_period_scrubbing: 15 * SEC,
+            stats_period_idle: 120 * SEC,
             stats_epochs: 500,
             backfill_retry: 30 * SEC,
             recovery_retry: 30 * SEC,
             recovery_sleep: 0,
             recovery_sleep_degraded: 0,
+            rec_delay: Arc::new(AtomicU64::new(0)),
             rec_sched: Arc::new(AtomicU64::new(0)),
             cluster_trim: Arc::new(AtomicU32::new(0)),
             page: replwire::DEFAULT_PAGE,
@@ -290,6 +307,23 @@ impl Config {
             ec_pdw: ecback::PdwMode::Never,
             skip_past_bounds_check: false,
             ec_rf_defer_ns: 20_000_000,
+        }
+    }
+
+    /// Stats re-publish period of an unchanged primary PG (spec scrub.md 12.1.9): `osd_stats_update_period_scrubbing`
+    /// while the PG scrubs (actively or blocked), `osd_stats_update_period_not_scrubbing` otherwise, never longer than
+    /// the "any given PG at least this often" bound `osd_pg_stat_report_interval_max_seconds`. 0 = publish on every PG
+    /// event.
+    pub fn stats_publish_period(&self, scrubbing: bool) -> Mono {
+        let p = if scrubbing {
+            self.stats_period_scrubbing
+        } else {
+            self.stats_period_idle
+        };
+        if p == 0 || self.stats_interval == 0 {
+            0
+        } else {
+            p.min(self.stats_interval)
         }
     }
 }
@@ -331,9 +365,13 @@ pub struct BoundsStoppedPg {
 }
 
 /// Any PG-addressed OSD<->OSD message of this crate's scope.
-// Peering (pg_info_t with the 21.2.0 history) and EC sub-ops are both > 1 KB; outbound bodies travel boxed
-// (`Action::Send`), a box per variant would only add an allocation per inbound message (should
-// `clippy::large_enum_variant` fire again).
+// Peering (pg_info_t with the 21.2.0 history) is > 1 KB, the EC sub-ops much smaller since they carry their stats and
+// log entries as shared `Bytes`; outbound bodies travel boxed (`Action::Send`), a box per variant would only add an
+// allocation per inbound message.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a box per variant adds an allocation to every inbound PG message"
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
     Peering(PeeringMsg),
@@ -452,6 +490,9 @@ pub enum Action {
     PgCreated { pgid: PgT },
     /// Primary PG stats for the mgr (MPGStats).
     PgStats { spg: SpgT, stat: Box<PgStat> },
+    /// `spg`'s PG started a new peering interval: whatever the driver keeps per PG sub-write (diagnostics only) is
+    /// stale now, the old interval's sub-writes are aborted or will never be answered.
+    IntervalChanged { pgid: PgT },
     /// We need a map newer than `have` (waiting messages).
     RequestMap { have: u32 },
     /// Maps `[from, to]` are needed (a PG is to be created from a message of epoch `from`, older than the kept maps):
@@ -490,6 +531,16 @@ pub enum Action {
     /// lets the primary go on without us, restart + peering bring us back from the durable state. Actions after it in
     /// the same batch must not run.
     Fatal { spg: SpgT, why: &'static str },
+    /// Primary, deep scrub of a tier PG: verify / quarantine master `soid` through the PG's own engine and answer with
+    /// [`crate::Pg::scrub_verify_done`] (scrubp.rs `vfy`). At most one per PG is outstanding.
+    DedupVerify {
+        spg: SpgT,
+        soid: Box<denc::types::Hobject>,
+        /// Replicated scrub proved every copy mismatches: quarantine this incarnation instead of reading EC data.
+        quarantine_inc: Option<u64>,
+    },
+    /// The scrub session of `spg` ended with a verification outstanding: forget it (no answer follows).
+    DedupVerifyCancel { spg: SpgT },
     /// Internal to `PgSet` (reservation requests); never reaches the driver.
     #[doc(hidden)]
     Resv(ResvAction),
@@ -658,6 +709,20 @@ pub struct LocalTime {
     pub weekday: u32,
 }
 
+/// Why a scrub did not start or did not continue: every cause has its own retry delay (the `osd_scrub_retry_*`
+/// options, spec scrub.md 6.2 and 12.2 G11; snaptrim.md 7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrubRetry {
+    /// A refused local slot, a replica reject or an aborted session without a more specific cause.
+    Delay,
+    /// NOSCRUB / NODEEP_SCRUB refused a due target or aborted a running periodic scrub.
+    AfterNoscrub,
+    /// The PG is trimming snaps.
+    Trimming,
+    /// A new interval started while the scrub was pending.
+    NewInterval,
+}
+
 /// Primary-side scrub tunables (defaults = classic v21.2.0; seconds unless noted).
 #[derive(Debug, Clone)]
 pub struct ScrubCfg {
@@ -687,6 +752,14 @@ pub struct ScrubCfg {
     pub invalid_stats: bool,
     /// osd_scrub_priority: priority of the MOSDRepScrub the primary sends; a pool `scrub_priority` (> 0) overrides it.
     pub priority: i32,
+    /// osd_requested_scrub_priority: message priority of an operator-requested scrub (spec scrub.md 12.1.7).
+    pub requested_priority: i32,
+    /// osd_scrub_disable_reservation_queuing: a replica answers a scrub reservation request immediately (GRANT or
+    /// REJECT) instead of queueing it until a slot frees (spec scrub.md 4.1, 11).
+    pub disable_reservation_queuing: bool,
+    /// osd_scrub_queued_snaptrims_limit: no periodic / must / after-repair scrub starts while the OSD-wide snap-trim
+    /// queue length is greater than this (0 = off, spec scrub.md 12.1.3, snaptrim.md 7.4).
+    pub queued_snaptrims_limit: u64,
     /// osd_scrub_chunk_min / max (deep) and shallow equivalents, in objects.
     pub chunk_min: usize,
     pub chunk_max: usize,
@@ -694,6 +767,9 @@ pub struct ScrubCfg {
     pub shallow_chunk_max: usize,
     /// Pause between chunks (osd_scrub_sleep), ns.
     pub sleep: Mono,
+    /// Pause between chunks of a `periodic_regular` scrub whose next chunk falls outside the allowed window
+    /// (osd_scrub_extended_sleep), ns; the effective pause is the larger of the two (spec scrub.md 12.1.5).
+    pub extended_sleep: Mono,
     /// Deep scrub: data bytes one map slice digests before it yields (`flashstore_scrub_slice_bytes`). A slice runs whole
     /// on the PG core (copy + crc of every byte); all scrubbing PGs of a core may slice in the same loop iteration, so
     /// this bounds the core stall a deep scrub adds to client ops (doc/perf/tail-latency-20261015.md).
@@ -707,17 +783,29 @@ pub struct ScrubCfg {
     pub operator_limits: bool,
     /// `flashstore_dedup_list` (adr 0593-dedup-deep-scrub-reformat): a successful deep scrub also sets
     /// `last_deep_scrub_start_stamp` (wall time of its session start, before reservations and the first read) for dedup
-    /// listing clients (croit fork `wip-ifed-dedup`). Off: the field stays zero and history/stats keep the upstream bytes.
+    /// listing clients (upstream reference `wip-ifed-dedup`). Off: the field stays zero and history/stats keep the upstream bytes.
     pub dedup_start_stamp: bool,
-    /// Retry delay after an aborted / rejected scrub (osd_scrub_retry_*), ns.
+    /// Retry delay of a failed / rejected scrub session, no more specific cause (osd_scrub_retry_delay), ns.
     pub retry: Mono,
+    /// Retry delay after NOSCRUB / NODEEP_SCRUB refused a due target or aborted a periodic scrub
+    /// (osd_scrub_retry_after_noscrub), ns.
+    pub retry_after_noscrub: Mono,
+    /// Retry delay after a new interval aborted the scrub (osd_scrub_retry_new_interval), ns.
+    pub retry_new_interval: Mono,
     /// Delay before a scrub retries on a PG that is trimming snaps (osd_scrub_retry_trimming), ns.
     pub retry_trimming: Mono,
     /// Give up on a missing chunk map after this long, ns.
     pub chunk_timeout: Mono,
+    /// osd_blocked_scrub_grace_period: a chunk that makes no progress (own map slices, peers' maps) for this long is
+    /// reported once as blocked, without aborting (spec scrub.md 3.8).
+    pub blocked_grace: Mono,
     /// osd_scrub_auto_repair (+ _num_errors): a periodic scrub with <= errors found re-runs as repair.
     pub auto_repair: bool,
     pub auto_repair_num_errors: u64,
+    /// `flashstore_scrub_max_inconsistent_reports`: reports the last scrub keeps for `list-inconsistent-obj|snapset`
+    /// (at least 1). The list is a per-PG memory budget: reports beyond it are not retained, the count of the dropped
+    /// ones is reported (`scrubs` tell output, WARN note) so the truncation is never silent (spec scrub.md 6.2).
+    pub max_inconsistent_reports: usize,
     /// osd_max_object_size.
     pub max_object_size: u64,
     /// osd_deep_scrub_large_omap_object_key_threshold / _value_sum_threshold (strictly greater = large).
@@ -741,19 +829,27 @@ impl Default for ScrubCfg {
             backoff_ratio: 0.66,
             invalid_stats: true,
             priority: 5,
+            requested_priority: 5,
+            disable_reservation_queuing: false,
+            queued_snaptrims_limit: 500,
             chunk_min: 5,
             chunk_max: 15,
             shallow_chunk_min: 50,
             shallow_chunk_max: 100,
             sleep: 0,
+            extended_sleep: 0,
             slice_bytes: crate::scrub::SLICE_BYTES,
             max_preemptions: 5,
             operator_limits: true,
             retry: 30 * SEC,
+            retry_after_noscrub: 60 * SEC,
+            retry_new_interval: 10 * SEC,
             retry_trimming: 10 * SEC,
             chunk_timeout: 600 * SEC,
+            blocked_grace: 120 * SEC,
             auto_repair: false,
             auto_repair_num_errors: 5,
+            max_inconsistent_reports: 1000,
             max_object_size: 128 << 20,
             large_omap_keys: 200_000,
             large_omap_bytes: 1 << 30,
@@ -763,6 +859,29 @@ impl Default for ScrubCfg {
 }
 
 impl ScrubCfg {
+    /// Priority of this OSD's scrub messages (`MOSDRepScrub.priority`): an operator-requested scrub uses
+    /// `osd_requested_scrub_priority`, every other urgency the pool's `scrub_priority` (> 0) over `osd_scrub_priority`
+    /// (spec scrub.md 12.1.6, 12.1.7).
+    pub fn message_priority(&self, operator: bool, pool: Option<i32>) -> i32 {
+        if operator {
+            self.requested_priority
+        } else {
+            pool.unwrap_or(self.priority)
+        }
+    }
+
+    /// Retry delay of `cause` (`osd_scrub_retry_delay` / `_after_noscrub` / `_new_interval` / `_trimming`; defaults
+    /// 30/60/10/10 s). Read when the retry is armed, so a runtime change applies to the next retry (spec scrub.md
+    /// 6.2, 12.2 G11).
+    pub fn retry_delay(&self, cause: ScrubRetry) -> Mono {
+        match cause {
+            ScrubRetry::Delay => self.retry,
+            ScrubRetry::AfterNoscrub => self.retry_after_noscrub,
+            ScrubRetry::Trimming => self.retry_trimming,
+            ScrubRetry::NewInterval => self.retry_new_interval,
+        }
+    }
+
     /// Values that define a periodic target: changing one reschedules every queued target with a fresh random delay
     /// (spec scrub.md 12.1.4). Window, load and flag options do not reschedule anything (they are read per tick).
     pub(crate) fn schedule_key(&self) -> (u64, u64, u64, u64) {
@@ -772,6 +891,61 @@ impl ScrubCfg {
             self.randomize_ratio.to_bits(),
             self.deep_interval_cv.to_bits(),
         )
+    }
+}
+
+#[cfg(test)]
+mod message_priority_tests {
+    use super::*;
+
+    /// `MOSDRepScrub.priority` (spec scrub.md 12.1.6, 12.1.7): an operator request uses
+    /// `osd_requested_scrub_priority` and ignores the pool option, every other urgency the pool's `scrub_priority`
+    /// (> 0) over `osd_scrub_priority`.
+    #[test]
+    fn operator_requests_take_their_own_priority() {
+        let c = ScrubCfg::default();
+        assert_eq!(c.message_priority(false, None), 5);
+        assert_eq!(c.message_priority(false, Some(9)), 9, "pool override");
+        assert_eq!(
+            c.message_priority(true, Some(9)),
+            5,
+            "an operator request ignores the pool option"
+        );
+        let c = ScrubCfg {
+            requested_priority: 7,
+            priority: 3,
+            ..ScrubCfg::default()
+        };
+        assert_eq!(c.message_priority(true, None), 7);
+        assert_eq!(c.message_priority(false, None), 3);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// Every retry cause maps to its own option default (spec scrub.md 6.2, 12.2 G11) and changing one option moves
+    /// only its cause: the value is read when the retry is armed, so a runtime change applies to the next retry.
+    #[test]
+    fn each_cause_has_its_option_delay() {
+        let c = ScrubCfg::default();
+        for (cause, want) in [
+            (ScrubRetry::Delay, 30 * SEC),
+            (ScrubRetry::AfterNoscrub, 60 * SEC),
+            (ScrubRetry::Trimming, 10 * SEC),
+            (ScrubRetry::NewInterval, 10 * SEC),
+        ] {
+            assert_eq!(c.retry_delay(cause), want, "{cause:?}");
+        }
+        let c = ScrubCfg {
+            retry_after_noscrub: 5 * SEC,
+            retry_trimming: 0,
+            ..ScrubCfg::default()
+        };
+        assert_eq!(c.retry_delay(ScrubRetry::AfterNoscrub), 5 * SEC);
+        assert_eq!(c.retry_delay(ScrubRetry::Delay), 30 * SEC);
+        assert_eq!(c.retry_delay(ScrubRetry::Trimming), 0);
     }
 }
 

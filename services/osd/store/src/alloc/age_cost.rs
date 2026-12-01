@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Allocation search cost on an aged elastic shard, e9455 gate geometry (doc/perf/alloc-scan-20261102.md): base chunks,
+//! Allocation search cost on an aged elastic shard, reference_host gate geometry (doc/perf/alloc-scan-20261102.md): base chunks,
 //! borrowed chunks granted by the shard's lend rule, filled with 4 MiB objects (16 pre-write pieces of 64 blocks), aged
 //! by small random copy-on-write overwrites (hole-first, `small_dense`), then 4 MiB random overwrites. Reports ns per
-//! allocator call per phase and bucket. Measurement, run with --release --features elastic --ignored --nocapture.
+//! allocator call per phase and bucket. Measurement, run with --release --ignored --nocapture.
 
 use super::*;
 use crate::rng::Rng;
@@ -192,12 +192,12 @@ pub(super) fn env(k: &str, d: u64) -> u64 {
         .unwrap_or(d)
 }
 
-/// e9455 gate shard: 595 base chunks, filled to ~1170 chunks at 96.5 %, 4K-aged, then 4 MiB overwrites, then 64K /
+/// reference_host gate shard: 595 base chunks, filled to ~1170 chunks at 96.5 %, 4K-aged, then 4 MiB overwrites, then 64K /
 /// 32K (EC 2+2 64K per shard) / 4K overwrites (AGE_BASE_CHUNKS, AGE_CHUNKS, AGE_SMALL_OPS, AGE_BUCKETS,
-/// AGE_BUCKET_OBJS, AGE_SMALL_BUCKETS, AGE_SMALL_BUCKET_OPS, AGE_CKPT_BLOCKS scale it). Run: `lab/alloc-age-cost.sh`.
+/// AGE_BUCKET_OBJS, AGE_SMALL_BUCKETS, AGE_SMALL_BUCKET_OPS, AGE_CKPT_BLOCKS scale it). Run: `internal/alloc-age-cost.sh`.
 #[test]
-#[ignore = "measurement"]
-fn e9455_overwrite_cost() {
+#[ignore = "T4: measurement"]
+fn reference_host_overwrite_cost() {
     let base = env("AGE_BASE_CHUNKS", 595);
     let total = env("AGE_CHUNKS", base * 1170 / 595);
     let small = env("AGE_SMALL_OPS", total * C / 150);

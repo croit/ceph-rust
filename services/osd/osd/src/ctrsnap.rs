@@ -11,6 +11,7 @@
 //! Values are the cores' last samples (at most one tick old, like every other core's values before); `perf reset` and
 //! `flush_pg_stats` resample the control core first.
 use crate::backend::Backend;
+use crate::loglevel::{Subsys, dout};
 use crate::osd::Osd;
 use crate::perf::OpPerf;
 use crate::utilization::{HoldWhy, Utilization};
@@ -44,6 +45,16 @@ pub(crate) struct ControlCounters {
     pub heartbeat_to_peers: u64,
     pub map_messages: u64,
     pub map_message_epochs: u64,
+    /// Map re-asks of the map wait (`flashstore_map_reask_s`, adr 0022 am. 3).
+    pub map_reasks: u64,
+    /// Mon creates parked for a newer osdmap epoch, over all cores.
+    pub map_parked_creates: u64,
+    /// Peering messages parked for a newer osdmap epoch, over all cores.
+    pub map_parked_msgs: u64,
+    /// Scrub commands parked for a newer osdmap epoch, over all cores.
+    pub map_parked_scrub_cmds: u64,
+    /// Client ops parked for a newer osdmap epoch, over all cores.
+    pub map_parked_client_ops: u64,
     /// Process-wide RDMA teardown outcomes when `flashstore_rdma` is on: leaked cores, teardown failures, QP drain timeouts,
     /// quarantined windows, quarantined write sources.
     pub rdma: Option<[u64; 5]>,
@@ -126,6 +137,8 @@ pub(crate) struct Ctr {
     pub nick: &'static str,
     pub desc: &'static str,
     pub v: CounterValue,
+    /// Largest single sample of a time average (classic's `max_inc`), 0 = none since the counter started.
+    pub max_inc: u64,
 }
 
 impl Ctr {
@@ -143,6 +156,7 @@ impl Ctr {
                 avgcount: 0,
                 avgcount2: 0,
             },
+            max_inc: 0,
         }
     }
 }
@@ -227,12 +241,20 @@ impl Serialize for Val<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let (c, v) = (self.0, &self.0.v);
         if c.ty & pct::LONGRUNAVG != 0 {
-            let mut m = s.serialize_map(Some(3))?;
+            let mut m = s.serialize_map(Some(3 + usize::from(c.max_inc != 0)))?;
             m.serialize_entry("avgcount", &v.avgcount)?;
             m.serialize_entry(
                 "avgtime",
                 &secs(v.value.checked_div(v.avgcount).unwrap_or(0)),
             )?;
+            // classic v21 adds the largest single sample when there is one, in the record's own unit
+            if c.max_inc != 0 {
+                if c.ty & pct::TIME != 0 {
+                    m.serialize_entry("max_inc", &secs(c.max_inc))?;
+                } else {
+                    m.serialize_entry("max_inc", &c.max_inc)?;
+                }
+            }
             m.serialize_entry("sum", &secs(v.value))?;
             m.end()
         } else if c.ty & pct::TIME != 0 {
@@ -462,6 +484,19 @@ impl CounterSnap {
                 cat.push(lg, Ctr::diag(n, g, x));
             }
         }
+        // A percentage is a maximum over shards and then cores, never a sum of
+        // percentages. Keep raw per-core samples above and expose the OSD-wide gauge.
+        let wal_max = self
+            .cores
+            .iter()
+            .flatten()
+            .flat_map(|c| &c.store)
+            .filter(|(n, _, _)| *n == "wal_used_pct_max")
+            .map(|(_, _, v)| *v)
+            .max()
+            .unwrap_or(0);
+        let lg = cat.logger("flashstore_store");
+        cat.push(lg, Ctr::diag("wal_used_pct_max", true, wal_max));
         let lg = cat.logger("flashstore_mig");
         cat.push(lg, Ctr::diag("moves_deferred", false, self.ctl.mig.0));
         cat.push(lg, Ctr::diag("pgs_deferred", true, self.ctl.mig.1));
@@ -497,7 +532,7 @@ impl CounterSnap {
             };
             let b = base.as_ref().map(|b| &b.util);
             let u = &c.util;
-            let fields: [(&'static str, UtilField); 12] = [
+            let fields: [(&'static str, UtilField); 13] = [
                 ("busy_ns", |u| u.busy_ns),
                 ("ops", |u| u.ops),
                 ("bytes", |u| u.bytes),
@@ -507,6 +542,7 @@ impl CounterSnap {
                 ("rx_pause_ms", |u| u.rx_pause_ns / 1_000_000),
                 ("rm_free_steps", |u| u.rm_steps[0]),
                 ("rm_paced_steps", |u| u.rm_steps[1]),
+                ("rm_idle_steps", |u| u.rm_steps[2]),
                 ("long_1ms", |u| u.long_iters[0]),
                 ("long_10ms", |u| u.long_iters[1]),
                 ("long_100ms", |u| u.long_iters[2]),
@@ -515,7 +551,7 @@ impl CounterSnap {
                 cat.push(lg, Ctr::diag(n, false, since(b, u, f)));
             }
             for why in HoldWhy::ALL {
-                let i = why as usize;
+                let i = why.index();
                 let hold: [(&str, HoldField); 3] = [
                     ("n", |u, i| u.holds[i].n),
                     ("us", |u, i| u.holds[i].ns / 1000),
@@ -574,6 +610,14 @@ impl<B: Backend> Osd<B> {
         }
         self.perf.own = Arc::new(self.counter_sample());
         self.perf.ctl = Arc::new(self.control_sample());
+        dout!(
+            self,
+            Subsys::Perfcounter,
+            10,
+            "perfcounter: sampled {} PGs, {} ops in",
+            self.pg.set.pgs().count(),
+            self.perf.op.op_in
+        );
     }
 
     /// The OSD aggregates now (control core; cold, O(cores)).
@@ -586,6 +630,7 @@ impl<B: Backend> Osd<B> {
             p.quarantined_windows,
             p.quarantined_write_sources,
         ]);
+        let map_wait = self.pg_map_wait_all();
         ControlCounters {
             statfs: self.statfs_all(),
             omap_allocated: self.pg_omap_bytes().max(0) as u64,
@@ -594,6 +639,11 @@ impl<B: Backend> Osd<B> {
             heartbeat_to_peers: self.perf.heartbeat_to_peers,
             map_messages: self.perf.map_messages,
             map_message_epochs: self.perf.map_message_epochs,
+            map_reasks: self.pg.map_reasks,
+            map_parked_creates: u64::from(map_wait.parked_creates),
+            map_parked_msgs: u64::from(map_wait.parked_msgs),
+            map_parked_scrub_cmds: u64::from(map_wait.parked_scrub_cmds),
+            map_parked_client_ops: u64::from(map_wait.parked_client_ops),
             rdma,
             client_frames: crate::xcore::FRAME_SLOTS as u64,
             client_pool_bytes: crate::memory::active().pool(),
@@ -734,5 +784,33 @@ impl<B: Backend> Osd<B> {
     /// [`Osd::counters`] from the values of now.
     pub(crate) fn counters_now(&self) -> crate::perf::Map {
         self.fresh_counter_snap().osd_map()
+    }
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    #[test]
+    fn wal_percentage_aggregate_is_maximum() {
+        let snap = CounterSnap {
+            cores: vec![60, 73, 60, 76, 48, 64]
+                .into_iter()
+                .map(|v| {
+                    Some(Arc::new(CoreCounters {
+                        store: vec![("wal_used_pct_max", true, v)],
+                        ..Default::default()
+                    }))
+                })
+                .collect(),
+            ctl: Arc::default(),
+            reset: None,
+            store: crate::storeid::StoreIdentity::default(),
+        };
+        let cat = snap
+            .diagnostic_counters()
+            .sorted(Some("flashstore_store"), None);
+        assert_eq!(cat.len(), 1);
+        assert_eq!(cat[0].1[0].v.value, 76);
     }
 }

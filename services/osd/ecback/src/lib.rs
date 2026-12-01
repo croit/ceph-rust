@@ -132,24 +132,19 @@ impl std::fmt::Debug for Backend {
 impl Backend {
     /// `None` for a plugin/technique we cannot encode (the gate keeps those passive).
     pub fn new(f: &EcFacts) -> Option<Backend> {
-        let optimized = f.mode == ec::EcMode::Optimized;
         Backend::from_profile(
             &f.profile,
             (f.stripe_width, f.chunk_size),
             f.chunk_mapping.clone(),
             f.mode == ec::EcMode::L1,
         )?
-        .literal_placement(ec::gate::literal_placement(
-            f.plugin.name(),
-            optimized,
-            &f.chunk_mapping,
-        ))
+        .with_legacy_placement(f.plugin.name(), f.mode == ec::EcMode::Optimized)
     }
 
-    /// `literal` ([`ec::gate::literal_placement`]): the primary runs the classic legacy index sequence of the mapping
-    /// (spec ec-parity.md 3.4): raw r = index `mapping[r]` of the code, the encode may rewrite data chunks.
-    pub fn literal_placement(self, literal: bool) -> Option<Backend> {
-        if !literal {
+    /// Apply the classic index sequence where it preserves client data (spec ec-parity.md 3.4).
+    /// Optimized EC uses the mapping only to select the shard for each raw chunk.
+    pub fn with_legacy_placement(self, plugin: &str, optimized: bool) -> Option<Backend> {
+        if !ec::gate::literal_placement(plugin, optimized, &self.mapping) {
             return Some(self);
         }
         let codec = self.codec.as_ref().clone().placed(&self.mapping)?;
@@ -232,6 +227,11 @@ impl Backend {
         self.k + self.m
     }
 
+    /// The byte-wise coding matrix in raw chunk order, when the codec has one.
+    pub fn coding_matrix(&self) -> Option<&[u8]> {
+        self.codec.matrix()
+    }
+
     /// Sub-chunk count S of the code (the whole chunk is the range `(0, S)` in ECSubRead).
     pub fn sub_chunks(&self) -> usize {
         self.codec.sub_chunks()
@@ -270,9 +270,6 @@ impl Backend {
         data: &[u8],
         mut crc: Option<&mut [crc::BlockCrcs]>,
     ) -> Vec<Vec<u8>> {
-        if self.codec.rewrites_data() {
-            return self.encode_stripes_literal(data, crc);
-        }
         let (s, c) = (self.s as usize, self.c as usize);
         debug_assert_eq!(data.len() % s, 0);
         let ns = data.len() / s;
@@ -313,32 +310,6 @@ impl Backend {
         }
         for (j, v) in par.into_iter().enumerate() {
             out[self.mapping[self.k + j] as usize] = v;
-        }
-        out
-    }
-
-    /// [`Self::encode_stripes_inner`] of a code whose classic literal sequence rewrites data chunks (spec
-    /// ec-parity.md 3.4, 14.2): every shard comes from [`Code::encode_all`].
-    fn encode_stripes_literal(
-        &self,
-        data: &[u8],
-        mut crc: Option<&mut [crc::BlockCrcs]>,
-    ) -> Vec<Vec<u8>> {
-        let (s, c, n) = (self.s as usize, self.c as usize, self.n());
-        let ns = data.len() / s;
-        let mut out: Vec<Vec<u8>> = (0..n).map(|_| Vec::with_capacity(ns * c)).collect();
-        let mut all = vec![vec![0u8; c]; n];
-        for stripe in data.chunks_exact(s) {
-            let d: Vec<&[u8]> = stripe.chunks_exact(c).collect();
-            let mut o: Vec<&mut [u8]> = all.iter_mut().map(|v| &mut v[..]).collect();
-            self.codec.encode_all(&d, &mut o);
-            for (r, chunk) in all.iter().enumerate() {
-                let sh = self.mapping[r] as usize;
-                match crc.as_deref_mut() {
-                    Some(cr) => cr[sh].update_extend(chunk, &mut out[sh]),
-                    None => out[sh].extend_from_slice(chunk),
-                }
-            }
         }
         out
     }

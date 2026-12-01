@@ -37,6 +37,22 @@ pub const F_HEXT: u32 = 1024;
 /// is format 4. Set at the first data change of an object in a collection with data version tracking (`CollInfo::dv_on`);
 /// never cleared while the object lives. Store with `FEAT_DEDUP`.
 pub const F_DVER: u32 = 2048;
+/// The object carries the link attr [`LINK_ATTR`] (dedup linking, doc/spec/dedup-linking.md 4): its data lives in a tier
+/// pool. Exact: set iff the attr exists (checked by `Store::check`), set / cleared by the txn that sets / removes it. The
+/// flag is a plain bit of the flags field (no record format change); only a store with `FEAT_DEDUP` holds linked objects.
+pub const F_LINK: u32 = 4096;
+/// The object may have a dedup record. Inexact; never copied by clone.
+pub const F_DREC: u32 = 8192;
+/// A link whose local data is punched (adr 0777-ec-dedup-source-linking 10): set by `TOp::LinkPunch` and by a zero of
+/// the whole object of a link, cleared by every other data change (write, zero, truncate, clone / clone_range
+/// destination) and with `F_LINK`. Only with `F_LINK`; the object holds no data blocks. Its size counts as
+/// `CollInfo::link_bytes`.
+pub const F_LINKP: u32 = 16384;
+/// Name of the system attr of a dedup master that lists its pending link keys (doc/spec/dedup-linking.md 5): every txn
+/// that sets it stages the object's pending index record ([`super::dedup::pend_key`]), removing it deletes the record.
+pub use denc::dedup::ATTR_PEND as PEND_ATTR;
+/// Name of the system attr (no user prefix) whose presence makes an object linked (defined in denc, shared).
+pub use denc::dedup::LINK_ATTR;
 /// Value record forms (first byte of an omap / xattr / header record): inline bytes, fragment marker, data-block value
 /// (adr 0021 am. 46: `[2][len u32][plain extent record]`).
 pub const V_INLINE: u8 = 0;
@@ -171,16 +187,27 @@ pub struct CollInfo {
     /// generation is never mistaken for one of another (writes while tracking was off left no trace).
     pub dv_on: bool,
     pub dv_gen: u64,
+    /// Logical bytes of the counted objects that are punched dedup links (`F_LINK` and `F_LINKP`, part of `nbytes`): their
+    /// data lives in a master, so they allocate nothing on this OSD (pool statfs `allocated` excludes them;
+    /// doc/spec/dedup-linking.md 8).
+    pub link_bytes: i64,
+    /// Counted objects with `F_LINK` (punched or not): the collection holds links while non-zero.
+    pub link_objs: i64,
 }
 
 impl CollInfo {
     /// Format 1 (29 bytes); format 2 (45 bytes) adds the compression counters when either is non-zero; format 3 (54 bytes)
-    /// adds both counter sets and the data version tracking state once tracking was ever switched on (`dv_gen` != 0).
+    /// adds both counter sets and the data version tracking state once tracking was ever switched on (`dv_gen` != 0);
+    /// format 5 (70 bytes) = format 3 + `link_bytes` + `link_objs` while either is non-zero (a store with `FEAT_DEDUP`).
+    /// Format 4 (format 3 + `link_bytes`) is read with `link_objs` 0, never written.
     pub fn encode(&self) -> Vec<u8> {
-        let f3 = self.dv_gen != 0;
-        let f2 = !f3 && (self.comp != 0 || self.comp_orig != 0);
-        let mut v = Vec::with_capacity(54);
-        v.push(if f3 {
+        let f5 = self.link_bytes != 0 || self.link_objs != 0;
+        let f3 = !f5 && self.dv_gen != 0;
+        let f2 = !f3 && !f5 && (self.comp != 0 || self.comp_orig != 0);
+        let mut v = Vec::with_capacity(70);
+        v.push(if f5 {
+            5
+        } else if f3 {
             3
         } else if f2 {
             2
@@ -191,21 +218,25 @@ impl CollInfo {
         v.extend_from_slice(&self.bits.to_le_bytes());
         v.extend_from_slice(&self.nobj.to_le_bytes());
         v.extend_from_slice(&self.nbytes.to_le_bytes());
-        if f2 || f3 {
+        if f2 || f3 || f5 {
             v.extend_from_slice(&self.comp.to_le_bytes());
             v.extend_from_slice(&self.comp_orig.to_le_bytes());
         }
-        if f3 {
+        if f3 || f5 {
             v.push(self.dv_on as u8);
             v.extend_from_slice(&self.dv_gen.to_le_bytes());
+        }
+        if f5 {
+            v.extend_from_slice(&self.link_bytes.to_le_bytes());
+            v.extend_from_slice(&self.link_objs.to_le_bytes());
         }
         v
     }
     pub fn decode(b: &[u8]) -> Option<CollInfo> {
         let fmt = *b.first()?;
-        if !(1..=3).contains(&fmt)
-            || b.len() < [29, 45, 54][fmt as usize - 1]
-            || fmt == 3 && b[45] > 1
+        if !(1..=5).contains(&fmt)
+            || b.len() < [29, 45, 54, 62, 70][fmt as usize - 1]
+            || fmt >= 3 && b[45] > 1
         {
             return None;
         }
@@ -217,8 +248,10 @@ impl CollInfo {
             nbytes: g(21),
             comp: if fmt >= 2 { g(29) } else { 0 },
             comp_orig: if fmt >= 2 { g(37) } else { 0 },
-            dv_on: fmt == 3 && b[45] == 1,
-            dv_gen: if fmt == 3 { g(46) as u64 } else { 0 },
+            dv_on: fmt >= 3 && b[45] == 1,
+            dv_gen: if fmt >= 3 { g(46) as u64 } else { 0 },
+            link_bytes: if fmt >= 4 { g(54) } else { 0 },
+            link_objs: if fmt == 5 { g(62) } else { 0 },
         })
     }
 }
@@ -566,7 +599,35 @@ mod tests {
             nbytes: 1 << 40,
             ..Default::default()
         };
-        assert_eq!(CollInfo::decode(&c.encode()), Some(c));
+        assert_eq!(CollInfo::decode(&c.encode()), Some(c.clone()));
+        // links: format 5, the format 3 fields included; an unpunched link alone also needs it
+        let l = CollInfo {
+            link_bytes: 4096,
+            link_objs: 2,
+            dv_on: true,
+            dv_gen: 2,
+            comp: 7,
+            ..c.clone()
+        };
+        assert_eq!(l.encode().len(), 70);
+        assert_eq!(CollInfo::decode(&l.encode()), Some(l.clone()));
+        assert_eq!(CollInfo::decode(&l.encode()[..69]), None);
+        let u = CollInfo {
+            link_objs: 1,
+            ..c.clone()
+        };
+        assert_eq!(u.encode()[0], 5);
+        assert_eq!(CollInfo::decode(&u.encode()), Some(u));
+        // format 4 (no object count) still reads
+        let mut f4 = l.encode()[..62].to_vec();
+        f4[0] = 4;
+        assert_eq!(
+            CollInfo::decode(&f4),
+            Some(CollInfo {
+                link_objs: 0,
+                ..l.clone()
+            })
+        );
         let e = Ext {
             pba: 12345,
             crcs: vec![1, 2, 3],

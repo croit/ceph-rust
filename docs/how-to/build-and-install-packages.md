@@ -3,13 +3,13 @@
 <!-- SPDX-FileContributor: Martin Verges, croit GmbH -->
 # How to build and install the .deb and .rpm packages
 
-croit-flashstore-osd ships as native packages for Debian 13 (trixie), Ubuntu 24.04 (noble) and 26.04 (resolute), and AlmaLinux 9 and 10. Rocky Linux and RHEL 9/10 use the AlmaLinux packages of the same major version. One build serves every distribution: the `prod` binaries need glibc 2.34 or newer and no other shared libraries (see [Runtime dependencies and licenses](#7-runtime-dependencies-and-licenses)).
+croit-flashstore-osd ships as native packages for Debian 12 (bookworm) and 13 (trixie), Ubuntu 22.04 (jammy), 24.04 (noble) and 26.04 (resolute), and AlmaLinux 9 and 10. Proxmox VE 8 (Debian 12) and 9 (Debian 13) use the Debian packages of the same release. Rocky Linux and RHEL 9/10 use the AlmaLinux packages of the same major version. One build serves every distribution: the `prod` binaries need glibc 2.34 or newer and no other shared libraries (see [Runtime dependencies and licenses](#7-runtime-dependencies-and-licenses)).
 
 | package | contents |
 |---|---|
-| `flashstore` (deb) / `croit-flashstore` (rpm) | `/usr/bin/croit-flashstore-osd`, `/usr/bin/croit-flashstore-tool`, systemd units `croit-flashstore-osd@.service` and `croit-flashstore-prep@.service`, `/usr/lib/tmpfiles.d/croit-flashstore-osd.conf` (shared lock dir `/run/croit-flashstore-osd`), `/usr/libexec/croit-flashstore-osd/croit-flashstore-prep.sh`, drop-in examples in `/usr/share/croit-flashstore-osd/`, docs in `/usr/share/doc/croit-flashstore-osd/` |
+| `croit-flashstore-osd` | `/usr/bin/croit-flashstore-osd`, `/usr/bin/croit-flashstore-tool`, systemd units `croit-flashstore-osd@.service` and `croit-flashstore-prep@.service`, `/usr/lib/tmpfiles.d/croit-flashstore-osd.conf` (shared lock dir `/run/croit-flashstore-osd`), `/usr/libexec/croit-flashstore-osd/croit-flashstore-prep.sh`, the container runner `/usr/libexec/croit-flashstore-osd/croit-flashstore-container`, the conf snapshot helper `/usr/libexec/croit-flashstore-osd/croit-flashstore-conf-snapshot` and drop-in `/usr/share/croit-flashstore-osd/container.conf` ([run-in-containers.md](run-in-containers.md)), drop-in examples in `/usr/share/croit-flashstore-osd/`, docs in `/usr/share/doc/croit-flashstore-osd/` |
 | `librustyrados` | the client library `librados.so.2` (C and C++ API) and the switch `croit-flashstore-lib-ctl` |
-| `librustyrbd` | the client library `librbd.so.1` |
+| `librustyrbd` | the client library `librbd.so.1` and the RBD operator CLI `/usr/bin/croit-rbd` |
 | `librustyrados-dev`, `librustyrbd-dev` | the link names `librados.so` / `librbd.so` and `rustyrados/rdma.h` |
 
 The version is the Ceph release the branch targets plus the UTC commit time and the source commit, for example `21.2.0+git.20261031223000.1a2b3c4d5e6f` (deb) or `21.2.0-0.20261031223000.git1a2b3c4d5e6f.el9` (rpm). The commit time makes later builds sort newer, so `dnf upgrade` / `apt upgrade` pick them up; it also sorts newer than the older `+git<sha>` versions. The fully static build (section 7) adds `~static` (deb) or `.static` (rpm).
@@ -18,13 +18,13 @@ The version is the Ceph release the branch targets plus the UTC commit time and 
 
 ### From the GitHub release
 
-Every source snapshot release of [croit/ceph-rust](https://github.com/croit/ceph-rust/releases) carries all packages as assets together with `sha256sums.txt`.
+Published packages and their checksums are listed on the [croit ceph-rust releases page](https://github.com/croit/ceph-rust/releases).
 
 ### Build them yourself
 
-The distro packaging tooling (package build, packaging checks, install checks) is part of the private development repository and is **not included in the source snapshot**. The snapshot is sufficient to build the binaries and client libraries (`cargo build`, see the README), but not to produce the `.deb`/`.rpm` packages. Get the packages from the releases, or ask croit for a custom build.
+The distro packaging tooling (package build, packaging checks, install checks) is part of the private development repository and is **not included in the source snapshot**. See the [snapshot README](../../README.md#build-from-source) for the included Cargo build targets. Get the packages from the releases, or ask croit for a custom build.
 
-Building the OSD with `FLASHSTORE_CEPH_VERSION` set (e.g. `FLASHSTORE_CEPH_VERSION=21.2.0_frontier0`) makes it report the cluster's Ceph package version string, so Ceph does not raise `DAEMON_OLD_VERSION`. The value is compiled into the binary. Unset or empty = the pinned release `21.2.0`.
+Building the OSD with `FLASHSTORE_CEPH_VERSION` set (e.g. `FLASHSTORE_CEPH_VERSION=21.2.0_frontier0`) makes it report the cluster's Ceph package version string, so Ceph does not raise `DAEMON_OLD_VERSION`. The value is compiled into the binary. Unset or empty = the pinned release `21.2.0`. A suffix also tags the package version (deb `+cv.<suffix>`, rpm release `.cv<suffix>`), so packages of one source that present different version strings are distinct packages; set the variable identically for the OSD build and `scripts/package.sh`.
 
 ## 2. Verify
 
@@ -50,21 +50,20 @@ The packaging also refuses a binary that needs any other shared library. In the 
 Debian / Ubuntu:
 
 ```
-sudo apt install ./flashstore_*.deb                                      # OSD hosts
+sudo apt install ./flashstore_*.deb                                      # OSD hosts (package croit-flashstore-osd)
 sudo apt install ./librustyrados_*.deb ./librustyrbd_*.deb      # client hosts
 ```
 
 AlmaLinux / Rocky / RHEL (use the `el9` files on version 9, `el10` on version 10):
 
 ```
-sudo dnf install ./croit-flashstore-21*.el9.x86_64.rpm
+sudo dnf install ./croit-flashstore-21*.el9.x86_64.rpm   # package croit-flashstore-osd
 sudo dnf install ./librustyrados-21*.el9.x86_64.rpm ./librustyrbd-21*.el9.x86_64.rpm
 ```
 
 Installing the package creates the system user and group `ceph` if they do not exist (id 167 on AlmaLinux, 64045 on Debian/Ubuntu, the ids Ceph uses, when free). If no `ceph-osd.target` exists, it installs a minimal one in `/etc/systemd/system/` so that `croit-flashstore-osd@N` can be enabled on hosts without classic Ceph. Removing the package removes that file again if you did not change it.
 
 Then deploy the OSD as described in [first-osd](../tutorials/first-osd.md) and [prepare-and-activate](prepare-and-activate.md).
-
 
 ## 4. Configuration and units
 
@@ -73,6 +72,10 @@ Then deploy the OSD as described in [first-osd](../tutorials/first-osd.md) and [
 | `/etc/ceph/<cluster>.conf` | cluster and OSD configuration (`[osd.N]` keys), see [configuration](../reference/configuration.md) |
 | `/var/lib/ceph/osd/<cluster>-N/` | OSD data directory |
 | `/etc/default/ceph`, `/etc/default/croit-flashstore-osd` | optional environment for the units (for example `CLUSTER=`) |
+| `/etc/default/croit-flashstore-osd-N` | container mode: settings of OSD N (`DEVICES`, `VFIO_GROUPS`, `CPUSET`, `IMAGE`), read after the host-wide file |
+| `/usr/share/croit-flashstore-osd/container.conf` | container mode drop-in: link it as `/etc/systemd/system/croit-flashstore-osd@N.service.d/container.conf` ([run-in-containers.md](run-in-containers.md)) |
+| `/usr/libexec/croit-flashstore-osd/croit-flashstore-container` | podman/docker runner of container mode (`ID` to run; `identity ID` prints the daemon's run identity `uid:gid`) |
+| `/usr/libexec/croit-flashstore-osd/croit-flashstore-conf-snapshot` | container mode: root copy of `/etc/ceph/<cluster>.conf` into the runtime dir, 0640, owned by the runner's `identity` |
 | `/usr/lib/systemd/system/croit-flashstore-osd@.service` | OSD unit, `systemctl enable --now croit-flashstore-osd@N` |
 | `/usr/lib/systemd/system/croit-flashstore-prep@.service` | host preparation before each OSD start (pulled in by `croit-flashstore-osd@N`) |
 | `/usr/lib/tmpfiles.d/croit-flashstore-osd.conf` | creates `/run/croit-flashstore-osd` (root:ceph 1770) at boot, the claim locks shared by daemon, tool and containers |
@@ -90,13 +93,17 @@ sudo croit-flashstore-lib-ctl deactivate     # use the distribution's libraries 
 sudo croit-flashstore-lib-ctl activate       # use the croit-flashstore-osd libraries
 ```
 
-`status` accepts `--format json`. Running programs keep the library they loaded; restart them after switching. A package upgrade activates the libraries again.
+`status` accepts `--format json`. Running programs keep the library they loaded; restart them after switching. A package upgrade activates the libraries again, except on a Proxmox VE host (`pve-qemu-kvm` or `qemu-server` installed): there the install and upgrade never activate them, because QEMU links librbd and the next VM start would run its disk I/O on this implementation. The install prints a note; switch on purpose with `croit-flashstore-lib-ctl activate`. See [proxmox](proxmox.md).
+
+### RBD image migration recovery
+
+`librustyrbd` also installs `croit-rbd`, the operator CLI for an RBD image migration that `rbd migration commit` and `rbd migration abort` both refuse. It reports the durable state and finishes the commit or the abort you choose. The tool loads `librados.so.2`, so run it on a host with `librustyrados` installed (the package recommends it) or point `--librados` at the distribution's `librados2`.
 
 ### Known limitations
 
 - `rbd-mirror` has not been tested with these libraries and probably does not work with them. On hosts that run `rbd-mirror`, keep the distribution's libraries (`croit-flashstore-lib-ctl deactivate`).
-- `librbd.so.1` provides the C API only; the C++ API is being added. Programs that use the librbd C++ API, such as the `rbd` command and `rbd-nbd`, need the distribution's libraries until then. QEMU and other C API users are not affected.
-- Programs built on the Ceph common runtime that hand their own Ceph context to `librados.so.2`, such as the `rbd` and `rados` commands and `rbd-nbd`, are refused by these libraries until support for that context lands; use the distribution's libraries for them.
+- The November preview packages document a C-only RBD library. This snapshot includes the optional librbd C++ ABI. Build it on Linux with `cargo build --locked --profile rados -p rbd-ffi --features librbd-cxx`. Binary package validation for this snapshot is pending.
+- Compatibility of applications that supply their own Ceph context to `librados.so.2` needs validation with the new packages.
 
 ## 6. Upgrade and remove
 
@@ -105,8 +112,8 @@ Upgrade: install the newer files with the same `apt install` / `dnf install` com
 Remove:
 
 ```
-sudo apt remove flashstore librustyrados librustyrbd               # Debian / Ubuntu
-sudo dnf remove croit-flashstore librustyrados librustyrbd         # AlmaLinux / Rocky / RHEL
+sudo apt remove croit-flashstore-osd librustyrados librustyrbd    # Debian / Ubuntu (purge: also drops the conffiles)
+sudo dnf remove croit-flashstore-osd librustyrados librustyrbd   # AlmaLinux / Rocky / RHEL
 ```
 
 Stop and disable the OSDs first (`systemctl disable --now croit-flashstore-osd@N`). Removal keeps `/etc/ceph`, `/var/lib/ceph` and the `ceph` user. The library activation is removed with the last client library package.
@@ -115,7 +122,7 @@ Stop and disable the OSDs first (`systemctl disable --now croit-flashstore-osd@N
 
 Build profiles: the packages are the `prod` build = kernel TCP, kernel NVMe, RDMA (no SPDK libraries; `prod-full` adds the SPDK storage tier).
 
-The `prod` binaries contain the permissively licensed zlib and zstd and the dual-licensed rdma-core used under its BSD option; the DPDK (SPDK environment), SPDK, ISA-L, OpenSSL and libuuid components are linked only into the `prod-full` build, and the current packages link no other shared libraries. For the `prod-full` build (and the packages before the `prod` switch), the two LGPL-only libraries are used from the distribution:
+The `prod` binaries contain the permissively licensed zlib and zstd and AWS-LC (ISC/Apache-2.0, the `aws-lc-sys` crate: TLS and cephx/msgr2 crypto); the DPDK (SPDK environment), SPDK, ISA-L, OpenSSL (Apache-2.0, linked static with the SPDK tier) and libuuid components are linked only into the `prod-full` build, and the current packages link no other shared libraries. RDMA contributes no object code and no DT_NEEDED: `libibverbs.so.1` is loaded at run time from the host package, and the packages recommend `libibverbs1` + `ibverbs-providers` (Debian/Ubuntu) or `libibverbs` (AlmaLinux/Rocky/RHEL) (adr 0809); without it RDMA stays off with one startup line. For the `prod-full` build (and the packages before the `prod` switch), the two LGPL-only libraries are used from the distribution:
 
 | library | license | Debian / Ubuntu package | AlmaLinux / Rocky / RHEL package | used by |
 |---|---|---|---|---|
@@ -126,6 +133,8 @@ Client libraries also use the system GCC C++ runtime (`libstdc++.so.6`):
 `libstdc++6` on Debian/Ubuntu, `libstdc++` on AlmaLinux. Dependencies are generated
 from each ELF. The build checks its GLIBCXX/CXXABI requirements against the pinned
 Alma 9 provider; the runtime is not bundled or replaced with a static copy.
+
+A package whose files are under different project licenses names each of them: `librustyrbd` carries the (MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only) library and the LGPL-3.0-only `croit-rbd`, and ships one license text per license (`COPYING-MPL-2.0`, `COPYING-LGPL-2.1-only` and `COPYING-LGPL-3.0-only`).
 
 Every package lists all bundled components, the Rust crates and their licenses:
 

@@ -9,40 +9,105 @@
 //! key`, any order.
 
 use super::Memtable;
+use crate::obj::keys::OmapId;
 use bytes::Bytes;
 
 /// One omap op of a record: object `id` of the shard.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum OOp {
     /// `n` entries (see the module doc).
-    Put { id: u64, n: u32, blob: Bytes },
+    Put { id: OmapId, n: u32, blob: Bytes },
+    /// Immutable put whose entry encoding was validated at the object transaction boundary.
+    CheckedPut(CheckedPut),
     /// Point deletes (see the module doc).
-    Del { id: u64, blob: Bytes },
+    Del { id: OmapId, blob: Bytes },
     /// Range delete `[first, end)`; `end = None`: to the object's last key (`first` empty: omap_clear / removal).
     Range {
-        id: u64,
+        id: OmapId,
         first: Bytes,
         end: Option<Bytes>,
     },
 }
 
+/// Validation evidence travels with immutable bytes, never with a mutable transaction or record.
+/// Fields are private outside this module; WAL decoding always constructs an unchecked `Put`.
+#[derive(Clone, Debug)]
+pub struct CheckedPut {
+    id: OmapId,
+    n: u32,
+    blob: Bytes,
+}
+
+impl PartialEq for OOp {
+    fn eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.put(), other.put()) {
+            return a == b;
+        }
+        match (self, other) {
+            (Self::Del { id: a, blob: x }, Self::Del { id: b, blob: y }) => a == b && x == y,
+            (
+                Self::Range {
+                    id: a,
+                    first: x,
+                    end: y,
+                },
+                Self::Range {
+                    id: b,
+                    first: u,
+                    end: v,
+                },
+            ) => a == b && x == u && y == v,
+            _ => false,
+        }
+    }
+}
+impl Eq for OOp {}
+
 impl OOp {
-    pub fn id(&self) -> u64 {
+    /// Preserve evidence only from the validating encoding constructor. Borrowed/trusted runs
+    /// produce a normal `Put` and must pass staging validation before they can enter the WAL.
+    pub(crate) fn from_run(id: OmapId, run: &crate::obj::KvRunData<'_>) -> Self {
+        let (n, blob) = run.blob();
+        if run.validated() {
+            Self::CheckedPut(CheckedPut { id, n, blob })
+        } else {
+            Self::Put { id, n, blob }
+        }
+    }
+
+    /// Canonical put fields, independent of in-memory validation evidence.
+    pub fn put(&self) -> Option<(OmapId, u32, &Bytes)> {
         match self {
-            OOp::Put { id, .. } | OOp::Del { id, .. } | OOp::Range { id, .. } => *id,
+            Self::Put { id, n, blob } | Self::CheckedPut(CheckedPut { id, n, blob }) => {
+                Some((*id, *n, blob))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn id(&self) -> OmapId {
+        match self {
+            OOp::CheckedPut(CheckedPut { id, .. })
+            | OOp::Put { id, .. }
+            | OOp::Del { id, .. }
+            | OOp::Range { id, .. } => *id,
         }
     }
     /// Bytes the op adds to its record.
     pub fn wal_bytes(&self) -> usize {
         match self {
-            OOp::Put { blob, .. } | OOp::Del { blob, .. } => blob.len(),
+            OOp::CheckedPut(CheckedPut { blob, .. })
+            | OOp::Put { blob, .. }
+            | OOp::Del { blob, .. } => blob.len(),
             OOp::Range { first, end, .. } => first.len() + end.as_ref().map_or(0, |e| e.len()),
         }
     }
     /// Apply to `mem` at `lsn` (ops of one record share its lsn; records apply in lsn order).
     pub fn apply(&self, mem: &mut Memtable, lsn: u64) {
         match self {
-            OOp::Put { id, blob, .. } => mem.put_batch(lsn, *id, PutIter::new(blob)),
+            OOp::CheckedPut(CheckedPut { id, blob, .. }) | OOp::Put { id, blob, .. } => {
+                mem.put_run(lsn, *id, blob)
+            }
             OOp::Del { id, blob } => {
                 for k in DelIter::new(blob) {
                     mem.del(lsn, *id, k);
@@ -54,6 +119,18 @@ impl OOp {
     /// Structural check of a decoded op (lengths, strict key order of a put): `None` = corrupt.
     pub fn validate(&self) -> Option<()> {
         match self {
+            OOp::CheckedPut(p) => {
+                debug_assert!(
+                    Self::Put {
+                        id: p.id,
+                        n: p.n,
+                        blob: p.blob.clone()
+                    }
+                    .validate()
+                    .is_some()
+                );
+                Some(())
+            }
             OOp::Put { n, blob, .. } => {
                 let (mut it, mut prev, mut c) = (PutIter::new(blob), None::<Bytes>, 0u32);
                 for (k, _) in it.by_ref() {
@@ -197,6 +274,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checked_run_rejects_bad_input_at_its_boundary() {
+        let (n, blob) = put_blob(&[(b"a", b"1"), (b"b", b"2")]);
+        let good = [n.to_le_bytes().as_slice(), &blob].concat();
+        for bad in [
+            good[..good.len() - 1].to_vec(),
+            [3u32.to_le_bytes().as_slice(), &blob].concat(),
+            [n.to_le_bytes().as_slice(), &blob[10..], &blob[..10]].concat(),
+            [n.to_le_bytes().as_slice(), &blob[..10], &blob[..10]].concat(),
+            [good.as_slice(), &[0]].concat(),
+        ] {
+            assert!(crate::obj::KvRunData::from_encoding(bad.into()).is_none());
+        }
+    }
+
+    #[test]
     fn put_blob_sorts_and_keeps_the_last_value() {
         let pairs: Vec<(&[u8], &[u8])> = vec![(b"b", b"1"), (b"a", b"2"), (b"b", b"3")];
         let (n, blob) = put_blob(&pairs);
@@ -205,7 +297,15 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!((&got[0].0[..], &got[0].1[..]), (&b"a"[..], &b"2"[..]));
         assert_eq!((&got[1].0[..], &got[1].1[..]), (&b"b"[..], &b"3"[..]));
-        assert!(OOp::Put { id: 1, n, blob }.validate().is_some());
+        assert!(
+            OOp::Put {
+                id: OmapId::test(1),
+                n,
+                blob
+            }
+            .validate()
+            .is_some()
+        );
     }
 
     #[test]
@@ -215,7 +315,7 @@ mod tests {
         bad.pop();
         assert!(
             OOp::Put {
-                id: 1,
+                id: OmapId::test(1),
                 n: 2,
                 blob: Bytes::from(bad)
             }
@@ -224,7 +324,7 @@ mod tests {
         );
         assert!(
             OOp::Put {
-                id: 1,
+                id: OmapId::test(1),
                 n: 3,
                 blob: good.clone()
             }
@@ -236,7 +336,7 @@ mod tests {
         let swapped = [&good[half..], &good[..half]].concat();
         assert!(
             OOp::Put {
-                id: 1,
+                id: OmapId::test(1),
                 n: 2,
                 blob: Bytes::from(swapped)
             }
@@ -247,7 +347,7 @@ mod tests {
         assert_eq!(DelIter::new(&d).count(), 2);
         assert!(
             OOp::Del {
-                id: 1,
+                id: OmapId::test(1),
                 blob: d.slice(..d.len() - 1)
             }
             .validate()

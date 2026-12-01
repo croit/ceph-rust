@@ -16,7 +16,7 @@ use cls::rgw_gc::{
 };
 use cls::{log as lg, queue as q, timeindex as ti};
 use common::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 
 /// Not valid UTF-8 (0xff, 0xfe, lone continuation 0x80).
 const RAW: &[u8] = b"b\xff\xfe\x80/x";
@@ -194,9 +194,9 @@ fn gc_info(tag: &[u8]) -> GcObjInfo {
 fn legacy_gc_raw_tags_and_markers() {
     let mut s = MemStore::new();
     let (t1, t2) = (raw("t1"), raw("t2"));
-    s.env.now = UTime::new(1000, 0);
+    s.env.now = Time::new(1000, 0);
     for t in [&t1, &t2] {
-        s.env.now = UTime::new(s.env.now.sec + 1, 0);
+        s.env.now = Time::new(s.env.now.sec + 1, 0);
         ok(
             &mut s,
             "gc.0",

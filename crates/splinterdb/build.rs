@@ -31,7 +31,7 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// Our patch series over the pinned sources (`patches/series`, in order). With
-/// any patch, the sources are copied to OUT_DIR and patched there; the submodule
+/// any patch, the sources are copied to OUT_DIR and patched there; the external checkout
 /// itself is never modified.
 fn patched_root(pinned: &Path) -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("patches");
@@ -82,10 +82,13 @@ fn main() {
         Ok("linux"),
         "the optional SplinterDB engine currently supports Linux only"
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/splinterdb");
+    let root = PathBuf::from(std::env::var_os("SPLINTERDB_SRC").expect(
+        "set SPLINTERDB_SRC to an external SplinterDB checkout (not part of this repository)",
+    ));
     assert!(
         root.join("include/splinterdb/splinterdb.h").is_file(),
-        "SplinterDB source missing: run git submodule update --init -- third_party/splinterdb"
+        "SPLINTERDB_SRC does not contain the expected SplinterDB tree: {}",
+        root.display()
     );
     let revision = std::process::Command::new("git")
         .arg("-C")
@@ -97,7 +100,7 @@ fn main() {
         revision.status.success()
             && String::from_utf8_lossy(&revision.stdout).trim()
                 == "73f89d8879e2e5603933f756c8c4d2c60a12d9c6",
-        "SplinterDB submodule revision differs from the audited binding: update the dependency and binding together"
+        "SplinterDB source revision differs from the audited binding: update the dependency and binding together"
     );
     let pinned = root;
     let root = patched_root(&pinned);

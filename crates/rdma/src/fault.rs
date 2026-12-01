@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! TEST ONLY (feature `fault-inject`, adr 0024: not compiled in production): faults armed from outside (the OSD's
 //! `rdma fault` tell command) and consumed by the next [`crate::verbs::Core::poll_flow`] of any core that has
-//! connections. Used by the RDMA fault campaign (`lab/rdma-spike/fault-cells.sh`, doc/perf/rdma-fault-20261022.md).
+//! connections. Used by the RDMA fault campaign (`internal/rdma-spike/fault-cells.sh`, doc/perf/rdma-fault-20261022.md).
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static QP_ERR: AtomicU32 = AtomicU32::new(0);

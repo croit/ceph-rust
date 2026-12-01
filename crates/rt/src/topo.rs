@@ -4,13 +4,15 @@
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! L3 / NUMA aware core placement (adr 0063). Reads the CPU topology from `/sys`, groups the allowed CPUs into L3
-//! domains (a CCD on AMD, a socket on most Intel, a NUMA node when the kernel reports no L3) and picks the CPUs of
-//! one domain for an OSD: one thread per physical core first, then SMT siblings of the same domain, then the next
-//! domain. Several OSDs on a host take different domains: preferred rank = OSD id, refined by a `flock` on
-//! `<lockdir>/croit-flashstore-l3-<node>-<l3>.lock` (held for the life of the process, released on crash). The lock file is
-//! opened with `O_NOFOLLOW` (never a symlink or a hard link to a foreign inode) and chmod'ed through the descriptor,
-//! not the path; a lock file that is not a plain single-link file is refused (plain rank, no lock).
-//! Only CPUs of the given mask are ever returned; the number of CPUs equals the request (never fewer).
+//! domains (a CCD/CCX on AMD, a socket on most Intel, a NUMA node when the kernel reports no L3) and picks the CPUs
+//! of one domain for an OSD ([`choose`]): one thread per physical core first, then SMT siblings of the same domain,
+//! then the next domain. The OSDs of a host never share a CPU (nor, while avoidable, a physical core) when they fit:
+//! each records its CPUs in a host-wide claim ([`claim`], `/run/ceph`, `flock`ed for the life of the process,
+//! released on crash) and chooses among the CPUs no live OSD holds, under one host lock. Lock files are opened with
+//! `O_NOFOLLOW` (never a symlink or a hard link to a foreign inode) and chmod'ed through the descriptor, not the path.
+//! A stale own claim file this process cannot write (an OSD restarted under another uid) is replaced under that lock;
+//! an OSD never runs without a claim. Only CPUs of the given mask are ever returned; the number of CPUs equals the
+//! request (never fewer).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
@@ -43,30 +45,62 @@ pub struct Domain {
     pub cpus: Vec<usize>,
 }
 
-/// Result of [`place`].
+/// Result of [`choose`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     /// Ascending; core `i` of the OSD runs on `cpus[i]`.
     pub cpus: Vec<usize>,
+    /// Node and L3 key of the first domain the CPUs come from.
     pub node: usize,
     pub l3: usize,
     /// L3 domains available in the mask.
     pub domains: usize,
-    /// More CPUs than the chosen domain holds (other domains used too).
+    /// The CPUs span more than one domain.
     pub spilled: bool,
+    /// Chosen CPUs that take NIC queue IRQs (shared with softirq work, adr 0063 am. 2).
+    pub irq: Vec<usize>,
+    /// Chosen CPUs whose physical core another OSD of the host uses (SMT siblings of its cores).
+    pub smt_shared: Vec<usize>,
+    /// Chosen CPUs another OSD of the host holds: the OSDs do not fit the mask without sharing.
+    pub shared: Vec<usize>,
 }
 
 impl Placement {
     /// One-line description for the log / OSD metadata.
     pub fn describe(&self) -> String {
-        format!(
+        let mut s = format!(
             "cpus={:?} l3={} node={} domains_in_mask={}{}",
             self.cpus,
             self.l3,
             self.node,
             self.domains,
             if self.spilled { " spilled" } else { "" }
-        )
+        );
+        for (k, v) in [
+            ("nic_irq_cpus", &self.irq),
+            ("smt_shared_with_other_osds", &self.smt_shared),
+            ("shared_with_other_osds", &self.shared),
+        ] {
+            if !v.is_empty() {
+                s.push_str(&format!(" {k}={v:?}"));
+            }
+        }
+        s
+    }
+
+    /// The loud line when this OSD shares CPUs with other OSDs of the host (`others` live ones, `mask` CPUs in the
+    /// affinity mask), with the fix: the core count that fits every OSD, or own CPUs per OSD.
+    pub fn sharing_warning(&self, mask: usize, others: usize) -> Option<String> {
+        (!self.shared.is_empty()).then(|| {
+            format!(
+                "cpus {:?} are shared with other OSDs of this host: {} OSDs want more than the {mask} cpus of the \
+                 affinity mask; fix: set `flashstore_cores = {}` in the [osd] section of the ceph conf and restart \
+                 the OSDs, or give every OSD its own cpus (`flashstore_lcores` / cpuset)",
+                self.shared,
+                others + 1,
+                (mask / (others + 1)).max(1)
+            )
+        })
     }
 }
 
@@ -169,30 +203,75 @@ impl Topology {
     }
 }
 
-/// Pick `n` CPUs: start in preferred domain `rank % pref`, fill physical cores then siblings, then continue with the
-/// rest of the preferred domains (rotated from the start) and finally the other nodes. `n` is clamped to the mask.
-pub fn place(doms: &[Domain], pref: usize, n: usize, rank: usize) -> Placement {
-    assert!(!doms.is_empty() && pref >= 1 && pref <= doms.len());
-    let start = rank % pref;
-    let order: Vec<&Domain> = (0..pref)
-        .map(|i| &doms[(start + i) % pref])
-        .chain(&doms[pref..])
-        .collect();
-    let total: usize = doms.iter().map(|d| d.cpus.len()).sum();
-    let n = n.min(total);
-    let mut cpus: Vec<usize> = order
-        .iter()
-        .flat_map(|d| d.cpus.iter().copied())
-        .take(n)
-        .collect();
-    cpus.sort_unstable();
-    Placement {
-        cpus,
-        node: order[0].node,
-        l3: order[0].l3,
-        domains: doms.len(),
-        spilled: n > order[0].cpus.len(),
+/// Explicit NUMA node pin (`osd_numa_node`) resolved against the topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodePin {
+    /// No explicit node (stock default `-1`): the automatic choice ([`Request::hint_node`] first, else every domain).
+    Auto,
+    /// `osd_numa_node = n`: only the L3 domains of node `n` are candidates for the OSD's CPUs.
+    Node(usize),
+}
+
+/// Resolve `osd_numa_node` (`requested`, stock default `-1` = unset) for an OSD of `n` cores over `topo`: the node the
+/// OSD is pinned to, or [`NodePin::Auto`] plus the loud warning when the setting cannot be honoured (the host has no
+/// such node among the CPUs of the affinity mask, or the node has fewer than `n` CPUs). A start never fails for it: the
+/// OSD self-tunes its placement (adr 0063), and an explicit option overrides the automatic choice where it can.
+pub fn node_pin(requested: i64, topo: &Topology, n: usize) -> (NodePin, Option<String>) {
+    let Ok(node) = usize::try_from(requested) else {
+        return (NodePin::Auto, None); // negative = unset
+    };
+    let cpus = topo.cpus.iter().filter(|c| c.node == node).count();
+    if cpus == 0 {
+        let nodes: BTreeSet<usize> = topo.cpus.iter().map(|c| c.node).collect();
+        let nodes: Vec<usize> = nodes.into_iter().collect();
+        return (
+            NodePin::Auto,
+            Some(format!(
+                "osd_numa_node={node}: this host has no NUMA node {node} among the cpus of the affinity mask (nodes \
+                 there: {nodes:?}); the automatic NUMA/L3 placement is used; fix: set osd_numa_node to one of \
+                 {nodes:?}, or -1 to keep the automatic choice"
+            )),
+        );
     }
+    if cpus < n {
+        return (
+            NodePin::Auto,
+            Some(format!(
+                "osd_numa_node={node}: node {node} has {cpus} cpus in the affinity mask, fewer than the {n} cores of \
+                 this OSD; the automatic NUMA/L3 placement is used; fix: widen the affinity mask, lower \
+                 flashstore_cores to at most {cpus}, or set osd_numa_node = -1"
+            )),
+        );
+    }
+    (NodePin::Node(node), None)
+}
+
+/// Prefer `node` for the memory this process and every thread it starts allocates: with `osd_numa_node` the store
+/// buffers and caches follow the OSD to the configured node, not only its CPUs. `MPOL_PREFERRED`, never a hard bind:
+/// an allocation the node cannot serve falls back to the other nodes instead of failing the op (adr 0175). Linux only;
+/// elsewhere a no-op.
+pub fn prefer_memory_node(node: usize) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let bits = usize::BITS as usize;
+        let words = node / bits + 1;
+        let mut mask: Vec<libc::c_ulong> = vec![0; words];
+        mask[node / bits] |= 1 << (node % bits);
+        // SAFETY: `mask` holds `words` words with `node` set; set_mempolicy(2) only reads it.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_set_mempolicy,
+                libc::MPOL_PREFERRED,
+                mask.as_ptr(),
+                (words * bits) as libc::c_ulong,
+            )
+        };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let _ = node;
+    Ok(())
 }
 
 /// Open (create) one rank lock file without following a symlink and without trusting a foreign inode: a regular file
@@ -237,36 +316,294 @@ fn open_lock_file(_p: &Path) -> Option<File> {
     None
 }
 
-/// Take the first free domain at or after `pref_rank` (of the `pref` preferred ones) by locking its file; returns
-/// the rank and the held lock (leak it: it lives as long as the process). Without a usable lock dir, or when every
-/// domain is taken, the plain `pref_rank % pref` and no lock.
-pub fn claim_rank(
+/// The lock file is owned by this process's uid (only then may its content be overwritten in place).
+#[cfg(unix)]
+fn owned_by_self(f: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata()
+        .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+}
+
+/// Replace a stale claim file (another uid's, or one this process cannot write) with a fresh one: unlink, then create
+/// with `O_CREAT|O_EXCL|O_NOFOLLOW` and apply the same inode checks as [`open_lock_file`]. The path is the claim
+/// directory plus the own claim name. The caller holds the placement lock and the old inode's flock.
+#[cfg(unix)]
+fn replace_claim(p: &Path) -> Result<File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    match std::fs::remove_file(p) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o644)
+        .open(p)
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    let m = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(format!(
+            "{}: not a usable lock file (symlink, link)",
+            p.display()
+        ));
+    }
+    Ok(f)
+}
+
+/// Write the claim into a lock file this process owns: truncate, rewind, then the CPU list.
+#[cfg(unix)]
+fn write_claim(f: &mut File, list: &str) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    f.set_len(0)?;
+    f.rewind()?;
+    writeln!(f, "{list}")
+}
+
+/// CPUs the other live OSDs of the host hold: CPU -> number of OSDs holding it.
+pub type Held = BTreeMap<usize, usize>;
+
+/// Choose `n` CPUs for one OSD of a host whose other OSDs hold `held`; deterministic in its inputs. Unit of sharing
+/// between OSDs is the CPU and its physical core: a CPU is "clean" when no other OSD holds it or an SMT sibling of it.
+/// 1. The first domain, in the order below, with at least `n` clean CPUs: `n` of them, one thread per physical core
+///    first, then siblings; within each, CPUs without NIC queue IRQs (`irq`) first (sharing with softirq work is
+///    fine, adr 0063 am. 2, so IRQ CPUs never push an OSD out of its L3 domain).
+/// 2. Otherwise across domains: clean CPUs (domain by domain), then free CPUs whose core another OSD uses (SMT shared),
+///    then CPUs other OSDs hold, the least held first ([`Placement::shared`]; the OSDs do not fit the mask).
+///
+/// Domain order: the `pref` preferred (NIC-local) domains rotated to start at `rank * need % pref`, `need` = domains
+/// one OSD fills (`n` over the largest preferred domain), so OSDs with consecutive ranks start on disjoint domains and
+/// the result does not depend on the start order of the OSDs; then the other nodes. `n` is clamped to the mask.
+pub fn choose(
     doms: &[Domain],
     pref: usize,
-    pref_rank: usize,
-    lockdir: &Path,
-) -> (usize, Option<File>) {
-    let plain = pref_rank % pref.max(1);
-    if pref <= 1 || std::fs::create_dir_all(lockdir).is_err() {
-        return (plain, None);
+    n: usize,
+    rank: usize,
+    topo: &Topology,
+    irq: &[usize],
+    held: &Held,
+) -> Placement {
+    assert!(!doms.is_empty() && pref >= 1 && pref <= doms.len());
+    let core: BTreeMap<usize, usize> = topo.cpus.iter().map(|c| (c.cpu, c.core)).collect();
+    let core_of = |c: usize| core.get(&c).copied().unwrap_or(c);
+    let total: usize = doms.iter().map(|d| d.cpus.len()).sum();
+    let n = n.min(total);
+    let biggest = doms[..pref].iter().map(|d| d.cpus.len()).max().unwrap_or(1);
+    let need = n.div_ceil(biggest.max(1)).max(1);
+    let start = (rank % pref) * (need % pref) % pref;
+    let order: Vec<&Domain> = (0..pref)
+        .map(|i| &doms[(start + i) % pref])
+        .chain(&doms[pref..])
+        .collect();
+    let busy: BTreeSet<usize> = held.keys().map(|&c| core_of(c)).collect();
+    struct Cand {
+        cpu: usize,
+        /// 0 clean, 1 SMT sibling of another OSD's core, 2 held by another OSD.
+        class: u8,
+        holders: usize,
+        dom: usize,
+        /// Second thread of its physical core in this domain.
+        sibling: bool,
+        irq: bool,
+        pos: usize,
     }
-    for i in 0..pref {
-        let r = (plain + i) % pref;
-        let d = &doms[r];
-        let p = lockdir.join(format!("croit-flashstore-l3-{}-{}.lock", d.node, d.l3));
-        let Some(f) = open_lock_file(&p) else {
-            return (plain, None);
+    let mut cand: Vec<Cand> = Vec::new();
+    for (dom, d) in order.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for (pos, &cpu) in d.cpus.iter().enumerate() {
+            let holders = held.get(&cpu).copied().unwrap_or(0);
+            cand.push(Cand {
+                cpu,
+                class: if holders > 0 {
+                    2
+                } else if busy.contains(&core_of(cpu)) {
+                    1
+                } else {
+                    0
+                },
+                holders,
+                dom,
+                sibling: !seen.insert(core_of(cpu)),
+                irq: irq.contains(&cpu),
+                pos,
+            });
+        }
+    }
+    let one_domain = (0..order.len()).find_map(|dom| {
+        let mut v: Vec<&Cand> = cand
+            .iter()
+            .filter(|c| c.dom == dom && c.class == 0)
+            .collect();
+        (v.len() >= n).then(|| {
+            v.sort_by_key(|c| (c.sibling, c.irq, c.pos));
+            v.truncate(n);
+            v
+        })
+    });
+    let picked = one_domain.unwrap_or_else(|| {
+        let mut v: Vec<&Cand> = cand.iter().collect();
+        v.sort_by_key(|c| (c.class, c.holders, c.dom, c.sibling, c.irq, c.pos));
+        v.truncate(n);
+        v
+    });
+    let first = picked.iter().map(|c| c.dom).min().unwrap_or(0);
+    let of = |f: &dyn Fn(&Cand) -> bool| -> Vec<usize> {
+        let mut v: Vec<usize> = picked.iter().filter(|c| f(c)).map(|c| c.cpu).collect();
+        v.sort_unstable();
+        v
+    };
+    Placement {
+        cpus: of(&|_| true),
+        node: order[first].node,
+        l3: order[first].l3,
+        domains: doms.len(),
+        spilled: picked.iter().any(|c| c.dom != first),
+        irq: of(&|c| c.irq),
+        smt_shared: of(&|c| c.class == 1),
+        shared: of(&|c| c.class == 2),
+    }
+}
+
+/// Directory of the host-wide CPU claims (shared with the classic packages and into OSD containers).
+pub const CLAIM_DIR: &str = "/run/ceph";
+/// Serialises the placement decisions of the OSDs of one host (held for milliseconds, while one OSD chooses).
+const PLACE_LOCK: &str = "croit-flashstore-placement.lock";
+/// Per-OSD claim file `<prefix><name>.lock`: `flock`ed for the life of the OSD (the kernel drops it on crash), content
+/// = the CPU list the OSD runs on. A file nobody holds is a gone OSD and is ignored.
+const CLAIM_PREFIX: &str = "croit-flashstore-cpus-";
+
+/// Result of [`claim`].
+#[derive(Debug)]
+pub struct Claimed {
+    /// The CPUs `decide` returned, recorded in the claim file.
+    pub cpus: Vec<usize>,
+    /// CPUs the other live OSDs of the host held when `decide` ran.
+    pub held: Held,
+    /// Number of other live OSDs.
+    pub others: usize,
+    /// The locked claim file: keep it open for the life of the process (dropping it releases the CPUs).
+    pub file: File,
+}
+
+#[cfg(unix)]
+fn try_flock(f: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: valid open fd; flock has no memory effects.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Host-wide CPU claim of OSD `name` in `dir`, race-free against OSDs starting concurrently: under the placement lock,
+/// read the CPUs of every live claim, let `decide` choose, record the choice in this OSD's own locked claim file. A
+/// stale own claim file that cannot be written (another uid's, or read-only) is replaced under that lock; when even
+/// that fails the claim is refused, never skipped. `Err` = no usable claim dir / lock file (the caller places without
+/// seeing the other OSDs and says so loudly).
+#[cfg(unix)]
+pub fn claim(
+    dir: &Path,
+    name: &str,
+    decide: impl FnOnce(&Held) -> Vec<usize>,
+) -> Result<Claimed, String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let open = |f: &str| {
+        let p = dir.join(f);
+        open_lock_file(&p).ok_or_else(|| {
+            format!(
+                "{}: not a usable lock file (symlink, link, permission)",
+                p.display()
+            )
+        })
+    };
+    let lock = open(PLACE_LOCK)?;
+    if !try_flock(&lock) {
+        eprintln!(
+            "rt::topo: waiting for {} (another OSD of this host is choosing its cpus)",
+            dir.join(PLACE_LOCK).display()
+        );
+        // SAFETY: valid open fd; flock has no memory effects. Held only while an OSD chooses (no I/O but this dir).
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "flock {PLACE_LOCK}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    let own = format!("{CLAIM_PREFIX}{name}.lock");
+    let own_path = dir.join(&own);
+    let mut file = open(&own)?;
+    if !try_flock(&file) {
+        return Err(format!(
+            "{own} is held by another live process (same OSD id twice on this host?)"
+        ));
+    }
+    // A stale claim of another uid (a root-run OSD restarted as ceph) is readable and lockable but not writable:
+    // replace it under the placement lock instead of running without a claim.
+    if !owned_by_self(&file) {
+        file = replace_claim(&own_path)?;
+        if !try_flock(&file) {
+            return Err(format!(
+                "{own} is held by another live process (same OSD id twice on this host?)"
+            ));
+        }
+    }
+    let (mut held, mut others) = (Held::new(), 0);
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let Ok(e) = e else { continue };
+        let f = e.file_name().to_string_lossy().into_owned();
+        if f == own || !f.starts_with(CLAIM_PREFIX) || !f.ends_with(".lock") {
+            continue;
+        }
+        // a file we cannot open safely is no claim; one we can lock has no live owner (dropping it unlocks again)
+        let Some(mut other) = open_lock_file(&e.path()) else {
+            continue;
         };
-        #[cfg(unix)]
+        if try_flock(&other) {
+            continue;
+        }
+        let mut s = String::new();
+        if other.read_to_string(&mut s).is_ok()
+            && let Some(cpus) = parse_cpulist(&s)
         {
-            use std::os::fd::AsRawFd;
-            // SAFETY: valid open fd; flock has no memory effects.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return (r, Some(f));
+            others += 1;
+            for c in cpus {
+                *held.entry(c).or_default() += 1;
             }
         }
     }
-    (plain, None)
+    let cpus = decide(&held);
+    let list = cpus
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if let Err(e) = write_claim(&mut file, &list) {
+        // an own claim file we cannot write (e.g. a stale 0444 file) is replaced, never left unwritten
+        file = replace_claim(&own_path).map_err(|r| format!("{own}: {e}; {r}"))?;
+        if !try_flock(&file) {
+            return Err(format!(
+                "{own} is held by another live process (same OSD id twice on this host?)"
+            ));
+        }
+        write_claim(&mut file, &list).map_err(|e| format!("{own}: {e}"))?;
+    }
+    Ok(Claimed {
+        cpus,
+        held,
+        others,
+        file,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn claim(
+    _dir: &Path,
+    _name: &str,
+    _decide: impl FnOnce(&Held) -> Vec<usize>,
+) -> Result<Claimed, String> {
+    Err("no flock on this platform".into())
 }
 
 /// NUMA node of a PCI device (`/sys/bus/pci/devices/<bdf>/numa_node`; `-1` / missing = unknown).
@@ -279,31 +616,6 @@ pub fn pci_numa_node(root: &Path, bdf: &str) -> Option<usize> {
         .and_then(|v| usize::try_from(v).ok())
 }
 
-/// Outcome of [`avoid_irq`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Irq {
-    /// No NIC IRQ lands on a CPU of the mask.
-    Clear,
-    /// The mask was narrowed to IRQ-free CPUs; the CPUs left out.
-    Avoided(Vec<usize>),
-    /// Fewer IRQ-free CPUs than cores wanted (IRQs spread over the whole mask or most of it): the mask is unchanged and
-    /// the OSD shares these CPUs with NIC IRQs, silently (adr 0063 am. 2).
-    Shared(Vec<usize>),
-}
-
-/// Drop the CPUs that take NIC queue IRQs (`irq`) from `mask` when at least `n` CPUs remain (IRQs confined to a
-/// subset); the OSD cores are then chosen among IRQ-free CPUs only. Otherwise the mask is kept and shared. Returns the mask to place on and what happened.
-pub fn avoid_irq(mask: &[usize], irq: &[usize], n: usize) -> (Vec<usize>, Irq) {
-    let (hit, free): (Vec<usize>, Vec<usize>) = mask.iter().partition(|c| irq.contains(c));
-    if hit.is_empty() {
-        (mask.to_vec(), Irq::Clear)
-    } else if free.len() >= n {
-        (free, Irq::Avoided(hit))
-    } else {
-        (mask.to_vec(), Irq::Shared(hit))
-    }
-}
-
 /// Inputs of [`auto_place`].
 #[derive(Debug)]
 pub struct Request<'a> {
@@ -313,29 +625,47 @@ pub struct Request<'a> {
     pub n: usize,
     /// Preferred rank, e.g. the OSD id.
     pub rank: usize,
-    /// NUMA node of the NVMe / NIC.
+    /// NUMA node of the NIC / NVMe.
     pub hint_node: Option<usize>,
+    /// Explicit NUMA node (`osd_numa_node`, [`node_pin`]): only this node's domains are candidates and `hint_node`
+    /// does not apply.
+    pub pin: NodePin,
+    /// CPUs that take the data NICs' queue IRQs.
+    pub irq: &'a [usize],
+    /// Claim name, unique per OSD on the host (`<cluster>-osd.<id>`).
+    pub name: &'a str,
 }
 
-/// Production entry: `/sys` topology + `/run/ceph` locks. Falls back to `mask[..n]` when the mask has a single
-/// domain worth of choice (n covers the whole mask) or placement yields fewer CPUs than asked.
-pub fn auto_place(r: &Request) -> (Vec<usize>, Option<Placement>) {
-    let plain = r.mask[..r.n.min(r.mask.len())].to_vec();
-    if r.n >= r.mask.len() {
-        return (plain, None);
-    }
-    let topo = Topology::read(Path::new("/sys"), r.mask);
+/// Production entry: `/sys` topology, [`choose`] under a host-wide [`claim`] in `dir` ([`CLAIM_DIR`]). The claim file
+/// stays locked for the life of the process. Returns the placement and the number of other live OSDs, or why the
+/// claims were not usable (then the placement did not see the other OSDs).
+pub fn auto_place(r: &Request, dir: &Path) -> (Placement, Result<usize, String>) {
+    auto_place_at(r, Path::new("/sys"), dir)
+}
+
+fn auto_place_at(r: &Request, sys: &Path, dir: &Path) -> (Placement, Result<usize, String>) {
+    let topo = Topology::read(sys, r.mask);
     let (doms, pref) = topo.domains(r.hint_node);
-    if doms.is_empty() {
-        return (plain, None);
+    let (doms, pref) = match r.pin {
+        NodePin::Auto => (doms, pref),
+        // [`node_pin`] resolved it: the node has at least `n` cpus in the mask, so its domains are never empty
+        NodePin::Node(n) => {
+            let d: Vec<Domain> = doms.into_iter().filter(|d| d.node == n).collect();
+            let p = d.len();
+            (d, p)
+        }
+    };
+    let pick = |held: &Held| choose(&doms, pref, r.n, r.rank, &topo, r.irq, held);
+    match claim(dir, r.name, |held| pick(held).cpus) {
+        Ok(c) => {
+            // `choose` is a function of its inputs: the same placement `decide` recorded
+            let p = pick(&c.held);
+            debug_assert_eq!(p.cpus, c.cpus);
+            std::mem::forget(c.file);
+            (p, Ok(c.others))
+        }
+        Err(e) => (pick(&Held::new()), Err(e)),
     }
-    let (rank, lock) = claim_rank(&doms, pref, r.rank, Path::new("/run/ceph"));
-    std::mem::forget(lock);
-    let p = place(&doms, pref, r.n, rank);
-    if p.cpus.len() != plain.len() || p.cpus.iter().any(|c| !r.mask.contains(c)) {
-        return (plain, None);
-    }
-    (p.cpus.clone(), Some(p))
 }
 
 #[cfg(test)]
@@ -344,12 +674,16 @@ mod tests {
     use std::path::PathBuf;
 
     /// `(cpu, node, l3 shared list or None, siblings list)`.
-    type Fx = (usize, usize, Option<&'static str>, &'static str);
+    type Fx = (usize, usize, Option<String>, String);
+
+    fn fx(c: usize, node: usize, l3: Option<&str>, sib: &str) -> Fx {
+        (c, node, l3.map(str::to_owned), sib.to_owned())
+    }
 
     fn fixture(tag: &str, cpus: &[Fx]) -> PathBuf {
         let root = std::env::temp_dir().join(format!("rt-topo-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for &(c, node, l3, sib) in cpus {
+        for (c, node, l3, sib) in cpus {
             let d = root.join(format!("devices/system/cpu/cpu{c}"));
             std::fs::create_dir_all(d.join("topology")).unwrap();
             std::fs::create_dir_all(d.join(format!("node{node}"))).unwrap();
@@ -373,18 +707,108 @@ mod tests {
     fn amd_smt() -> Vec<Fx> {
         (0..16)
             .map(|c| {
-                let ccd = (c % 8) / 4;
-                let (l3, sib) = match (ccd, c < 8) {
-                    (0, _) => ("0-3,8-11", ["0,8", "1,9", "2,10", "3,11"][c % 4]),
-                    _ => ("4-7,12-15", ["4,12", "5,13", "6,14", "7,15"][c % 4]),
-                };
-                (c, 0, Some(l3), sib)
+                let l3 = if (c % 8) < 4 { "0-3,8-11" } else { "4-7,12-15" };
+                fx(c, 0, Some(l3), &format!("{},{}", c % 8, c % 8 + 8))
             })
             .collect()
     }
 
-    fn topo(root: &Path, mask: &[usize]) -> (Vec<Domain>, usize) {
-        Topology::read(root, mask).domains(None)
+    /// EPYC 7742 as in the report: 64 cores, 16 CCX L3 domains of 4 cores; SMT on = cpu c and c+64 are siblings
+    /// (128 cpus), off = 64 cpus. `sockets` 2 = CCX 0-7 on node 0, 8-15 on node 1.
+    fn epyc7742(smt: bool, sockets: usize) -> Vec<Fx> {
+        let ncpu = if smt { 128 } else { 64 };
+        (0..ncpu)
+            .map(|c| {
+                let k = (c % 64) / 4;
+                let l3 = if smt {
+                    format!("{}-{},{}-{}", 4 * k, 4 * k + 3, 64 + 4 * k, 64 + 4 * k + 3)
+                } else {
+                    format!("{}-{}", 4 * k, 4 * k + 3)
+                };
+                let sib = if smt {
+                    format!("{},{}", c % 64, c % 64 + 64)
+                } else {
+                    c.to_string()
+                };
+                fx(c, k * sockets / 16, Some(&l3), &sib)
+            })
+            .collect()
+    }
+
+    /// 63 queue IRQs (mlx5 maximum) over 63 of the 128 cpus: 3-5 IRQ-free cpus per CCX, chosen so the pre-fix rule
+    /// (drop IRQ cpus when one OSD still fits, lock only the first domain) reproduced the reported sets osd.1
+    /// {5,7,9,11,70,71,73,75} and osd.2 {9,11,12,13,14,15,73,75}.
+    fn report_irq() -> Vec<usize> {
+        let mut v = vec![4, 6, 68, 69, 8, 10, 72, 74, 76, 77, 78, 79];
+        for k in [0usize, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+            v.extend([4 * k, 4 * k + 2, 64 + 4 * k, 64 + 4 * k + 2]);
+        }
+        v.push(57); // CCX 14: 5 IRQs
+        v.retain(|&c| c != 118 && c != 126); // CCX 13, 15: 3 IRQs
+        v.sort_unstable();
+        v
+    }
+
+    /// Two sockets, one L3 each (Intel-like): 16 cores + SMT per socket; cpu c and c+32 are siblings.
+    fn intel_2s() -> Vec<Fx> {
+        (0..64)
+            .map(|c| {
+                let s = (c % 32) / 16;
+                let l3 = if s == 0 { "0-15,32-47" } else { "16-31,48-63" };
+                fx(c, s, Some(l3), &format!("{},{}", c % 32, c % 32 + 32))
+            })
+            .collect()
+    }
+
+    fn all(n: usize) -> Vec<usize> {
+        (0..n).collect()
+    }
+
+    /// Place OSDs `ids` one after the other in this start order (each sees the claims of the earlier ones), as the
+    /// host-wide claim serialises them; returns id -> placement.
+    fn host(
+        t: &Topology,
+        hint: Option<usize>,
+        n: usize,
+        irq: &[usize],
+        ids: &[usize],
+    ) -> BTreeMap<usize, Placement> {
+        let (d, pref) = t.domains(hint);
+        let mut held = Held::new();
+        let mut out = BTreeMap::new();
+        for &id in ids {
+            let p = choose(&d, pref, n, id, t, irq, &held);
+            for &c in &p.cpus {
+                *held.entry(c).or_default() += 1;
+            }
+            out.insert(id, p);
+        }
+        out
+    }
+
+    fn assert_disjoint(m: &BTreeMap<usize, Placement>) {
+        let mut seen = BTreeMap::new();
+        for (id, p) in m {
+            for c in &p.cpus {
+                if let Some(o) = seen.insert(*c, *id) {
+                    panic!("cpu {c} on osd.{o} and osd.{id}: {m:?}");
+                }
+            }
+        }
+    }
+
+    fn ccx(k: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = (4 * k..4 * k + 4)
+            .chain(64 + 4 * k..64 + 4 * k + 4)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn solo(root: &Path, mask: &[usize], n: usize, rank: usize) -> Placement {
+        let t = Topology::read(root, mask);
+        let (d, pref) = t.domains(None);
+        choose(&d, pref, n, rank, &t, &[], &Held::new())
     }
 
     #[test]
@@ -401,30 +825,30 @@ mod tests {
     #[test]
     fn amd_ccd_one_thread_per_core_then_siblings() {
         let root = fixture("amd", &amd_smt());
-        let mask: Vec<usize> = (0..16).collect();
-        let (d, pref) = topo(&root, &mask);
+        let mask = all(16);
+        let (d, _) = Topology::read(&root, &mask).domains(None);
         assert_eq!(d.len(), 2);
         assert_eq!(d[0].cpus, vec![0, 1, 2, 3, 8, 9, 10, 11]);
-        let p0 = place(&d, pref, 4, 0);
+        let p0 = solo(&root, &mask, 4, 0);
         assert_eq!(
             (p0.cpus.as_slice(), p0.l3, p0.spilled),
             (&[0, 1, 2, 3][..], 0, false)
         );
         // second OSD lands on the other CCD
-        assert_eq!(place(&d, pref, 4, 1).cpus, vec![4, 5, 6, 7]);
-        assert_eq!(place(&d, pref, 4, 2).cpus, vec![0, 1, 2, 3]); // wraps
+        assert_eq!(solo(&root, &mask, 4, 1).cpus, vec![4, 5, 6, 7]);
+        assert_eq!(solo(&root, &mask, 4, 2).cpus, vec![0, 1, 2, 3]); // wraps
         // 6 cores: 4 physical + 2 siblings of the same CCD, no spill
-        let p = place(&d, pref, 6, 0);
+        let p = solo(&root, &mask, 6, 0);
         assert_eq!(
             (p.cpus.as_slice(), p.spilled),
             (&[0, 1, 2, 3, 8, 9][..], false)
         );
         // 10 cores: whole CCD0 + physical cores of CCD1
-        let p = place(&d, pref, 10, 0);
+        let p = solo(&root, &mask, 10, 0);
         assert_eq!(p.cpus, vec![0, 1, 2, 3, 4, 5, 8, 9, 10, 11]);
         assert!(p.spilled);
         // everything
-        assert_eq!(place(&d, pref, 99, 0).cpus.len(), 16);
+        assert_eq!(solo(&root, &mask, 99, 0).cpus.len(), 16);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -432,17 +856,16 @@ mod tests {
     fn never_outside_mask_and_same_count() {
         let root = fixture("mask", &amd_smt());
         let mask = [0, 1, 8, 9, 12];
-        let (d, pref) = topo(&root, &mask);
-        assert_eq!(d.len(), 2);
+        assert_eq!(Topology::read(&root, &mask).domains(None).0.len(), 2);
         for rank in 0..3 {
             for n in 1..=5 {
-                let p = place(&d, pref, n, rank);
+                let p = solo(&root, &mask, n, rank);
                 assert_eq!(p.cpus.len(), n);
                 assert!(p.cpus.iter().all(|c| mask.contains(c)), "{p:?}");
             }
         }
         // rank 1 -> CCD1, which only has cpu 12 in the mask
-        assert_eq!(place(&d, pref, 1, 1).cpus, vec![12]);
+        assert_eq!(solo(&root, &mask, 1, 1).cpus, vec![12]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -450,17 +873,16 @@ mod tests {
     fn smt_off_amd() {
         let cpus: Vec<Fx> = (0..8)
             .map(|c| {
-                (
+                fx(
                     c,
                     0,
                     Some(if c < 4 { "0-3" } else { "4-7" }),
-                    ["0", "1", "2", "3", "4", "5", "6", "7"][c],
+                    &c.to_string(),
                 )
             })
             .collect();
         let root = fixture("nosmt", &cpus);
-        let (d, pref) = topo(&root, &(0..8).collect::<Vec<_>>());
-        assert_eq!(place(&d, pref, 3, 1).cpus, vec![4, 5, 6]);
+        assert_eq!(solo(&root, &all(8), 3, 1).cpus, vec![4, 5, 6]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -470,81 +892,330 @@ mod tests {
         let cpus: Vec<Fx> = (0..16)
             .map(|c| {
                 let s = (c % 8) / 4;
-                (
-                    c,
-                    s,
-                    Some(if s == 0 { "0-3,8-11" } else { "4-7,12-15" }),
-                    ["0,8", "1,9", "2,10", "3,11", "4,12", "5,13", "6,14", "7,15"][c % 8],
-                )
+                let l3 = if s == 0 { "0-3,8-11" } else { "4-7,12-15" };
+                fx(c, s, Some(l3), &format!("{},{}", c % 8, c % 8 + 8))
             })
             .collect();
         let root = fixture("intel", &cpus);
-        let t = Topology::read(&root, &(0..16).collect::<Vec<_>>());
-        let (d, pref) = t.domains(None);
-        assert_eq!(place(&d, pref, 4, 0).cpus, vec![0, 1, 2, 3]);
+        let t = Topology::read(&root, &all(16));
+        assert_eq!(solo(&root, &all(16), 4, 0).cpus, vec![0, 1, 2, 3]);
         // NVMe on node 1: even rank 0 goes there
         let (d, pref) = t.domains(Some(1));
         assert_eq!(pref, 1);
-        let p = place(&d, pref, 4, 0);
+        let p = choose(&d, pref, 4, 0, &t, &[], &Held::new());
         assert_eq!((p.cpus.as_slice(), p.node), (&[4, 5, 6, 7][..], 1));
         // more than the node has: spill to the other node
-        assert!(place(&d, pref, 12, 0).spilled);
+        assert!(choose(&d, pref, 12, 0, &t, &[], &Held::new()).spilled);
         // hint for a node outside the mask: ignored
-        let (_, pref) = t.domains(Some(7));
-        assert_eq!(pref, 2);
+        assert_eq!(t.domains(Some(7)).1, 2);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn arm_without_l3_uses_nodes() {
-        let cpus: Vec<Fx> = (0..8)
-            .map(|c| (c, c / 4, None, ["0", "1", "2", "3", "4", "5", "6", "7"][c]))
-            .collect();
+        let cpus: Vec<Fx> = (0..8).map(|c| fx(c, c / 4, None, &c.to_string())).collect();
         let root = fixture("arm", &cpus);
-        let (d, pref) = topo(&root, &(0..8).collect::<Vec<_>>());
-        assert_eq!(d.len(), 2);
-        assert_eq!(place(&d, pref, 2, 1).cpus, vec![4, 5]);
+        assert_eq!(Topology::read(&root, &all(8)).domains(None).0.len(), 2);
+        assert_eq!(solo(&root, &all(8), 2, 1).cpus, vec![4, 5]);
         // missing sysfs entirely: one domain, count preserved
-        let (d, pref) = topo(Path::new("/nonexistent-sys"), &[2, 3, 5]);
-        assert_eq!(d.len(), 1);
-        assert_eq!(place(&d, pref, 2, 9).cpus.len(), 2);
+        let none = Path::new("/nonexistent-sys");
+        assert_eq!(Topology::read(none, &[2, 3, 5]).domains(None).0.len(), 1);
+        assert_eq!(solo(none, &[2, 3, 5], 2, 9).cpus.len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The report: EPYC 7742, 6 OSDs x 8 cores, 63 NIC IRQs on half of the cpus. Every OSD gets one whole CCX (its
+    /// IRQ cpus included, adr 0063 am. 2), no cpu twice, and the result is the same for every start order.
+    #[test]
+    fn report_host_osds_never_share_and_ignore_start_order() {
+        let root = fixture("e7742", &epyc7742(true, 1));
+        let t = Topology::read(&root, &all(128));
+        let irq = report_irq();
+        assert_eq!(irq.len(), 63);
+        for base in [0usize, 12] {
+            // ids 12..17 wrapped around the 16 CCX before (osd.15/16/17 shared cpus)
+            let ids: Vec<usize> = (base..base + 6).collect();
+            let want = host(&t, None, 8, &irq, &ids);
+            assert_disjoint(&want);
+            for (id, p) in &want {
+                assert_eq!(p.cpus, ccx(id % 16), "osd.{id}");
+                assert!(!p.spilled && p.shared.is_empty() && p.smt_shared.is_empty());
+                assert_eq!(
+                    p.irq.len(),
+                    p.cpus.iter().filter(|c| irq.contains(c)).count()
+                );
+            }
+            // every start order (720): the same cpus per OSD
+            let mut order = ids.clone();
+            let mut perms = 0;
+            permute(&mut order, 0, &mut |o| {
+                perms += 1;
+                assert_eq!(host(&t, None, 8, &irq, o), want, "start order {o:?}");
+            });
+            assert_eq!(perms, 720);
+        }
+        // fewer cores than a CCX: IRQ-free physical cores first, never leaving the CCX
+        let (d, pref) = t.domains(None);
+        let p = choose(&d, pref, 2, 1, &t, &irq, &Held::new());
+        assert_eq!(p.cpus, vec![5, 7]);
+        let p = choose(&d, pref, 6, 1, &t, &irq, &Held::new());
+        assert_eq!(
+            (p.cpus.as_slice(), p.irq.as_slice()),
+            (&[4, 5, 6, 7, 70, 71][..], &[4, 6][..])
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn permute(v: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize])) {
+        if k == v.len() {
+            return f(v);
+        }
+        for i in k..v.len() {
+            v.swap(k, i);
+            permute(v, k + 1, f);
+            v.swap(k, i);
+        }
+    }
+
+    /// The NIC's IRQs on every cpu (recommended spread layout) do not change the placement.
+    #[test]
+    fn full_irq_coverage_places_like_no_irqs() {
+        let root = fixture("e7742full", &epyc7742(true, 1));
+        let t = Topology::read(&root, &all(128));
+        let ids: Vec<usize> = (0..6).collect();
+        let none = host(&t, None, 8, &[], &ids);
+        let full = host(&t, None, 8, &all(128), &ids);
+        assert_disjoint(&full);
+        for id in ids {
+            assert_eq!(full[&id].cpus, none[&id].cpus);
+            assert_eq!(full[&id].irq, full[&id].cpus);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// SMT off: a CCX holds 4 cpus, an OSD of 8 cores needs two; consecutive ids start two CCX apart.
+    #[test]
+    fn smt_off_osd_spans_two_domains_without_overlap() {
+        let root = fixture("e7742nosmt", &epyc7742(false, 1));
+        let t = Topology::read(&root, &all(64));
+        let irq: Vec<usize> = report_irq().into_iter().filter(|&c| c < 64).collect();
+        let ids: Vec<usize> = (0..6).collect();
+        let m = host(&t, None, 8, &irq, &ids);
+        assert_disjoint(&m);
+        for (id, p) in &m {
+            assert_eq!(p.cpus, (8 * id..8 * id + 8).collect::<Vec<_>>(), "osd.{id}");
+            assert!(p.shared.is_empty());
+        }
+        let mut rev = ids.clone();
+        rev.reverse();
+        assert_eq!(host(&t, None, 8, &irq, &rev), m);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two sockets, NIC on node 1: NIC-local CCX first; beyond them the other node, never a shared cpu.
+    #[test]
+    fn two_sockets_nic_local_first() {
+        let root = fixture("e7742x2", &epyc7742(true, 2));
+        let t = Topology::read(&root, &all(128));
+        let local: Vec<usize> = all(128).into_iter().filter(|c| (c % 64) >= 32).collect();
+        let ids: Vec<usize> = (0..10).collect();
+        let m = host(&t, Some(1), 8, &local, &ids);
+        assert_disjoint(&m);
+        for (id, p) in &m {
+            assert_eq!(p.node, if *id < 8 { 1 } else { 0 }, "osd.{id} {p:?}");
+            assert!(!p.spilled && p.shared.is_empty() && p.smt_shared.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// One big L3 per socket: several OSDs per domain, physical cores first, SMT siblings of another OSD's cores only
+    /// when no clean core is left anywhere (and then still no shared cpu).
+    #[test]
+    fn big_l3_several_osds_per_domain_smt_last() {
+        let root = fixture("intel2s", &intel_2s());
+        let t = Topology::read(&root, &all(64));
+        let ids: Vec<usize> = (0..8).collect();
+        let m = host(&t, None, 8, &[], &ids);
+        assert_disjoint(&m);
+        assert_eq!(m.values().map(|p| p.cpus.len()).sum::<usize>(), 64);
+        for (id, p) in &m {
+            assert!(p.shared.is_empty(), "osd.{id}");
+            // the first four OSDs: 8 physical cores each; the rest: SMT siblings of those
+            assert_eq!(
+                p.smt_shared.len(),
+                if *id < 4 { 0 } else { 8 },
+                "osd.{id} {p:?}"
+            );
+            assert!(!p.spilled);
+        }
+        // NIC on node 1: the third OSD takes clean cores of node 0 rather than siblings next to the NIC
+        let m = host(&t, Some(1), 8, &[], &[0, 1, 2]);
+        assert_eq!(
+            (m[&0].node, m[&1].node, m[&2].node, m[&2].smt_shared.len()),
+            (1, 1, 0, 0)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// More OSD cores than cpus: the 17th OSD shares, deterministically the least held cpus from its rank's domain,
+    /// and says so with the exact fix.
+    #[test]
+    fn osds_that_do_not_fit_share_loudly() {
+        let root = fixture("e7742full17", &epyc7742(true, 1));
+        let t = Topology::read(&root, &all(128));
+        let ids: Vec<usize> = (0..17).collect();
+        let m = host(&t, None, 8, &report_irq(), &ids);
+        for id in 0..16 {
+            assert!(m[&id].shared.is_empty());
+            assert!(m[&id].sharing_warning(128, id).is_none());
+        }
+        let p = &m[&16];
+        assert_eq!(p.shared, ccx(0));
+        let w = p.sharing_warning(128, 16).unwrap();
+        assert!(
+            w.contains("17 OSDs") && w.contains("`flashstore_cores = 7`"),
+            "{w}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The real claim files: OSDs starting concurrently (threads, one claim each) never overlap and get exactly the
+    /// cpus of the sequential plan; a gone OSD's claim (file unlocked) no longer counts.
+    #[test]
+    fn concurrent_claims_are_race_free() {
+        let root = fixture("claims", &epyc7742(true, 1));
+        let dir = root.join("run");
+        let irq = report_irq();
+        let barrier = std::sync::Barrier::new(6);
+        let got: Vec<(usize, Placement, usize)> = std::thread::scope(|s| {
+            let h: Vec<_> = (0..6)
+                .map(|id| {
+                    let (root, dir, irq, barrier) = (&root, &dir, &irq, &barrier);
+                    s.spawn(move || {
+                        let mask = all(128);
+                        let name = format!("ceph-osd.{id}");
+                        let r = Request {
+                            mask: &mask,
+                            n: 8,
+                            rank: id,
+                            hint_node: None,
+                            pin: NodePin::Auto,
+                            irq,
+                            name: &name,
+                        };
+                        barrier.wait();
+                        let (p, others) = auto_place_at(&r, root, dir);
+                        (id, p, others.unwrap())
+                    })
+                })
+                .collect();
+            h.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let m: BTreeMap<usize, Placement> = got.iter().map(|(i, p, _)| (*i, p.clone())).collect();
+        assert_disjoint(&m);
+        for (id, p) in &m {
+            assert_eq!(p.cpus, ccx(*id));
+        }
+        // the threads' claim files stay locked only while their (leaked) descriptors live: same process here, so a
+        // fresh claim sees all six as live
+        let c = claim(&dir, "ceph-osd.99", |h| {
+            assert_eq!(h.len(), 48);
+            vec![]
+        })
+        .unwrap();
+        assert_eq!(c.others, 6);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn lock_claims_distinct_domains() {
-        let root = fixture("lock", &amd_smt());
-        let (d, pref) = topo(&root, &(0..16).collect::<Vec<_>>());
+    fn claims_record_cpus_and_drop_with_the_process() {
+        let root = fixture("claim1", &[]);
         let dir = root.join("run");
-        let (r0, l0) = claim_rank(&d, pref, 0, &dir);
-        let (r1, l1) = claim_rank(&d, pref, 0, &dir); // same preference, taken -> next
-        assert_eq!((r0, r1), (0, 1));
-        let (r2, l2) = claim_rank(&d, pref, 0, &dir); // all taken: plain preference, no lock
-        assert_eq!(r2, 0);
-        assert!(l0.is_some() && l1.is_some() && l2.is_none());
-        drop(l0); // process exit analog: domain 0 is free again
-        assert_eq!(claim_rank(&d, pref, 1, &dir).0, 0);
-        // unusable lock dir: deterministic by rank
-        let (r, l) = claim_rank(&d, pref, 3, Path::new("/proc/nope/x"));
-        assert!(r == 1 && l.is_none());
+        let a = claim(&dir, "a", |h| {
+            assert!(h.is_empty());
+            vec![0, 1]
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("croit-flashstore-cpus-a.lock")).unwrap(),
+            "0,1\n"
+        );
+        let b = claim(&dir, "b", |h| {
+            assert_eq!(h, &Held::from([(0, 1), (1, 1)]));
+            vec![1, 2]
+        })
+        .unwrap();
+        // the same name twice: refused, the other one is live
+        assert!(
+            claim(&dir, "a", |_| vec![])
+                .unwrap_err()
+                .contains("held by another live process")
+        );
+        drop(a); // process exit analog: a's cpus are free again, its file is ignored
+        let c = claim(&dir, "c", |h| {
+            assert_eq!(h, &Held::from([(1, 1), (2, 1)]));
+            vec![]
+        })
+        .unwrap();
+        assert_eq!((c.others, b.others), (1, 1));
+        // unusable claim dir: auto_place still places (without the other OSDs) and says why
+        let mask = all(4);
+        let r = Request {
+            mask: &mask,
+            n: 2,
+            rank: 0,
+            hint_node: None,
+            pin: NodePin::Auto,
+            irq: &[],
+            name: "x",
+        };
+        let (p, e) = auto_place_at(&r, Path::new("/nonexistent-sys"), Path::new("/proc/nope/x"));
+        assert_eq!(p.cpus.len(), 2);
+        assert!(e.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A stale own claim file this process cannot write (e.g. one left by an OSD started under another uid; mode 0444
+    /// here, which fails set_len for a non-root test user) is replaced under the placement lock. The claim dir is
+    /// writable, so `claim` must succeed and its file must hold the chosen cpus: never Ok with an unwritten claim.
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_stale_claim_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fixture("claimstale", &[]);
+        let dir = root.join("run");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("croit-flashstore-cpus-stale.lock");
+        std::fs::write(&path, "7,8\n").unwrap();
+        // read-only: the rw open fails (root would still write), the read-only fallback can flock it
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let c = claim(&dir, "stale", |h| {
+            assert!(h.is_empty(), "{h:?}");
+            vec![3, 4]
+        })
+        .expect("a writable claim dir must take the replacement, not refuse");
+        assert_eq!(c.cpus, vec![3, 4]);
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_cpulist(&s), Some(vec![3, 4]), "claim file {s:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn lock_file_symlink_is_refused_not_followed() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = fixture("locksym", &amd_smt());
-        let (d, pref) = topo(&root, &(0..16).collect::<Vec<_>>());
+        let root = fixture("locksym", &[]);
         let dir = root.join("run");
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim");
         std::fs::write(&victim, "secret").unwrap();
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
-        // predictable name of domain 0: a symlink to a root/ceph-owned file must not be chmod'ed (or locked)
-        symlink(&victim, dir.join("croit-flashstore-l3-0-0.lock")).unwrap();
-        let (r, lock) = claim_rank(&d, pref, 0, &dir);
-        assert!(lock.is_none(), "symlinked lock file was followed");
-        assert_eq!(r, 0);
+        // predictable lock name: a symlink to a root/ceph-owned file must not be chmod'ed (or locked)
+        let lock = dir.join(PLACE_LOCK);
+        symlink(&victim, &lock).unwrap();
+        assert!(
+            claim(&dir, "a", |_| vec![]).is_err(),
+            "symlinked lock file was followed"
+        );
         assert_eq!(
             std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
             0o600,
@@ -553,21 +1224,24 @@ mod tests {
         // a hard link to a foreign inode is refused too (the lock would be that inode)
         let other = dir.join("other");
         std::fs::write(&other, "x").unwrap();
-        std::fs::remove_file(dir.join("croit-flashstore-l3-0-0.lock")).unwrap();
-        std::fs::hard_link(&other, dir.join("croit-flashstore-l3-0-0.lock")).unwrap();
-        assert!(claim_rank(&d, pref, 0, &dir).1.is_none());
-        // an ordinary lock file is created 0644 and locked
-        std::fs::remove_file(dir.join("croit-flashstore-l3-0-0.lock")).unwrap();
-        let (r, lock) = claim_rank(&d, pref, 0, &dir);
-        assert_eq!(r, 0);
-        assert!(lock.is_some());
-        let m = std::fs::metadata(dir.join("croit-flashstore-l3-0-0.lock"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(m, 0o644, "lock file is created world-writable");
-        drop(lock);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::hard_link(&other, &lock).unwrap();
+        assert!(claim(&dir, "a", |_| vec![]).is_err());
+        // another OSD's claim planted as a symlink is no claim (skipped, never read through)
+        std::fs::remove_file(&lock).unwrap();
+        symlink(&victim, dir.join("croit-flashstore-cpus-z.lock")).unwrap();
+        let c = claim(&dir, "a", |h| {
+            assert!(h.is_empty());
+            vec![3]
+        })
+        .unwrap();
+        assert_eq!(c.others, 0);
+        // ordinary lock files are created 0644
+        for f in [PLACE_LOCK, "croit-flashstore-cpus-a.lock"] {
+            let m = std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m, 0o644, "{f} is created with mode {m:o}");
+        }
+        drop(c);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -614,36 +1288,75 @@ mod tests {
         assert_eq!(outcome, Ok(true), "must reject the FIFO before waiting");
     }
 
+    /// `osd_numa_node`: unset places automatically, a node the host has pins to it, a missing or too small node keeps
+    /// the automatic choice and returns the loud warning (never a failed start).
     #[test]
-    fn irq_cpus_are_avoided_when_enough_remain() {
-        let mask: Vec<usize> = (0..8).collect();
-        assert_eq!(avoid_irq(&mask, &[20], 4), (mask.clone(), Irq::Clear));
-        assert_eq!(
-            avoid_irq(&mask, &[0, 1, 9], 4),
-            (vec![2, 3, 4, 5, 6, 7], Irq::Avoided(vec![0, 1]))
+    fn explicit_numa_node_pins_or_warns_and_falls_back() {
+        // 2 sockets: node 0 = cpus 0-15/32-47, node 1 = cpus 16-31/48-63
+        let root = fixture("nodepin", &intel_2s());
+        let t = Topology::read(&root, &all(64));
+        assert_eq!(node_pin(-1, &t, 8), (NodePin::Auto, None), "stock default");
+        assert_eq!(node_pin(1, &t, 8), (NodePin::Node(1), None));
+        let (pin, w) = node_pin(2, &t, 8);
+        let w = w.expect("a missing node is loud");
+        assert_eq!(pin, NodePin::Auto);
+        assert!(
+            w.contains("osd_numa_node=2") && w.contains("no NUMA node 2"),
+            "{w}"
         );
-        // exactly n left: still avoided
-        assert_eq!(avoid_irq(&mask, &[0, 1, 2, 3], 4).0, vec![4, 5, 6, 7]);
-        // one short: unchanged, shared silently (partial coverage)
-        assert_eq!(
-            avoid_irq(&mask, &[0, 1, 2, 3, 4], 4),
-            (mask.clone(), Irq::Shared(vec![0, 1, 2, 3, 4]))
+        assert!(w.contains("[0, 1]"), "the nodes it could use: {w}");
+        // a node whose cpus the affinity mask excludes is missing as well
+        let narrow = Topology::read(&root, &[0, 1, 2, 3]);
+        let (pin, w) = node_pin(1, &narrow, 2);
+        assert_eq!(pin, NodePin::Auto);
+        assert!(w.expect("loud").contains("no NUMA node 1"));
+        // too few cpus for the OSD's cores: automatic placement, with the numbers and the fix
+        let small = Topology::read(&root, &[16, 17, 18, 19]);
+        let (pin, w) = node_pin(1, &small, 8);
+        let w = w.expect("a node too small for the cores is loud");
+        assert_eq!(pin, NodePin::Auto);
+        assert!(
+            w.contains("node 1 has 4 cpus") && w.contains("fewer than the 8 cores"),
+            "{w}"
         );
-        // IRQs on the whole mask (spread layout): shared
-        let all: Vec<usize> = (0..8).collect();
-        assert_eq!(
-            avoid_irq(&mask, &all, 4),
-            (mask.clone(), Irq::Shared(all.clone()))
-        );
-        // placement on the narrowed mask never returns an IRQ cpu, on any rank
-        let root = fixture("irq", &amd_smt());
-        let (narrow, _) = avoid_irq(&(0..16).collect::<Vec<_>>(), &[0, 4, 8], 4);
-        let (d, pref) = topo(&root, &narrow);
-        for rank in 0..3 {
-            let p = place(&d, pref, 4, rank);
-            assert!(p.cpus.iter().all(|c| ![0, 4, 8].contains(c)), "{p:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `osd_numa_node` overrides the automatic NIC/NVMe choice: every cpu comes from the configured node.
+    #[test]
+    fn pinned_node_selects_only_its_own_domains() {
+        let root = fixture("nodepinplace", &epyc7742(true, 2)); // node 1 = cpus with c % 64 >= 32
+        let dir = root.join("run");
+        let on_node1 = |p: &Placement| p.cpus.iter().all(|c| c % 64 >= 32);
+        for rank in 0..2 {
+            let mask = all(128);
+            let name = format!("ceph-osd.{rank}");
+            let r = Request {
+                mask: &mask,
+                n: 8,
+                rank,
+                hint_node: Some(0), // the NIC sits on the other node: the explicit node wins
+                pin: NodePin::Node(1),
+                irq: &[],
+                name: &name,
+            };
+            let (p, others) = auto_place_at(&r, &root, &dir);
+            assert_eq!(others, Ok(rank), "osd.{rank}");
+            assert_eq!(p.node, 1, "osd.{rank} {p:?}");
+            assert!(!p.spilled && p.shared.is_empty(), "osd.{rank} {p:?}");
+            assert!(on_node1(&p), "osd.{rank} {p:?}");
+            // rank 0 takes the first node-1 domain, rank 1 the next one (the claims serialise them)
+            assert_eq!(p.cpus, ccx(8 + rank), "osd.{rank}");
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The memory policy call is wired to the node mask: a node the kernel does not have is an error, never a silent
+    /// success (the caller warns and keeps the cpus pinned).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_preference_rejects_a_node_the_kernel_does_not_have() {
+        assert!(prefer_memory_node(1 << 20).is_err());
     }
 
     #[test]

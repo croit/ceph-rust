@@ -82,7 +82,7 @@ pub fn snapshot_add<C: ClsCtx>(c: &mut C, inp: &[u8]) -> Result<(), Errno> {
         image_size: size,
         flags,
         ns: ns.clone(),
-        timestamp: ts,
+        timestamp: ts.to_wire(),
         ..Default::default()
     };
     if let Some(p) = read_parent(c)? {

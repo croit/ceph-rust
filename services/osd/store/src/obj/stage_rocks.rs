@@ -124,7 +124,7 @@ fn consume_page(
     }
 }
 
-impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
+impl<D: BlockDev, C: CoreClock> Stage<'_, '_, D, C> {
     pub(super) fn rocks_list_memo(
         &mut self,
         id: u64,
@@ -258,6 +258,7 @@ impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
                     bytes: 0,
                     walked: None,
                     touched: 0,
+                    ready_at: 0,
                 },
                 engine_cursor: Some((Bytes::copy_from_slice(from), excl)),
                 engine_page: None,
@@ -289,7 +290,7 @@ impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
                         entries,
                     ) {
                         Err(StoreError::Miss) => {
-                            self.s.miss_wait(self.clk)?;
+                            self.s.omap_miss_wait(self.clk)?;
                             continue;
                         }
                         r => r?,
@@ -320,7 +321,7 @@ impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
                     .and_then(|mut a| consume_page(&mut m, mode, others, quantum, &mut a)); // admission ends before any query, wait, yield or publication
                 match consumed {
                     Err(StoreError::Miss) => {
-                        self.s.miss_wait(self.clk)?;
+                        self.s.omap_miss_wait(self.clk)?;
                         return Err(ObjError::WouldBlock);
                     }
                     Err(e) => return Err(e.into()),
@@ -364,7 +365,7 @@ impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
             .saturating_add(m.engine_charge());
         match self.s.sh.rocks_scan_admit(session, bytes) {
             Err(StoreError::Miss) => {
-                self.s.miss_wait(self.clk)?;
+                self.s.omap_miss_wait(self.clk)?;
                 Err(ObjError::WouldBlock)
             }
             r => Ok(r?),

@@ -10,7 +10,7 @@ Date: 2026-10-24
 
 The native registered destination consumes a Vec, which cannot represent
 externally allocated storage without transferring allocator ownership or copying
-bytes. KVBM/NIXL integration needs retained foreign allocation identity. GPU
+bytes. External clients need retained foreign allocation identity. GPU
 export/MW feasibility and concurrent slab leases remain unqualified.
 
 ## Decision

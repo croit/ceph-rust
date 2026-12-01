@@ -4,16 +4,20 @@
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! `croit-flashstore-tool objectstore ...`: offline `ceph-objectstore-tool` parity (doc/ops/objectstore-tool.md).
-//! Device: `--dev SPEC`, or `--id N [--cluster C]` / `--data-path DIR` (resolved through the OSD data dir).
+//! Device: `--dev SPEC`, or `--id N [--cluster C]` / `--data-path DIR` (resolved through the OSD data dir). Both together
+//! must name the same store: the directory is the expected identity of the device, and a disagreement is a usage error
+//! (exit 2) that writes nothing. A bare `--dev` carries no expected identity.
 //! Refuses while the OSD runs (its admin socket answers; `file:` devices are `flock`ed, `spdk:` devices are claimed with
 //! SPDK's PCI lock before DPDK maps them, nvme::pcilock); a held device exits 3.
 use crate::arg;
 use nvme::any::{AnyCtrl, DevSpec};
-use osd::nvmestore::{NvmeMeta, mount_dev};
+use osd::nvmestore::{self, NvmeMeta, mount_dev};
 use osddir::OsdDir;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::rc::Rc;
 use storeadapt::StoreAdapter;
 
@@ -23,38 +27,72 @@ fn mutating(o: &ostool::Opts) -> bool {
     ostool::mutating(o)
 }
 
-/// `(device spec to open, admin socket of the OSD)`: an OSD-dir device follows conf `flashstore_store_backend`; the socket is known for `--id` / `--data-path` (conf `admin_socket`,
-/// default `/var/run/ceph/<cluster>-osd.<id>.asok`, like the daemon).
-pub(crate) fn resolve_dev(a: &[String]) -> Result<(String, Option<(OsdDir, String)>), String> {
+/// How the store was selected. A device selector (`--dev`) and an OSD dir/id selector (`--id`, `--data-path`) name the
+/// same store when both are given: the directory is then the expected identity of the device, and a disagreement is a
+/// usage conflict (the operator named two stores), not a broken directory. A bare `--dev` carries no expected identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Selection {
+    Dev,
+    Dir,
+    DevAndDir,
+}
+
+/// One resolved selection: the device to open, the OSD dir the `--id`/`--data-path` selector names with the admin socket
+/// of that OSD (conf `admin_socket`, default `/var/run/ceph/<cluster>-osd.<id>.asok`, like the daemon), and how the store
+/// was named. An OSD-dir device follows conf `flashstore_store_backend`.
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    pub spec: String,
+    pub dir: Option<(OsdDir, String)>,
+    /// The OSD data dir the selection names (`--id`, `--data-path`): where the store's build record lives (adr 0788);
+    /// `None` for a bare `--dev`.
+    pub path: Option<PathBuf>,
+    pub selection: Selection,
+}
+
+pub(crate) fn resolve_dev(a: &[String]) -> Result<Resolved, String> {
     // same option syntax as `ostool::Opts::parse`: `--dev=X` must select X, not fall back to `--data-path`
     let a = outfmt::normalize_args(a);
     let a = a.as_slice();
-    if let Some(d) = arg(a, "--dev") {
+    let dev = arg(a, "--dev");
+    let want = match arg(a, "--id") {
+        Some(s) => Some(
+            s.parse::<i64>()
+                .map_err(|_| "--id: invalid OSD id".to_owned())?,
+        ),
+        None => None,
+    };
+    let dir_selected = want.is_some() || arg(a, "--data-path").is_some();
+    if let Some(d) = dev.as_ref()
+        && !dir_selected
+    {
         crate::mkfs::configure_splinter(a)?;
-        return Ok((d, None));
+        return Ok(Resolved {
+            spec: d.clone(),
+            dir: None,
+            path: None,
+            selection: Selection::Dev,
+        });
     }
     let cluster = osddir::cluster_from_args(a)?;
     let conf = crate::devopen::optional_conf(a, &cluster)?;
     let opts = |id: i64| conf.for_osd(id);
     let dir = if let Some(p) = arg(a, "--data-path") {
         std::path::PathBuf::from(p)
-    } else if let Some(id) = arg(a, "--id").and_then(|s| s.parse::<i64>().ok()) {
+    } else if let Some(id) = want {
         osddir::data_dir(&opts(id), &cluster, id)
     } else {
         return Err("need --dev SPEC, --id N or --data-path DIR".into());
     };
     let d = OsdDir::read(&dir)?;
-    if let Some(want) = arg(a, "--id") {
-        let want = want
-            .parse::<i64>()
-            .map_err(|_| "--id: invalid OSD id".to_owned())?;
-        if want != d.whoami {
-            return Err(format!(
-                "refused: {} belongs to osd.{}, requested osd.{want}",
-                dir.display(),
-                d.whoami
-            ));
-        }
+    if let Some(want) = want
+        && want != d.whoami
+    {
+        return Err(format!(
+            "refused: {} belongs to osd.{}, requested osd.{want}",
+            dir.display(),
+            d.whoami
+        ));
     }
     let id = d.whoami;
     let mut backing = a.to_vec();
@@ -88,44 +126,81 @@ pub(crate) fn resolve_dev(a: &[String]) -> Result<(String, Option<(OsdDir, Strin
         backing.push("--splinterdb-cache-stats".into());
     }
     crate::mkfs::configure_splinter(&backing)?;
-    let asok = opts(id)
-        .get("admin_socket")
-        .map(|s| osddir::expand(s.trim(), &cluster, id))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("/var/run/ceph/{cluster}-osd.{id}.asok"));
-    let dev = crate::devopen::conf_backend_spec(&d.dev, &opts(id))?;
-    Ok((dev, Some((d, asok))))
+    let asok = admin_socket(&opts(id), &cluster, id);
+    // both selectors: the explicit device is opened and checked against the directory; only `--dev` alone has no
+    // expected identity to verify
+    let (dev, selection) = match dev {
+        Some(dev) => (dev, Selection::DevAndDir),
+        None => (
+            crate::devopen::conf_backend_spec(&d.dev, &opts(id))?,
+            Selection::Dir,
+        ),
+    };
+    Ok(Resolved {
+        spec: dev,
+        dir: Some((d, asok)),
+        path: Some(dir),
+        selection,
+    })
 }
 
-/// The device superblock names the selected OSD directory's OSD: UUID, id and cluster fsid must agree. Provisioning
-/// labels keep id -1 / a zero cluster fsid until the OSD first mounts, so those two fields only count once set.
-/// Shared by `activate` and every directory-selected offline tool (`validate_device`).
+/// The admin socket of OSD `id` for the effective options: conf `admin_socket` (expanded), else
+/// `/var/run/ceph/<cluster>-osd.<id>.asok`, exactly like the daemon. Every `--id` command that must not run next to a
+/// live OSD derives it here, so the check never drifts from the daemon's own socket.
+pub(crate) fn admin_socket(opts: &BTreeMap<String, String>, cluster: &str, id: i64) -> String {
+    opts.get("admin_socket")
+        .map(|s| osddir::expand(s.trim(), cluster, id))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("/var/run/ceph/{cluster}-osd.{id}.asok"))
+}
+
+/// The device superblock names the selected OSD directory's OSD: UUID, id and cluster fsid must agree
+/// ([`osddir::OsdDir::store_mismatch`]). Provisioning labels keep id -1 / a zero cluster fsid until the OSD first mounts,
+/// so those two fields only count once set. Shared by `activate` and every directory-selected offline tool
+/// (`validate_device`).
 pub(crate) fn check_identity(sb: &store::layout::Superblock, d: &OsdDir) -> Result<(), String> {
-    let uuid = denc::types::Uuid(sb.osd_fsid).to_string();
-    let cluster = denc::types::Uuid(sb.cluster_fsid).to_string();
-    if uuid != d.osd_uuid
-        || (sb.osd_id != -1 && i64::from(sb.osd_id) != d.whoami)
-        || (sb.cluster_fsid != [0; 16] && cluster != d.cluster_fsid)
-    {
-        return Err(format!(
-            "device identity (osd.{}, UUID {uuid}, cluster {cluster}) disagrees with selected OSD directory (osd.{}, UUID {}, cluster {}): the directory's device path names another OSD's device; check `croit-flashstore-tool inspect --dev SPEC` and fix the `dev` in the directory's croit-flashstore-osd marker (or pass the intended --dev)",
-            sb.osd_id, d.whoami, d.osd_uuid, d.cluster_fsid
-        ));
+    let store = osddir::StoreIdentity {
+        osd_uuid: sb.osd_fsid,
+        osd_id: i64::from(sb.osd_id),
+        cluster_fsid: sb.cluster_fsid,
+    };
+    match d.store_mismatch(&store) {
+        None => Ok(()),
+        Some(m) => Err(format!(
+            "{m}: the directory's device path names another OSD's device; check `croit-flashstore-tool inspect --dev SPEC` \
+             and fix the `dev` in the directory's croit-flashstore-osd marker (or pass the intended --dev)"
+        )),
     }
-    Ok(())
 }
 
 /// Bind a directory-selected device before replay, checkpoint, repair or upgrade can write.
-/// A directly supplied device has no directory identity to compare. Provisioning labels
+/// A bare `--dev` has no directory identity to compare. Provisioning labels
 /// retain id -1 / zero cluster UUID; the OSD UUID is present from the initial format.
-pub(crate) fn validate_device(ctrl: &AnyCtrl, expected: Option<&OsdDir>) -> Result<(), String> {
+///
+/// A device that disagrees with a directory named by the same command line is a usage conflict (exit 2: the two
+/// selectors name different stores); a directory whose own device names another OSD is a refusal (exit 3).
+pub(crate) fn validate_device(
+    ctrl: &AnyCtrl,
+    expected: Option<&OsdDir>,
+    selection: Selection,
+) -> Result<(), (String, i32)> {
     let Some(d) = expected else {
         return Ok(());
     };
-    let mut queue = ctrl.open_queue()?;
-    let (sb, _) = store::layout::read_super(&mut queue, &mut store::dev::MonoClock::default())
-        .map_err(|e| format!("refused: cannot read device identity: {e}"))?;
-    check_identity(&sb, d).map_err(|e| format!("refused: {e}"))
+    let sb = crate::devopen::read_sb_head(ctrl)
+        .map_err(|e| (format!("refused: cannot read device identity: {e}"), 3))?;
+    check_identity(&sb, d).map_err(|e| match selection {
+        Selection::DevAndDir => selector_conflict(e),
+        Selection::Dev | Selection::Dir => (format!("refused: {e}"), 3),
+    })
+}
+
+/// Two selectors that name different stores: a usage conflict (exit 2, both selectors named), never a broken directory.
+pub(crate) fn selector_conflict(e: String) -> (String, i32) {
+    (
+        format!("--dev and --id/--data-path name different stores: {e}"),
+        2,
+    )
 }
 
 /// Is a daemon answering on that admin socket?
@@ -134,8 +209,7 @@ pub(crate) fn osd_running(asok: &str) -> bool {
 }
 
 fn compatibility_args(a: &[String]) -> Result<Vec<String>, String> {
-    // Backing options are interpreted from the original arguments by resolve_dev,
-    // never by the upstream-compatible objectstore operation parser.
+    // The device and key setup consumes these options from the original arguments.
     let mut filtered = Vec::new();
     let mut i = 0;
     while i < a.len() {
@@ -147,6 +221,8 @@ fn compatibility_args(a: &[String]) -> Result<Vec<String>, String> {
                 | "--splinterdb-io"
                 | "--splinterdb-prefetch-bytes"
                 | "--splinterdb-scan-readahead-pages"
+                | "--escrow"
+                | "--mon-host"
         ) {
             if i + 1 == a.len() || a[i + 1].starts_with("--") {
                 return Err(format!("{} requires a value", a[i]));
@@ -204,7 +280,12 @@ pub fn run(a: &[String]) -> i32 {
             &mut std::io::stderr().lock(),
         );
     }
-    let (spec, who) = match resolve_dev(a) {
+    let Resolved {
+        spec,
+        dir: who,
+        path,
+        selection,
+    } = match resolve_dev(a) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("croit-flashstore-tool objectstore: {e}");
@@ -232,46 +313,73 @@ pub fn run(a: &[String]) -> i32 {
         Ok(c) => c,
         Err(e) => {
             eprintln!("croit-flashstore-tool objectstore: {spec}: {e}");
-            // held by a running OSD or another tool (file: flock, spdk: PCI claim)
-            return crate::devopen::exit_code(&e);
+            // held by a running OSD or another tool (file: flock, spdk: PCI claim) -> 3, else a runtime failure
+            return e.exit_code();
         }
     };
-    if let Err(e) = validate_device(&ctrl, who.as_ref().map(|(d, _)| d)) {
+    if let Err((e, code)) = validate_device(&ctrl, who.as_ref().map(|(d, _)| d), selection) {
         eprintln!("croit-flashstore-tool objectstore: {e}");
-        return 3;
+        return code;
     }
+    // the store must be one this build wrote (adr 0788): a PG export/import never mixes builds
+    if let Err((e, code)) = crate::devopen::enforce_build(path.as_deref(), a) {
+        eprintln!("croit-flashstore-tool objectstore: {e}");
+        return code;
+    }
+    let osd_dir = path.as_deref().zip(who.as_ref().map(|(d, _)| d));
     if o.degraded() {
-        return run_degraded(&ctrl, o);
+        return run_degraded(a, &ctrl, osd_dir, o);
     }
     if !mutating(&o) || o.dry_run {
-        return match osd::nvmestore::mount_dev_read_only(&ctrl) {
-            Ok((st, _)) => run_store(st, o),
+        let sb = match crate::devopen::read_sb_head(&ctrl) {
+            Ok(sb) => sb,
             Err(e) => {
-                eprintln!("Mount failed with '{e}'");
-                eprintln!(
-                    "croit-flashstore-tool objectstore: a damaged shard can be skipped: mount the healthy shards read-only with --skip-shard N (docs/how-to/recover-pg.md)"
-                );
-                1
+                return mount_failed(&e.to_string());
+            }
+        };
+        return match crate::devopen::offline_store_key(a, &sb, osd_dir) {
+            Ok(Some(key)) => match nvmestore::mount_dev_read_only_encrypted(&ctrl, key, false) {
+                Ok((st, _)) => run_store(st, o),
+                Err(e) => mount_failed(&e),
+            },
+            Ok(None) => match nvmestore::mount_dev_read_only(&ctrl) {
+                Ok((st, _)) => run_store(st, o),
+                Err(e) => mount_failed(&e),
+            },
+            Err((e, code)) => {
+                eprintln!("croit-flashstore-tool objectstore: {e}");
+                code
             }
         };
     }
+    if crate::flag(a, "--escrow") || crate::flag(a, "--mon-host") {
+        return crate::usage_err(
+            "--escrow and --mon-host are for read-only objectstore operations",
+        );
+    }
     let (st, _) = match mount_dev(&ctrl) {
         Ok(x) => x,
-        Err(e) => {
-            eprintln!("Mount failed with '{e}'");
-            eprintln!(
-                "croit-flashstore-tool objectstore: a damaged shard can be skipped: mount the healthy shards read-only with --skip-shard N (docs/how-to/recover-pg.md)"
-            );
-            return 1;
-        }
+        Err(e) => return mount_failed(&e),
     };
     run_store(st, o)
 }
 
+fn mount_failed(e: &str) -> i32 {
+    eprintln!("Mount failed with '{e}'");
+    eprintln!(
+        "croit-flashstore-tool objectstore: a damaged shard can be skipped: mount the healthy shards read-only with --skip-shard N (docs/how-to/recover-pg.md)"
+    );
+    1
+}
+
 /// Degraded read-only mount (`--skip-shard N` / `--shards LIST`): mount only the selected shards, never write, and
 /// report each shard's outcome. A mutating op is refused before anything is opened (exit [`ostool::EXIT_DEGRADED`]).
-fn run_degraded(ctrl: &AnyCtrl, o: ostool::Opts) -> i32 {
-    use store::obj::ShardMountState;
+fn run_degraded(
+    a: &[String],
+    ctrl: &AnyCtrl,
+    osd_dir: Option<(&std::path::Path, &OsdDir)>,
+    o: ostool::Opts,
+) -> i32 {
     if mutating(&o) {
         let what =
             o.op.clone()
@@ -284,24 +392,14 @@ fn run_degraded(ctrl: &AnyCtrl, o: ostool::Opts) -> i32 {
         return ostool::EXIT_DEGRADED;
     }
     // Validate the selection against the device's shard count (read-only superblock probe).
-    let nshards = {
-        let mut q = match ctrl.open_queue() {
-            Ok(q) => q,
-            Err(e) => {
-                eprintln!("Mount failed with '{e}'");
-                return 1;
-            }
-        };
-        let (sb, _) = match store::layout::read_super(&mut q, &mut store::dev::MonoClock::default())
-        {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("Mount failed with '{e}'");
-                return 1;
-            }
-        };
-        sb.shards
+    let sb = match crate::devopen::read_sb_head(ctrl) {
+        Ok(sb) => sb,
+        Err(e) => {
+            eprintln!("Mount failed with '{e}'");
+            return 1;
+        }
     };
+    let nshards = sb.shards;
     for &s in o.skip_shards.iter().chain(&o.shards) {
         if s >= nshards {
             eprintln!(
@@ -317,8 +415,37 @@ fn run_degraded(ctrl: &AnyCtrl, o: ostool::Opts) -> i32 {
         );
         return 2;
     }
-    let owned = |shard: u32| !o.excludes_shard(shard);
-    let (st, _stats, report) = match osd::nvmestore::mount_dev_read_only_shards(ctrl, owned) {
+    let owned = |shard| !o.excludes_shard(shard);
+    match crate::devopen::offline_store_key(a, &sb, osd_dir) {
+        Ok(Some(key)) => {
+            let mounted = nvmestore::mount_dev_read_only_shards_encrypted(ctrl, key, owned);
+            finish_degraded(mounted, o)
+        }
+        Ok(None) => {
+            let mounted = nvmestore::mount_dev_read_only_shards(ctrl, owned);
+            finish_degraded(mounted, o)
+        }
+        Err((e, code)) => {
+            eprintln!("croit-flashstore-tool objectstore: {e}");
+            code
+        }
+    }
+}
+
+#[expect(clippy::type_complexity)]
+fn finish_degraded<D: store::dev::BlockDev + 'static>(
+    mounted: Result<
+        (
+            store::obj::Store<D, store::dev::MonoClock>,
+            Vec<store::wal::ReplayStats>,
+            Vec<store::obj::ShardMountState>,
+        ),
+        String,
+    >,
+    o: ostool::Opts,
+) -> i32 {
+    use store::obj::ShardMountState;
+    let (st, _, report) = match mounted {
         Ok(x) => x,
         Err(e) => {
             eprintln!("Mount failed with '{e}'");
@@ -391,7 +518,7 @@ fn run_store<D: store::dev::BlockDev + 'static>(
     let meta = if o.degraded() {
         NvmeMeta::open_read_only(shared.clone())
     } else {
-        NvmeMeta::new(shared.clone())
+        NvmeMeta::new(shared.clone(), &store::Mounting::new())
     };
     let mut meta = match meta {
         Ok(m) => m,
@@ -422,7 +549,7 @@ fn run_store<D: store::dev::BlockDev + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_dev;
+    use super::{Selection, resolve_dev};
 
     #[test]
     fn equals_device_selection_matches_the_compatibility_parser() {
@@ -441,6 +568,8 @@ mod tests {
         .unwrap();
         let conf = root.join("ceph.conf");
         std::fs::write(&conf, format!("[osd]\nosd_data = {}\n", dir.display())).unwrap();
+        // a bare `--dev` carries no directory identity; next to `--data-path` the directory stays the expected identity
+        // of the explicitly named device (both selectors must name the same store)
         let explicit = vec![
             "--data-path".into(),
             dir.display().to_string(),
@@ -450,17 +579,24 @@ mod tests {
             "--force".into(),
         ];
         ostool::Opts::parse(&explicit).unwrap();
-        let (spec, who) = resolve_dev(&explicit).unwrap();
-        assert_eq!(spec, "file:/explicit.img");
-        assert!(who.is_none());
+        let r = resolve_dev(&explicit).unwrap();
+        assert_eq!(r.spec, "file:/explicit.img");
+        assert_eq!(r.selection, Selection::DevAndDir);
+        assert_eq!(r.dir.unwrap().0.whoami, 5);
+        let bare = vec!["--dev=file:/explicit.img".to_owned(), "--op=list".into()];
+        let r = resolve_dev(&bare).unwrap();
+        assert_eq!(r.spec, "file:/explicit.img");
+        assert_eq!(r.selection, Selection::Dev);
+        assert!(r.dir.is_none());
         for args in [
             vec![format!("--data-path={}", dir.display())],
             vec!["--id=5".into(), format!("--conf={}", conf.display())],
         ] {
             ostool::Opts::parse(&args).unwrap();
-            let (spec, who) = resolve_dev(&args).unwrap();
-            assert_eq!(spec, "file:/directory-selected.img");
-            assert_eq!(who.unwrap().0.whoami, 5);
+            let r = resolve_dev(&args).unwrap();
+            assert_eq!(r.spec, "file:/directory-selected.img");
+            assert_eq!(r.selection, Selection::Dir);
+            assert_eq!(r.dir.unwrap().0.whoami, 5);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

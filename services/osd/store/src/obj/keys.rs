@@ -14,13 +14,13 @@
 //! | `a` | id, 0x01, name | xattr value (inline or fragment marker) |
 //! | `h` | id, 0x02 | omap header |
 //! | `e` | id, 0x03, lblk u32 BE | extent run |
-//! | `o` | id, 0x04, key | omap value (inline or fragment marker) |
+//! | `o` | pool u64 BE, reversed hash u32 BE, id, 0x04, key | omap value (inline or fragment marker) |
 //! | `p` | id, 0x05, ty, key, frag u32 BE | fragments of values that do not fit a tree entry |
 //! | `d` | id | inline data of a small object (onode flag `F_INLINE`, adr 0021 am. 14) |
 //! | `r` | first data block u64 BE | refcount of shared blocks: run length, owners >= 2 (adr 0021 am. 32) |
 //! | `Z` | class u8 | value-compression template of the class (adr 0021 am. 58) |
 //! | `c` | id | omap counter delta resolved from omap runs: keys i64 LE, bytes i64 LE (adr 0476) |
-//! | `m` | ... | reserved (shard misc) |
+//! | `m/wal-tail-loss/` | cut fence, origin, scope, PG and report rows | ADR 0828 shard metadata |
 //! | `f` | chunk | engine (data bitmap), never touched here |
 
 use denc::types::{CollT, Ghobject, Hobject, PgT, ShardId, SpgT};
@@ -63,6 +63,135 @@ pub const S_FRAG: u8 = 5;
 /// Fragment owner type.
 pub const FT_ATTR: u8 = 1;
 pub const FT_OMAP: u8 = 2;
+
+/// Native omap identity, in the same order as its big-endian encoding.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OmapId {
+    pub(crate) pool: u64,
+    /// Object hash with its bits reversed, so low PG membership bits sort first.
+    pub(crate) hash: u32,
+    pub(crate) onode: u64,
+}
+
+impl PartialOrd for OmapId {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OmapId {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.packed().cmp(&other.packed())
+    }
+}
+
+impl OmapId {
+    /// Unsigned integer order is exactly (pool, reversed hash, onode).
+    #[inline]
+    pub(crate) const fn packed(self) -> (u128, u32) {
+        (
+            ((self.pool as u128) << 64)
+                | ((self.hash as u128) << 32)
+                | ((self.onode >> 32) as u128),
+            self.onode as u32,
+        )
+    }
+
+    pub const LEN: usize = 20;
+    pub const MIN: Self = Self::from_parts(0, 0, 0);
+
+    pub const fn from_parts(pool: u64, object_hash: u32, onode: u64) -> Self {
+        Self {
+            pool,
+            hash: object_hash.reverse_bits(),
+            onode,
+        }
+    }
+
+    /// PG temp collections use the owning pool, including when the object's pool has a temp marker.
+    /// Meta uses the reserved u64::MAX pool prefix. Onode IDs are unique in the shard.
+    pub(crate) fn new(coll: &CollT, object: &Ghobject, onode: u64) -> Self {
+        let pool = match coll {
+            CollT::Pg(pg) | CollT::PgTemp(pg) => pg.pgid.pool,
+            CollT::Meta => u64::MAX,
+        };
+        Self::from_parts(pool, object.hobj.hash, onode)
+    }
+
+    pub fn to_be_bytes(self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
+        bytes[..8].copy_from_slice(&self.pool.to_be_bytes());
+        bytes[8..12].copy_from_slice(&self.hash.to_be_bytes());
+        bytes[12..].copy_from_slice(&self.onode.to_be_bytes());
+        bytes
+    }
+
+    pub fn from_be_bytes(bytes: [u8; Self::LEN]) -> Self {
+        Self {
+            pool: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
+            hash: u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
+            onode: u64::from_be_bytes(bytes[12..].try_into().unwrap()),
+        }
+    }
+
+    pub(crate) fn successor(self) -> Option<Self> {
+        if let Some(onode) = self.onode.checked_add(1) {
+            Some(Self { onode, ..self })
+        } else {
+            Self::hash_bound(self.pool, u64::from(self.hash) + 1)
+        }
+    }
+
+    /// Half-open identity range for every object in the pool.
+    pub fn pool_bounds(pool: u64) -> (Self, Option<Self>) {
+        (Self { pool, ..Self::MIN }, Self::hash_bound(pool, 1 << 32))
+    }
+
+    /// Prefix width of a PG under stable-mod placement, including non-power-of-two pools.
+    pub fn pg_hash_bits(seed: u32, pg_num: u32) -> u32 {
+        if pg_num <= 1 {
+            return 0;
+        }
+        let bits = 32 - (pg_num - 1).leading_zeros();
+        let half = 1u32 << (bits - 1);
+        bits - u32::from(seed < half && (seed | half) >= pg_num)
+    }
+
+    /// Half-open identity range for a PG whose seed owns `bits` low bits of the object hash.
+    /// The caller supplies the PG's current prefix width, which may vary across PGs of one pool.
+    pub fn pg_bounds(pool: u64, seed: u32, bits: u32) -> (Self, Option<Self>) {
+        assert!(bits <= 32 && u64::from(seed) < 1u64 << bits);
+        let hash = seed.reverse_bits();
+        let end = u64::from(hash) + (1u64 << (32 - bits));
+        (
+            Self {
+                pool,
+                hash,
+                onode: 0,
+            },
+            Self::hash_bound(pool, end),
+        )
+    }
+
+    /// A hash bound can carry into the next pool, or be unbounded at the end of the keyspace.
+    fn hash_bound(pool: u64, hash: u64) -> Option<Self> {
+        match u32::try_from(hash) {
+            Ok(hash) => Some(Self {
+                pool,
+                hash,
+                onode: 0,
+            }),
+            Err(_) => pool.checked_add(1).map(|pool| Self { pool, ..Self::MIN }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn test(onode: u64) -> Self {
+        Self::from_parts(0, 0, onode)
+    }
+}
 
 fn flip64(v: i64) -> [u8; 8] {
     ((v as u64) ^ (1 << 63)).to_be_bytes()
@@ -145,7 +274,20 @@ fn hobj_of(
 /// Collection key (`C` + type + pool + seed + shard); not order-critical but stable and decodable.
 pub fn coll_key(c: &CollT) -> Vec<u8> {
     let mut b = [0u8; COLL_KEY_MAX];
-    let n = coll_key_buf(c, &mut b);
+    b[0] = T_COLL;
+    let n = match c {
+        CollT::Meta => {
+            b[1] = 0;
+            2
+        }
+        CollT::Pg(s) | CollT::PgTemp(s) => {
+            b[1] = if matches!(c, CollT::Pg(_)) { 1 } else { 2 };
+            b[2..10].copy_from_slice(&s.pgid.pool.to_be_bytes());
+            b[10..14].copy_from_slice(&s.pgid.seed.to_be_bytes());
+            b[14] = s.shard.0 as u8 ^ 0x80;
+            15
+        }
+    };
     b[..n].to_vec()
 }
 
@@ -366,9 +508,12 @@ fn idkey(tag: u8, id: u64, sub: u8, extra: usize) -> Vec<u8> {
     k
 }
 
-/// Object id of an id-keyed record (`idkey` layout: tag, id big endian, sub tag, ...).
+/// Onode ID of a native omap or other id-keyed record.
 #[inline]
 pub fn onode_id_of(k: &[u8]) -> Option<u64> {
+    if k.first() == Some(&T_OMAP) {
+        return parse_omap_key(k).map(|(id, _)| id.onode);
+    }
     k.get(1..9)
         .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
 }
@@ -389,10 +534,45 @@ pub fn ext_key(id: u64, lblk: u32) -> Vec<u8> {
     k.extend_from_slice(&lblk.to_be_bytes());
     k
 }
-pub fn omap_key(id: u64, key: &[u8]) -> Vec<u8> {
-    let mut k = idkey(T_OMAP, id, S_OMAP, key.len());
+pub const OMAP_PREFIX_LEN: usize = 1 + OmapId::LEN + 1;
+
+pub fn omap_key_arr(id: OmapId) -> [u8; OMAP_PREFIX_LEN] {
+    let mut k = [0; OMAP_PREFIX_LEN];
+    k[0] = T_OMAP;
+    k[1..1 + OmapId::LEN].copy_from_slice(&id.to_be_bytes());
+    k[OMAP_PREFIX_LEN - 1] = S_OMAP;
+    k
+}
+
+pub fn omap_key(id: OmapId, key: &[u8]) -> Vec<u8> {
+    let mut k = crate::vpool::take(OMAP_PREFIX_LEN + key.len());
+    k.extend_from_slice(&omap_key_arr(id));
     k.extend_from_slice(key);
     k
+}
+
+pub fn parse_omap_key(k: &[u8]) -> Option<(OmapId, &[u8])> {
+    let (prefix, key) = k.split_at_checked(OMAP_PREFIX_LEN)?;
+    if prefix[0] != T_OMAP || prefix[OMAP_PREFIX_LEN - 1] != S_OMAP {
+        return None;
+    }
+    let id = OmapId::from_be_bytes(prefix[1..1 + OmapId::LEN].try_into().unwrap());
+    Some((id, key))
+}
+
+/// Half-open B-tree range for an omap identity interval, bounded to the omap tag.
+pub fn omap_identity_range((lo, hi): (OmapId, Option<OmapId>)) -> (Vec<u8>, Vec<u8>) {
+    (
+        omap_key_arr(lo).to_vec(),
+        hi.map_or_else(|| vec![T_OMAP + 1], |id| omap_key_arr(id).to_vec()),
+    )
+}
+
+pub fn omap_range(id: OmapId) -> (Vec<u8>, Vec<u8>) {
+    let lo = omap_key_arr(id);
+    let mut hi = lo;
+    hi[OMAP_PREFIX_LEN - 1] += 1;
+    (lo.to_vec(), hi.to_vec())
 }
 pub fn frag_key(id: u64, ty: u8, key: &[u8], idx: u32) -> Vec<u8> {
     let mut k = idkey(T_FRAG, id, S_FRAG, key.len() + 5);
@@ -421,7 +601,7 @@ pub fn frag_range(id: u64, ty: u8) -> (Vec<u8>, Vec<u8>) {
     (a2, b)
 }
 
-/// Range of all user keys of `ty` (`o` or `a`) of `id`.
+/// Range of all user keys of `ty` (`a` etc.) of `id`.
 pub fn sub_range(tag: u8, sub: u8, id: u64) -> (Vec<u8>, Vec<u8>) {
     (idkey(tag, id, sub, 0), idkey(tag, id, sub + 1, 0))
 }
@@ -442,38 +622,13 @@ pub fn prefix_end(p: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Exclusive end of the omap keys of `id` that start with `prefix` (every omap key of `id` for an empty prefix).
-pub fn omap_prefix_end(id: u64, prefix: &[u8]) -> Vec<u8> {
-    let all = sub_range(T_OMAP, S_OMAP, id).1;
-    if prefix.is_empty() {
-        return all;
-    }
-    // the key starts with the `o` tag (never `0xFF`), so a bound exists; the id's whole range also bounds it
-    match prefix_end(&omap_key(id, prefix)) {
-        Some(e) => e.min(all),
-        None => all,
-    }
+pub fn omap_prefix_end(id: OmapId, prefix: &[u8]) -> Vec<u8> {
+    // The fixed subtag bounds the prefix even when the user bytes are all 0xff.
+    prefix_end(&omap_key(id, prefix)).unwrap()
 }
 
-/// Longest collection key ([`coll_key_buf`]).
+/// Longest collection key ([`coll_key`]).
 pub const COLL_KEY_MAX: usize = 15;
-
-/// Stack form of [`coll_key`]: writes into `b`, returns the key length.
-pub fn coll_key_buf(c: &CollT, b: &mut [u8; COLL_KEY_MAX]) -> usize {
-    b[0] = T_COLL;
-    match c {
-        CollT::Meta => {
-            b[1] = 0;
-            2
-        }
-        CollT::Pg(s) | CollT::PgTemp(s) => {
-            b[1] = if matches!(c, CollT::Pg(_)) { 1 } else { 2 };
-            b[2..10].copy_from_slice(&s.pgid.pool.to_be_bytes());
-            b[10..14].copy_from_slice(&s.pgid.seed.to_be_bytes());
-            b[14] = s.shard.0 as u8 ^ 0x80;
-            15
-        }
-    }
-}
 
 /// Stack form of [`onode_key`].
 pub fn onode_key_arr(id: u64) -> [u8; 10] {
@@ -511,6 +666,15 @@ mod tests {
         let mut h = Hobject::new(oid, SnapId(snap), hash, pool, ns);
         h.set_key(key);
         Ghobject::new(h, Ghobject::NO_GEN, ShardId::NO_SHARD)
+    }
+
+    #[test]
+    fn meta_omap_has_reserved_pool_identity() {
+        let object = g(b"meta", b"", b"", 0, 0, 0);
+        let id = OmapId::new(&CollT::Meta, &object, 1);
+        assert_eq!(id.pool, u64::MAX);
+        assert_ne!(id, OmapId::from_parts(0, 0, 1));
+        assert_eq!(id.successor().unwrap().pool, u64::MAX);
     }
 
     #[test]
@@ -574,11 +738,68 @@ mod tests {
         assert_eq!(prefix_end(b"o\xff\xff"), Some(b"p".to_vec()));
         assert_eq!(prefix_end(b"a\x00"), Some(b"a\x01".to_vec()));
         // the omap bound stays an exclusive upper bound (and inside the id's omap range) for every prefix
-        let all = sub_range(T_OMAP, S_OMAP, 9).1;
+        let id = OmapId::test(9);
+        let all = omap_range(id).1;
         for p in [&b""[..], b"k", b"\xff", b"\xff\xff", b"a\0"] {
-            let end = omap_prefix_end(9, p);
-            assert!(omap_key(9, p) < end && end <= all, "{p:?}");
+            let end = omap_prefix_end(id, p);
+            assert!(omap_key(id, p) < end && end <= all, "{p:?}");
         }
+    }
+
+    #[test]
+    fn omap_identity_encoding_and_tree_order() {
+        let mut ids = Vec::new();
+        for pool in [0, 1, u32::MAX as u64, 1 << 32, u64::MAX] {
+            for raw_hash in [0, 1 << 31, 2, 1, u32::MAX] {
+                for onode in [0, 1, u64::MAX] {
+                    ids.push(OmapId::from_parts(pool, raw_hash, onode));
+                }
+            }
+        }
+        let mut keys = Vec::new();
+        for &id in &ids {
+            assert_eq!(OmapId::from_be_bytes(id.to_be_bytes()), id);
+            let (lo, hi) = omap_range(id);
+            assert!(parse_omap_key(&hi).is_none());
+            for key in [&b""[..], b"\0", b"\0\xff", b"\xff"] {
+                let encoded = omap_key(id, key);
+                assert_eq!(parse_omap_key(&encoded), Some((id, key)));
+                assert_eq!(onode_id_of(&encoded), Some(id.onode));
+                assert!(lo <= encoded && encoded < hi);
+                keys.push(encoded);
+            }
+        }
+        assert!(ids.is_sorted());
+        assert!(keys.is_sorted());
+    }
+
+    #[test]
+    fn omap_pool_and_pg_ranges_follow_prefix_membership() {
+        for pool in [1 << 48, u64::MAX] {
+            assert_eq!(OmapId::pg_bounds(pool, 0, 0), OmapId::pool_bounds(pool));
+            let (pool_lo, pool_hi) = omap_identity_range(OmapId::pool_bounds(pool));
+            assert!(omap_key(OmapId::from_parts(pool - 1, u32::MAX, u64::MAX), b"z") < pool_lo);
+            if let Some(next) = pool.checked_add(1) {
+                assert_eq!(omap_key(OmapId::from_parts(next, 0, 0), b""), pool_hi);
+            } else {
+                assert_eq!(pool_hi, vec![T_OMAP + 1]);
+            }
+            for (seed, bits) in [(0, 0), (0, 1), (1, 1), (0, 2), (3, 2), (u32::MAX, 32)] {
+                let (lo, hi) = omap_identity_range(OmapId::pg_bounds(pool, seed, bits));
+                let mask = ((1u64 << bits) - 1) as u32;
+                for hash in [0, 1, 2, 3, 4, 5, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+                    for onode in [0, u64::MAX] {
+                        let k = omap_key(OmapId::from_parts(pool, hash, onode), b"\xff");
+                        assert!(pool_lo <= k && k < pool_hi);
+                        assert_eq!(lo <= k && k < hi, hash & mask == seed, "{hash:#x}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            OmapId::from_parts(u64::MAX, u32::MAX, u64::MAX).successor(),
+            None
+        );
     }
 
     /// `unesc` takes runs between zero bytes in one piece: escapes in a row, an escape at the end, a bad escape byte and a

@@ -81,13 +81,31 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
             .unwrap_or_default()
     }
 
-    /// Set the engines of `pool` (empty = off); used from the next deep-scrub read on.
+    /// Set the engines of `pool` (empty = off); used from the next deep-scrub read on. The first push of a pool after the
+    /// adapter was created, and every change of whether the pool needs data version tracking (`Engines::any`), reconcile
+    /// the tracking of its PG collections (`track_pool`): a pool whose engines were changed while the OSD was down is
+    /// fixed at its first push.
     pub fn set_pool_engines(&self, pool: u64, e: Engines) {
-        let mut m = self.pool_reformat.borrow_mut();
-        if e.any() {
-            m.insert(pool, e);
-        } else {
-            m.remove(&pool);
+        let first = self.pool_seen.borrow_mut().insert(pool);
+        let was = self.reformat_engines(pool).any();
+        {
+            let mut m = self.pool_reformat.borrow_mut();
+            if e.any() {
+                m.insert(pool, e);
+            } else {
+                m.remove(&pool);
+            }
+        }
+        if first || was != e.any() {
+            self.track_pool(pool, e.any());
+        }
+    }
+
+    /// Data version tracking of the PG collections of `pool` (adr 0593-dedup-deep-scrub-reformat, collection) set to `on`,
+    /// in one txn per device shard (`Store::switch_pool_dv`). Collections created later follow the pool's setting at once.
+    fn track_pool(&self, pool: u64, on: bool) {
+        if let Err(e) = self.st.borrow_mut().switch_pool_dv(pool, on) {
+            self.classify(&format!("pool {pool} data version tracking"), e);
         }
     }
 
@@ -95,9 +113,9 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         &self.rf_stats
     }
 
-    /// Data state of `oid` before its deep-scrub read starts, or `None` when no engine of its pool needs one. Keeps the
-    /// collection's data version tracking in step with the pool's engines (any engine = on); a collection whose tracking
-    /// had to be switched first yields `None` for this object (its state from before the switch proves nothing).
+    /// Data state of `oid` before its deep-scrub read starts, or `None` when no engine of its pool needs one or the object's
+    /// collection does not track (tracking is switched on by `track_pool` / at creation; a read that began before the
+    /// switch must not be recorded or rewritten).
     pub(crate) fn reformat_begin(
         &self,
         st: &mut Store<D, C>,
@@ -105,30 +123,11 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         oid: &Ghobject,
     ) -> Option<DataVersion> {
         let CollT::Pg(spg) = c else { return None };
-        let e = self.reformat_engines(spg.pgid.pool);
-        if !e.any() {
-            if self.dv_tracked.borrow_mut().remove(spg) {
-                self.set_tracking(st, c, false);
-            }
+        if !self.reformat_engines(spg.pgid.pool).any() {
             return None;
         }
         let v = st.data_version(c, oid).ok().flatten()?;
-        self.dv_tracked.borrow_mut().insert(*spg);
-        if !v.tracking {
-            self.set_tracking(st, c, true);
-            return None;
-        }
-        Some(v)
-    }
-
-    fn set_tracking(&self, st: &mut Store<D, C>, c: &CollT, on: bool) {
-        let mut t = OTxn::new();
-        t.push(TOp::SetCollDvTrack { cid: *c, on });
-        let tok = self.take_tok();
-        // a cold collection op (barrier like MkColl); its completion token is not ours to report
-        if st.queue(&t, tok).is_err() {
-            inc(&self.rf_stats.skipped);
-        }
+        v.tracking.then_some(v)
     }
 
     /// Modifying engines on one completed deep-scrub read of `oid`: `data` are the bytes at `off` (block aligned), `before`
@@ -201,7 +200,7 @@ impl<D: BlockDev, C: Clock> StoreAdapter<D, C> {
         comp: Option<store::compress::CompSpec>,
         max_frags: u32,
     ) -> bool {
-        let mut t = OTxn::new();
+        let mut t = OTxn::internal();
         t.comp = comp;
         t.push(TOp::Reformat {
             cid: *c,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -540,6 +540,9 @@ impl Bootstrap {
             Query::Cluster => unreachable!("matched pool statistics query"),
         }));
     }
+    /// Stock Objecter resends statfs and poolstat operations on the new session. Every unfinished
+    /// query drops its old correlation (a late reply is ignored) and stays under its deadline;
+    /// `statistics_dispatch` hands it off again once the session is Ready.
     pub(super) fn statistics_lost(&mut self) {
         self.statistics_progress();
         if let Some(c) = &mut self.statistics {
@@ -549,11 +552,7 @@ impl Bootstrap {
                 .flatten()
                 .filter(|e| e.result.is_none())
             {
-                if matches!(entry.query, Query::Pools { .. }) {
-                    entry.tid = None;
-                } else {
-                    entry.result = Some(Err(StatisticsError::MonitorLost));
-                }
+                entry.tid = None;
             }
         }
     }
@@ -909,17 +908,24 @@ mod tests {
             .unwrap()
             .rehunt("singleton statistics reconnect test");
         b.drain_monitor_events();
-        let done = take(&mut b);
-        assert_eq!(
-            (done.token, done.result),
-            (cluster, Err(StatisticsError::MonitorLost))
-        );
-        let done = take_pool(&mut b);
-        assert_eq!(
-            (done.token, done.result),
-            (strict, Err(StatisticsError::MonitorLost))
-        );
+        // Stock resends statfs and poolstat: nothing is finished by the session loss.
+        assert_eq!(b.poll_statistics_into(&mut [None]), 0);
         assert_eq!(b.poll_pool_statistics_batch_into(&mut [None]), 0);
+        let entries = b.statistics.as_ref().unwrap();
+        let tokens: Vec<_> = entries
+            .entries
+            .iter()
+            .flatten()
+            .map(|e| (e.token, e.deadline))
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                (cluster, 5_000_000),
+                (strict, 5_000_000),
+                (token, 5_000_000)
+            ]
+        );
         // Delete even the replacement ID before resend: the retained name,
         // not a held-map binding, remains the complete request identity.
         map.pools.remove(&8);
@@ -927,23 +933,24 @@ mod tests {
         map.epoch += 1;
         b.monitor.as_mut().unwrap().set_osdmap(map);
         let (mut server, next_conn, resent) = connect_monitor(&mut b);
-        assert_eq!(resent.len(), 1);
-        assert_eq!(resent[0].1.pools, captured);
-        let entry = b
-            .statistics
-            .as_ref()
-            .unwrap()
-            .entries
+        assert_eq!(resent.len(), 2);
+        let strict_tid = resent
             .iter()
-            .flatten()
-            .next()
-            .unwrap();
-        assert_eq!((entry.token, entry.deadline), (token, 5_000_000));
+            .find(|(_, request)| request.pools == [b"strict".to_vec()])
+            .unwrap()
+            .0;
+        let batch = resent
+            .iter()
+            .find(|(_, request)| request.pools == captured)
+            .unwrap()
+            .0;
         batch_reply(&mut b, old_tid, true);
         assert_eq!(b.poll_pool_statistics_batch_into(&mut [None]), 0);
+        pool_reply(&mut b, strict_tid, false);
+        assert_eq!(take_pool(&mut b).token, strict);
         send_monitor(
             &mut server,
-            resent[0].0,
+            batch,
             MGetPoolStatsReply {
                 version: 21,
                 fsid: FSID,
@@ -955,7 +962,14 @@ mod tests {
         let done = take_batch(&mut b);
         assert_eq!(done.token, token);
         assert!(done.result.unwrap().is_empty()); // C delivery alone maps omission to zero
-        batch_reply(&mut b, resent[0].0, true);
+        // The resent statfs still completes with its own correlation.
+        let statfs_tid = b.statistics.as_ref().unwrap().entries[0]
+            .as_ref()
+            .and_then(|e| e.tid)
+            .unwrap();
+        reply(&mut b, statfs_tid, FSID, 10);
+        assert_eq!(take(&mut b).token, cluster);
+        batch_reply(&mut b, batch, true);
         assert_eq!(b.poll_pool_statistics_batch_into(&mut [None]), 0);
         assert_eq!(b.cancel_statistics(token), Err(StatisticsError::Stale));
         assert_eq!(b.statistics.as_ref().unwrap().occupied, 0);
@@ -1059,9 +1073,12 @@ mod tests {
             panic!("batch")
         };
         assert_eq!(names, &[b"unknown".to_vec(), vec![], b"unknown".to_vec()]);
-        let done = take_pool(&mut b);
-        assert_eq!(done.token, strict);
-        assert_eq!(done.result, Err(StatisticsError::MonitorLost));
+        // Stock resends statfs and poolstat operations: the strict query waits under its deadline too.
+        let entry = b.statistics.as_ref().unwrap().entries[1].as_ref().unwrap();
+        assert_eq!(entry.token, strict);
+        assert_eq!(entry.tid, None);
+        assert!(entry.result.is_none());
+        assert_eq!(b.poll_statistics_into(&mut [None]), 0);
         assert!(b.statistics.as_ref().unwrap().can_wait(false));
         assert!(!b.statistics.as_ref().unwrap().can_wait(true));
         assert_eq!(b.statistics.as_ref().unwrap().deadline(), Some(100));
@@ -1072,11 +1089,17 @@ mod tests {
             .as_mut()
             .unwrap()
             .tid = Some(43);
+        b.statistics.as_mut().unwrap().entries[1]
+            .as_mut()
+            .unwrap()
+            .tid = Some(44);
         batch_reply(&mut b, 43, false);
         let done = take_batch(&mut b);
         assert_eq!(done.token, batch);
         assert_eq!(done.result.unwrap()[b"returned".as_slice()].num_bytes, 111);
         assert_eq!(b.statistics.as_ref().unwrap().version, 17);
+        pool_reply(&mut b, 44, true);
+        assert_eq!(take_pool(&mut b).token, strict);
     }
     #[test]
     fn batch_deadline_cancel_close_and_fsid_follow_existing_terminal_contracts() {
@@ -1328,13 +1351,20 @@ mod tests {
         assert_eq!(b.statistics.as_ref().unwrap().version, 0);
     }
     #[test]
-    fn loss_and_close_terminalize_once_and_no_session_has_no_success() {
+    fn loss_keeps_readonly_queries_and_close_terminalizes_once() {
         let mut b = fixture();
         flight(&mut b, 100);
         b.statistics_lost();
         reply(&mut b, 19, FSID, 10);
-        assert_eq!(take(&mut b).result, Err(StatisticsError::MonitorLost));
-        b.submit_cluster_statistics(100).unwrap();
+        // The statfs is resent on the new session; the old reply answers nothing.
+        assert_eq!(b.poll_statistics_into(&mut [None]), 0);
+        assert_eq!(
+            b.statistics.as_ref().unwrap().entries[0]
+                .as_ref()
+                .unwrap()
+                .tid,
+            None
+        );
         b.statistics_dispatch();
         assert_eq!(take(&mut b).result, Err(StatisticsError::NotReady));
         b.submit_cluster_statistics(100).unwrap();
@@ -1511,9 +1541,11 @@ mod tests {
         b.cancel_statistics(token).unwrap();
         assert_eq!(b.poll_statistics_into(&mut [None]), 0);
         assert_eq!(take_pool(&mut b).result, Err(StatisticsError::Cancelled));
-        b.submit_pool_statistics(7, 100).unwrap();
+        let lost = b.submit_pool_statistics(7, 100).unwrap();
         b.statistics_lost();
-        assert_eq!(take_pool(&mut b).result, Err(StatisticsError::MonitorLost));
+        assert_eq!(b.poll_statistics_into(&mut [None]), 0);
+        b.cancel_statistics(lost).unwrap();
+        assert_eq!(take_pool(&mut b).result, Err(StatisticsError::Cancelled));
         b.submit_pool_statistics(7, 100).unwrap();
         b.close();
         assert_eq!(take_pool(&mut b).result, Err(StatisticsError::Closed));

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -13,7 +13,7 @@ use crate::Policy;
 use crate::payload::SessionReconnect;
 use denc::types::{EntityAddr, EntityAddrVec, EntityName};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// Handle of a live session in the [`SessionTable`] slab (index + version; stale after removal).
@@ -31,6 +31,10 @@ struct Slot {
 
 /// Key -> slot index; foldhash with a per-process random seed (keys are remote-controlled).
 type KeyMap = HashMap<SessionKey, SessId, foldhash::fast::RandomState>;
+
+/// Ticket -> receipt token. The ticket is our own counter, so a cheap hash over the key is enough; the map
+/// exists so admission, bind and finish of a receipt are O(1) however many receipts are in flight.
+type TicketMap = HashMap<u32, Tracked, foldhash::fast::RandomState>;
 
 /// Default message priority (0 on the API is replaced by this).
 pub const PRIO_DEFAULT: u16 = 127;
@@ -79,8 +83,16 @@ impl Message {
     /// message the encoder would refuse. Exposed so a sender can tell a refused frame from a closed connection before
     /// [`Connection::send_message`](crate::Connection::send_message).
     pub fn fits(&self, l: &crate::Limits) -> bool {
+        let segs = self.segment_bytes();
+        segs.iter().all(|&n| n <= u64::from(l.max_segment))
+            && self.wire_bytes() <= l.max_frame
+            && crate::encode::check_rope(&self.front, &self.front_zc).is_ok()
+    }
+
+    /// Unpadded length of the four frame segments (header2, front, middle, data).
+    fn segment_bytes(&self) -> [u64; crate::MAX_SEGMENTS] {
         let add = |n: u64, len: usize| n.saturating_add(len as u64);
-        let segs = [
+        [
             crate::payload::HEADER2_LEN as u64,
             self.front_zc
                 .iter()
@@ -89,10 +101,15 @@ impl Message {
             self.data_more
                 .iter()
                 .fold(self.data.len() as u64, |n, (b, _)| add(n, b.len())),
-        ];
-        segs.iter().all(|&n| n <= u64::from(l.max_segment))
-            && segs.iter().fold(0u64, |n, &x| n.saturating_add(x)) <= l.max_frame
-            && crate::encode::check_rope(&self.front, &self.front_zc).is_ok()
+        ]
+    }
+
+    /// Sum of the unpadded segment lengths: the frame measure of [`Limits::max_frame`](crate::Limits), and
+    /// what one message charges the session's replay retention.
+    pub(crate) fn wire_bytes(&self) -> u64 {
+        self.segment_bytes()
+            .iter()
+            .fold(0u64, |n, &x| n.saturating_add(x))
     }
 }
 
@@ -103,7 +120,22 @@ pub(crate) struct Queued {
     pub msg: Message,
     /// Same-QP placement proof: never replay or carry onto a replacement connection.
     pub placement: bool,
-    pub write: Option<crate::write_receipt::WriteToken>,
+    /// Receipt ticket (key into the session's [`Tracked`] side queue), 0 = no receipt. Lives in the padding after
+    /// `placement`.
+    pub ticket: u32,
+}
+
+/// `Queued` must stay at 256 bytes: above that, every per-message move becomes a `memmove` call instead of an inline
+/// copy (+19 ns per send/ACK pair measured on the OSD path). Receipt state therefore lives beside it, never in it.
+const _: () = assert!(std::mem::size_of::<Queued>() <= 256);
+
+/// A receipt token of a queued or sent message, held in the session's [`TicketMap`] under its ticket. Only
+/// sessions configured for receipts ever hold any.
+#[derive(Debug)]
+pub(crate) struct Tracked {
+    /// Wire seq once the message was pumped, else 0.
+    pub seq: u64,
+    pub token: crate::write_receipt::WriteToken,
 }
 
 /// Session registry key.
@@ -158,7 +190,26 @@ pub struct Session {
     /// A terminal placed reply precedes ordinary messages queued during the WRITE lifetime.
     placement: VecDeque<Queued>,
     sent: VecDeque<Queued>,
+    /// Messages in the lossless replay retention: every message in `sent` and
+    /// `replay`, the ones a peer has not ACKed yet. Messages still waiting in
+    /// `out` are not charged. Accounting only, never a send gate
+    /// ([`Self::retained`]): a peer that withholds ACKs cannot refuse a send,
+    /// it only grows these numbers.
+    retained_messages: usize,
+    /// Wire bytes of the same messages ([`Message::wire_bytes`]).
+    retained_bytes: u64,
     pub(crate) writes: crate::write_receipt::WritePool,
+    /// Receipt tokens by ticket; empty (and untouched) unless the session was configured for receipts.
+    tracked: TicketMap,
+    /// Bound tickets in bind order, `(wire seq, ticket)`. A seq only grows within a stream, so the receipts an ACK
+    /// covers form a prefix: [`Self::trim_sent`] pops them from the front, one visit per covered receipt, once. A
+    /// pair whose ticket is gone ([`Self::finish_ticket`]) or, after the ticket counter wrapped, now carries another
+    /// seq is stale and is skipped on the way. Only non-zero seqs enter.
+    bound: VecDeque<(u64, u32)>,
+    next_ticket: u32,
+    /// Tracked entries the receipt bookkeeping examined (test only: no field, no work in production builds).
+    #[cfg(test)]
+    tracked_visits: Cell<usize>,
 }
 
 impl Session {
@@ -186,10 +237,49 @@ impl Session {
             replay: VecDeque::new(),
             placement: VecDeque::new(),
             sent: VecDeque::new(),
+            retained_messages: 0,
+            retained_bytes: 0,
             writes: Default::default(),
+            tracked: TicketMap::default(),
+            bound: VecDeque::new(),
+            next_ticket: 0,
+            #[cfg(test)]
+            tracked_visits: Cell::new(0),
         }
     }
 
+    /// Add to the test-only count of tracked entries the receipt bookkeeping examined.
+    #[cfg(test)]
+    fn note_visits(&self, n: usize) {
+        self.tracked_visits
+            .set(self.tracked_visits.get().saturating_add(n));
+    }
+
+    /// Messages and wire bytes the lossless replay retention holds: written, not yet ACKed. Accounting only,
+    /// never a send gate (spec msgr2.md 7.19); the peer's ACK frames are what release it.
+    pub(crate) fn retained(&self) -> (usize, u64) {
+        (self.retained_messages, self.retained_bytes)
+    }
+
+    /// Charge a message that enters the replay retention (`sent`).
+    fn retain(&mut self, m: &Message) {
+        if !self.lossy {
+            self.retained_messages += 1;
+            self.retained_bytes += m.wire_bytes();
+        }
+    }
+
+    /// Release a message that leaves the replay retention (ACKed, or taken back into the send order and
+    /// charged again when it is written).
+    fn release_retained(&mut self, m: &Message) {
+        if !self.lossy {
+            self.retained_messages -= 1;
+            self.retained_bytes -= m.wire_bytes();
+        }
+    }
+
+    /// Queue `m` for the wire without charging the replay retention (a message in `out` is not retained yet;
+    /// [`Self::mark_sent`] charges it when it is written).
     pub(crate) fn queue(&mut self, mut m: Message) {
         if m.priority == 0 {
             m.priority = PRIO_DEFAULT;
@@ -198,23 +288,107 @@ impl Session {
             seq: 0,
             msg: m,
             placement: false,
-            write: None,
+            ticket: 0,
         });
     }
-    pub(crate) fn queue_write(
-        &mut self,
-        mut m: Message,
-        write: Option<crate::write_receipt::WriteToken>,
-    ) {
+    /// Configure the receipt pool and reserve its bookkeeping: in-flight tickets are bounded by the pool, so
+    /// admission never allocates.
+    /// Tracking entries held now (tests bound them by the receipt pool).
+    #[cfg(test)]
+    pub(crate) fn tracked_len(&self) -> usize {
+        self.tracked.len()
+    }
+
+    pub(crate) fn configure_writes(&mut self, capacity: usize) -> bool {
+        if !self.writes.configure(capacity) {
+            return false;
+        }
+        self.tracked.reserve(capacity);
+        self.bound.reserve(capacity);
+        true
+    }
+
+    pub(crate) fn queue_write(&mut self, mut m: Message, token: crate::write_receipt::WriteToken) {
         if m.priority == 0 {
             m.priority = PRIO_DEFAULT;
         }
+        let ticket = self.allocate_ticket();
+        self.tracked.insert(ticket, Tracked { seq: 0, token });
         self.queue_carried(Queued {
             seq: 0,
             msg: m,
             placement: false,
-            write,
+            ticket,
         });
+    }
+
+    /// The next receipt ticket. [`Self::bind_ticket`] picks an entry by its ticket, so the counter skips every ticket a
+    /// tracked message still holds (their number is bounded by the receipt pool) on every allocation, not only across
+    /// the counter's wrap: a reused one would bind the receipt of a message that is still queued and leave the new
+    /// message's receipt pending.
+    fn allocate_ticket(&mut self) -> u32 {
+        let step = |ticket: u32| if ticket == u32::MAX { 1 } else { ticket + 1 };
+        loop {
+            self.next_ticket = step(self.next_ticket);
+            if !self.tracked.contains_key(&self.next_ticket) {
+                return self.next_ticket;
+            }
+        }
+    }
+
+    /// The token of a pumped tracked message; remembers its wire seq for [`trim_sent`](Self::trim_sent).
+    pub(crate) fn bind_ticket(
+        &mut self,
+        ticket: u32,
+        seq: u64,
+    ) -> Option<crate::write_receipt::WriteToken> {
+        #[cfg(test)]
+        self.note_visits(1);
+        let t = self.tracked.get_mut(&ticket)?;
+        if t.seq != seq {
+            t.seq = seq;
+            // A replay re-binds with the seq it already has and adds nothing; a new stream position is always the
+            // newest seq, so `bound` stays ordered.
+            if seq != 0 {
+                self.bound.push_back((seq, ticket));
+            }
+        }
+        Some(t.token.clone())
+    }
+
+    /// Complete and drop the token of `ticket`. `None` drops it uncompleted: its frame left on a lossy link, where
+    /// no ACK follows and the exported-byte accounting finishes it instead.
+    pub(crate) fn finish_ticket(&mut self, ticket: u32, status: Option<crate::WriteStatus>) {
+        #[cfg(test)]
+        self.note_visits(1);
+        let finished = self.tracked.remove(&ticket);
+        // A lossy send finishes without an ACK, so no `complete_tracked` ever reaches its pair: drop finished pairs
+        // from both ends of `bound` (lossy sends finish in wire order, i.e. from the front; a send that finishes
+        // right after it was bound is the back). A pair finished out of order inside stays a tombstone until a
+        // neighbour's finish or an ACK passes it, so `bound` never outgrows the tickets still tracked plus those
+        // tombstones between live pairs.
+        let stale = |tracked: &TicketMap, &(seq, t): &(u64, u32)| {
+            tracked.get(&t).is_none_or(|x| x.seq != seq)
+        };
+        while self
+            .bound
+            .front()
+            .is_some_and(|pair| stale(&self.tracked, pair))
+        {
+            self.bound.pop_front();
+        }
+        while self
+            .bound
+            .back()
+            .is_some_and(|pair| stale(&self.tracked, pair))
+        {
+            self.bound.pop_back();
+        }
+        if let Some(t) = finished
+            && let Some(status) = status
+        {
+            t.token.complete(status);
+        }
     }
 
     pub(crate) fn queue_placement(&mut self, mut msg: Message) {
@@ -225,7 +399,7 @@ impl Session {
             seq: 0,
             msg,
             placement: true,
-            write: None,
+            ticket: 0,
         });
     }
 
@@ -237,41 +411,78 @@ impl Session {
         self.placement.clear();
     }
 
-    /// Next message to put on the wire: replays first, then highest priority FIFO.
+    /// Next message to put on the wire: replays first, then highest priority FIFO. A replayed message leaves
+    /// the retention here and is charged again by [`Self::mark_sent`] when it is written, so a reconnect never
+    /// counts it twice.
     pub(crate) fn next_to_send(&mut self) -> Option<Queued> {
         if let Some(q) = self.replay.pop_front() {
+            self.release_retained(&q.msg);
             return Some(q);
         }
         if let Some(q) = self.placement.pop_front() {
             return Some(q);
         }
-        let mut e = self.out.last_entry()?;
-        let q = e.get_mut().pop_front();
-        if e.get().is_empty() {
-            let drained = e.remove();
-            if drained.capacity() > self.spare_out.capacity() {
-                self.spare_out = drained;
+        {
+            let mut e = self.out.last_entry()?;
+            let q = e.get_mut().pop_front();
+            if e.get().is_empty() {
+                let drained = e.remove();
+                if drained.capacity() > self.spare_out.capacity() {
+                    self.spare_out = drained;
+                }
             }
+            q
         }
-        q
     }
 
     /// Record a transmitted message (lossless keeps it for replay).
     pub(crate) fn mark_sent(&mut self, q: Queued) {
         if !self.lossy && !q.placement {
+            self.retain(&q.msg);
             self.sent.push_back(q);
+        } else if q.ticket != 0 {
+            // A lossy link sends no ACK, so nothing would ever finish this ticket.
+            self.finish_ticket(q.ticket, None);
         }
     }
 
     /// Drop sent messages with seq <= `upto`.
     pub(crate) fn trim_sent(&mut self, upto: u64) {
-        for queue in [&mut self.sent, &mut self.replay] {
-            while queue.front().is_some_and(|q| q.seq != 0 && q.seq <= upto) {
-                if let Some(q) = queue.pop_front()
-                    && let Some(token) = &q.write
-                {
-                    token.complete(crate::WriteStatus::Written);
-                }
+        while self
+            .sent
+            .front()
+            .is_some_and(|q| q.seq != 0 && q.seq <= upto)
+        {
+            if let Some(q) = self.sent.pop_front() {
+                self.release_retained(&q.msg);
+            }
+        }
+        while self
+            .replay
+            .front()
+            .is_some_and(|q| q.seq != 0 && q.seq <= upto)
+        {
+            if let Some(q) = self.replay.pop_front() {
+                self.release_retained(&q.msg);
+            }
+        }
+        if !self.bound.is_empty() {
+            self.complete_tracked(upto);
+        }
+    }
+
+    /// Complete every bound receipt whose wire seq is <= `upto`. The bound receipts sit in bind order, and a
+    /// message's seq grows with the write order, so an ACK covers a prefix: popping it completes exactly the
+    /// entries the old full scan completed, visiting each covered receipt once and the uncovered ones not at all.
+    fn complete_tracked(&mut self, upto: u64) {
+        while let Some(&(seq, ticket)) = self.bound.front().filter(|&&(seq, _)| seq <= upto) {
+            self.bound.pop_front();
+            #[cfg(test)]
+            self.note_visits(1);
+            if self.tracked.get(&ticket).is_some_and(|t| t.seq == seq)
+                && let Some(t) = self.tracked.remove(&ticket)
+            {
+                t.token.complete(crate::WriteStatus::Written);
             }
         }
     }
@@ -289,6 +500,11 @@ impl Session {
         for q in &mut self.replay {
             q.seq = 0;
         }
+        // their seqs refer to the old stream; a fresh one is taken when each is pumped again
+        for t in self.tracked.values_mut() {
+            t.seq = 0;
+        }
+        self.bound.clear();
         self.in_seq = 0;
         self.out_seq = 0;
         self.acked_out = 0;
@@ -299,18 +515,17 @@ impl Session {
     /// 10.3): they may have been delivered already and PG messages are not duplicate-tolerant (peering chaos with duplicated
     /// messages fails), so a replay could corrupt state.
     pub(crate) fn reset_all(&mut self, keep_unsent: bool) {
-        if !keep_unsent || self.lossy {
-            for q in self.out.values().flatten() {
-                Self::discard_write(q);
-            }
+        let keep_out = keep_unsent && !self.lossy;
+        self.discard_tracked(keep_out);
+        if !keep_out {
             self.out.clear();
-        }
-        for q in self.placement.iter().chain(&self.replay).chain(&self.sent) {
-            Self::discard_write(q);
         }
         self.placement.clear();
         self.replay.clear();
         self.sent.clear();
+        // `out` may be kept; it is not charged to the retention. Sent-unacked and replay frames are gone.
+        self.retained_messages = 0;
+        self.retained_bytes = 0;
         self.client_cookie = 0;
         self.server_cookie = 0;
         self.connect_seq = 0;
@@ -319,37 +534,87 @@ impl Session {
         self.acked_out = 0;
     }
 
-    /// The frames that never reached the wire, in send order (by priority); the session is left without them.
-    fn discard_write(q: &Queued) {
-        if let Some(token) = &q.write {
-            token.complete(crate::WriteStatus::Discarded);
+    /// Complete every receipt as `Discarded`, except (`keep_out`) those of messages still waiting in `out`.
+    #[cold]
+    fn discard_tracked(&mut self, keep_out: bool) {
+        self.bound.clear();
+        if self.tracked.is_empty() {
+            return;
         }
+        let kept: HashSet<u32> = if keep_out {
+            self.out.values().flatten().map(|q| q.ticket).collect()
+        } else {
+            HashSet::new()
+        };
+        self.tracked.retain(|ticket, t| {
+            let keep = kept.contains(ticket);
+            if !keep {
+                t.token.complete(crate::WriteStatus::Discarded);
+            }
+            keep
+        });
     }
+
     #[cfg(feature = "test-hooks")]
     pub(crate) fn take_unsent(&mut self) -> Vec<Message> {
-        self.take_unsent_tracked()
-            .into_iter()
-            .map(|q| {
-                Self::discard_write(&q);
-                q.msg
-            })
-            .collect()
+        let (queued, tokens) = self.take_unsent_tracked();
+        tokens
+            .iter()
+            .for_each(|(_, t)| t.token.complete(crate::WriteStatus::Discarded));
+        queued.into_iter().map(|q| q.msg).collect()
     }
-    pub(crate) fn take_unsent_tracked(&mut self) -> Vec<Queued> {
+    /// Never-sent messages with their receipt tokens, to be adopted by a replacement session
+    /// ([`adopt_carried`](Self::adopt_carried)).
+    pub(crate) fn take_unsent_tracked(&mut self) -> (Vec<Queued>, Vec<(u32, Tracked)>) {
         self.placement.clear();
         let mut queued = Vec::new();
         for (_, queue) in core::mem::take(&mut self.out).into_iter().rev() {
             queued.extend(queue);
         }
-        queued
-    }
-    /// Carry never-sent messages and their receipt pool into a fresh session.
-    /// Already-sent/replay messages follow reset policy and are not carried.
-    pub(crate) fn carry_writes(&mut self) -> crate::write_receipt::WritePool {
-        for q in self.sent.iter().chain(&self.replay) {
-            Self::discard_write(q);
+        let mut tokens = Vec::new();
+        if !self.tracked.is_empty() {
+            let carried: HashSet<u32> = queued.iter().map(|q| q.ticket).collect();
+            let tracked = core::mem::take(&mut self.tracked);
+            self.tracked.reserve(tracked.len());
+            for (ticket, t) in tracked {
+                if carried.contains(&ticket) {
+                    tokens.push((ticket, t));
+                } else {
+                    self.tracked.insert(ticket, t);
+                }
+            }
         }
+        self.bound.clear();
+        (queued, tokens)
+    }
+    /// Carry the receipt pool into a fresh session. Sent/replay messages follow reset policy and are not carried:
+    /// their receipts (whatever [`take_unsent_tracked`](Self::take_unsent_tracked) left) end here.
+    pub(crate) fn carry_writes(&mut self) -> crate::write_receipt::WritePool {
+        self.discard_tracked(false);
         core::mem::take(&mut self.writes)
+    }
+    /// Adopt carried messages, their tokens and the receipt pool of the replaced session.
+    pub(crate) fn adopt_carried(
+        &mut self,
+        pool: Option<crate::write_receipt::WritePool>,
+        queued: Vec<Queued>,
+        tokens: Vec<(u32, Tracked)>,
+    ) {
+        if let Some(pool) = pool {
+            self.writes = pool;
+        }
+        self.next_ticket = tokens
+            .iter()
+            .map(|&(ticket, _)| ticket)
+            .max()
+            .map_or(self.next_ticket, |max| self.next_ticket.max(max));
+        self.tracked.reserve(tokens.len());
+        for (ticket, t) in tokens {
+            self.tracked.insert(ticket, t);
+        }
+        for q in queued {
+            self.queue_carried(q);
+        }
     }
     pub(crate) fn queue_carried(&mut self, queued: Queued) {
         self.out
@@ -376,6 +641,17 @@ impl Session {
         self.replay.len()
             + self.placement.len()
             + self.out.values().map(VecDeque::len).sum::<usize>()
+    }
+
+    /// Wire bytes of the messages [`unsent`](Self::unsent) counts (payload ropes included): the output this link still
+    /// owes its peer.
+    pub(crate) fn unsent_bytes(&self) -> usize {
+        self.replay
+            .iter()
+            .chain(self.placement.iter())
+            .chain(self.out.values().flatten())
+            .map(|q| q.msg.wire_bytes() as usize)
+            .sum()
     }
 
     pub(crate) fn unacked(&self) -> usize {
@@ -782,6 +1058,246 @@ mod tests {
     }
 
     #[test]
+    fn receipt_survives_replay_renumbering_and_is_not_finished_by_a_stale_ack() {
+        let mut s = sess();
+        assert!(s.configure_writes(1));
+        let receipt = s.writes.take().unwrap();
+        let token = receipt.0.clone();
+        s.queue_write(
+            Message {
+                tid: 1,
+                ..Default::default()
+            },
+            token,
+        );
+        let mut q = s.next_to_send().unwrap();
+        assert_eq!(q.ticket, 1);
+        q.seq = 1;
+        assert!(s.bind_ticket(q.ticket, q.seq).is_some());
+        s.mark_sent(q);
+        s.restart_seqs();
+        // the seqs of the old stream are gone: a late ack must not complete the replayed message
+        s.trim_sent(1);
+        assert_eq!(receipt.status(), crate::WriteStatus::Pending);
+    }
+
+    #[test]
+    fn a_lossy_send_holds_no_receipt_after_it_reaches_the_wire() {
+        let mut s = sess();
+        s.lossy = true;
+        assert!(s.configure_writes(1));
+        let receipt = s.writes.take().unwrap();
+        let token = receipt.0.clone();
+        s.queue_write(
+            Message {
+                tid: 1,
+                ..Default::default()
+            },
+            token,
+        );
+        let q = s.next_to_send().unwrap();
+        s.bind_ticket(q.ticket, 1).unwrap();
+        s.mark_sent(q);
+        // no ack ever arrives on a lossy link: the side queue must not keep the entry
+        s.queue_write(
+            Message {
+                tid: 2,
+                ..Default::default()
+            },
+            receipt.0.clone(),
+        );
+        assert_eq!(s.tracked.len(), 1, "only the still-queued message");
+    }
+
+    #[test]
+    fn a_receipt_ticket_survives_the_counter_wrap_without_aliasing_a_live_one() {
+        let mut s = sess();
+        assert!(s.configure_writes(4));
+        // One message stays in the queue for the whole counter range and keeps its ticket.
+        let pinned = s.writes.take().unwrap();
+        s.queue_write(
+            Message {
+                tid: 1,
+                ..Default::default()
+            },
+            pinned.0.clone(),
+        );
+        let pinned_ticket = s.next_ticket;
+        assert_eq!(pinned_ticket, 1);
+        s.next_ticket = u32::MAX;
+        let fresh = s.writes.take().unwrap();
+        s.queue_write(
+            Message {
+                tid: 2,
+                ..Default::default()
+            },
+            fresh.0.clone(),
+        );
+        let ticket = s.next_ticket;
+        assert_ne!(
+            ticket, pinned_ticket,
+            "an admission after the wrap skips the live ticket"
+        );
+        // Binding by ticket reaches the new receipt, never the pinned message's.
+        assert!(s.bind_ticket(ticket, 7).is_some());
+        let seq_of = |ticket: u32| s.tracked[&ticket].seq;
+        assert_eq!(seq_of(ticket), 7, "the bound receipt is the new message's");
+        assert_eq!(
+            seq_of(pinned_ticket),
+            0,
+            "the pinned message stays unwritten"
+        );
+    }
+
+    /// The skip of live tickets is a property of every allocation, not only of the first one after the counter's wrap:
+    /// a low ticket that stays queued is skipped when the counter runs over its number, and its entry is not replaced.
+    #[test]
+    fn every_allocation_skips_a_live_ticket_past_the_counter_wrap() {
+        let mut s = sess();
+        assert!(s.configure_writes(8));
+        // a queued message holds the low ticket 5 while the counter runs into the top of the range
+        s.next_ticket = 4;
+        let live = s.writes.take().unwrap();
+        s.queue_write(
+            Message {
+                tid: 1,
+                ..Default::default()
+            },
+            live.0.clone(),
+        );
+        let live_ticket = s.next_ticket;
+        assert_eq!(live_ticket, 5);
+        s.next_ticket = u32::MAX;
+        // every receipt stays alive (leased) for the whole test, like the application's own handle
+        let mut receipts = Vec::new();
+        let mut allocated = Vec::new();
+        for tid in 2..7 {
+            let receipt = s.writes.take().unwrap();
+            s.queue_write(
+                Message {
+                    tid,
+                    ..Default::default()
+                },
+                receipt.0.clone(),
+            );
+            receipts.push(receipt);
+            allocated.push(s.next_ticket);
+        }
+        assert_eq!(
+            allocated,
+            [1, 2, 3, 4, 6],
+            "the free tickets past the wrap, the live 5 skipped"
+        );
+        assert_eq!(s.tracked.len(), 6, "no live ticket was overwritten");
+        // the live entry still belongs to the queued message: binding it reaches that receipt
+        assert!(s.bind_ticket(live_ticket, 3).is_some());
+        assert_eq!(s.tracked[&live_ticket].seq, 3);
+    }
+
+    /// Receipt bookkeeping must touch each tracked entry a bounded number of times: binding and finishing are
+    /// index lookups, and an ACK completes the bound receipts it covers in bind order. The pump sends the highest
+    /// priority first, so the wire (and therefore bind) order is not the admission order: completion must still be
+    /// exactly the entries whose seq is acknowledged.
+    /// A lossy link never ACKs: tickets finish in wire order after several were bound. Their pairs must leave
+    /// `bound` with them, or a long-lived lossy connection grows it without limit.
+    #[test]
+    fn lossy_finishes_leave_no_bound_pairs_behind() {
+        const N: usize = 64;
+        let mut s = sess();
+        assert!(s.configure_writes(N));
+        for round in 0..100u64 {
+            let mut tickets = Vec::with_capacity(N);
+            for i in 0..N {
+                let receipt = s.writes.take().expect("pooled receipt");
+                s.queue_write(
+                    Message {
+                        tid: round * N as u64 + i as u64,
+                        ..Default::default()
+                    },
+                    receipt.0.clone(),
+                );
+            }
+            while let Some(mut q) = s.next_to_send() {
+                s.out_seq += 1;
+                q.seq = s.out_seq;
+                assert!(s.bind_ticket(q.ticket, q.seq).is_some());
+                tickets.push(q.ticket);
+                s.mark_sent(q);
+            }
+            // Written in wire order, finished in wire order: the oldest pair is the front, not the back.
+            for ticket in tickets {
+                s.finish_ticket(ticket, Some(crate::WriteStatus::Written));
+            }
+            assert!(s.tracked.is_empty(), "round {round}: every ticket finished");
+            assert!(
+                s.bound.is_empty(),
+                "round {round}: finished pairs left `bound`"
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_ticket_bookkeeping_is_constant_per_operation() {
+        const N: usize = 4096;
+        let mut s = sess();
+        assert!(s.configure_writes(N));
+        let mut receipts = Vec::with_capacity(N);
+        for i in 0..N {
+            let receipt = s.writes.take().expect("pooled receipt");
+            s.queue_write(
+                Message {
+                    tid: i as u64,
+                    priority: (i % 255) as u16 + 1,
+                    ..Default::default()
+                },
+                receipt.0.clone(),
+            );
+            receipts.push(receipt);
+        }
+        assert_eq!(s.tracked.len(), N);
+        // Pump like `Connection::pump_inner`: the seq is taken in write order and bound by ticket.
+        let mut seq_of = vec![0u64; N];
+        while let Some(mut q) = s.next_to_send() {
+            s.out_seq += 1;
+            q.seq = s.out_seq;
+            assert!(s.bind_ticket(q.ticket, q.seq).is_some());
+            seq_of[q.msg.tid as usize] = q.seq;
+            s.mark_sent(q);
+        }
+        assert_eq!(seq_of.iter().filter(|&&seq| seq != 0).count(), N);
+        assert!(
+            seq_of[254] == 1 && seq_of[0] > 1,
+            "the highest priority is written first: bind order is not admission order"
+        );
+        // ACK one message at a time: exactly the receipts with seq <= k are complete, and each ACK costs O(1).
+        for k in 1..=N as u64 {
+            s.trim_sent(k);
+            let written = receipts
+                .iter()
+                .filter(|r| r.status() == crate::WriteStatus::Written)
+                .count();
+            assert_eq!(written, k as usize, "completed receipts after ACK {k}");
+            if k % 512 == 0 {
+                for (i, receipt) in receipts.iter().enumerate() {
+                    let want = if seq_of[i] <= k {
+                        crate::WriteStatus::Written
+                    } else {
+                        crate::WriteStatus::Pending
+                    };
+                    assert_eq!(receipt.status(), want, "receipt of tid {i} after ACK {k}");
+                }
+            }
+        }
+        assert!(s.tracked.is_empty(), "every completed entry is dropped");
+        assert!(s.bound.is_empty(), "every bound pair was consumed once");
+        let visits = s.tracked_visits.get();
+        assert!(
+            visits <= 8 * N,
+            "{visits} tracked entries examined for {N} messages"
+        );
+    }
+
+    #[test]
     fn global_seq_counter() {
         let t = SessionTable::new(1);
         assert_eq!(t.next_global_seq(0), 1);
@@ -813,7 +1329,7 @@ mod tests {
                 seq: i,
                 msg: Message::default(),
                 placement: false,
-                write: None,
+                ticket: 0,
             });
         }
         s.trim_sent(1);
@@ -821,6 +1337,62 @@ mod tests {
         assert_eq!(s.next_to_send().unwrap().seq, 2);
         assert_eq!(s.next_to_send().unwrap().seq, 3);
         assert!(s.next_to_send().is_none());
+    }
+
+    /// The lossless replay retention is accounting only, never a send gate: a message is charged when it is
+    /// written, a reconnect neither drops nor doubles the charge, the peer's ACK releases it, and a lossy link
+    /// keeps nothing (spec msgr2.md 7.19).
+    #[test]
+    fn retention_accounting_tracks_sent_and_replay_and_never_refuses() {
+        let m = |tid: u64, bytes: usize| Message {
+            tid,
+            front: vec![0; bytes],
+            ..Default::default()
+        };
+        // A frame is its unpadded segments plus HEADER2_LEN.
+        let frame = |bytes: u64| crate::payload::HEADER2_LEN as u64 + bytes;
+        let mut s = sess();
+        // Queued for the wire is not retained yet.
+        s.queue(m(1, 600));
+        assert_eq!(s.retained(), (0, 0));
+        let mut q = s.next_to_send().unwrap();
+        q.seq = 1;
+        s.mark_sent(q);
+        assert_eq!(s.retained(), (1, frame(600)));
+        // The peer ACKs seq 1: the retention is released.
+        s.trim_sent(1);
+        assert_eq!(s.retained(), (0, 0));
+        // A reconnect moves the sent frames into the replay queue: still charged, no double charge on
+        // re-send, and an ACK on the new stream releases them.
+        for tid in 1..=8 {
+            s.queue(m(tid, 8));
+            let mut q = s.next_to_send().unwrap();
+            q.seq = tid;
+            s.mark_sent(q);
+        }
+        assert_eq!(s.retained(), (8, 8 * frame(8)));
+        s.requeue_for_replay();
+        assert_eq!(s.retained(), (8, 8 * frame(8)));
+        let mut q = s.next_to_send().unwrap();
+        q.seq = 1;
+        s.mark_sent(q);
+        assert_eq!(
+            s.retained(),
+            (8, 8 * frame(8)),
+            "replayed, not retained twice"
+        );
+        s.trim_sent(u64::MAX);
+        assert_eq!(s.retained(), (0, 0));
+        // A lossy link keeps nothing.
+        let mut lossy = sess();
+        lossy.lossy = true;
+        for tid in 1..=8 {
+            lossy.queue(m(tid, 600));
+            let mut q = lossy.next_to_send().unwrap();
+            q.seq = tid;
+            lossy.mark_sent(q);
+        }
+        assert_eq!(lossy.retained(), (0, 0));
     }
 
     #[test]

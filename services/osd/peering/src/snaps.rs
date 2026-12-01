@@ -21,6 +21,10 @@ use std::collections::BTreeMap;
 /// `interval_set<u64>` as `start -> len` (disjoint, non-adjacent).
 pub type Ivs = BTreeMap<u64, u64>;
 
+// the set operations of [`Ivs`], shared with the recovery paths (`replwire::interval`); `erase` seeks the predecessor
+// instead of scanning the set from its start
+pub use replwire::interval::{erase as iv_erase, insert as iv_insert};
+
 pub fn iv_contains(s: &Ivs, v: u64) -> bool {
     s.range(..=v)
         .next_back()
@@ -30,48 +34,6 @@ pub fn iv_contains(s: &Ivs, v: u64) -> bool {
 /// Number of ids (sum of lengths), saturating.
 pub fn iv_len(s: &Ivs) -> u64 {
     s.values().fold(0u64, |a, l| a.saturating_add(*l))
-}
-
-pub fn iv_insert(s: &mut Ivs, start: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let (mut a, mut e) = (start, start.saturating_add(len));
-    if let Some((&ps, &pl)) = s.range(..=a).next_back() {
-        let pe = ps.saturating_add(pl);
-        if pe >= a {
-            a = ps;
-            e = e.max(pe);
-        }
-    }
-    let hit: Vec<u64> = s.range(a..=e).map(|(k, _)| *k).collect();
-    for k in hit {
-        let l = s.remove(&k).unwrap_or(0);
-        e = e.max(k.saturating_add(l));
-    }
-    s.insert(a, e - a);
-}
-
-pub fn iv_erase(s: &mut Ivs, start: u64, len: u64) {
-    if len == 0 {
-        return;
-    }
-    let e = start.saturating_add(len);
-    let hit: Vec<(u64, u64)> = s
-        .range(..e)
-        .filter(|(a, l)| a.saturating_add(**l) > start)
-        .map(|(a, l)| (*a, *l))
-        .collect();
-    for (a, l) in hit {
-        s.remove(&a);
-        let ae = a.saturating_add(l);
-        if a < start {
-            s.insert(a, start - a);
-        }
-        if ae > e {
-            s.insert(e, ae - e);
-        }
-    }
 }
 
 /// `a - b`.
@@ -406,6 +368,20 @@ impl MemMap {
             .get(&rev_key(clone))
             .and_then(|v| dec_rev_val(v))
             .map(|(_, s)| s)
+    }
+    /// The smallest stored snap `>= snap` ([`crate::store::PgStoreOps::snapmap_seek_snap`]): one range seek. An entry
+    /// that does not decode is `Corrupt`, never skipped (a skip could take a snap with clones for an empty one).
+    pub fn seek_snap(&self, snap: u64) -> Result<Option<u64>, crate::store::StoreReadError> {
+        let Some((k, v)) = self.0.range(fwd_prefix(snap)..).next() else {
+            return Ok(None);
+        };
+        if k.first() != Some(&K_FWD) {
+            return Ok(None); // past the forward range: no mapped snap at or above `snap`
+        }
+        if key_hash(k).is_none() || dec_fwd_val(v).is_none() {
+            return Err(crate::store::StoreReadError::Corrupt);
+        }
+        Ok(Some(fwd_snap(k)))
     }
     /// Every `(clone, snaps)`.
     pub fn all(&self) -> Vec<(Hobject, Vec<u64>)> {

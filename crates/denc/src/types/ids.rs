@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -135,6 +135,16 @@ pub struct OsdReqId {
     pub name: EntityName,
     pub tid: u64,
     pub inc: i32,
+}
+impl OsdReqId {
+    /// The reqid of a request of OSD `whoami` itself (`tid` unique for what it names, `inc` its incarnation).
+    pub fn osd(whoami: i64, tid: u64, inc: i32) -> OsdReqId {
+        OsdReqId {
+            name: EntityName::osd(whoami),
+            tid,
+            inc,
+        }
+    }
 }
 impl PartialOrd for OsdReqId {
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {

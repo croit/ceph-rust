@@ -10,6 +10,7 @@
 //! | `_infover` | u8 10 |
 //! | `_epoch` | u32 LE |
 //! | `_info` | `pg_info_t` (full, incl. purged_snaps) |
+//! | `_numbytes` | u8 2: `_info`'s `num_bytes` and `num_object_clones` are the PG's counted values (absent or older: recount, adr 0781) |
 //! | `_biginfo` | `PastIntervals` |
 //! | `_loghead` | (head, can_rollback_to, rollback_info_trimmed_to) eversions |
 //! | `_logtail` | eversion |
@@ -429,6 +430,9 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
     fn op_inner<'a>(&mut self, op: &'a StoreOp, out: &mut OTxn<'a>) -> Result<(), ObjError> {
         let (pc, pm) = (pg_coll(self.spg), pgmeta(self.spg));
         match op {
+            StoreOp::CacheWrite { soid, id } => {
+                out.cache_writes.push((pc, crate::gh(self.spg, soid), *id));
+            }
             StoreOp::CreatePg => {
                 if self.exists {
                     return Ok(());
@@ -445,19 +449,27 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
                     vec![
                         (keys::INFOVER_KEY.into(), vec![keys::INFOVER]),
                         (keys::INFO_KEY.into(), enc(&PgInfo::new(self.spg))?),
+                        (keys::NB_COUNTED_KEY.into(), vec![keys::NB_COUNTED_RULE]),
                         (keys::MAY_INCLUDE_DELETES_KEY.into(), vec![1]),
                     ],
                 );
             }
-            StoreOp::RemovePg => unreachable!("handled by try_submit"),
+            StoreOp::RemovePg { .. } => unreachable!("handled by queue_txn"),
             StoreOp::SplitOut { .. } | StoreOp::MergeIn { .. } => {
-                unreachable!("handled by try_submit")
+                unreachable!("handled by queue_txn")
             }
+            StoreOp::WalTailLossComplete => {}
             StoreOp::PutEpoch(e) => self.set(
                 out,
                 vec![(keys::EPOCH_KEY.into(), e.to_le_bytes().to_vec())],
             ),
-            StoreOp::PutInfo(i) => self.set(out, vec![(keys::INFO_KEY.into(), enc(&**i)?)]),
+            StoreOp::PutInfo(i) => self.set(
+                out,
+                vec![
+                    (keys::INFO_KEY.into(), enc(&**i)?),
+                    (keys::NB_COUNTED_KEY.into(), vec![keys::NB_COUNTED_RULE]),
+                ],
+            ),
             StoreOp::PutPastIntervals(p) => {
                 self.set(out, vec![(keys::BIGINFO_KEY.into(), enc(&**p)?)])
             }
@@ -525,6 +537,7 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
             StoreOp::LogTrim {
                 to,
                 dups_from,
+                skipped,
                 tail_up,
             } => {
                 self.log_touched = true;
@@ -537,6 +550,18 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
                         let below = log_key(*f);
                         self.rm_range(out, LOG_FIRST, below.min(end).as_slice());
                         self.rm_range(out, keys::DUP_PREFIX.as_bytes(), &dup_key(*f));
+                        // Trimmed entries older than the dup window are not dup records, but their keys are still
+                        // above the oldest kept one (a trim far beyond the window after a long log): drop that range
+                        // too, or the loader would derive records for them.
+                        if let Some((lo, hi)) = skipped
+                            && *hi >= *f
+                        {
+                            self.rm_range(
+                                out,
+                                &log_key((*lo).max(*f)),
+                                key_after(log_key(*hi)).as_slice(),
+                            );
+                        }
                     }
                     None => {
                         self.rm_range(out, LOG_FIRST, &end);
@@ -555,6 +580,11 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
             StoreOp::LogSetHead(h) => {
                 self.log_touched = true;
                 self.put_head(out, (*h, *h, *h))?;
+            }
+            StoreOp::LogSetHeadKeep(h) => {
+                self.log_touched = true;
+                let (_, crt, rit) = self.head()?;
+                self.put_head(out, (*h, crt, rit))?;
             }
             StoreOp::LogRewind { to } => {
                 if self.log_touched {
@@ -662,8 +692,14 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
                     )],
                 );
             }
-            StoreOp::ApplyTxn { middle, data } => {
+            StoreOp::ApplyTxn { middle, data } | StoreOp::RecoveryTxn { middle, data } => {
+                let first = out.ops.len();
                 apply::translate(self.spg, middle, data, &mut out.ops, &mut self.hints)?;
+                if matches!(op, StoreOp::ApplyTxn { .. }) {
+                    out.debt_ops
+                        .get_or_insert_default()
+                        .extend(first..out.ops.len());
+                }
                 // writes borrow from the blob: the store may write them by reference (adr 0061 am. 4)
                 out.payloads.0.push(crc::Payload::owner(data.clone()));
             }
@@ -678,7 +714,11 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
                 }
             }
             StoreOp::ApplyTxnSplit { skel, refs, hints } => {
+                let first = out.ops.len();
                 apply::translate_split(self.spg, skel, refs, &mut out.ops, &mut self.hints)?;
+                out.debt_ops
+                    .get_or_insert_default()
+                    .extend(first..out.ops.len());
                 for r in refs {
                     let p = hints
                         .iter()
@@ -703,9 +743,58 @@ impl<'s, D: BlockDev, C: Clock> Translator<'s, D, C> {
                     crate::snapmap::apply_op(self.st, self.spg, &mut self.snap_ov, op, out)?;
                 }
             }
+            // the store decides on the txn's staged state
+            StoreOp::LinkPunch(h) => {
+                out.push(TOp::LinkPunch {
+                    cid: pc,
+                    oid: crate::gh(self.spg, h),
+                });
+            }
         }
         Ok(())
     }
+}
+
+/// Metadata completeness and epoch, read from `_info`, the migration markers and `_epoch`.
+/// This does not validate the log: [`load`] can still fail on corrupt entries. Duplicate boot candidates must
+/// be fully loaded on their owning cores before arbitration permits another copy to be deleted.
+pub fn stored_epoch<D: BlockDev, C: Clock>(
+    ad: &StoreAdapter<D, C>,
+    spg: SpgT,
+) -> Result<Option<u32>, ObjError> {
+    if ad.removal_queued(spg) {
+        return Ok(None);
+    }
+    let (c, g) = (pg_coll(spg), pgmeta(spg));
+    let m = {
+        let mut st = ad.st.borrow_mut();
+        if !st.coll_exists(&c)? {
+            return Ok(None);
+        }
+        let want: [&[u8]; 4] = [
+            keys::INFO_KEY.as_bytes(),
+            crate::migrate::MIG_KEY,
+            crate::migrate::MIG_DONE_KEY,
+            keys::EPOCH_KEY.as_bytes(),
+        ];
+        match st.omap_get(&c, &g, &want) {
+            Ok(m) => m,
+            Err(ObjError::NoEnt) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    };
+    let Some(info) = m.get(keys::INFO_KEY.as_bytes()) else {
+        return Ok(None);
+    };
+    if m.contains_key(crate::migrate::MIG_KEY) && !m.contains_key(crate::migrate::MIG_DONE_KEY) {
+        return Ok(None);
+    }
+    // the same `_info` check as a load: a damaged one is an error here too
+    dec::<PgInfo>(info, "_info")?;
+    Ok(Some(match m.get(keys::EPOCH_KEY.as_bytes()) {
+        Some(b) if b.len() == 4 => denc::le::rd_u32(b, 0),
+        _ => 0,
+    }))
 }
 
 /// Load the persisted PG state.
@@ -787,7 +876,288 @@ pub fn load<D: BlockDev, C: Clock>(
         missing,
         past_intervals,
         epoch,
+        bytes_counted: all
+            .get(keys::NB_COUNTED_KEY.as_bytes())
+            .is_some_and(|v| v.first() == Some(&keys::NB_COUNTED_RULE)),
     };
     p.normalize();
     Ok(Some(p))
+}
+
+// This allowlist is deliberately separate from translation: adding a wire opcode
+// must not silently grant it a narrowed fence. Unknown kinds retain the caller's
+// whole-collection fence until their complete operand set has been reviewed.
+fn fence_wire_kind(code: u32) -> bool {
+    use replwire::txn::opc::*;
+    matches!(
+        code,
+        NOP | CREATE
+            | TOUCH
+            | WRITE
+            | ZERO
+            | TRUNCATE
+            | REMOVE
+            | SETATTR
+            | SETATTRS
+            | RMATTR
+            | CLONE
+            | CLONERANGE
+            | MKCOLL
+            | RMCOLL
+            | RMATTRS
+            | CLONERANGE2
+            | OMAP_CLEAR
+            | OMAP_SETKEYS
+            | OMAP_RMKEYS
+            | OMAP_SETHEADER
+            | SPLIT_COLLECTION2
+            | OMAP_RMKEYRANGE
+            | COLL_MOVE_RENAME
+            | SETALLOCHINT
+            | COLL_HINT
+            | TRY_RENAME
+            | COLL_SET_BITS
+            | MERGE_COLLECTION
+            | TOUCH_TEMP
+    )
+}
+
+fn check_fence_stream(stream: replwire::OpStream<'_>) -> Result<(), ObjError> {
+    if stream.raw_refs().all(|(code, _, _)| fence_wire_kind(code)) {
+        Ok(())
+    } else {
+        Err(ObjError::Unsupported(
+            "wire kind has no reviewed fence policy",
+        ))
+    }
+}
+
+/// Pre-build names: wire ops use the very same translator as `Translator::op_inner`;
+/// metadata ops use its pgmeta/mapper identities. No store reads or payload copies.
+/// Structural work stays collection-wide. Decode errors also fall
+/// back to the caller's collection fence and are reported by the FIFO builder.
+pub(crate) fn input_fence(spg: SpgT, ops: &[StoreOp]) -> Result<store::obj::QueueFence, ObjError> {
+    let mut fence = store::obj::QueueFence::default();
+    let pc = pg_coll(spg);
+    for op in ops {
+        let mut wire = Vec::new();
+        match op {
+            StoreOp::ApplyTxn { middle, data } | StoreOp::RecoveryTxn { middle, data } => {
+                check_fence_stream(
+                    replwire::OpStream::new(middle, data, replwire::DEFAULT_PAGE)
+                        .map_err(|e| ObjError::Invalid(e.to_string()))?,
+                )?;
+                apply::translate(spg, middle, data, &mut wire, &mut 0)?;
+                fence.add_ops(&wire);
+            }
+            StoreOp::ApplyTxnSplit { skel, refs, .. } => {
+                check_fence_stream(
+                    replwire::OpStream::new_split(skel, refs, replwire::DEFAULT_PAGE)
+                        .map_err(|e| ObjError::Invalid(e.to_string()))?,
+                )?;
+                apply::translate_split(spg, skel, refs, &mut wire, &mut 0)?;
+                fence.add_ops(&wire);
+            }
+            StoreOp::RemoveObject(h) => {
+                fence.objects.push((pc, crate::gh(spg, h)));
+                if peering::snaps::is_clone(h) {
+                    fence.objects.push((pc, crate::snapmap::mapper_obj(spg)));
+                }
+            }
+            StoreOp::LinkPunch(h) => fence.objects.push((pc, crate::gh(spg, h))),
+            StoreOp::SnapMap(_) => fence.objects.push((pc, crate::snapmap::mapper_obj(spg))),
+            StoreOp::CreatePg | StoreOp::RemovePg { .. } => {
+                fence.colls.extend([pc, crate::temp_coll(spg)]);
+            }
+            StoreOp::Shard(ops) => {
+                use peering::store::ShardOp as S;
+                for op in ops {
+                    let (h, generations) = match op {
+                        S::Remove { soid, generation }
+                        | S::Truncate {
+                            soid, generation, ..
+                        }
+                        | S::SetAttrs {
+                            soid, generation, ..
+                        }
+                        | S::Omap {
+                            soid, generation, ..
+                        } => (soid, [*generation, *generation]),
+                        S::Rename {
+                            soid,
+                            from_gen,
+                            to_gen,
+                        }
+                        | S::CloneRange {
+                            soid,
+                            from_gen,
+                            to_gen,
+                            ..
+                        } => (soid, [*from_gen, *to_gen]),
+                    };
+                    for generation in generations {
+                        fence
+                            .objects
+                            .push((pc, Ghobject::new(h.clone(), generation, spg.shard)));
+                    }
+                }
+            }
+            StoreOp::SplitOut { children, .. } => {
+                fence.colls.extend([pc, crate::temp_coll(spg)]);
+                for c in children {
+                    fence
+                        .colls
+                        .extend([pg_coll(c.spg), crate::temp_coll(c.spg)]);
+                }
+            }
+            StoreOp::MergeIn { sources, .. } => {
+                fence.colls.extend([pc, crate::temp_coll(spg)]);
+                for s in sources {
+                    fence.colls.extend([pg_coll(*s), crate::temp_coll(*s)]);
+                }
+            }
+            // a cache hint for an object the same txn's data write already fences
+            StoreOp::WalTailLossComplete
+            | StoreOp::TxnHint(_)
+            | StoreOp::LogHeadIs(..)
+            | StoreOp::CacheWrite { .. } => {}
+            StoreOp::PutEpoch(_)
+            | StoreOp::PutInfo(_)
+            | StoreOp::PutPastIntervals(_)
+            | StoreOp::LogAppend(_)
+            | StoreOp::LogAppendFast(_)
+            | StoreOp::LogAppendKeep(_)
+            | StoreOp::LogTrim { .. }
+            | StoreOp::LogRewind { .. }
+            | StoreOp::LogSetHead(_)
+            | StoreOp::LogSetHeadKeep(_)
+            | StoreOp::LogReplace(_)
+            | StoreOp::LogDups(_)
+            | StoreOp::Missing(_)
+            | StoreOp::MissingClear { .. }
+            | StoreOp::LogCursors { .. } => {
+                fence.objects.push((pc, pgmeta(spg)));
+            }
+        }
+    }
+    Ok(fence)
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    #[test]
+    fn every_declared_wire_kind_has_an_explicit_fence_policy() {
+        // Enumerate the protocol's declarations, not a second manually maintained
+        // list: a new wire constant must fail here until its policy is reviewed.
+        let wire = include_str!("../../replwire/src/txn.rs");
+        let kinds = wire
+            .split("pub mod opc {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        let mut count = 0;
+        for line in kinds.lines().filter(|line| line.contains("pub const")) {
+            let code = line
+                .split('=')
+                .nth(1)
+                .unwrap()
+                .trim()
+                .trim_end_matches(';')
+                .parse()
+                .unwrap();
+            assert!(
+                fence_wire_kind(code),
+                "wire kind needs explicit fence policy: {line}"
+            );
+            count += 1;
+        }
+        assert!(count > 20);
+        assert!(!fence_wire_kind(u32::MAX));
+    }
+
+    use denc::types::SnapId;
+    use replwire::txn::{Transaction, TxnOp};
+
+    #[test]
+    fn clone_temp_and_bookkeeping_names_are_covered_without_fencing_the_pg() {
+        let spg = SpgT::parse("1.0").unwrap();
+        let pc = pg_coll(spg);
+        let tc = crate::temp_coll(spg);
+        let head = Hobject::new(b"object", SnapId::NOSNAP, 7, 1, b"");
+        let clone = Hobject::new(b"object", SnapId(1), 7, 1, b"");
+        let source = crate::gh(spg, &head);
+        let dest = crate::gh(spg, &clone);
+        let mut wire = Transaction::new();
+        let c = wire.coll(&pc);
+        let temp = wire.coll(&tc);
+        let a = wire.obj(&source);
+        let b = wire.obj(&dest);
+        wire.push(
+            c,
+            TxnOp::Clone {
+                oid: a,
+                dest_oid: b,
+            },
+        );
+        wire.push(temp, TxnOp::Touch { oid: a });
+        for split in [false, true] {
+            let apply = if split {
+                StoreOp::ApplyTxnSplit {
+                    skel: wire.encode_v9_split(&|_| false).unwrap().into(),
+                    refs: vec![],
+                    hints: vec![],
+                }
+            } else {
+                StoreOp::ApplyTxn {
+                    middle: Default::default(),
+                    data: wire.encode_v9().unwrap().into(),
+                }
+            };
+            let fence = input_fence(
+                spg,
+                &[
+                    apply,
+                    StoreOp::PutEpoch(42),
+                    StoreOp::RemoveObject(clone.clone()),
+                ],
+            )
+            .unwrap();
+            assert!(!fence.colls.contains(&pc));
+            // The wire translator creates the temp collection implicitly.
+            assert!(fence.colls.contains(&tc));
+            for name in [
+                source.clone(),
+                dest.clone(),
+                pgmeta(spg),
+                crate::snapmap::mapper_obj(spg),
+            ] {
+                assert!(fence.objects.contains(&(pc, name)));
+            }
+            assert!(fence.objects.contains(&(tc, source.clone())));
+        }
+    }
+
+    #[test]
+    fn structural_and_invalid_inputs_do_not_get_object_only_fences() {
+        let spg = SpgT::parse("1.0").unwrap();
+        for op in [StoreOp::CreatePg, StoreOp::RemovePg { pool_gone: false }] {
+            let fence = input_fence(spg, &[op]).unwrap();
+            assert!(fence.colls.contains(&pg_coll(spg)));
+            assert!(fence.colls.contains(&crate::temp_coll(spg)));
+        }
+        assert!(
+            input_fence(
+                spg,
+                &[StoreOp::ApplyTxn {
+                    middle: Default::default(),
+                    data: bytes::Bytes::from_static(b"invalid"),
+                }]
+            )
+            .is_err()
+        );
+    }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -26,7 +26,7 @@ pub use reblock::{ReblockedCrcs, VerifiedBlock, crc32c_reblock};
 pub fn crc32c(seed: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: src/len describe `data`; null dst = no copy.
+        // SAFETY: upstream describe `data`; null dst = no copy.
         return unsafe { x86::run(seed, data.as_ptr(), std::ptr::null_mut(), data.len()) };
     }
     #[cfg_attr(target_arch = "x86_64", expect(unreachable_code))]

@@ -223,7 +223,6 @@ fn never_truncated_hint_is_no_hint() {
 #[test]
 fn stored_never_truncated_hint_is_repaired() {
     use denc::types::{CollT, Ghobject};
-    use peering::PgStoreOps;
     let mut pg = TPg::new();
     let mut eng = engine(&pg);
     assert_eq!(
@@ -290,7 +289,7 @@ fn truncate_hint_on_a_whiteout_head_only_records() {
     // snap 5 then delete: clone + whiteout head
     let mut d = mkop(b"o", vec![OsdOp::delete()]);
     d.snap_seq = 5;
-    d.snaps = vec![5];
+    d.snaps = vec![5].into();
     assert_eq!(result(&mut pg, &mut eng, 2, d), 0);
     // write at 4 with hint seq 10 / size 2: the whiteout holds no data to truncate
     let mut w = OsdOp::write(4, b"WXYZ".to_vec());
@@ -300,7 +299,7 @@ fn truncate_hint_on_a_whiteout_head_only_records() {
     w.set_extent(e);
     let mut m = mkop(b"o", vec![w]);
     m.snap_seq = 5;
-    m.snaps = vec![5];
+    m.snaps = vec![5].into();
     assert_eq!(result(&mut pg, &mut eng, 3, m), 0);
     let mut h = denc::types::Hobject::new(
         b"o",

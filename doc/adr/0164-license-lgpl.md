@@ -8,9 +8,7 @@ Decision (user, 2026-10-17; am. 1 same day):
   - am. 0 had `LGPL-2.1-only OR LGPL-3.0-only` + self-written static-linking exception. Replaced by am. 1; the exception is removed.
 - LGPL3 = `LGPL-3.0-only`. Applies to everything else: daemon `services/osd/*`, OSD-only crates, `tools/`, `lab/`, scripts, test data.
 - Docs (`doc/**`, `*.md`) = `CC-BY-SA-4.0`. Code under `doc/` stays LGPL3.
-- `ceph/` submodule: upstream license, untouched, never modified.
 - Third-party DPDK patches (`lab/devcontainer/dpdk-patches/*`, `lab/proxmox/dpdk-bnxt-alias.patch`): BSD-3-Clause, not covered.
-- NIXL plugin `contrib/nixl/*` (C++, the only C++ in the repo): `Apache-2.0` like NIXL itself, so it can go upstream (am. 3). Full text: `COPYING-APACHE-2.0`. Its README.md stays CC-BY-SA-4.0.
 
 ## Crate classification
 The package's `Cargo.toml` `license` is the single source; `COPYING` must list exactly the MPL packages and `lab/relicense-headers.sh` takes each file's identifier from its package (am. 3).
@@ -41,9 +39,9 @@ Every tracked source file (`.rs .c .h .cc .cpp .sh .awk .jq .pl .toml .yaml .yml
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 ```
-Identifier = the package's (`MPL-2.0`, `LGPL-3.0-only`, `Apache-2.0` for contrib/nixl). One contributor line per human author of the file, exactly as in AUTHORS.
+Identifier = the package's (`MPL-2.0`, `LGPL-3.0-only`). One contributor line per human author of the file, exactly as in AUTHORS.
 Comment prefix `//` for `.rs`, `//` or a `/* ... * ...` block for C/C++, `#` otherwise. `//!` module docs follow directly. SPDX lines below the leading block (heredocs, embedded headers of generated scripts) are file content. Markdown: `<!-- ... -->` header lines optional (covered by `COPYING`); a contributor line there must also be an AUTHORS line.
-`lab/relicense-headers.sh` checks and writes it (idempotent; `--check` report only, exit 1 on any violation; `--staged` = pre-commit on the staged content; `--selftest`). Write mode fixes the identifier, adds a missing copyright line, normalizes bare names to their AUTHORS line, drops AI-tool contributors and fills a missing contributor list from the file's git authors. Repo checks: AUTHORS has no AI tool, every contributor line is an AUTHORS line, COPYING's MPL stanza = MPL packages, `contrib/nixl/*` -> Apache-2.0.
+`lab/relicense-headers.sh` checks and writes it (idempotent; `--check` report only, exit 1 on any violation; `--staged` = pre-commit on the staged content; `--selftest`). Write mode fixes the identifier, adds a missing copyright line, normalizes bare names to their AUTHORS line, drops AI-tool contributors and fills a missing contributor list from the file's git authors. Repo checks: AUTHORS has no AI tool, every contributor line is an AUTHORS line, COPYING's MPL stanza = MPL packages.
 
 ## Rules for contributors
 - Every new source file gets the header block above (pick the identifier by crate: MPL group vs LGPL3).
@@ -70,5 +68,4 @@ Comment prefix `//` for `.rs`, `//` or a `/* ... * ...` block for C/C++, `#` oth
 - Header contributors = the humans who wrote or changed the file (AUTHORS lines), not a fixed three-name block. The am. 1 script injected Martin Verges, Igor Fedotov and Mahamudur Rahaman Sajib into every file, which contradicted "add your own contributor line" and made `--check` report 1534 files. Existing three-name blocks stay.
 - The file's identifier comes from its package's `Cargo.toml`; the hard-coded MPL list (missing `rbd-ffi rustyrbd eal-heap slabcoll`, so write mode would have flipped them to LGPL3) is gone. `COPYING` lists all 23 MPL packages, enforced by the script.
 - Only the leading block is the header; the am. 1 script deleted SPDX lines anywhere, incl. heredoc headers of generated scripts.
-- `contrib/nixl/*` Apache-2.0 recorded in `COPYING` (+ `COPYING-APACHE-2.0`).
 - Pre-commit runs `lab/relicense-headers.sh --staged`.

@@ -21,14 +21,12 @@ path = "src/main.rs"
 rocksdb = ["osd/rocksdb", "store/rocksdb"]
 splinterdb = ["osd/splinterdb", "store/splinterdb", "storeadapt/splinterdb"]
 # Dev-only std::net driver for talking to the mon (ADR 0015 amendment); on by default for the tool.
-default = ["kernel-probe", "lab", "elastic", "kernel-nvme"]
+default = ["kernel-probe", "lab", "kernel-nvme"]
 lab = ["osd/lab", "store/lab", "hwcheck/lab"]
-# Elastic shard capacity (adr 0021 am. 47): bench --elastic.
-elastic = ["store/elastic", "osd/elastic", "hwcheck/elastic"]
 kernel-probe = ["mon-std", "osd/kernel-probe"]
 # Production provisioning: `prepare` talks to the mon over kernel TCP (std::net, tool only; the daemon never links this).
 mon-std = ["osd/mon-std"]
-# SPDK devices (`--dev spdk:PCI`); needs the SPDK libs (lab/devcontainer).
+# SPDK devices (`--dev spdk:PCI`); needs the SPDK libs (internal/devcontainer).
 spdk = ["nvme/spdk", "osd/spdk", "hwcheck/spdk", "kernel-nvme"]
 # Production `kernel:` devices and provisioning (adr 0169); also implied by `spdk`.
 kernel-nvme = ["nvme/kernel", "osd/kernel-nvme"]
@@ -50,15 +48,26 @@ nvme = { path = "../../crates/nvme" }
 hwcheck = { path = "../../crates/hwcheck", features = ["knet"] }
 outfmt = { path = "../../crates/outfmt" }
 denc = { path = "../../crates/denc" }
+ioerr = { path = "../../crates/ioerr" }
 opwire = { path = "../../crates/opwire" }
 cephx = { path = "../../crates/cephx" }
 monc = { path = "../../crates/monc" }
 osdmap = { path = "../../crates/osdmap" }
 messages = { path = "../../crates/messages" }
 serde_json = "1.0.151"
-md5 = "0.8.1"
+serde = { version = "1.0.229", features = ["derive"] }
+md-5 = "0.11.0"
 peering = { version = "0.0.0", path = "../../services/osd/peering" }
 crc = { version = "0.0.0", path = "../../crates/crc" }
 hashsum = { version = "0.0.0", path = "../../crates/hashsum" }
 rayon = "1.12.0"
 libc = "0.2.191"
+sedopal = { version = "0.0.0", path = "../../crates/sedopal" }
+aws-lc-rs = "1.18.1"
+base64 = "0.23.1"
+zeroize = "1.9.1"
+
+[dev-dependencies]
+# Test-only TCG state model (FakeDrive) for the sed-opal prepare ordering tests; unified only into `cargo test`
+# builds, never into the production binary (adr 0024).
+sedopal = { version = "0.0.0", path = "../../crates/sedopal", features = ["fake"] }

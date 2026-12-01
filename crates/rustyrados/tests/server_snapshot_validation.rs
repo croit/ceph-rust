@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-use denc::types::{PgT, UTime};
+use denc::types::{PgT, Time, UTime};
 use opwire::{MOSDOp, MOSDOpReply, OsdOp, flag};
 use rustyrados::*;
 
@@ -35,8 +35,8 @@ fn request(sequence: u64, ids: &[u64]) -> CompoundRequest {
         access: Access::ReadWrite,
         context: RequestContext {
             snap_sequence: sequence,
-            snapshots: ids.to_vec(),
-            mtime: UTime::new(123, 9),
+            snapshots: ids.to_vec().into(),
+            mtime: Time::new(123, 9),
             ..Default::default()
         },
         operations: vec![OsdOp::writefull(b"data".to_vec())],
@@ -62,7 +62,7 @@ fn assert_wire(dispatch: &ReadDispatch, sequence: u64, ids: &[u64]) {
         let wire = dispatch.message.encode_version(version, 0).unwrap();
         let decoded = MOSDOp::decode_shared(version, &wire.front, &wire.data).unwrap();
         assert_eq!(decoded.snap_seq, sequence);
-        assert_eq!(decoded.snaps, ids);
+        assert_eq!(decoded.snaps.as_ref(), ids);
         assert_eq!(decoded.snapid, opwire::NOSNAP);
         assert_eq!(decoded.ops[0].indata.as_ref(), b"data");
         assert_eq!(decoded.mtime, UTime::new(123, 9));

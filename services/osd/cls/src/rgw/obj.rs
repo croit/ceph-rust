@@ -9,6 +9,7 @@
 use super::types::*;
 use crate::ctx::ClsCtx;
 use crate::errno::*;
+use denc::types::Time;
 
 /// `obj_remove` (RW): remove the object; with `keep_attr_prefixes` recreate it EMPTY carrying only
 /// the xattrs whose name starts with any listed prefix (values as of message start).
@@ -72,7 +73,7 @@ pub fn obj_check_mtime<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
         Err(ENOENT) => Default::default(),
         Err(e) => return Err(e),
     };
-    let (mut a, mut b) = (obj, op.mtime);
+    let (mut a, mut b) = (obj, Time::from_wire(op.mtime));
     if !op.high_precision_time {
         a.nsec = 0;
         b.nsec = 0;

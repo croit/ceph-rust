@@ -8,11 +8,13 @@
 //!
 //! Applicable keys (`cstate_max`, `governor`, `turbo`, `thp`, `numa_balancing`, `gro`, `gro_hw`, `irq_affinity`,
 //! `rings`) carry a [`Step`]; the others (`smt`, `mtu`, `irqbalance`, `cmdline`, `bios_version`) are verify-only: a
-//! mismatch has no mechanical fix and the finding says what to change by hand. NIC keys (`gro`, `gro_hw`, `rings`,
-//! `mtu`, `irq_affinity`) apply only to the up NICs that `nics = [..]` selects (interface names or CIDRs; without
-//! a selector the spec is invalid) and never to the NIC that carries the agent's own leader connection.
+//! mismatch has no mechanical fix and the finding says what to change by hand (`mtu` stays manual-only: `host-tune
+//! --apply` never changes an MTU, a wrong one on a single host breaks the path for every peer). NIC keys (`gro`,
+//! `gro_hw`, `rings`, `mtu`, `irq_affinity`) apply only to the up NICs that `nics = [..]` selects (interface names or
+//! CIDRs; without a selector the spec is invalid) and never to the NIC that carries the agent's own leader connection.
 use crate::action::{Action, HostSys, Runner, Step};
-use crate::{Check, Options, Status};
+use crate::net;
+use crate::{Check, Status};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -64,7 +66,8 @@ pub struct HostWant {
     /// NIC ring sizes (at least).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rings: Option<Rings>,
-    /// NIC MTU (verify only).
+    /// NIC MTU (verify only: `host-tune --apply` never changes it, not even with this key set; the fix is manual on
+    /// every host and switch port of the network).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u32>,
     /// `irqbalance` daemon running (verify only).
@@ -534,36 +537,22 @@ pub fn items<X: Runner>(
         }
     }
     if want.irq_affinity.is_some() && !up.is_empty() {
-        let report = crate::run(&Options {
-            root: h.root().into(),
-            ..Default::default()
-        });
+        // the `net.<n>.irq` check alone: a whole report takes the two NIC statistics samples, one interval
+        // (adr 0166 am. 2), and this reading never needs them — a bench agent takes it inside a cell's barrier window
+        let irqs = h.fs.read("proc/interrupts").unwrap_or_default();
         for n in &up {
-            let id = format!("net.{n}.irq");
-            let c = report
-                .sections
-                .iter()
-                .flat_map(|s| &s.checks)
-                .find(|c| c.id == id);
-            v.push(match c {
-                Some(c) => Item {
-                    key: format!("irq_affinity:{n}"),
-                    expected: "spread".into(),
-                    actual: c.value.clone(),
-                    ok: c.status < Status::Warn,
-                    action: c.actions.first().cloned(),
-                    manual: c.fix.clone().unwrap_or_default(),
-                    revert: vec![
-                        "restore the recorded smp_affinity_list values (state file)".into(),
-                    ],
-                },
-                None => verified(
-                    &format!("irq_affinity:{n}"),
-                    "spread".into(),
-                    None,
-                    false,
-                    "no IRQ check for this NIC",
-                ),
+            let dev = format!("sys/class/net/{n}/device");
+            let pci = h.fs.link_name(&dev).unwrap_or_default();
+            let max = h.fs.live().then(|| net::max_combined(n)).flatten();
+            let c = net::irq_check(&h.fs, &irqs, n, &pci, max);
+            v.push(Item {
+                key: format!("irq_affinity:{n}"),
+                expected: "spread".into(),
+                actual: c.value,
+                ok: c.status < Status::Warn,
+                action: c.actions.first().cloned(),
+                manual: c.fix.unwrap_or_default(),
+                revert: vec!["restore the recorded smp_affinity_list values (state file)".into()],
             });
         }
     }
@@ -841,8 +830,9 @@ mod tests {
             "states up to the limit stay enabled"
         );
 
-        let rows = tune::revert(&mut h, &state).unwrap();
-        assert!(rows.iter().all(|r| r.error.is_none()), "{rows:?}");
+        let out = tune::revert(&mut h, &state).unwrap().expect("state file");
+        assert!(out.rows.iter().all(|r| r.error.is_none()), "{:?}", out.rows);
+        assert!(!state.exists(), "the replayed record is removed");
         let back = items(&mut h, &want(), None);
         assert_eq!(
             readings(&back),

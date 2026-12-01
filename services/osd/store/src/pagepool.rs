@@ -8,7 +8,7 @@
 //! on holds `cap` of them: the page budget its CLOCK evicts to ([`crate::tree::Tree::set_cap`]). Credits no shard holds
 //! are the pool's free count. Credits move only through that counter, so the caps of all shards plus the free count
 //! always equal the shares the shards brought: the device total never grows. Within a shard the budget stays soft as
-//! before (adr 0175): pages that cannot go yet (dirty, in flight, pinned, just loaded) may hold it over its cap.
+//! before (adr 0175): the cap includes credits lent to delta chains, and pages that cannot go yet (dirty, in flight, pinned, just loaded) may hold it over its cap.
 //!
 //! The exchange approximates one CLOCK over the pages of all shards, without a lock: a page the CLOCK evicts was not
 //! referenced for one revolution of its hand, so a shard whose hand turns faster evicts younger pages than a slower one,
@@ -27,8 +27,11 @@
 //!    one CLOCK over both shards would evict.
 //! 4. Otherwise (it is the fastest short shard) it takes up to its want from the free count.
 //!
-//! The floor is the smallest cache a shard is sized with ([`crate::obj::MIN_CACHE_PAGES`], at most its own share). A
-//! shard that leaves holding less than it brought leaves the pool in debt (free < 0): shards holding more than they
+//! The floor is the smallest cache a shard is sized with ([`crate::obj::MIN_CACHE_PAGES`], at most its own share). Credits
+//! lent to delta chains (adr 0062 am. 7) are no pages to give: the floor of a lending shard is that floor plus its loan,
+//! so its page part keeps the same floor as without a loan. When the loan is what keeps a give short of the demand
+//! (other shards' unmet want, or pool debt), the exchange reports it ([`PageCache::set_short`]) and the tree folds idle
+//! chains; the credits they free move at a later exchange. A shard that leaves holding less than it brought leaves the pool in debt (free < 0): shards holding more than they
 //! brought give the difference back at their next exchange.
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -38,7 +41,14 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 pub trait PageCache {
     /// Set the page budget the CLOCK evicts to.
     fn set_cap(&mut self, cap: usize);
-    /// Pages cached.
+    /// Credits held by delta chains.
+    fn lent(&self) -> usize {
+        0
+    }
+    /// Publish whether page demand is unmet that the loan holds back: this shard's own want, or a give to other
+    /// shards / to pool debt cut short by the loan.
+    fn set_short(&mut self, _short: bool) {}
+    /// Pages cached plus lent credits.
     fn resident(&self) -> usize;
     /// Slots the CLOCK hand covers.
     fn slots(&self) -> usize;
@@ -55,7 +65,13 @@ impl PageCache for crate::tree::Tree {
         crate::tree::Tree::set_cap(self, cap);
     }
     fn resident(&self) -> usize {
-        self.resident_pages()
+        self.resident_pages() + self.delta_lent_pages()
+    }
+    fn lent(&self) -> usize {
+        self.delta_lent_pages()
+    }
+    fn set_short(&mut self, short: bool) {
+        self.set_page_short(short);
     }
     fn slots(&self) -> usize {
         crate::tree::Tree::slots(self)
@@ -212,6 +228,9 @@ impl PageShare {
         let (dl, ds) = (loads - self.loads, steps - self.steps);
         (self.at, self.loads, self.steps) = (Some(now), loads, steps);
         let res = c.resident();
+        // lent credits hold no page to give; the page part keeps the ordinary floor
+        let lent = c.lent();
+        let floor = self.floor + lent;
         let want = if res >= self.cap {
             dl + (res - self.cap) as u64
         } else {
@@ -229,18 +248,22 @@ impl PageShare {
         let free = self.pool.free();
         // the pool is in debt (a shard left holding less than it brought): what this shard holds above its own share
         // goes back (the shrink evicts it)
-        let mut give = if free < 0 {
+        let debt = if free < 0 {
             self.cap
                 .saturating_sub(self.base)
                 .min(free.unsigned_abs() as usize)
         } else {
             0
         };
+        let mut give = debt.min(self.cap.saturating_sub(floor));
+        // the loan clipped what the pool asked of this shard
+        let mut clipped = give < debt;
         let mut got = 0;
         if want == 0 || fastest < own {
             let left = self.cap - give;
-            let room = (need.saturating_sub(free.max(0) as u64) as usize)
-                .min(left.saturating_sub(self.floor));
+            let demand = need.saturating_sub(free.max(0) as u64) as usize;
+            clipped |= demand > left.saturating_sub(floor) && left > self.floor;
+            let room = demand.min(left.saturating_sub(floor));
             let unused = room.min(left.saturating_sub(res));
             let mut aged = 0;
             if room > unused && fastest < own {
@@ -269,6 +292,7 @@ impl PageShare {
         self.stats.given += give as u64;
         c.set_cap(self.cap);
         let short = want - got;
+        c.set_short(lent > 0 && (short > 0 || clipped));
         let s = &self.slots()[self.me];
         s.want.store(short, Relaxed);
         s.period
@@ -307,6 +331,8 @@ mod tests {
         cap: usize,
         loads: u64,
         steps: u64,
+        lent: usize,
+        short: bool,
     }
 
     impl Model {
@@ -355,7 +381,7 @@ mod tests {
             self.slab[s] = Some((k, true));
             self.map.insert(k, s);
             let mut budget = self.slab.len();
-            while self.map.len() > self.cap && budget > 0 {
+            while self.map.len() > self.cap - self.lent && budget > 0 {
                 budget -= 1;
                 self.step();
             }
@@ -365,13 +391,19 @@ mod tests {
     impl PageCache for Model {
         fn set_cap(&mut self, cap: usize) {
             self.cap = cap;
-            let keep = crate::tree::buffer_mark(cap).max(self.resident());
+            let keep = crate::tree::buffer_mark(cap - self.lent).max(self.map.len());
             while self.held() > keep && self.released < self.free.len() {
                 self.released += 1;
             }
         }
         fn resident(&self) -> usize {
-            self.map.len()
+            self.map.len() + self.lent
+        }
+        fn lent(&self) -> usize {
+            self.lent
+        }
+        fn set_short(&mut self, short: bool) {
+            self.short = short;
         }
         fn slots(&self) -> usize {
             self.slab.len()
@@ -477,8 +509,11 @@ mod tests {
                 if let Some(s) = s {
                     assert_eq!(m.cap, s.cap());
                     assert!(s.cap() >= s.floor, "below floor");
+                    if m.lent > 0 {
+                        assert!(s.cap() >= s.floor + m.lent, "loan lost its credits");
+                    }
                     assert!(
-                        m.held() <= crate::tree::buffer_mark(m.cap).max(m.resident()),
+                        m.held() <= crate::tree::buffer_mark(m.cap - m.lent).max(m.map.len()),
                         "buffers above the budget"
                     );
                 }
@@ -488,6 +523,116 @@ mod tests {
 
     fn uniform(n: u64, k: usize, off: u64) -> impl Fn(&mut Rng) -> Vec<u64> {
         move |r: &mut Rng| (0..k).map(|_| off + r.below(n)).collect()
+    }
+
+    #[test]
+    fn a_lending_shard_gives_its_pages_down_to_floor_plus_loan() {
+        let mut d = Dev::new(2, 100, 10);
+        // Shard 0 holds no pages but a loan; shard 1 is full and misses.
+        d.sh[0].0.lent = 40;
+        for (m, s) in &mut d.sh {
+            s.as_mut().unwrap().exchange(TICK, m);
+        }
+        for k in 0..200 {
+            d.sh[1].0.access(k);
+        }
+        let (m, s) = &mut d.sh[1];
+        s.as_mut().unwrap().exchange(2 * TICK, m);
+        assert!(!m.short, "no loan, nothing to report");
+        let (m, s) = &mut d.sh[0];
+        s.as_mut().unwrap().exchange(2 * TICK, m);
+        assert_eq!(
+            d.cap(0),
+            50,
+            "the page part keeps the ordinary floor; the loan stays"
+        );
+        d.check();
+        for k in 200..400 {
+            d.sh[1].0.access(k);
+        }
+        let (m, s) = &mut d.sh[1];
+        s.as_mut().unwrap().exchange(3 * TICK, m);
+        assert_eq!(d.cap(1), 150);
+        d.check();
+        // Folded chains return their credits; the pool can then move them.
+        d.sh[0].0.lent = 0;
+        let (m, s) = &mut d.sh[0];
+        s.as_mut().unwrap().exchange(3 * TICK, m);
+        assert_eq!(d.cap(0), 10);
+        assert!(!d.sh[0].0.short);
+        for k in 400..600 {
+            d.sh[1].0.access(k);
+        }
+        let (m, s) = &mut d.sh[1];
+        s.as_mut().unwrap().exchange(4 * TICK, m);
+        assert_eq!(d.cap(1), 190);
+        d.check();
+        d.sh[1].1.take();
+        d.total -= 100;
+        d.check();
+    }
+
+    #[test]
+    fn a_cold_lending_shard_reports_demand_its_loan_holds_back() {
+        let mut d = Dev::new(2, 100, 10);
+        d.sh[0].0.lent = 40;
+        for k in 0..100 {
+            d.sh[1].0.access(k);
+        }
+        for (m, s) in &mut d.sh {
+            s.as_mut().unwrap().exchange(TICK, m);
+        }
+        // Demand the page part covers: given, nothing to report.
+        for k in 100..130 {
+            d.sh[1].0.access(k);
+        }
+        let (m, s) = &mut d.sh[1];
+        s.as_mut().unwrap().exchange(2 * TICK, m);
+        let (m, s) = &mut d.sh[0];
+        s.as_mut().unwrap().exchange(2 * TICK, m);
+        assert_eq!(d.cap(0), 70);
+        assert!(!d.sh[0].0.short);
+        // Demand beyond the page part: shard 0 never misses itself, yet reports that its loan holds credits back.
+        for k in 130..330 {
+            d.sh[1].0.access(k);
+        }
+        let (m, s) = &mut d.sh[1];
+        s.as_mut().unwrap().exchange(3 * TICK, m);
+        let (m, s) = &mut d.sh[0];
+        s.as_mut().unwrap().exchange(3 * TICK, m);
+        assert_eq!(d.cap(0), 50);
+        assert_eq!(d.sh[0].0.loads, 0, "a cold shard");
+        assert!(d.sh[0].0.short, "other shards' demand reaches the loan");
+        d.check();
+    }
+
+    #[test]
+    fn pool_debt_reaches_lending_shards() {
+        let mut d = Dev::new(3, 100, 10);
+        // A grown shard holds a large loan; another shard then leaves below its share.
+        d.sh[0].1.as_mut().unwrap().cap = 150;
+        d.sh[0].0.cap = 150;
+        d.sh[1].1.as_mut().unwrap().cap = 50;
+        d.sh[1].0.cap = 50;
+        d.sh[0].0.lent = 120;
+        d.check();
+        d.sh[1].1.take();
+        d.total -= 100;
+        let (m, s) = &mut d.sh[0];
+        s.as_mut().unwrap().exchange(TICK, m);
+        s.as_mut().unwrap().exchange(2 * TICK, m);
+        assert_eq!(d.cap(0), 130, "repays what the loan leaves");
+        assert!(d.sh[0].0.short, "the loan holds the rest of the debt");
+        assert_eq!(d.pool.free(), -30);
+        d.check();
+        // The tree folds idle chains and its loan shrinks; the next exchange repays the rest.
+        d.sh[0].0.lent = 60;
+        let (m, s) = &mut d.sh[0];
+        s.as_mut().unwrap().exchange(3 * TICK, m);
+        assert_eq!(d.cap(0), 100);
+        assert_eq!(d.pool.free(), 0);
+        assert!(!d.sh[0].0.short);
+        d.check();
     }
 
     #[test]

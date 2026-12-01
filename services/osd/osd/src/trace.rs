@@ -8,6 +8,7 @@
 //! verdict without carrying a context. Each core owns a ring of 32-byte events (single writer, no atomics, no lock);
 //! the admin commands copy the rings core by core and join the events by trace id on the control core.
 use denc::types::OsdReqId;
+use outfmt::Format;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -15,115 +16,40 @@ use std::time::Instant;
 
 // ---------------------------------------------------------------------------------------------------------- clock
 
-struct Cal {
-    /// Tick at calibration time (origin of all trace times).
-    origin: u64,
-    /// Nanoseconds per tick.
-    ns_per_tick: f64,
-    tsc: bool,
-}
-
-static CAL: OnceLock<Cal> = OnceLock::new();
+/// Origin of the trace stamps, in ns since here (`store::fastclock`, one calibration for the whole process).
 static T0: OnceLock<Instant> = OnceLock::new();
 
-#[cfg(target_arch = "x86_64")]
-fn invariant_tsc() -> bool {
-    // CPUID.80000007H:EDX[8]
-    let max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
-    max >= 0x8000_0007 && core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) != 0
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn invariant_tsc() -> bool {
-    cfg!(target_arch = "aarch64")
-}
-
-#[cfg(target_arch = "x86_64")]
-fn tsc_now() -> u64 {
-    // SAFETY: rdtsc has no preconditions; it only reads the time-stamp counter.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn tsc_now() -> u64 {
-    let v: u64;
-    // SAFETY: reads the architectural virtual counter; no memory access.
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)) };
-    v
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn tsc_now() -> u64 {
-    0
-}
-
-#[cfg(target_arch = "aarch64")]
-fn tsc_hz() -> f64 {
-    let v: u64;
-    // SAFETY: reads the architectural counter frequency; no memory access.
-    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack)) };
-    v as f64
-}
-
-fn mono_ns() -> u64 {
-    T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
-}
-
-fn cal() -> &'static Cal {
-    CAL.get_or_init(|| {
-        if !invariant_tsc() {
-            return Cal {
-                origin: mono_ns(),
-                ns_per_tick: 1.0,
-                tsc: false,
-            };
-        }
-        #[cfg(target_arch = "aarch64")]
-        let ns_per_tick = 1e9 / tsc_hz();
-        #[cfg(not(target_arch = "aarch64"))]
-        let ns_per_tick = {
-            let (t0, c0) = (Instant::now(), tsc_now());
-            while t0.elapsed().as_millis() < 10 {
-                std::hint::spin_loop();
-            }
-            let (t1, c1) = (Instant::now(), tsc_now());
-            (t1 - t0).as_nanos() as f64 / c1.saturating_sub(c0).max(1) as f64
-        };
-        Cal {
-            origin: tsc_now(),
-            ns_per_tick,
-            tsc: true,
-        }
-    })
-}
-
-/// Calibrate the clock now (`Osd` construction, before a core takes traffic): the calibration spins ~10 ms on x86_64,
-/// and every caller of the clock waits for it, so no op may be the first caller.
+/// Calibrate the clock now (`Osd` construction, before a core takes traffic): the first `fastclock` read calibrates
+/// (a ~50 ms sleep on x86_64), and every caller of the clock waits for it, so no op may be the first caller.
 pub fn init() {
-    let _ = cal();
+    store::fastclock::init();
+    let _ = clock();
 }
 
-/// The clock is calibrated (a later read does not spin).
+fn clock() -> Instant {
+    *T0.get_or_init(Instant::now)
+}
+
+/// The clock is initialised (a later read does not calibrate).
 #[cfg(test)]
 pub(crate) fn calibrated() -> bool {
-    CAL.get().is_some()
+    T0.get().is_some()
 }
 
-/// Current time in ticks.
+/// Current time in ns since the trace origin.
 #[inline]
 pub fn now() -> u64 {
-    if cal().tsc { tsc_now() } else { mono_ns() }
+    store::fastclock::since(clock()).as_nanos() as u64
 }
 
-/// Ticks to nanoseconds since the trace origin.
+/// Stamps are ns since the trace origin already.
 pub fn to_ns(t: u64) -> u64 {
-    let c = cal();
-    (t.saturating_sub(c.origin) as f64 * c.ns_per_tick) as u64
+    t
 }
 
-/// Nanoseconds of a tick difference.
+/// Nanoseconds of a stamp difference.
 pub(crate) fn span_ns(a: u64, b: u64) -> u64 {
-    (b.saturating_sub(a) as f64 * cal().ns_per_tick) as u64
+    b.saturating_sub(a)
 }
 
 // ---------------------------------------------------------------------------------------------------------- stages
@@ -771,27 +697,6 @@ pub fn join(evs: Vec<Ev>) -> Vec<Trace> {
 
 // ---------------------------------------------------------------------------------------------------------- output
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Format {
-    Plain,
-    Json,
-    JsonPretty,
-    Jsonl,
-}
-
-impl Format {
-    /// Ceph `format` argument; unknown = `None`. Absent = json-pretty (admin socket default).
-    pub fn parse(s: Option<&str>) -> Option<Format> {
-        match s {
-            None | Some("json-pretty") => Some(Format::JsonPretty),
-            Some("json") => Some(Format::Json),
-            Some("jsonl") => Some(Format::Jsonl),
-            Some("plain") => Some(Format::Plain),
-            Some(_) => None,
-        }
-    }
-}
-
 /// `dump_op_traces` body: the last `last` traces (0 = all).
 pub fn render_dump(mut traces: Vec<Trace>, last: usize, f: Format) -> Vec<u8> {
     if last > 0 && traces.len() > last {
@@ -1265,12 +1170,5 @@ mod tests {
             ["max_ns", "mean_ns", "n", "p50_ns", "p999_ns", "p99_ns"]
         );
         assert_eq!(s["classes"][0]["size_class"], "le4k");
-    }
-
-    #[test]
-    fn format_parse() {
-        assert_eq!(Format::parse(None), Some(Format::JsonPretty));
-        assert_eq!(Format::parse(Some("jsonl")), Some(Format::Jsonl));
-        assert_eq!(Format::parse(Some("xml")), None);
     }
 }

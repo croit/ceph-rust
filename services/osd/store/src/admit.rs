@@ -13,16 +13,23 @@
 //! ticket. A write whose range ends at `end` may go to the device once `end <= done + window` ([`DevAdmit::limit`]),
 //! where `done` counts the window bytes completed so far, all shards. The limit only grows with completions, so tickets
 //! become admissible strictly in stream order, and no shard grants anything: a write is admissible by its position
-//! alone. A core that does not run delays only its own admissible writes (their bytes stay counted until it submits
-//! them); later tickets of other shards go as the others complete. Liveness: the oldest incomplete position `p` has
-//! `done >= p`, so its write (at most one largest device write) is admissible whenever `window >= max transfer`.
+//! alone. Ticketed bytes count until their own shard reaps them, so a shard that does not run (its core blocked,
+//! descheduled) holds the stream: its positions never complete, and once they reach the window no later position is
+//! admissible.
+//!
+//! Reserve ([`Admit::admits`], STORE-1 rev6): a write past the limit still goes when the shard's own bytes on the device
+//! (window and uncontended) plus the write are at most one largest device write. A shard that runs reaps its own writes,
+//! so its bytes reach 0 and its front write (at most one largest write) goes: every shard that runs makes progress,
+//! whatever other shards hold, at every window size (liveness by construction). Bound: one largest write per shard
+//! beyond the window, the same `lo` the uncontended path may use (both count `off`). In steady state the reserve lets
+//! a shard with nothing on the device send one write ahead of its turn; the order of everything else is the stream.
 //!
 //! Uncontended path ([`Admit::free`]): a data txn of at most one largest device write, on a shard with no data in
 //! flight or waiting, while nothing ticketed is incomplete (nothing is ahead of it), goes to the device outside the
 //! window: no ticket, no probe, no shared line written (two loads of lines nobody writes while all writes take this
 //! path, e.g. QD1). Order is not at stake: nothing is ahead. Bound: one such txn per shard (its next txn takes a
 //! ticket, and any ticket outstanding sends every shard's txns through the window), so the device holds at most `lo`
-//! beyond the window.
+//! beyond the window (shared with the reserve: a shard's bytes outside the order are at most one largest write).
 //!
 //! Window ([`Admit::probe_landed`]): a window write submitted while its shard has no window bytes in flight is a probe
 //! (its own submission queue holds none of the window). `ahead` = the stream bytes before the probe not complete at its
@@ -95,7 +102,7 @@ impl DevAdmit {
     }
 
     #[cfg(test)]
-    fn set_window(&self, w: u64) {
+    pub(crate) fn set_window(&self, w: u64) {
         self.win.0.store(w, Relaxed);
     }
 
@@ -171,6 +178,12 @@ pub struct AdmitStats {
     pub waits: u64,
     /// Data writes outside the window (uncontended path: nothing ahead).
     pub free: u64,
+    /// [`Admit::admits`] calls granted by stream position (inside the window).
+    pub window: u64,
+    /// [`Admit::admits`] calls granted by the shard's reserve (past the limit, fits one largest write).
+    pub reserve: u64,
+    /// [`Admit::admits`] calls refused (the front write waits; counted per attempt, the drain retries it).
+    pub refused: u64,
     /// Probe writes evaluated; window steps up / down they made.
     pub probes: u64,
     pub grows: u64,
@@ -181,6 +194,9 @@ impl std::ops::AddAssign for AdmitStats {
     fn add_assign(&mut self, o: AdmitStats) {
         self.waits += o.waits;
         self.free += o.free;
+        self.window += o.window;
+        self.reserve += o.reserve;
+        self.refused += o.refused;
         self.probes += o.probes;
         self.grows += o.grows;
         self.shrinks += o.shrinks;
@@ -196,8 +212,7 @@ pub(crate) enum Stop {
     Queue,
     /// The front write is past the device window.
     Window,
-    /// The front write is a deferred copy ([`crate::shard::CopyRun`]) the DMA budget has no buffer for now (adr 0175 am.
-    /// N?): retried at every shard poll, as IO in flight completes.
+    /// The front write needs a copy or an encryption staging buffer from the in-flight DMA budget (adr 0175 am. 4).
     Dma,
 }
 
@@ -260,18 +275,27 @@ impl Admit {
         f
     }
 
-    /// The write ending at stream position `end` may go to the device now.
+    /// The write of `len` bytes ending at stream position `end` may go to the device now: its position is inside the
+    /// window, or it fits the shard's reserve (module doc: one largest write of its own beyond the window).
     #[inline]
-    pub(crate) fn admits(&mut self, dev: &DevAdmit, end: u64) -> bool {
+    pub(crate) fn admits(&mut self, dev: &DevAdmit, end: u64, len: u64) -> bool {
         if end <= self.limit {
+            self.stats.window += 1;
             return true;
         }
         self.limit = dev.limit();
         if end <= self.limit {
+            self.stats.window += 1;
             return true;
         }
         self.blocked = true;
-        false
+        if self.inflight + self.off + len <= self.xfer {
+            self.stats.reserve += 1;
+            true
+        } else {
+            self.stats.refused += 1;
+            false
+        }
     }
 
     /// A pre-write (adr 0477) of `len` bytes asks for a ticket that is admissible at once: its stream start.
@@ -295,13 +319,12 @@ impl Admit {
         }
     }
 
-    /// A window write [`Admit::submitted`] with tag bit `probe` was refused by the device: its bytes go back.
-    pub(crate) fn unsubmitted(&mut self, dev: &DevAdmit, me: usize, len: u64, probe: u64) {
+    /// A window write [`Admit::submitted`] with tag bit `probe` was refused by the device. Its ticket remains live.
+    pub(crate) fn unsubmitted(&mut self, len: u64, probe: u64) {
         self.inflight = self.inflight.saturating_sub(len);
         if probe != 0 {
             self.probe = None;
         }
-        dev.give(me, len);
     }
 
     /// A data write of `len` bytes completed (reap loop); `tag` = its [`ADM_TAGS`] bits.
@@ -375,23 +398,41 @@ mod tests {
         let s1 = d.take(1, 4 * MIB);
         let s2 = d.take(2, MIB);
         assert_eq!((s0, s1, s2), (0, 6 * MIB, 10 * MIB));
-        assert!(a[0].admits(&d, s0 + 6 * MIB));
+        // shard 2 has one largest write on the device: its reserve is used
+        a[2].inflight = MIB;
+        assert!(a[0].admits(&d, s0 + 6 * MIB, 6 * MIB));
         assert!(
-            !a[1].admits(&d, s1 + 4 * MIB),
+            !a[1].admits(&d, s1 + 4 * MIB, 4 * MIB),
             "10 MiB end is past the 8 MiB window"
         );
         assert!(
-            a[1].admits(&d, s1 + 2 * MIB),
+            a[1].admits(&d, s1 + 2 * MIB, 2 * MIB),
             "its first 2 MiB are inside: a txn goes out in waves"
         );
-        assert!(!a[2].admits(&d, s2 + MIB), "a later ticket never passes");
+        assert!(
+            !a[2].admits(&d, s2 + MIB, MIB),
+            "a later ticket never passes"
+        );
         assert_eq!(d.outstanding(), 11 * MIB);
         // 2 MiB of shard 0 complete: the limit moves by exactly that much
         d.give(0, 2 * MIB);
-        assert!(a[1].admits(&d, s1 + 4 * MIB));
-        assert!(!a[2].admits(&d, s2 + MIB));
+        assert!(a[1].admits(&d, s1 + 4 * MIB, 4 * MIB));
+        assert!(!a[2].admits(&d, s2 + MIB, MIB));
         d.give(0, MIB);
-        assert!(a[2].admits(&d, s2 + MIB));
+        assert!(a[2].admits(&d, s2 + MIB, MIB));
+        // the counters attribute every call to its branch (`perf dump` adm_window / adm_reserve / adm_refused)
+        assert_eq!(
+            (a[0].stats.window, a[0].stats.reserve, a[0].stats.refused),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            (a[1].stats.window, a[1].stats.reserve, a[1].stats.refused),
+            (2, 0, 1)
+        );
+        assert_eq!(
+            (a[2].stats.window, a[2].stats.reserve, a[2].stats.refused),
+            (1, 0, 2)
+        );
     }
 
     #[test]
@@ -409,7 +450,7 @@ mod tests {
         for _ in 0..1000 {
             let s = d.take(1, MIB);
             // the device completes shard 1's oldest writes until the new one is admissible
-            while !b.admits(&d, s + MIB) {
+            while !b.admits(&d, s + MIB, MIB) {
                 let (_, l) = inflight.pop_front().expect(
                     "nothing in flight, the ticket still waits: the stalled head blocks it",
                 );
@@ -426,7 +467,7 @@ mod tests {
         assert_eq!(written, 1000 * MIB);
         // the stalled shard resumes: its head is admissible
         let mut a = Admit::new(2, MIB, 16);
-        assert!(a.admits(&d, h + 4 * MIB));
+        assert!(a.admits(&d, h + 4 * MIB, 4 * MIB));
         // or it fails: what it ticketed comes back, a late completion gives nothing twice
         d.reset(0);
         assert_eq!(d.outstanding(), inflight.iter().map(|x| x.1).sum::<u64>());
@@ -449,6 +490,55 @@ mod tests {
         // 1 MiB of shard 1 waits ahead: a pre-write of 2 MiB would end past the limit
         assert_eq!(a.take_now(&d, 0, 2 * MIB), None);
         assert_eq!(a.take_now(&d, 0, MIB), Some(s + MIB));
+    }
+
+    /// STORE-1 (rev6): shards that ticket more than the window and never run again (their positions never complete)
+    /// leave every other shard its reserve: one largest write at a time beyond the window, at the lower bound, above it,
+    /// after a shrink and with all but one shard stalled. A shard with its reserve on the device waits for its own reap.
+    #[test]
+    fn stalled_shards_leave_every_other_shard_one_largest_write() {
+        // (shards, window in largest writes, window after the stalled shards ticketed, stalled shards)
+        for (n, w0, w1, stalled) in [
+            (2, 2, 2, 1),
+            (4, 4, 4, 1),
+            (2, 8, 8, 1),
+            (2, 8, 2, 1),
+            (4, 16, 4, 3),
+        ] {
+            let d = DevAdmit::default();
+            d.init(n);
+            let mut a: Vec<Admit> = (0..n).map(|_| Admit::new(n, MIB, 16)).collect();
+            d.start(w0 * MIB);
+            for (i, s) in a.iter_mut().enumerate().take(stalled) {
+                // a backlog of twice the window; what is admissible goes to the device, nothing is ever reaped
+                let mut e = d.take(i, 2 * w0 * MIB);
+                for _ in 0..2 * w0 {
+                    e += MIB;
+                    if s.admits(&d, e, MIB) {
+                        s.submitted(&d, e - MIB, MIB);
+                    }
+                }
+            }
+            d.set_window(w1 * MIB);
+            for (i, s) in a.iter_mut().enumerate().skip(stalled) {
+                for _ in 0..3 {
+                    let t = d.take(i, MIB);
+                    assert!(
+                        s.admits(&d, t + MIB, MIB),
+                        "{n} shards, window {w0} -> {w1} MiB, {stalled} stalled: shard {i} has no room"
+                    );
+                    let tag = s.submitted(&d, t, MIB);
+                    let t2 = d.take(i, MIB);
+                    assert!(!s.admits(&d, t2 + MIB, MIB), "reserve on the device: waits");
+                    s.completed(MIB, tag);
+                    s.reaped(&d, i);
+                    assert!(s.admits(&d, t2 + MIB, MIB), "own reap frees the reserve");
+                    let tag = s.submitted(&d, t2, MIB);
+                    s.completed(MIB, tag);
+                    s.reaped(&d, i);
+                }
+            }
+        }
     }
 
     /// Uncontended path: a lone txn of one largest write on an idle device takes no ticket, is no probe and writes
@@ -475,12 +565,12 @@ mod tests {
         );
         // shard 0's next txn takes a ticket; nothing ahead of it (its probe can only confirm `est >= ahead = 0`)
         let s0 = d.take(0, MIB);
-        assert!(a[0].admits(&d, s0 + MIB));
+        assert!(a[0].admits(&d, s0 + MIB, MIB));
         assert_eq!(a[0].submitted(&d, s0, MIB), ADM_PROBE);
         // a ticket is outstanding: shard 1's txn goes through the window behind it and is the probe
         assert!(!a[1].free(&d, MIB));
         let s1 = d.take(1, MIB);
-        assert!(a[1].admits(&d, s1 + MIB));
+        assert!(a[1].admits(&d, s1 + MIB, MIB));
         assert_eq!(a[1].submitted(&d, s1, MIB), ADM_PROBE);
         a[0].completed(MIB, ADM_OFF);
         a[0].completed(MIB, ADM_PROBE);
@@ -562,7 +652,7 @@ mod tests {
                      back: &mut Vec<VecDeque<(u64, usize)>>,
                      sq: &mut Vec<VecDeque<Cmd>>| {
             while let Some(&(e, txn)) = back[sh].front() {
-                if sq[sh].len() >= QCAP || !adm[sh].admits(&d, e) {
+                if sq[sh].len() >= QCAP || !adm[sh].admits(&d, e, EXT) {
                     break;
                 }
                 back[sh].pop_front();

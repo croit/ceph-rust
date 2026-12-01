@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -60,7 +60,7 @@ impl Segments {
     }
 
     /// Front + data segment, no middle (command-style payloads with an input/output blob).
-    pub fn with_data(front: Vec<u8>, data: Vec<u8>) -> Self {
+    pub fn with_data(front: Vec<u8>, data: impl Into<bytes::Bytes>) -> Self {
         Segments {
             front,
             data: data.into(),

@@ -8,7 +8,7 @@
 use crate::ctx::ClsCtx;
 use crate::env_struct;
 use crate::errno::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 use denc::{BufMut, Decode, Decoder, Encode, Encoder};
 use std::collections::BTreeSet;
 
@@ -297,14 +297,12 @@ fn write_header<C: ClsCtx>(c: &mut C, h: &Header) -> Result<(), Errno> {
     c.omap_set(&[(HEADER_KEY, &enc(h)?)])
 }
 
-fn trim_expired(i: &mut Instance, now: UTime) {
-    let start = now
-        .as_nanos()
-        .saturating_sub(i.otp.step_size as u64 * 1_000_000_000);
+fn trim_expired(i: &mut Instance, now: Time) {
+    let start = crate::ctx::nanos(now).saturating_sub(u64::from(i.otp.step_size) * 1_000_000_000);
     let n = i
         .last_checks
         .iter()
-        .take_while(|c| c.timestamp.as_nanos() < start)
+        .take_while(|c| crate::ctx::nanos(Time::from_wire(c.timestamp)) < start)
         .count();
     i.last_checks.drain(..n);
 }
@@ -370,9 +368,11 @@ pub fn otp_check<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
     if inst.last_checks.len() >= ATTEMPTS_PER_WINDOW {
         return Ok(()); // rate limited: nothing recorded
     }
+    // classic TOTP counts u32 seconds: the step index saturates with the wire clock
+    let now_secs = now.to_wire().sec;
     let ok = match totp_validate(
         &inst.otp.seed_bin,
-        now.sec,
+        now_secs,
         inst.otp.step_size,
         inst.otp.time_ofs,
         inst.otp.window,
@@ -381,7 +381,7 @@ pub fn otp_check<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
         Some(d) => {
             // classic index = displacement + current step, all in u32 (stored `last_success`
             // stays interoperable); a match at t-d therefore counts like one at t+d
-            let q = now.sec.wrapping_sub(inst.otp.time_ofs as u32) / inst.otp.step_size;
+            let q = now_secs.wrapping_sub(inst.otp.time_ofs.cast_unsigned()) / inst.otp.step_size;
             let index = d.wrapping_add(q) as u64;
             if index <= inst.last_success {
                 false
@@ -394,7 +394,7 @@ pub fn otp_check<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
     };
     inst.last_checks.push(OtpCheck {
         token: op.token,
-        timestamp: now,
+        timestamp: now.to_wire(),
         result: if ok { CHECK_SUCCESS } else { CHECK_FAIL },
     });
     write_instance(c, &inst)?;
@@ -414,7 +414,7 @@ pub fn otp_get_result<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
         .cloned()
         .unwrap_or(OtpCheck {
             token: op.token,
-            timestamp: now,
+            timestamp: now.to_wire(),
             result: CHECK_UNKNOWN,
         });
     enc(&GetResultReply { result })
@@ -422,5 +422,7 @@ pub fn otp_get_result<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
 
 pub fn get_current_time<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
     let _: CurrentTimeOp = dec_op(input)?;
-    enc(&CurrentTimeReply { time: c.now() })
+    enc(&CurrentTimeReply {
+        time: c.now().to_wire(),
+    })
 }

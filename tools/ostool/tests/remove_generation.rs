@@ -31,7 +31,8 @@ fn removeall_preserves_generation_and_live_snapmapper() {
             t.setattr(cid, dst, name, value);
         }
     }
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let mapper = storeadapt::snapmap::mapper_obj(s);
     let before = r.ad.with_store(|st| st.omap_all(&cid, &mapper)).unwrap();
     let listing = run(&mut r, &["--op", "list", "--pgid", "1.0"], b"");

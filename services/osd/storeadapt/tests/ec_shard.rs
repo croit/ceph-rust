@@ -8,7 +8,7 @@
 mod common;
 use common::*;
 use denc::types::*;
-use peering::store::{MemStore, PgStoreOps, ShardOp, StoreOp, StoreTxn};
+use peering::store::{MemStore, PgStoreOps, ShardOp, StashCursor, StoreOp, StoreTxn};
 use pgwire::{LogEntry, LogOp};
 use replwire::ecscrub::encode_hinfo;
 use replwire::scrubmsgs::{DIGEST_SEED, data_digest_update};
@@ -34,16 +34,18 @@ fn scrub_all_ec(
     for _ in 0..10_000 {
         ad.poll_store(&mut Vec::new());
         ad.with_store(|s| s.idle());
-        let p = ad.build_scrub_map_ec(
-            pg,
-            &cursor,
-            &Hobject::MAX(),
-            deep,
-            100,
-            u64::MAX,
-            mode,
-            CHUNK as u32,
-        );
+        let p = ad
+            .build_scrub_map_ec(
+                pg,
+                &cursor,
+                &Hobject::MAX(),
+                deep,
+                100,
+                u64::MAX,
+                mode,
+                CHUNK as u32,
+            )
+            .expect("scrub store read");
         assert!(p.error.is_none());
         result.objects.extend(p.objects);
         match p.next {
@@ -381,6 +383,20 @@ fn ec_pg_create(mem: &mut MemStore, ad: &Ad) {
     ad.submit_create(s);
 }
 
+/// `(hobject, generation)` of every stash object of the adapter's PG, as [`PgStoreOps::ec_list_stash`] lists them
+/// (test side: driven to completion).
+fn stash_of(ad: &Ad, s: SpgT) -> Vec<(Hobject, u64)> {
+    let mut cur = StashCursor::default();
+    let mut out = Vec::new();
+    loop {
+        let (v, done) = ad.ec_list_stash(s, &mut cur, 64).unwrap();
+        out.extend(v);
+        if done {
+            return out;
+        }
+    }
+}
+
 /// `(hobject, generation) -> (data, xattrs)` of every stash object of the adapter's PG.
 fn ad_stash(ad: &Ad, s: SpgT) -> StashMap {
     let c = CollT::Pg(s);
@@ -447,7 +463,8 @@ fn header_created_object_receives_following_shard_attributes() {
         ],
     };
     mem.submit(ec_spg(), &txn);
-    ad.try_submit(ec_spg(), &txn).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), ec_spg(), &txn)
+        .unwrap();
     same_all(&mem, &ad, "header-created object");
     assert_eq!(
         ad.object(ec_spg(), &h).unwrap().xattrs[b"_".as_slice()],
@@ -476,7 +493,8 @@ fn missing_rename_does_not_create_following_shard_destination() {
         ],
     };
     mem.submit(ec_spg(), &txn);
-    ad.try_submit(ec_spg(), &txn).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), ec_spg(), &txn)
+        .unwrap();
     same_all(&mem, &ad, "missing rename source");
     assert!(ad.object(ec_spg(), &h).is_none());
 }
@@ -500,7 +518,8 @@ fn temp_collection_does_not_supply_shard_object_existence() {
             }]),
         ],
     };
-    ad.try_submit(ec_spg(), &txn).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), ec_spg(), &txn)
+        .unwrap();
     assert!(ad.object(ec_spg(), &h).is_none());
     ad.with_store(|st| {
         assert!(
@@ -574,7 +593,8 @@ fn rollback_truncate_delete_restores_acknowledged_object(optimized: bool) {
         ],
     };
     mem.submit(s, &acknowledged);
-    ad.try_submit(s, &acknowledged).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &acknowledged)
+        .unwrap();
 
     let tail = ctx.shard_size(shortened_size);
     let tail_len = ctx.shard_size(logical_size) - tail;
@@ -670,7 +690,8 @@ fn rollback_truncate_delete_restores_acknowledged_object(optimized: bool) {
         ],
     };
     mem.submit(s, &divergent);
-    ad.try_submit(s, &divergent).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &divergent)
+        .unwrap();
     assert!(ad.object(s, &a).is_none());
     let mut persisted = ad.load_pg(s).unwrap();
     persisted.info.last_backfill = Hobject::MAX();
@@ -684,6 +705,7 @@ fn rollback_truncate_delete_restores_acknowledged_object(optimized: bool) {
         &mut ops,
         ev(1),
         ctx,
+        &mut Vec::new(),
     )
     .unwrap();
     assert!(
@@ -693,7 +715,8 @@ fn rollback_truncate_delete_restores_acknowledged_object(optimized: bool) {
     ops.push(StoreOp::PutInfo(Box::new(persisted.info)));
     let rollback = StoreTxn { ops };
     mem.submit(s, &rollback);
-    ad.try_submit(s, &rollback).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &rollback)
+        .unwrap();
     let restored = ad.object(s, &a).unwrap();
     let oi: replwire::ObjectInfo = denc::from_slice(&restored.xattrs[b"_".as_slice()]).unwrap();
     assert_eq!(
@@ -758,7 +781,8 @@ fn shard_batch_metadata_follows_rename_clone_and_remove() {
         })],
     };
     mem.submit(s, &setup);
-    ad.try_submit(s, &setup).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &setup)
+        .unwrap();
     let restore = StoreTxn {
         ops: vec![StoreOp::Shard(vec![
             ShardOp::Rename {
@@ -780,7 +804,8 @@ fn shard_batch_metadata_follows_rename_clone_and_remove() {
         ])],
     };
     mem.submit(s, &restore);
-    ad.try_submit(s, &restore).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &restore)
+        .unwrap();
     let restored = ad.object(s, &a).unwrap();
     assert_eq!(restored.data, data);
     assert_eq!(restored.xattrs[b"metadata".as_slice()], b"restored");
@@ -817,7 +842,8 @@ fn shard_batch_metadata_follows_rename_clone_and_remove() {
         ])],
     };
     mem.submit(s, &remove);
-    ad.try_submit(s, &remove).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &remove)
+        .unwrap();
     assert!(ad.object(s, &a).is_none());
     assert!(ad_stash(&ad, s).is_empty());
     same_all(
@@ -835,7 +861,7 @@ fn script_adapter_matches_memstore_step_by_step() {
     let s = ec_spg();
     for (i, t) in script().iter().enumerate() {
         mem.submit(s, t);
-        ad.try_submit(s, t)
+        ad.try_submit(&store::Mounting::for_tests(), s, t)
             .unwrap_or_else(|e| panic!("txn {i}: {e}"));
         same_all(&mem, &ad, &format!("after txn {}", i + 1));
     }
@@ -853,7 +879,7 @@ fn stash_lifecycle_states() {
     let mut st = |n: usize| {
         for t in &sc[pos..pos + n] {
             mem.submit(s, t);
-            ad.try_submit(s, t).unwrap();
+            ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
         }
         pos += n;
     };
@@ -919,7 +945,7 @@ fn append_keep_leaves_cursors_and_survives_remount() {
         ent(LogOp::MODIFY, &a, 2),
         ent(LogOp::MODIFY, &a, 3),
     ]));
-    ad.try_submit(s, &t).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     let p = ad.load_pg(s).unwrap();
     assert_eq!(
         (
@@ -939,7 +965,7 @@ fn append_keep_leaves_cursors_and_survives_remount() {
         can_rollback_to: ev(2),
         rollback_info_trimmed_to: ev(1),
     });
-    ad.try_submit(s, &t).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     // LogCursors may follow a LogAppendKeep and a LogRewind-first txn
     let mut t = StoreTxn::default();
     t.push(StoreOp::LogRewind { to: ev(2) });
@@ -948,8 +974,8 @@ fn append_keep_leaves_cursors_and_survives_remount() {
         can_rollback_to: ev(2),
         rollback_info_trimmed_to: ev(2),
     });
-    ad.try_submit(s, &t).unwrap();
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let img2 = disk.image();
     drop(ad);
     let (_d2, ad2) = open(&img2, &sim, &StoreCfg::default());
@@ -972,7 +998,7 @@ fn ec_head_hint_and_lazy_info_survive_remount() {
     let sim = sim_cfg(64, 3);
     let img = fresh_image(&sim, 1, 512);
     let (disk, ad) = open(&img, &sim, &StoreCfg::default());
-    let mut mem = MemStore::default();
+    let mut mem = MemStore::new();
     let s = ec_spg();
     ad.submit_create(s);
     mem.submit(
@@ -1013,10 +1039,10 @@ fn ec_head_hint_and_lazy_info_survive_remount() {
     ];
     for ops in txns {
         let t = StoreTxn { ops };
-        ad.try_submit(s, &t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
         mem.submit(s, &t);
     }
-    ad.with_store(|st| st.checkpoint().unwrap());
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
     let img2 = disk.image();
     drop(ad);
     let (_d2, ad2) = open(&img2, &sim, &StoreCfg::default());
@@ -1043,7 +1069,7 @@ fn listing_scrub_backfill_skip_stash_and_removal_deletes_it() {
     let sc = script();
     for t in &sc[..4] {
         mem.submit(s, t);
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     // stash (a,2) and (a,4) exist; only B is live
     assert_eq!(ad_stash(&ad, s).len(), 2);
@@ -1060,16 +1086,102 @@ fn listing_scrub_backfill_skip_stash_and_removal_deletes_it() {
     for deep in [false, true] {
         let p = scrub_all_ec(&ad, s, deep, true.into());
         assert_eq!(p.objects.keys().collect::<Vec<_>>(), vec![&hobj("b")]);
-        let p2 =
-            mem.build_scrub_map_ec(s, &lo, &hi, deep, 100, u64::MAX, true.into(), CHUNK as u32);
+        let p2 = mem
+            .build_scrub_map_ec(s, &lo, &hi, deep, 100, u64::MAX, true.into(), CHUNK as u32)
+            .expect("scrub store read");
         assert_eq!(p.objects, p2.objects);
     }
     // PG removal deletes live and stash objects
-    ad.remove_pg(s).unwrap();
+    ad.remove_pg_async(s, false).unwrap();
+    ad.finish_removals().unwrap();
     assert!(ad.list_pgs().is_empty());
     ad.submit_create(s);
     assert!(ad_stash(&ad, s).is_empty());
     assert!(ad.all_object_names(s).is_empty());
+}
+
+/// adr 0756 step 13: the activation's EC stash listing lists the shard's stash objects in batches and never waits for the
+/// device. A cold name-index page (or a parked txn of the collection) refuses the batch (`Later`, no simulated time
+/// passes, no operator note, nothing derived from the refused run); the batch keeps its place and its re-runs under the
+/// waiting item's residency lease converge to exactly the stash objects the store holds.
+#[test]
+fn a_cold_stash_listing_is_refused_in_batches_and_converges() {
+    let sim = sim_cfg(64, 93);
+    let img = fresh_image(&sim, 2, 1024);
+    let (disk, ad) = open(&img, &sim, &StoreCfg::default());
+    let s = ec_spg();
+    ad.submit_create(s);
+    let sc = script();
+    for t in &sc[..4] {
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
+    }
+    // enough name-index keys that the collection's listing pages are leaves: the mount reads the interior pages, and with
+    // a handful of keys the whole index would be the one page it keeps
+    for chunk in 0..30u32 {
+        let bulk = StoreTxn {
+            ops: vec![apply(|t, c| {
+                for i in 0..100u32 {
+                    let n = chunk * 100 + i;
+                    let name = format!("bulk{n:05}");
+                    let h = Hobject::new(
+                        name.as_bytes(),
+                        SnapId::NOSNAP,
+                        n.wrapping_mul(2_654_435_761),
+                        2,
+                        b"",
+                    );
+                    let oid = t.obj(&gho(&h, Ghobject::NO_GEN));
+                    t.push(c, TxnOp::Touch { oid });
+                }
+            })],
+        };
+        ad.try_submit(&store::Mounting::for_tests(), s, &bulk)
+            .unwrap();
+    }
+    let want: Vec<(Hobject, u64)> = ad_stash(&ad, s).into_keys().collect();
+    assert_eq!(want.len(), 2, "the script leaves two stash objects");
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
+    drop(ad);
+    // a fresh mount: the name-index leaves the listing reads are cold
+    let (_d, ad) = open(&disk.image(), &sim, &StoreCfg::default());
+    let st = ad.shared();
+    let lease = ad.lease_open(s);
+    assert_ne!(
+        lease, 0,
+        "the waiting item leases what its refused run loaded"
+    );
+    let mut cur = StashCursor::default();
+    let mut listed: Vec<(Hobject, u64)> = Vec::new();
+    let mut later = 0;
+    for _ in 0..10_000 {
+        let t = st.borrow().clk.t;
+        let r = PgStoreOps::reads_later(&ad, lease, || ad.ec_list_stash(s, &mut cur, 64));
+        assert_eq!(
+            st.borrow().clk.t,
+            t,
+            "a listing batch never waits for the device"
+        );
+        match r {
+            Ok((v, done)) => {
+                listed.extend(v);
+                if done {
+                    break;
+                }
+            }
+            Err(peering::store::StoreReadError::Later) => {
+                later += 1;
+                st.borrow_mut().poll(&mut Vec::new()).unwrap();
+                st.borrow_mut().idle();
+            }
+            Err(e) => panic!("never a failure: {e:?}"),
+        }
+    }
+    ad.lease_release(lease);
+    assert!(later > 0, "the cold listing was refused, not waited for");
+    let mut got = listed;
+    got.sort();
+    assert_eq!(got, want, "the listing answers the store's stash");
+    assert!(ad.notes.borrow().is_empty(), "a refusal is never damage");
 }
 
 #[test]
@@ -1098,7 +1210,8 @@ fn large_sparse_ec_shard_write_stash_and_rollback_survive_remount() {
             );
         })],
     };
-    ad.try_submit(ec_spg(), &initial).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), ec_spg(), &initial)
+        .unwrap();
     let overwrite = StoreTxn {
         ops: vec![apply(|t, c| {
             let oid = t.obj(&gho(&h, Ghobject::NO_GEN));
@@ -1124,7 +1237,8 @@ fn large_sparse_ec_shard_write_stash_and_rollback_survive_remount() {
             );
         })],
     };
-    ad.try_submit(ec_spg(), &overwrite).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), ec_spg(), &overwrite)
+        .unwrap();
     assert_eq!(
         ad.ec_read(ec_spg(), &h, off, CHUNK as u64).unwrap(),
         (new, size)
@@ -1149,7 +1263,8 @@ fn large_sparse_ec_shard_write_stash_and_rollback_survive_remount() {
             t.push(c, TxnOp::Remove { oid: stash });
         })],
     };
-    ad.try_submit(ec_spg(), &rollback).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), ec_spg(), &rollback)
+        .unwrap();
     let img = disk.image();
     drop(ad);
     let (_, ad) = open(&img, &sim, &StoreCfg::default());
@@ -1163,7 +1278,7 @@ fn large_sparse_ec_shard_write_stash_and_rollback_survive_remount() {
             .0,
         vec![0; CHUNK]
     );
-    assert!(ad.ec_list_stash(ec_spg()).is_empty());
+    assert!(stash_of(&ad, ec_spg()).is_empty());
 }
 
 #[test]
@@ -1176,7 +1291,7 @@ fn ec_read_and_attrs() {
     let sc = script();
     for t in &sc[..2] {
         mem.submit(s, t);
-        ad.try_submit(s, t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     let want = {
         let mut v = pattern(CHUNK, 2);
@@ -1271,22 +1386,27 @@ fn scrub_one(
         }],
     };
     mem.submit(s, &st);
-    ad.try_submit(s, &st).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &st)
+        .unwrap();
     let (lo, hi) = (Hobject::MIN(), Hobject::MAX());
     let a = scrub_all_ec(&ad, s, true, legacy.into());
-    let m = mem.build_scrub_map_ec(s, &lo, &hi, true, 10, u64::MAX, legacy.into(), CHUNK as u32);
+    let m = mem
+        .build_scrub_map_ec(s, &lo, &hi, true, 10, u64::MAX, legacy.into(), CHUNK as u32)
+        .expect("scrub store read");
     assert_eq!(a.objects, m.objects, "adapter == memstore");
     // shallow: size + all attrs only
-    let sh = ad.build_scrub_map_ec(
-        s,
-        &lo,
-        &hi,
-        false,
-        10,
-        u64::MAX,
-        legacy.into(),
-        CHUNK as u32,
-    );
+    let sh = ad
+        .build_scrub_map_ec(
+            s,
+            &lo,
+            &hi,
+            false,
+            10,
+            u64::MAX,
+            legacy.into(),
+            CHUNK as u32,
+        )
+        .expect("scrub store read");
     let so = &sh.objects[&h];
     assert!(!so.digest_present && so.size == data.len() as u64);
     assert_eq!(so.object_omap_key_bytes, None);
@@ -1413,22 +1533,25 @@ fn optimized_ec_scrub_counts_paged_binary_omap_without_changing_digests() {
         ],
     };
     mem.submit(pg, &txn);
-    ad.try_submit(pg, &txn).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), pg, &txn)
+        .unwrap();
     let mut completed = None;
     let mut slices = 0;
     for _ in 0..10_000 {
         ad.poll_store(&mut Vec::new());
         ad.with_store(|s| s.idle());
-        let part = ad.build_scrub_map_ec(
-            pg,
-            &h,
-            &Hobject::MAX(),
-            true,
-            10,
-            1,
-            Optimized,
-            CHUNK as u32,
-        );
+        let part = ad
+            .build_scrub_map_ec(
+                pg,
+                &h,
+                &Hobject::MAX(),
+                true,
+                10,
+                1,
+                Optimized,
+                CHUNK as u32,
+            )
+            .expect("scrub store read");
         assert!(part.error.is_none());
         slices += 1;
         if let Some(object) = part.objects.get(&h) {
@@ -1460,27 +1583,31 @@ fn optimized_ec_scrub_counts_paged_binary_omap_without_changing_digests() {
         (object.omap_digest, object.omap_digest_present),
         (DIGEST_SEED, true)
     );
-    let reference = mem.build_scrub_map_ec(
-        pg,
-        &Hobject::MIN(),
-        &Hobject::MAX(),
-        true,
-        10,
-        u64::MAX,
-        Optimized,
-        CHUNK as u32,
-    );
+    let reference = mem
+        .build_scrub_map_ec(
+            pg,
+            &Hobject::MIN(),
+            &Hobject::MAX(),
+            true,
+            10,
+            u64::MAX,
+            Optimized,
+            CHUNK as u32,
+        )
+        .expect("scrub store read");
     assert_eq!(object, reference.objects[&h], "adapter == memstore");
-    let shallow = ad.build_scrub_map_ec(
-        pg,
-        &Hobject::MIN(),
-        &Hobject::MAX(),
-        false,
-        10,
-        u64::MAX,
-        Optimized,
-        CHUNK as u32,
-    );
+    let shallow = ad
+        .build_scrub_map_ec(
+            pg,
+            &Hobject::MIN(),
+            &Hobject::MAX(),
+            false,
+            10,
+            u64::MAX,
+            Optimized,
+            CHUNK as u32,
+        )
+        .expect("scrub store read");
     assert_eq!(shallow.objects[&h].object_omap_key_bytes, None);
     let mut thresholds = object.clone();
     thresholds.apply_large_omap(u64::MAX, 1536);
@@ -1515,7 +1642,7 @@ fn omap_shard_op_matches_memstore() {
     let a = hobj("a");
     let both = |mem: &mut MemStore, t: StoreTxn| {
         mem.submit(s, &t);
-        ad.try_submit(s, &t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     };
     let mk = apply(|t, c| {
         let (live, st) = (t.obj(&gho(&a, Ghobject::NO_GEN)), t.obj(&gho(&a, 9)));
@@ -1659,7 +1786,7 @@ fn crash_scenario(
     disk.arm_crash(disk.events() + k);
     let mut ok = 0;
     for t in txns {
-        match ad.try_submit(s, t) {
+        match ad.try_submit(&store::Mounting::for_tests(), s, t) {
             Ok(()) => ok += 1,
             Err(_) if disk.crashed() => break,
             Err(e) => return Err(format!("submit: {e}")),
@@ -1713,6 +1840,7 @@ fn shard_apply_is_atomic_at_every_io_boundary() {
             ckpt_wal_pct: 4,
             ..StoreCfg::default().shard
         },
+        ..StoreCfg::default()
     };
     let sim = sim_cfg(40, 11);
     let img = fresh_image(&sim, 1, 512);
@@ -1721,7 +1849,8 @@ fn shard_apply_is_atomic_at_every_io_boundary() {
     ad.submit_create(ec_spg());
     let e0 = disk.events();
     for t in &txns {
-        ad.try_submit(ec_spg(), t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), ec_spg(), t)
+            .unwrap();
     }
     let events = disk.events() - e0;
     drop(ad);
@@ -1755,7 +1884,7 @@ fn migration_carries_stash_objects() {
     let mut mem = MemStore::new();
     ec_pg_create(&mut mem, &src);
     for t in &script()[..4] {
-        src.try_submit(s, t).unwrap();
+        src.try_submit(&store::Mounting::for_tests(), s, t).unwrap();
     }
     assert_eq!(ad_stash(&src, s).len(), 2);
     let mut cur = ExportCursor::default();
@@ -1793,10 +1922,10 @@ fn rollback_race_clone_rename_chain_keeps_data() {
     let mut step = |i: usize, ops: Vec<StoreOp>, ckpt: bool| {
         let t = StoreTxn { ops };
         mem.submit(s, &t);
-        ad.try_submit(s, &t)
+        ad.try_submit(&store::Mounting::for_tests(), s, &t)
             .unwrap_or_else(|e| panic!("txn {i}: {e}"));
         if ckpt {
-            ad.with_store(|st| st.checkpoint().unwrap());
+            ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
         }
         same_all(&mem, &ad, &format!("after txn {i}"));
     };
@@ -1960,6 +2089,7 @@ fn ec_omap_source_materializes_only_the_reply_batch() {
         .map(|i| (vec![i], incompressible(16 << 10, i as u64 + 1)))
         .collect();
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![apply(|t, c| {
@@ -1997,6 +2127,7 @@ fn ec_omap_source_materializes_only_the_reply_batch() {
     }
     let empty_value = vec![7; 16 << 10];
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![apply(|t, c| {
@@ -2036,4 +2167,50 @@ fn ec_omap_source_materializes_only_the_reply_batch() {
             }
         }
     }
+}
+
+/// `LogSetHeadKeep` sets the head only: the rollback cursors stay as persisted (adr 0777-ec-dedup-source-linking 5);
+/// `LogSetHead` keeps setting all three. Same in MemStore.
+#[test]
+fn set_head_keep_leaves_cursors() {
+    let sim = sim_cfg(64, 3);
+    let img = fresh_image(&sim, 1, 512);
+    let (disk, ad) = open(&img, &sim, &StoreCfg::default());
+    let mut mem = MemStore::new();
+    ec_pg_create(&mut mem, &ad);
+    let s = ec_spg();
+    let a = hobj("a");
+    let t = StoreTxn {
+        ops: vec![
+            StoreOp::LogAppendKeep(vec![ent(LogOp::MODIFY, &a, 1), ent(LogOp::MODIFY, &a, 2)]),
+            StoreOp::LogCursors {
+                can_rollback_to: ev(1),
+                rollback_info_trimmed_to: ev(1),
+            },
+            StoreOp::LogSetHeadKeep(ev(4)),
+        ],
+    };
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
+    mem.submit(s, &t);
+    let cur = |p: peering::PersistedPg| {
+        (
+            p.log.head,
+            p.log.can_rollback_to,
+            p.log.rollback_info_trimmed_to,
+        )
+    };
+    assert_eq!(cur(mem.load_pg(s).unwrap()), (ev(4), ev(1), ev(1)));
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
+    let img2 = disk.image();
+    drop(ad);
+    let (_d2, ad2) = open(&img2, &sim, &StoreCfg::default());
+    assert_eq!(cur(ad2.load_pg(s).unwrap()), (ev(4), ev(1), ev(1)));
+    let t = StoreTxn {
+        ops: vec![StoreOp::LogSetHead(ev(5))],
+    };
+    ad2.try_submit(&store::Mounting::for_tests(), s, &t)
+        .unwrap();
+    mem.submit(s, &t);
+    assert_eq!(cur(ad2.load_pg(s).unwrap()), (ev(5), ev(5), ev(5)));
+    assert_eq!(cur(mem.load_pg(s).unwrap()), (ev(5), ev(5), ev(5)));
 }

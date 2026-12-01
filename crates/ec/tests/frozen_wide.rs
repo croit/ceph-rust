@@ -150,7 +150,7 @@ fn encode(c: &Code, input: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[test]
-#[ignore]
+#[ignore = "T2: writes the compare input for the container-based wide oracle, run via crates/ec/tests/oracle/wide-oracle.sh"]
 fn emit() {
     let d = std::env::var("EC_WIDE_DIR").unwrap();
     std::fs::write(format!("{d}/in.bin"), pattern(16 * CHUNK)).unwrap();
@@ -158,7 +158,7 @@ fn emit() {
 
 /// Compare with the classic chunks; prints the table rows (use to refresh the frozen hashes).
 #[test]
-#[ignore = "needs EC_WIDE_ORACLE: run via crates/ec/tests/oracle/wide-oracle.sh"]
+#[ignore = "T2: needs EC_WIDE_ORACLE: run via crates/ec/tests/oracle/wide-oracle.sh"]
 fn oracle() {
     let d = std::env::var("EC_WIDE_ORACLE").expect("EC_WIDE_ORACLE=<dir from wide-oracle.sh>");
     for (name, t, k, m, w, _) in CASES {
@@ -189,7 +189,7 @@ fn oracle() {
 fn frozen_parity() {
     for (name, t, k, m, w, h) in CASES {
         let c = code(t, *k, *m, *w);
-        assert_eq!(c.unit(), (*w / 8) as usize);
+        assert_eq!(c.unit(), (*w as usize) * 4);
         let par = encode(&c, &pattern(16 * CHUNK)[..k * CHUNK]);
         let got: Vec<u64> = par.iter().map(|p| fnv(p)).collect();
         assert_eq!(&got[..], *h, "{name}");

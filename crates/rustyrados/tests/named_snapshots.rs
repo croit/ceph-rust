@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -172,13 +172,15 @@ fn remote_error_map_barrier_loss_and_deadline_preserve_named_status_without_repl
         .unwrap();
     q.mark_sent(token, 12).unwrap();
     q.monitor_lost();
+    // The named create is resent on the new session; a reply to the old correlation is ignored.
+    assert_eq!(q.poll_into(&mut [None]), 0);
+    q.prepare(token).unwrap();
+    q.mark_sent(token, 13).unwrap();
+    assert!(!q.on_reply(12, reply(0, 5), 10, 5).unwrap());
+    assert!(q.on_reply(13, reply(0, 5), 10, 5).unwrap());
     assert!(matches!(
         take(&mut q).outcome,
-        SnapshotOutcome::Failed {
-            error: SnapshotQueueError::MonitorLost,
-            possibly_sent: true,
-            reply: None
-        }
+        SnapshotOutcome::Completed(SnapshotReply { result: 0, .. })
     ));
 }
 #[test]

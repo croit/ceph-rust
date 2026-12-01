@@ -8,7 +8,7 @@
 mod common;
 use common::*;
 use denc::types::*;
-use peering::store::{PgStoreOps, StoreOp, StoreTxn};
+use peering::store::{StoreOp, StoreTxn};
 use pgwire::LogOp;
 use std::time::Instant;
 
@@ -18,14 +18,14 @@ const DUPS: u64 = 3000;
 const WRITES: u64 = 3_000_000;
 
 #[test]
-#[ignore = "bench"]
+#[ignore = "T4: bench"]
 fn trim_cost() {
-    let (_disk, mut ad, _sim) = new_adapter(256, 1, 7);
+    let (_disk, ad, _sim) = new_adapter(256, 1, 7);
     let s = spg(1, 0);
     let mut g = PgGen::new(s, 7);
     let mut t = StoreTxn::default();
     t.push(StoreOp::CreatePg);
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     let (mut plain, mut trim) = ((0f64, 0u64), (0f64, 0u64));
     for w in 1..=WRITES {
         let e = g.entry(LogOp::MODIFY);
@@ -37,11 +37,12 @@ fn trim_cost() {
             t.push(StoreOp::LogTrim {
                 to: Eversion::new(g.epoch, to),
                 dups_from: Some(Eversion::new(g.epoch, to.saturating_sub(DUPS).max(1))),
+                skipped: None,
                 tail_up: true,
             });
         }
         let t0 = Instant::now();
-        ad.submit(s, &t);
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6;
         if w > 5_000 {
             let c = if is_trim { &mut trim } else { &mut plain };

@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Cost of the fragmentation gauges on an e9455-size shard (doc/perf/w4m-20261101.md). Measurement (ignored test).
+//! Cost of the fragmentation gauges on an reference_host-size shard (doc/perf/w4m-20261101.md). Measurement (ignored test).
 
 use super::*;
 use crate::rng::Rng;
 
 /// Cost of the fragmentation gauges (store perf counters, built on every core once a second for the control core) on one
-/// shard the size of an e9455 gate shard (2026-11-01 perf dump: 229 M blocks = 895 k windows, 97 % used, 4.9 M free
+/// shard the size of an reference_host gate shard (2026-11-01 perf dump: 229 M blocks = 895 k windows, 97 % used, 4.9 M free
 /// blocks in whole windows, 0.95 M in windows without a 16-block run): ms of a whole walk ([`Alloc::frag_full`], the
 /// former per-call cost) with every window summary stale, all fresh, and after one second of 4K overwrite churn (25 k
 /// windows changed), and the longest [`Alloc::frag`] call of one complete bounded walk under the same churn per call.
 /// doc/perf/w4m-20261101.md. Measurement, run with --release --ignored --nocapture.
 #[test]
-#[ignore = "measurement"]
-fn frag_e9455_shard() {
+#[ignore = "T4: measurement"]
+fn frag_reference_host_shard() {
     const N: u64 = 229_000_000;
     let mut a = Alloc::new(0, N);
     let mut rng = Rng::new(7);

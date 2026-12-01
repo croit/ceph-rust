@@ -632,7 +632,7 @@ fn replica_takes_the_pieces_of_its_repop_payload_grid() {
     let mut p = Pair::new(2, 2);
     p.up();
     on(&mut p);
-    p.pre_wire = true;
+    p.w.pre_wire = true;
     let name = object(&p, 0);
     let cl = p.a.client(0);
     let payload = data((1 << 20) + 4096, 13);
@@ -689,7 +689,7 @@ fn replica_omap_batch_is_no_candidate() {
     let mut p = Pair::new(2, 2);
     p.up();
     on(&mut p);
-    p.pre_wire = true;
+    p.w.pre_wire = true;
     let name = object(&p, 0);
     let cl = p.a.client(0);
     let kv: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = (0..2000u32)

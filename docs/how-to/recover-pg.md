@@ -51,11 +51,32 @@ Preconditions: the target store must not already hold the PG (remove it with `--
 
 If the best copy has `last_backfill` not equal to MAX and the PG stays incomplete, run `--op mark-complete --pgid <pgid>` on that copy only. Objects it lacks are lost. Use this only on the best copy and only with a plan.
 
+## Duplicate copies of one PG (boot fail-stop)
+
+An interrupted migration between the OSD's cores leaves a PG's metadata on two cores. At every start the OSD decodes
+each copy before it deletes one. When no copy decodes, or a copy holds an instance the validated copy lacks, it refuses
+to start (exit 3, the unit does not restart) instead of deleting data. One log line per PG names every copy with its
+core, store shard, generation, epoch and decode error, plus the two commands for it. Pick the copy to keep (compare
+`--op info`: the higher `last_update` is the more complete one), export the copy you drop, then delete exactly it:
+
+```
+croit-flashstore-tool objectstore --id N --op info --pgid 4.5 --store-shard 3
+croit-flashstore-tool objectstore --id N --op export-remove --pgid 4.5 --store-shard 3 --file /root/4.5-shard3.export
+systemctl start croit-flashstore-osd@N
+```
+
+`--store-shard S` together with `--pgid` selects the copy whose collection lives in store shard `S` of the device
+(without it a PG resolves to its hash shard); `export-remove` needs a new file, `--op remove --pgid 4.5
+--store-shard 3 --force` deletes without exporting. `remove` refuses a copy that is the last one of its instance in the
+store (`only copy`); `--force-only-copy` overrides that for a copy you really want gone. Retiring a copy is an operator
+action, never automatic.
+
 ## Destructive operations
 
 | Operation | Effect | Use when |
 |---|---|---|
 | `--op remove --pgid P --force` | Deletes the PG on this OSD. Crash safe. | The copy is superseded. |
+| `--op remove --pgid P --store-shard S --force` | Deletes only the copy in store shard `S` of the device (refused when it is the instance's last copy, `--force-only-copy` overrides). Crash safe. | One of two duplicate copies (boot fail-stop). |
 | `--op reset-last-complete --pgid P --force` | Sets `last_complete` to `last_update`. Data-loss risk. | Only with a recovery plan. |
 | `--op mark-complete --pgid P` | Declares the copy complete. Missing objects are lost. | Best copy, interrupted backfill. |
 | `--accept-wal-loss` (on `repair` / `fsck`) | Cuts a corrupt WAL at the damage. Acked transactions are lost (`repair`: permanently; `fsck`: only shown, nothing written). | Last resort, with an accepted loss. |

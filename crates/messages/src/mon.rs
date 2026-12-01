@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -489,7 +489,8 @@ impl Message for MLogAck {
 pub struct MCommand {
     pub fsid: Uuid,
     pub cmd: Vec<String>,
-    pub data: Vec<u8>,
+    /// Shared input blob: a resend hands the same allocation on instead of copying it.
+    pub data: bytes::Bytes,
 }
 /// `data` may carry a keyring or other credentials: print its length only.
 impl std::fmt::Debug for MCommand {
@@ -517,17 +518,18 @@ impl Message for MCommand {
         Ok(MCommand {
             fsid: Uuid::decode(&mut d)?,
             cmd: Vec::decode(&mut d)?,
-            data: data.to_vec(),
+            data: bytes::Bytes::copy_from_slice(data),
         })
     }
 }
 
-/// MCommandReply (98): r, rs; output in `data`; header tid echoes the request.
+/// MCommandReply (98): r, rs; output in `data` (shared: encoding hands it to the
+/// data segment without a copy); header tid echoes the request.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct MCommandReply {
     pub r: i32,
     pub rs: String,
-    pub data: Vec<u8>,
+    pub data: bytes::Bytes,
 }
 /// `rs` can echo a refused value (the request is not part of the reply, so it cannot be classified) and `data` is
 /// command output: print lengths only.
@@ -556,7 +558,7 @@ impl Message for MCommandReply {
         Ok(MCommandReply {
             r: d.i32()?,
             rs: String::decode(&mut d)?,
-            data: data.to_vec(),
+            data: bytes::Bytes::copy_from_slice(data),
         })
     }
 }
@@ -646,7 +648,7 @@ mod debug_redaction_tests {
             };
             let t = MCommand {
                 cmd: cmd(c),
-                data: b"S3CRET".to_vec(),
+                data: b"S3CRET".to_vec().into(),
                 ..Default::default()
             };
             let a = MMonCommandAck {
@@ -657,7 +659,7 @@ mod debug_redaction_tests {
             };
             let r = MCommandReply {
                 rs: "bad value S3CRET".into(),
-                data: b"S3CRET".to_vec(),
+                data: bytes::Bytes::from_static(b"S3CRET"),
                 ..Default::default()
             };
             for text in [

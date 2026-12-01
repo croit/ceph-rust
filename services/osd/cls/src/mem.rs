@@ -14,7 +14,7 @@ use crate::config::ClsConfig;
 use crate::ctx::{ClsCtx, OmapMap, Origin, SCAN_PAGE, Stat, Watcher, release};
 use crate::errno::*;
 use crate::registry::{self, Reply};
-use denc::types::{EntityAddr, EntityName, UTime};
+use denc::types::{EntityAddr, EntityName, Time};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
@@ -25,7 +25,7 @@ pub struct Obj {
     pub xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
     pub omap: OmapMap,
     pub omap_header: Vec<u8>,
-    pub mtime: UTime,
+    pub mtime: Time,
     pub snap_seq: u64,
     pub watchers: Vec<Watcher>,
 }
@@ -34,7 +34,7 @@ pub struct Obj {
 #[derive(Debug, Clone)]
 pub struct Env {
     pub origin: Origin,
-    pub now: UTime,
+    pub now: Time,
     pub client_features: u64,
     pub osd_features: u64,
     pub release: u8,
@@ -54,7 +54,7 @@ impl Default for Env {
                 name: EntityName::client(4123),
                 addr: EntityAddr::v4(EntityAddr::TYPE_MSGR2, 1234, [10, 0, 0, 5], 40000),
             },
-            now: UTime::new(1_800_000_000, 5000),
+            now: Time::new(1_800_000_000, 5000),
             client_features: u64::MAX,
             osd_features: u64::MAX,
             release: release::SQUID,
@@ -141,7 +141,7 @@ impl MemStore {
     }
     /// Advance the OSD clock.
     pub fn advance(&mut self, secs: u32) {
-        self.env.now.sec += secs;
+        self.env.now.sec = self.env.now.sec.saturating_add(i64::from(secs));
     }
 }
 
@@ -201,7 +201,7 @@ impl ClsCtx for MemCtx {
     fn origin(&self) -> Origin {
         self.env.origin.clone()
     }
-    fn now(&self) -> UTime {
+    fn now(&self) -> Time {
         self.env.now
     }
     fn client_features(&self) -> u64 {
@@ -477,7 +477,7 @@ impl ClsCtx for MemCtx {
 }
 
 // ------------------------------------------------------------------------------ call recorder
-// Differential-corpus helper (lab/test only): with `CLS_RECORD_DIR=<dir>` every single-call message of
+// Differential-corpus helper (internal/test only): with `CLS_RECORD_DIR=<dir>` every single-call message of
 // `MemStore::call` is appended as an oprobe script statement to `<dir>/<test thread>__<oid>.ops`
 // (messages separated by `---`). The scripts replay the same call sequence on a classic OSD
 // (examples/capture.rs); `tests/differential.rs` then compares both. RGW-family classes only; a script

@@ -5,32 +5,22 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! pgid math of PG split and merge (spec split-merge.md 3): pure functions on 32-bit seeds / hashes.
 //!
-//! Notation: `cbits(x)` = number of significant bits, `n` = pg_num. One `stable_mod` serves every
-//! caller (the mask argument is `pg_num_mask(n)`).
+//! Notation: `cbits(x)` = number of significant bits, `n` = pg_num. The object -> PG reductions are
+//! delegated to `osdmap::hash` (`stable_mod`, and `stable_mask` as `pg_num_mask`), which makes
+//! `pg_num_mask(0)` all ones; `object_pg` still treats pg_num 0 as 1, so placements are unchanged.
 
-/// Number of significant bits (`cbits(0) = 0`, `cbits(8) = 4`).
-pub fn cbits(x: u32) -> u32 {
-    32 - x.leading_zeros()
-}
+use osdmap::hash::cbits;
 
-/// `ceph_stable_mod(x, n, mask)` with `mask = 2^k - 1 >= n - 1`.
-pub fn stable_mod(x: u32, n: u32, mask: u32) -> u32 {
-    let t = x & mask;
-    if t < n { t } else { x & (mask >> 1) }
-}
+/// `ceph_stable_mod(x, n, mask)` with `mask = 2^k - 1 >= n - 1` (`osdmap::hash::stable_mod`).
+pub use osdmap::hash::stable_mod;
 
-/// `2^cbits(n-1) - 1` (n <= 1 -> 0): the mask of an object -> PG reduction.
-pub fn pg_num_mask(n: u32) -> u32 {
-    if n <= 1 {
-        0
-    } else {
-        u32::MAX >> (n - 1).leading_zeros()
-    }
-}
+/// `2^cbits(n-1) - 1`, the mask of an object -> PG reduction; pg_num 0 -> all ones, as in
+/// `osdmap::hash::stable_mask`.
+pub use osdmap::hash::stable_mask as pg_num_mask;
 
-/// PG seed an object hash belongs to at `pg_num = n` (`pg_pool_t::raw_pg_to_pg`).
+/// PG seed an object hash belongs to at `pg_num = n` (`pg_pool_t::raw_pg_to_pg`); pg_num 0 acts as 1.
 pub fn object_pg(hash: u32, n: u32) -> u32 {
-    stable_mod(hash, n.max(1), pg_num_mask(n))
+    stable_mod(hash, n.max(1), pg_num_mask(n.max(1)))
 }
 
 /// Number of low hash bits PG `seed` owns at `pg_num = n` (`pg_t::get_split_bits`): the PG holds exactly the
@@ -39,7 +29,7 @@ pub fn split_bits(seed: u32, n: u32) -> u32 {
     if n <= 1 {
         return 0;
     }
-    let p = cbits(n);
+    let p = cbits(u64::from(n));
     let h = 1u32 << (p - 1);
     if seed % h < n % h { p } else { p - 1 }
 }
@@ -60,7 +50,8 @@ pub fn contains(seed: u32, bits: u32, hash: u32) -> bool {
 
 /// The PG that owned the objects of `seed` when pg_num was `old_n` (`pg_t::get_ancestor`).
 pub fn ancestor(seed: u32, old_n: u32) -> u32 {
-    stable_mod(seed, old_n.max(1), u32::MAX >> (32 - cbits(old_n.max(1))))
+    let m = old_n.max(1);
+    stable_mod(seed, m, u32::MAX >> (32 - cbits(u64::from(m))))
 }
 
 /// One binary step up: `seed` with its highest set bit cleared (`pg_t::get_parent`); `seed > 0`.
@@ -76,7 +67,7 @@ pub fn parent(seed: u32) -> u32 {
 /// Children candidates of `seed` when pg_num grows `old_n -> new_n`: `seed + k * 2^(cbits(old_n)-1)` below `new_n`,
 /// in `[old_n, new_n)` and with `ancestor(c, old_n) == seed`. `seed < old_n < new_n` is a precondition.
 fn split_candidates(seed: u32, old_n: u32, new_n: u32) -> impl Iterator<Item = u32> {
-    let step = 1u64 << (cbits(old_n) - 1);
+    let step = 1u64 << (cbits(u64::from(old_n)) - 1);
     let mut c = u64::from(seed) + step;
     std::iter::from_fn(move || {
         if c >= u64::from(new_n) {

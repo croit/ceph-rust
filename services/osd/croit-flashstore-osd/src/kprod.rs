@@ -10,7 +10,7 @@
 //!         [--mon-host ADDR] [--port-base N] [--hostname H] [--cores N] [--lcore N] [--idle spin|sleep] [--mem MB]
 //!         [--steer hash|cpu] [--knet-balance on|off] [--knet-peer-steer on|off] [--knet-peer-cores N] [--knet-wake on|off]
 //!         [--knet-bufs N] [--knet-buf-kb N] [--knet-zc-min BYTES]
-//!         [--knet-sockbuf-kb N] [--knet-send-chunk-kb N] [--knet-zcrx auto|off|nodev] [--set k=v]...
+//!         [--knet-send-chunk-kb N] [--knet-zcrx auto|off|nodev] [--set k=v]...
 //! Addresses as classic: `--public-addr`/`--cluster-addr`, else conf `public_addr`/`cluster_addr` (`--set`), else the
 //! local address inside `public_network`/`cluster_network`, else `--ip`, else the address the kernel routes towards
 //! the first mon (cluster defaults to public).
@@ -19,12 +19,14 @@
     not(any(feature = "lab", feature = "spdk", feature = "kernel-nvme")),
     allow(dead_code, clippy::unnecessary_literal_unwrap)
 )]
-use crate::addr::parse_addr;
 #[cfg(feature = "kernel-nvme")]
 use crate::args::store_backend;
 use crate::args::{arg, die};
+#[cfg(feature = "lab")]
+use crate::mcommon::LabBoot;
 #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
-use crate::mcommon::{Be, Boot, build_osd, core_end, exit_code, fail, say};
+use crate::mcommon::{Boot, CoreBoot, DevBoot, EncBoot, core_end, exit_code, fail, say};
+use crate::plan::{RoleAddrs, addrs_text};
 use osd::{Osd, OsdConfig};
 use rt::knet::zcrx::Plan as ZPlan;
 use rt::knet::{Binds, KCfg, KCore, KNet, KPlace, KSpread, Steer};
@@ -34,259 +36,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-/// True/1/yes/on and false/0/no/off (`ms_bind_ipv4` and friends); anything else is fatal.
-fn conf_bool(lc: &[(String, String)], k: &str, default: bool) -> Result<bool, String> {
-    match osd::config::local_get(lc, k).map(|v| v.trim().to_ascii_lowercase()) {
-        None => Ok(default),
-        Some(v) => match v.as_str() {
-            "true" | "1" | "yes" | "on" => Ok(true),
-            "false" | "0" | "no" | "off" => Ok(false),
-            _ => Err(format!("bad {k} {v:?} (true|false)")),
-        },
-    }
-}
-
-/// Families the daemon binds and their addrvec order (spec 1 / 2.4).
-fn families(lc: &[(String, String)]) -> Result<netaddr::Families, String> {
-    let f = netaddr::Families {
-        v4: conf_bool(lc, "ms_bind_ipv4", true)?,
-        v6: conf_bool(lc, "ms_bind_ipv6", false)?,
-        prefer_v4: conf_bool(lc, "ms_bind_prefer_ipv4", false)?,
-    };
-    if !f.v4 && !f.v6 {
-        return Err("ms_bind_ipv4=false and ms_bind_ipv6=false: enable at least one family".into());
-    }
-    Ok(f)
-}
-
-/// One role's addresses (one per enabled family, addrvec order) and the bound port of its listener kind.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RoleAddrs {
-    /// Listener addresses, port 0 = search.
-    pub ips: Vec<SocketAddr>,
-}
-
-/// The operator's address sources of one role (public or cluster, spec 2 step 1).
-struct RoleCfg<'a> {
-    what: &'a str,
-    flag: Option<String>,
-    conf_addr: Option<&'a str>,
-    networks: Option<&'a str>,
-    ifaces: Option<&'a str>,
-}
-
-/// Explicit address / networks / fallback for one role (spec 2 / 2.2, and spec 8 where we differ).
-fn pick_role(
-    rc: &RoleCfg<'_>,
-    fam: netaddr::Families,
-    addrs: &[netaddr::IfAddr],
-    fallback: impl FnOnce() -> Option<IpAddr>,
-) -> Result<RoleAddrs, String> {
-    let RoleCfg {
-        what,
-        flag,
-        conf_addr,
-        networks,
-        ifaces,
-    } = rc;
-    let flag = flag.clone();
-    if ifaces.is_some_and(|i| !i.trim().is_empty()) && networks.is_none_or(|n| n.trim().is_empty())
-    {
-        return Err(format!(
-            "{what}_network_interface needs {what}_network (spec 1)"
-        ));
-    }
-    // one address of every enabled family, in addrvec order (spec 2.4), whatever order the sources were read in
-    let ordered = |ips: Vec<(IpAddr, u16)>| -> RoleAddrs {
-        let order = fam.ordered();
-        let mut ips = ips;
-        ips.sort_by_key(|(ip, _)| {
-            order
-                .iter()
-                .position(|f| f.matches(*ip))
-                .unwrap_or(usize::MAX)
-        });
-        RoleAddrs {
-            ips: ips
-                .into_iter()
-                .map(|(ip, p)| SocketAddr::new(ip, p))
-                .collect(),
-        }
-    };
-    if let Some(explicit) = flag.or_else(|| {
-        conf_addr
-            .filter(|c| !c.trim().is_empty())
-            .map(str::to_owned)
-    }) {
-        let (ip, port) = parse_addr(&explicit)?;
-        let mut out = vec![(ip, port)];
-        // spec 8: an explicit address advertises its own family only; the other enabled family comes from its network
-        if let Some(n) = networks.filter(|n| !n.trim().is_empty()) {
-            let nets =
-                netaddr::parse_networks(n).ok_or_else(|| format!("bad {what}_network {n:?}"))?;
-            for f in fam.ordered() {
-                if f.matches(ip) {
-                    continue;
-                }
-                let one = netaddr::pick_one(&nets, &filter_ifaces(addrs, *ifaces), f)
-                    .map_err(|e| format!("{what}_network {n:?}: {e}"))?;
-                out.push((one, port));
-            }
-        }
-        // no partial dual-stack: an enabled family without address/network fails startup (spec 2.2 / 8)
-        if out.len() != fam.ordered().len() {
-            return Err(format!(
-                "ms_bind_ipv4={} ms_bind_ipv6={} but {what} has one address only; add a {what}_network of the other \
-                 family (or clear the family you do not want)",
-                fam.v4, fam.v6
-            ));
-        }
-        return Ok(ordered(out));
-    }
-    if let Some(n) = networks.filter(|n| !n.trim().is_empty()) {
-        let nets = netaddr::parse_networks(n).ok_or_else(|| format!("bad {what}_network {n:?}"))?;
-        let ips = netaddr::pick_families(&nets, &filter_ifaces(addrs, *ifaces), fam)
-            .map_err(|e| format!("{what}_network {n:?}: {e}"))?;
-        return Ok(ordered(ips.into_iter().map(|ip| (ip, 0)).collect()));
-    }
-    // no address, no network: classic binds wildcards and learns the address from the first peer; croit-flashstore-osd binds
-    // explicit addresses only, so it needs one per enabled family (spec 8)
-    let Some(ip) = fallback() else {
-        return Err(format!(
-            "cannot determine the {what} address (use --{what}-addr or a {what}_network)"
-        ));
-    };
-    if fam.ordered().iter().any(|f| !f.matches(ip)) {
-        return Err(format!(
-            "ms_bind_ipv4={} ms_bind_ipv6={} needs one address per family; {what} fallback is {} only \
-             (set {what}_network or {what}_addr)",
-            fam.v4,
-            fam.v6,
-            if ip.is_ipv4() { "IPv4" } else { "IPv6" }
-        ));
-    }
-    Ok(ordered(vec![(ip, 0)]))
-}
-
-/// `addrs` limited to the interfaces named in `ifaces` (`*_network_interface`, spec 2.2).
-fn filter_ifaces(addrs: &[netaddr::IfAddr], ifaces: Option<&str>) -> Vec<netaddr::IfAddr> {
-    let Some(list) = ifaces.map(netaddr::parse_ifaces).filter(|l| !l.is_empty()) else {
-        return addrs.to_vec();
-    };
-    addrs
-        .iter()
-        .filter(|a| list.contains(&a.iface))
-        .cloned()
-        .collect()
-}
-
-/// Whether any cluster address source (flag, conf `cluster_addr`, `cluster_network`, `cluster_network_interface`) is set
-/// (spec ip-addressing.md 2 step 1).
-fn cluster_configured(a: &[String], lc: &[(String, String)]) -> bool {
-    arg(a, "--cluster-addr").is_some()
-        || osd::config::local_get(lc, "cluster_addr").is_some_and(|c| !c.trim().is_empty())
-        || osd::config::local_get(lc, "cluster_network").is_some_and(|n| !n.trim().is_empty())
-        || osd::config::local_get(lc, "cluster_network_interface")
-            .is_some_and(|i| !i.trim().is_empty())
-}
-
-/// Public and cluster addresses, one per enabled family in addrvec order (pure given the host's addresses; tested).
-pub(crate) fn resolve_addrs(
-    a: &[String],
-    lc: &[(String, String)],
-    fam: netaddr::Families,
-    addrs: &[netaddr::IfAddr],
-    towards_mon: impl FnOnce() -> Option<IpAddr>,
-) -> Result<(RoleAddrs, RoleAddrs), String> {
-    let ip_alias = arg(a, "--ip")
-        .map(|s| parse_addr(&s).map(|x| x.0))
-        .transpose()?;
-    let public = pick_role(
-        &RoleCfg {
-            what: "public",
-            flag: arg(a, "--public-addr"),
-            conf_addr: osd::config::local_get(lc, "public_addr"),
-            networks: osd::config::local_get(lc, "public_network"),
-            ifaces: osd::config::local_get(lc, "public_network_interface"),
-        },
-        fam,
-        addrs,
-        || ip_alias.or_else(towards_mon),
-    )?;
-    // spec 2 step 1: no cluster address and no cluster network -> the public addresses (the public network+interface)
-    let cluster_given = cluster_configured(a, lc);
-    let cluster = if cluster_given {
-        pick_role(
-            &RoleCfg {
-                what: "cluster",
-                flag: arg(a, "--cluster-addr"),
-                conf_addr: osd::config::local_get(lc, "cluster_addr"),
-                networks: osd::config::local_get(lc, "cluster_network"),
-                ifaces: osd::config::local_get(lc, "cluster_network_interface"),
-            },
-            fam,
-            addrs,
-            || Some(ip_alias.unwrap_or(public.ips[0].ip())),
-        )?
-    } else {
-        // the public addresses, but never an explicit public port: the cluster listener searches its own port
-        RoleAddrs {
-            ips: public
-                .ips
-                .iter()
-                .map(|a| SocketAddr::new(a.ip(), 0))
-                .collect(),
-        }
-    };
-    Ok((public, cluster))
-}
-
-/// `1.2.3.4,[fd00::1]` for the startup line.
-fn addrs_text(ips: &[SocketAddr]) -> String {
-    ips.iter()
-        .map(|a| a.ip().to_string())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// Startup WARNING lines for a floating/VIP-chosen address of `role` (support cases CS-5452 / CS-5308): one per suspicious address.
-/// Pure given the host's interface list and the role's configured networks; no host state.
-fn vip_warnings(
-    what: &str,
-    role: &RoleAddrs,
-    addrs: &[netaddr::IfAddr],
-    networks: Option<&str>,
-) -> Vec<String> {
-    let nets = networks
-        .and_then(netaddr::parse_networks)
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for a in &role.ips {
-        let ip = a.ip();
-        let iface = addrs
-            .iter()
-            .find(|x| x.ip == ip)
-            .map(|x| x.iface.as_str())
-            .unwrap_or("");
-        match netaddr::vip_warning(addrs, ip, &nets) {
-            Some(netaddr::AddrWarn::HostRoute) => out.push(format!(
-                "WARNING {what} address {ip} on {iface} is a /32 (/128) address inside the {what}_network ({}): \
-                 a floating/VIP address (keepalived/VRRP?) is advertised to the cluster and the OSD is marked down \
-                 when it moves; set {what}_addr to the host's own address",
-                networks.unwrap_or("")
-            )),
-            Some(netaddr::AddrWarn::NotFirstInNetwork) => out.push(format!(
-                "WARNING {what} address {ip} is an additional address on {iface} in the {what}_network ({}): if it is \
-                 a floating/VIP address the OSD is marked down when it moves; set {what}_addr to the host's own address",
-                networks.unwrap_or("")
-            )),
-            None => {}
-        }
-    }
-    out
-}
+use std::time::Instant;
 
 /// `--knet-peer-steer on|off` (adr 0054 relay avoided): our cluster listener picks the core by TCP source port and our
 /// dials to peer OSDs bind a source port that selects their owner core there. Default: on with more than one core and
@@ -341,6 +91,41 @@ fn bytes_arg(k: &str, v: u64) -> Result<usize, String> {
     usize::try_from(b).map_err(|_| format!("bad {k} {v} (KiB, too large for this platform)"))
 }
 
+/// The stock default of `ms_tcp_listen_backlog`: pending connections per listener.
+const LISTEN_BACKLOG: i32 = 512;
+
+/// A setup-time Ceph option as the start sees it: the local config (file, then environment, then command line) wins
+/// over the mon config fetched at boot, like every other option (classic's source order).
+fn startup_opt(lc: &[(String, String)], key: &str) -> Option<String> {
+    osd::config::local_get(lc, key)
+        .map(str::to_owned)
+        .or_else(|| osd::monboot::boot().get(key).cloned())
+}
+
+/// `ms_tcp_rcvbuf` (type `size`, stock default 0): the `SO_SNDBUF`/`SO_RCVBUF` of the four listeners and of every dialed
+/// socket, in bytes. 0 leaves the kernel autotuning (no `setsockopt`), as classic does.
+fn tcp_rcvbuf(lc: &[(String, String)]) -> Result<u32, String> {
+    let Some(v) = startup_opt(lc, "ms_tcp_rcvbuf") else {
+        return Ok(0);
+    };
+    let b = osd::optval::size(&v).map_err(|e| format!("ms_tcp_rcvbuf {v:?}: {e}"))?;
+    u32::try_from(b).map_err(|_| format!("ms_tcp_rcvbuf {v}: at most {} bytes", u32::MAX))
+}
+
+/// `ms_tcp_listen_backlog` (type `int`, stock default 512): the `listen(2)` backlog of the four listeners.
+fn listen_backlog(lc: &[(String, String)]) -> Result<i32, String> {
+    let Some(v) = startup_opt(lc, "ms_tcp_listen_backlog") else {
+        return Ok(LISTEN_BACKLOG);
+    };
+    let n: i64 = v.trim().parse().map_err(|_| {
+        format!("ms_tcp_listen_backlog {v:?}: expected a whole number of connections")
+    })?;
+    i32::try_from(n)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("ms_tcp_listen_backlog {v}: 1..={}", i32::MAX))
+}
+
 fn knet_cfg(a: &[String]) -> Result<KCfg, String> {
     let mut c = KCfg {
         zc_min: ZC_MIN,
@@ -363,9 +148,6 @@ fn knet_cfg(a: &[String]) -> Result<KCfg, String> {
     if let Some(v) = num("--knet-zc-min")? {
         c.zc_min = usize::try_from(v)
             .map_err(|_| format!("bad --knet-zc-min {v} (bytes, too large for this platform)"))?;
-    }
-    if let Some(v) = num("--knet-sockbuf-kb")? {
-        c.sockbuf = kb_arg("--knet-sockbuf-kb", v, 0)?;
     }
     if let Some(v) = num("--knet-send-chunk-kb")? {
         c.send_chunk = bytes_arg("--knet-send-chunk-kb", v)?;
@@ -418,7 +200,7 @@ fn idle_of(a: &[String]) -> Result<Idle, String> {
 
 /// Payload-sized allocations into the EAL hugepage heap (adr 0061 am. 4), after the EAL of `mem_mb` MiB is up. `shared`:
 /// the EAL also serves SPDK: budget = half of `--mem` (adr 0076 am. 3). SPDK's share is its DMA buffers (`nvme::dmapool`
-/// `held_peak_bytes`: <= 140 MiB in the ice-a cells, parking bounded per store thread) plus queue memory; a quarter left
+/// `held_peak_bytes`: <= 140 MiB in the lab-a cells, parking bounded per store thread) plus queue memory; a quarter left
 /// the store's large blocks (omap runs, checkpoint arena) short and every budget miss zeroed parked blocks on the PG core
 /// (doc/perf/eal-budget-20261025.md); the store's DMA buffers are bounded by the rest (`store_dma_budget`).
 /// Memory-only EAL of the kernel NVMe backend: it serves nothing but this heap, so
@@ -451,7 +233,11 @@ fn enable_payload_hugepages(mem_mb: usize, shared: bool) {
 /// waiting for memory polls only its own core) and the last quarter holds the largest in-flight IO request (one device
 /// command: the device transfer limit, at least a 256 KiB data run), naming the setting to change.
 #[cfg(feature = "spdk")]
-fn store_dma_budget(c: &nvme::any::AnyCtrl, shards: u32, cores: usize) -> Result<(), String> {
+pub(crate) fn store_dma_budget(
+    c: &nvme::any::AnyCtrl,
+    shards: u32,
+    cores: usize,
+) -> Result<(), String> {
     const MIB: u64 = 1 << 20;
     if shards as usize > cores {
         return Err(format!(
@@ -500,7 +286,14 @@ fn store_dma_budget(c: &nvme::any::AnyCtrl, shards: u32, cores: usize) -> Result
 }
 
 /// Daemon start in kernel-tier mode.
-pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
+/// `expected`: the prepared OSD dir the `run` front end resolved (`None` for a direct start): the identity the store of
+/// `--dev` must carry before any core mounts it writable.
+pub fn main_with(
+    a: Vec<String>,
+    placement: bool,
+    source_pull: bool,
+    expected: Option<&osddir::OsdDir>,
+) -> i32 {
     let dev = arg(&a, "--dev");
     // PCI address of the NVMe (CPU placement, device metadata), whichever backend drives it
     let nvme_pci = dev
@@ -527,64 +320,14 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
              [--knet-zcrx auto|off|nodev] [--set k=v]...",
         );
     };
-    let mon_host = match osddir::mon_host_from_args(&a) {
-        Ok(h) => h,
-        Err(e) => return die(2, e),
-    };
-    let mons = match monc::parse_mon_host(&mon_host) {
-        Ok(m) => m,
-        Err(e) => return die(2, format!("mon_host: {e}")),
-    };
+    // the start steps both drivers share (`plan.rs`): the local config layers and store options, the mon session, the
+    // bind families, both roles' addresses (with the fallback/floating warnings), the port search and the identity
     let (local_config, local_sources) = crate::args::local_config(&a);
-    eprintln!(
-        "croit-flashstore-osd: {}",
-        osd::nvmestore::set_memory_target(&local_config, osd::monboot::boot())
-    );
-    if let Err(e) = osd::nvmestore::set_store_options(&local_config) {
-        return die(2, e);
-    }
-    let mon_target = mons
-        .first()
-        .and_then(|m| m.v2())
-        .and_then(|x| x.ip().map(|ip| (ip, x.port())));
-    let fam = match families(&local_config) {
-        Ok(f) => f,
+    let plan = match crate::plan::Plan::new(&a, local_config, local_sources) {
+        Ok(p) => p,
         Err(e) => return die(2, e),
     };
-    let local = netaddr::local_addrs();
-    let (public, cluster) = match resolve_addrs(&a, &local_config, fam, &local, || {
-        mon_target.and_then(|(ip, p)| netaddr::local_ip_towards(ip, p))
-    }) {
-        Ok(x) => x,
-        Err(e) => return die(2, e),
-    };
-    // spec ip-addressing.md 2 step 1: no cluster source -> the back path shares the public address (shared fate)
-    let cluster_fallback = !cluster_configured(&a, &local_config);
-    if cluster_fallback {
-        eprintln!(
-            "croit-flashstore-osd: WARNING no cluster_addr/cluster_network: the cluster (back) path falls back to the \
-             public (front) address {}; one NIC failure takes the data path and both heartbeat paths at once",
-            addrs_text(&public.ips)
-        );
-    }
-    // floating/VIP placement guards (CS-5452 / CS-5308); skipped for the cluster role when it just fell back to public
-    let mut warns = vip_warnings(
-        "public",
-        &public,
-        &local,
-        osd::config::local_get(&local_config, "public_network"),
-    );
-    if !cluster_fallback {
-        warns.extend(vip_warnings(
-            "cluster",
-            &cluster,
-            &local,
-            osd::config::local_get(&local_config, "cluster_network"),
-        ));
-    }
-    for w in warns {
-        eprintln!("croit-flashstore-osd: {w}");
-    }
+    let (public, cluster) = (&plan.public, &plan.cluster);
     // the first enabled family's address is what NIC checks, RDMA and the local path use (IPv4 only today)
     let v4 = |r: &RoleAddrs| -> Option<Ipv4Addr> {
         r.ips.iter().find_map(|a| match a.ip() {
@@ -592,18 +335,19 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
             IpAddr::V6(_) => None,
         })
     };
-    let public4 = v4(&public);
-    let psel = match osd::portsel::PortSelect::from_config(
-        arg(&a, "--port-base").as_deref(),
-        &local_config,
-    )
-    .and_then(|p| p.with_addr_ports(public.ips[0].port(), cluster.ips[0].port()))
-    {
-        Ok(p) => p,
-        Err(e) => return die(2, e),
-    };
+    let public4 = v4(public);
+    let psel = &plan.psel;
     let mut kcfg = match knet_cfg(&a) {
         Ok(c) => c,
+        Err(e) => return die(2, e),
+    };
+    // setup-time Ceph options of the listeners and the dialed sockets: read once here, never on an op path
+    kcfg.sockbuf = match tcp_rcvbuf(&plan.local_config) {
+        Ok(v) => v,
+        Err(e) => return die(2, e),
+    };
+    let backlog = match listen_backlog(&plan.local_config) {
+        Ok(v) => v,
         Err(e) => return die(2, e),
     };
     let idle = match idle_of(&a) {
@@ -684,15 +428,24 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
     #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
     let ctrl = match &dev {
         Some(spec) => match nvme::any::DevSpec::parse(spec)
-            .and_then(|s| nvme::any::AnyCtrl::open_exclusive(&s).map(|c| (c, s.is_dev_only())))
+            .and_then(|s| nvme::any::AnyCtrl::open_exclusive(&s))
         {
             Ok(c) => Some(c),
             Err(e) => return die(1, format!("--dev {spec}: {e}")),
         },
         None => None,
     };
+    // A prepared OSD dir names the store this process must serve (adr 0034 am. 13): OSD UUID and cluster fsid are compared
+    // with the plaintext superblock here, before any core mounts the store writable (a mount persists feature bits and
+    // heals superblock copies). A direct start has no directory and nothing to compare.
+    #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
+    if let (Some(dir), Some(ctrl)) = (expected, ctrl.as_ref())
+        && let Err((code, m)) = crate::mcommon::admit_identity(ctrl, dir)
+    {
+        return die(code, m);
+    }
     #[cfg(feature = "kernel-nvme")]
-    if let Some((nvme::any::AnyCtrl::Kernel(k), _)) = &ctrl {
+    if let Some(nvme::any::AnyCtrl::Kernel(k)) = &ctrl {
         let g = k.geometry();
         println!(
             "croit-flashstore-osd: store backend kernel ({}) {} nsid {} vwc={} max_xfer={} KiB tags={} missing=[{}] (adr 0169)",
@@ -707,21 +460,19 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
     }
     // SMART refresh thread, joined when this function returns (before `exit` runs SPDK's env teardown, devmeta doc)
     #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
-    let _smart = ctrl.as_ref().and_then(|(c, _)| {
+    let _smart = ctrl.as_ref().and_then(|c| {
         crate::devmeta::start(
             c.health_probe()?,
             nvme_pci.clone().unwrap_or_default(),
-            c.geometry().capacity_bytes(),
+            c.geometry(),
         )
     });
     #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
     let shards: Option<u32> = match &ctrl {
-        Some((c, _)) => {
-            match osd::nvmestore::device_shards(c, dev.as_deref().unwrap_or_default()) {
-                Ok(s) => Some(s),
-                Err((c, e)) => return die(c, e),
-            }
-        }
+        Some(c) => match osd::nvmestore::device_shards(c, dev.as_deref().unwrap_or_default()) {
+            Ok(s) => Some(s),
+            Err((c, e)) => return die(c, e),
+        },
         None => None,
     };
     #[cfg(not(any(feature = "lab", feature = "spdk", feature = "kernel-nvme")))]
@@ -737,8 +488,8 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
             "--cores > 1 needs --dev (the legacy --data mode is single core)",
         );
     }
-    // data NICs (public + cluster, every family; a bond / VLAN resolves to its physical NICs): their queue IRQs are kept
-    // off the OSD cores
+    // data NICs (public + cluster, every family; a bond / VLAN resolves to its physical NICs): placement uses their queue
+    // IRQ cpus last within the OSD's L3 domain
     let ifaces: Vec<String> = dedup_ifaces(
         public
             .ips
@@ -746,11 +497,17 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
             .chain(cluster.ips.iter())
             .filter_map(|a| netaddr::iface_of(a.ip())),
     );
-    let (cpus, place_desc) =
-        match crate::args::choose_cpus(&a, &mask, cores, nvme_pci.as_deref(), &ifaces) {
-            Ok(x) => x,
-            Err(e) => return die(2, e),
-        };
+    let (cpus, place_desc) = match crate::args::choose_cpus(
+        &a,
+        &mask,
+        cores,
+        nvme_pci.as_deref(),
+        &ifaces,
+        std::path::Path::new(rt::topo::CLAIM_DIR),
+    ) {
+        Ok(x) => x,
+        Err(e) => return die(2, e),
+    };
     crate::args::warn_host_net(&ifaces);
     let steer = match arg(&a, "--steer").as_deref() {
         None | Some("hash") => Steer::Hash,
@@ -808,7 +565,7 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
         (false, ..) => None,
         (true, Ok(memory), Ok(max_sessions)) => {
             // RoCEv2 rides on IPv4 sessions (adr 0659-ip-address-families)
-            let (Some(p), Some(c)) = (public4, v4(&cluster)) else {
+            let (Some(p), Some(c)) = (public4, v4(cluster)) else {
                 return die(
                     2,
                     "flashstore_rdma needs an IPv4 public and cluster address (RoCEv2 sessions over IPv6 are not \
@@ -819,7 +576,7 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
                 addrs: [p, c],
                 memory,
                 max_sessions,
-                kernel_store: matches!(&ctrl, Some((nvme::any::AnyCtrl::Kernel(_), _))),
+                kernel_store: matches!(&ctrl, Some(nvme::any::AnyCtrl::Kernel(_))),
                 source_pull,
             })
         }
@@ -843,15 +600,15 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
     // the address ports, else the first free ports of ms_bind_port_min..max (or the explicit --port-base ones); the bound
     // ones go into MOSDBoot. One port per listener kind, shared by its address families (spec 3.1: one socket per
     // addrvec entry).
-    let kinds: [&[SocketAddr]; 4] = [&public.ips, &cluster.ips, &public.ips, &cluster.ips];
-    let (ports, fds) = match osd::portsel::bind_with(&psel, kinds, |p| {
+    let kinds = plan.kinds();
+    let (ports, fds) = match osd::portsel::bind_with(psel, kinds, |p| {
         let binds = Binds(std::array::from_fn(|i| {
             kinds[i]
                 .iter()
                 .map(|a| SocketAddr::new(a.ip(), p[i]))
                 .collect()
         }));
-        rt::knet::bind_all_with(&binds, cores, &steer, 512, &lopts)
+        rt::knet::bind_all_with(&binds, cores, &steer, backlog, &lopts)
     }) {
         Ok(v) => v,
         Err(e) => return die(1, e),
@@ -885,128 +642,96 @@ pub fn main_with(a: Vec<String>, placement: bool, source_pull: bool) -> i32 {
     };
 
     // ---- osd
-    let boot = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let rnd = rt::os_random();
-    let hostname = arg(&a, "--hostname").unwrap_or_else(osd::sysinfo::short_hostname);
-    let mut sys_metadata = osd::sysinfo::collect();
-    sys_metadata.insert(
-        "front_iface".into(),
-        netaddr::iface_of(public.ips[0].ip()).unwrap_or_default(),
-    );
-    sys_metadata.insert(
-        "back_iface".into(),
-        netaddr::iface_of(cluster.ips[0].ip()).unwrap_or_default(),
-    );
-    sys_metadata.insert(
-        "flashstore_placement".into(),
-        format!("cpus={cpus:?} {place_desc}"),
-    );
+    let place = osd::placement_text(&cpus, &place_desc);
+    let mut ocfg = plan.config(&ports, data, rdma, placement, source_pull, Some(&place));
+    // what the transport steers (reported by `dump_net_cores`; the listener programs were built from the same values)
+    ocfg.net_steer_cpu = matches!(steer, Steer::Cpu(_));
+    ocfg.net_port_steer = port_steer;
     #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
     if let Some(s) = dev
         .as_deref()
         .and_then(|d| nvme::any::DevSpec::parse(d).ok())
     {
-        sys_metadata.insert("flashstore_store_backend".into(), s.backend_name().into());
+        ocfg.sys_metadata
+            .insert("flashstore_store_backend".into(), s.backend_name().into());
     }
-    let ocfg = OsdConfig {
-        hostname,
-        public_ips: public.ips.iter().map(SocketAddr::ip).collect(),
-        cluster_ips: cluster.ips.iter().map(SocketAddr::ip).collect(),
-        public_port: ports[0],
-        cluster_port: ports[1],
-        hb_front_port: ports[2],
-        hb_back_port: ports[3],
-        mon_host: mons,
-        wall_origin_unix: boot.as_secs(),
-        wall_from_clock: true,
-        seed: u64::from_le_bytes(rnd[24..32].try_into().expect("8 bytes")),
-        nonce: osd::sysinfo::fresh_nonce(),
-        sys_metadata,
-        local_config,
-        local_sources,
-        data_path: data,
-        rdma,
-        placement,
-        source_pull,
-    };
-    crate::sdnotify::start_liveness();
+    // one clock origin for the cores and the liveness checker (adr 0034 am. 9): the loop phases the cores publish and
+    // the checker's `now` are subtracted directly. The checker starts here, before the store is opened and identified:
+    // its thread drives the systemd watchdog pings through that phase too.
+    let t0 = Instant::now();
+    crate::sdnotify::start_liveness(t0);
+    // the OSD data dir this start serves (`run` forwards it as `osd_data`, adr 0034 am. 13): only a prepared OSD dir has
+    // one, and only there does the store build record live (adr 0788)
+    let osd_dir = expected
+        .is_some()
+        .then(|| crate::args::set_opt(&a, "osd_data"))
+        .flatten()
+        .map(std::path::PathBuf::from);
+    // every OSD runs the same path, whatever its core count: cores == 1 is a mesh of one (no peers, no spread, no
+    // placement), so a single-core OSD gets the same wake handles, signals, RDMA plane, zcrx queue and stats line
     #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
-    if cores > 1 {
-        let Some((ctrl, _)) = ctrl else {
-            return die(2, "--cores > 1 needs --dev");
+    if let Some(ctrl) = ctrl {
+        // adr 0763 point 13: a store whose key the start fetched mounts through the encryption decorator (EncBoot),
+        // every other start through the raw device (DevBoot). Both run the same launcher; only the device type inside
+        // the store differs (static dispatch, adr 0024), so the choice is made once here, before a core exists. Exactly
+        // one arm runs: the moves below are each the only path to them.
+        return match crate::mcommon::store_key() {
+            Some(key) => multi(
+                ocfg,
+                EncBoot { ctrl, key },
+                cores,
+                fds,
+                kcfg,
+                idle,
+                cpus,
+                shards.unwrap_or(1),
+                osd_dir,
+                balance,
+                wake,
+                zplan,
+                t0,
+                #[cfg(feature = "rdma")]
+                rdma_addrs,
+            ),
+            None => multi(
+                ocfg,
+                DevBoot(ctrl),
+                cores,
+                fds,
+                kcfg,
+                idle,
+                cpus,
+                shards.unwrap_or(1),
+                osd_dir,
+                balance,
+                wake,
+                zplan,
+                t0,
+                #[cfg(feature = "rdma")]
+                rdma_addrs,
+            ),
         };
+    }
+    // the legacy lab directory store (one unsharded store, one core) through the same path
+    #[cfg(feature = "lab")]
+    if data_dir.is_some() {
         return multi(
             ocfg,
-            ctrl,
+            LabBoot,
             cores,
             fds,
             kcfg,
             idle,
             cpus,
             shards.unwrap_or(1),
+            osd_dir,
             balance,
             wake,
             zplan,
+            t0,
             #[cfg(feature = "rdma")]
             rdma_addrs,
         );
-    }
-    let Some(fds) = fds.into_iter().next() else {
-        return die(1, "no listeners");
-    };
-    #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
-    if let Some(spec) = &dev {
-        let Some((c, dev_only)) = &ctrl else {
-            return die(2, "internal: no controller");
-        };
-        return match osd::nvmestore::open_dev_ctrl(c, *dev_only) {
-            Ok((p, r)) => {
-                println!("croit-flashstore-osd: {r}");
-                #[cfg(feature = "spdk")]
-                if c.is_spdk()
-                    && let Err(e) = store_dma_budget(c, shards.unwrap_or(1), 1)
-                {
-                    return die(1, e);
-                }
-                match Osd::<osd::Nvme<nvme::any::AnyDev, store::dev::MonoClock>>::with_pg_store(
-                    ocfg, p.meta, p.pgs,
-                ) {
-                    Ok(o) => run_single(
-                        o,
-                        fds,
-                        kcfg,
-                        idle,
-                        cpus[0],
-                        zplan,
-                        #[cfg(feature = "rdma")]
-                        rdma_addrs,
-                    ),
-                    Err(e) => die(1, e),
-                }
-            }
-            Err(e) => die(1, format!("--dev {spec}: {e}")),
-        };
-    }
-    #[cfg(feature = "lab")]
-    if let Some(data_dir) = data_dir {
-        return match osd::FileMetaStore::open(&data_dir, osd::FileMetaStore::DEFAULT_SIZE) {
-            Ok(s) => match Osd::new(ocfg, s) {
-                Ok(o) => run_single(
-                    o,
-                    fds,
-                    kcfg,
-                    idle,
-                    cpus[0],
-                    zplan,
-                    #[cfg(feature = "rdma")]
-                    rdma_addrs,
-                ),
-                Err(e) => die(1, e),
-            },
-            Err(e) => die(1, e),
-        };
     }
     // no store: `--data` is missing (lab builds) or no `--dev` was given
     #[cfg(feature = "lab")]
@@ -1032,6 +757,14 @@ fn stop_on_signals(wake: Option<Arc<rt::wake::Wake>>) -> Arc<AtomicBool> {
         };
     }
     stop
+}
+
+/// Install `w` as the core's wake handle: mesh senders, the admin socket worker, the store's off-owner workers and a
+/// receiver freeing ring space for our backlog ring it, so a quiet idle core sleeps up to the deep-idle cap instead of
+/// one wake latency per sleep (single and multi core alike).
+fn set_core_wake<B: osd::Backend>(net: &mut KNet, osd: &mut Osd<B>, w: &Arc<rt::wake::Wake>) {
+    net.set_wake(w.clone());
+    osd.set_core_waker(w.clone());
 }
 
 fn stats_line(core: &KCore) -> String {
@@ -1115,61 +848,6 @@ fn zcrx_core(net: &mut KNet, plan: &Arc<ZPlan>, id: usize) -> Option<String> {
             r.fix(&plan.iface, plan.port)
         ),
     })
-}
-
-fn run_single<B: osd::Backend>(
-    mut osd: Osd<B>,
-    fds: [Vec<OwnedFd>; 4],
-    kcfg: KCfg,
-    idle: Idle,
-    cpu: usize,
-    zplan: Arc<ZPlan>,
-    #[cfg(feature = "rdma")] rdma: RdmaAddrs,
-) -> i32 {
-    rt::set_core_cpus(&[cpu]);
-    let _obs = crate::obs::setup(&mut osd);
-    let stop = stop_on_signals(None);
-    if let Err(e) = rt::pin_current_thread(cpu) {
-        eprintln!("croit-flashstore-osd: pin to cpu {cpu}: {e} (continuing)");
-    }
-    // declared before the core: the control threads outlive it
-    #[cfg(feature = "rdma")]
-    let (rdma_hub, mut rdma_planes) = match start_rdma(rdma, 1) {
-        Ok(v) => v,
-        Err(e) => return die(1, format!("rdma: {e}")),
-    };
-    #[cfg(feature = "rdma")]
-    if let Some(h) = &rdma_hub {
-        osd.note_rdma_setup(h.setup().clone());
-    }
-    let net = match KNet::new(kcfg, fds) {
-        Ok(n) => n,
-        Err(e) => {
-            return die(1, format!("kernel TCP startup: {e}"));
-        }
-    };
-    #[cfg(feature = "rdma")]
-    let net = {
-        let mut net = net;
-        if let Some(r) = rdma_planes.pop().flatten() {
-            net.set_rdma(r);
-        }
-        net
-    };
-    let mut net = net;
-    if let Some(t) = zcrx_core(&mut net, &zplan, 0) {
-        println!("croit-flashstore-osd: {t}");
-    }
-    let t0 = Instant::now();
-    let mut core = KCore::new(net, idle, t0);
-    osd.set_liveness(&osd::liveness::LIVENESS);
-    println!("croit-flashstore-osd: {}", core.net.describe());
-    let code = core.run_osd_x(&mut osd, None::<&mut XPort>, &stop, |l| {
-        crate::sdnotify::on_log(&l.text);
-        crate::obs::emit(t0, l);
-    });
-    println!("{}", stats_line(&core));
-    code
 }
 
 /// RDMA settings: addresses whose devices carry the upgrade (public, cluster) and the pinned-memory budget of the process.
@@ -1261,7 +939,7 @@ fn start_rdma(
     }
 }
 
-// ---- several cores (adr 0031): one thread per core, each with its io_uring and listeners
+// ---- the cores (adr 0031): one thread per core, each with its io_uring and listeners; one core is a mesh of one
 #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
 struct KInit {
     fds: [Vec<OwnedFd>; 4],
@@ -1288,18 +966,20 @@ struct Shared {
 
 #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
 #[expect(clippy::too_many_arguments)]
-fn multi(
+fn multi<C: CoreBoot>(
     ocfg: OsdConfig,
-    ctrl: nvme::any::AnyCtrl,
+    store: C,
     cores: usize,
     fds: Vec<[Vec<OwnedFd>; 4]>,
     kcfg: KCfg,
     idle: Idle,
     cpus: Vec<usize>,
     shards: u32,
+    osd_dir: Option<std::path::PathBuf>,
     balance: bool,
     wake: bool,
     zplan: Arc<ZPlan>,
+    t0: Instant,
     #[cfg(feature = "rdma")] rdma: RdmaAddrs,
 ) -> i32 {
     if let Err(e) = osd::CoreSpec::new(0, cores, cores, shards) {
@@ -1336,15 +1016,13 @@ fn multi(
     // before the RDMA devices, their pinned memory and the control threads exist
     let mut all_queues = Vec::with_capacity(cores);
     for c in 0..cores {
-        match osd::nvmestore::core_queues(&ctrl, shards, c, cores) {
+        match store.queues(shards, c, cores) {
             Ok(q) => all_queues.push(q),
             Err(e) => return fail(e),
         }
     }
     #[cfg(feature = "spdk")]
-    if ctrl.is_spdk()
-        && let Err(e) = store_dma_budget(&ctrl, shards, cores)
-    {
+    if let Err(e) = store.dma_budget(shards, cores) {
         return fail(e);
     }
     // declared before the cores start, dropped after they ended (control threads outlive every verbs core)
@@ -1370,6 +1048,7 @@ fn multi(
         }));
     }
     let sig = stop_on_signals(wakes.as_ref().map(|w| w[0].clone()));
+    let enc = store.root_secret();
     let sh = Arc::new(Shared {
         wakes,
         b: Boot {
@@ -1378,9 +1057,11 @@ fn multi(
             cpus: cpus.clone(),
             nets: cores,
             shards,
+            data_dir: osd_dir,
+            enc,
             ingress: osd::input_credits(shards),
             boot: std::sync::OnceLock::new(),
-            t0: Instant::now(),
+            t0,
         },
         kcfg,
         idle,
@@ -1391,31 +1072,34 @@ fn multi(
     let sh2 = sh.clone();
     let running = rt::multi::spawn_osd_cores(cores, &cpus, 4096, shards as usize, move |cx| {
         let (id, stop) = (cx.id, cx.stop.clone());
-        let r = core_run(&sh2, cx);
+        let r = core_run::<C>(&sh2, cx);
         core_end(id, r, &sh2.b.boot, &sh2.sig, &stop, sh2.wakes.as_deref())
     });
     let codes = running.join();
     #[cfg(feature = "rdma")]
     drop(rdma_hub);
-    drop(ctrl);
+    drop(store);
     exit_code(&codes)
 }
 
 #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
-fn core_run(sh: &Shared, cx: rt::multi::CoreCtx<osd::XMsg>) -> Result<i32, String> {
+fn core_run<C: CoreBoot>(
+    sh: &Shared,
+    cx: rt::multi::CoreCtx<osd::XMsg>,
+) -> Result<i32, (i32, String)> {
     let id = cx.id;
-    let init = sh.inits.lock().map_err(|_| "poisoned")?[id]
+    let init = sh.inits.lock().map_err(|_| (1, "poisoned".to_owned()))?[id]
         .take()
-        .ok_or("core init taken twice")?;
+        .ok_or((1, "core init taken twice".to_owned()))?;
     let t0 = sh.b.t0;
-    let (mut osd, _obs): (Osd<Be>, _) = build_osd(&sh.b, id, init.queues, &cx.stop)?;
+    let (mut osd, _obs): (Osd<C::B>, _) = C::build(&sh.b, id, init.queues, &cx.stop)?;
     let stop = if id == 0 {
         sh.sig.clone()
     } else {
         cx.stop.clone()
     };
-    let mut net =
-        KNet::new(sh.kcfg.clone(), init.fds).map_err(|e| format!("kernel TCP startup: {e}"))?;
+    let mut net = KNet::new(sh.kcfg.clone(), init.fds)
+        .map_err(|e| (1, format!("kernel TCP startup: {e}")))?;
     if let Some(p) = init.place {
         net.set_place(p);
     }
@@ -1423,8 +1107,7 @@ fn core_run(sh: &Shared, cx: rt::multi::CoreCtx<osd::XMsg>) -> Result<i32, Strin
         net.set_spread(s);
     }
     if let Some(w) = &sh.wakes {
-        net.set_wake(w[id].clone());
-        osd.set_core_waker(w[id].clone());
+        set_core_wake(&mut net, &mut osd, &w[id]);
     }
     #[cfg(feature = "rdma")]
     if let Some(r) = init.rdma {
@@ -1455,6 +1138,7 @@ fn core_run(sh: &Shared, cx: rt::multi::CoreCtx<osd::XMsg>) -> Result<i32, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{cluster_configured, families, resolve_addrs, vip_warnings};
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| (*x).to_owned()).collect()
@@ -1510,6 +1194,20 @@ mod tests {
         assert_eq!(n(&p), ["192.168.1.7:0"]);
         assert_eq!(n(&c), ["192.168.1.7:0"]);
         assert!(families(&lc).unwrap().v6);
+    }
+
+    /// RDMA off: `start_rdma` takes the `None` arm, so the device/memlock path of the `Some` arm is not reached (no
+    /// `Device::open`, no verbs core, no control or async-event thread); the hub stays `None` and every core gets
+    /// `None` as its plane.
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn rdma_off_starts_no_device_and_no_thread() {
+        for cores in [1usize, 8] {
+            let (hub, planes) = start_rdma(None, cores).expect("RDMA off is not a failure");
+            assert!(hub.is_none());
+            assert_eq!(planes.len(), cores);
+            assert!(planes.iter().all(Option::is_none));
+        }
     }
 
     #[test]
@@ -1680,6 +1378,102 @@ mod tests {
         assert_eq!(p.ips[0].port(), 6830, "the flag wins with its port");
     }
 
+    /// An explicit address of a family `ms_bind_ipv4`/`ms_bind_ipv6` does not enable is refused at start (spec
+    /// ip-addressing.md 1, 2 step 3): the listener would otherwise bind a family the operator turned off, and the
+    /// started daemon would contradict its own config. Both roles, both spellings, and the enabled case stays accepted.
+    #[test]
+    fn explicit_address_of_a_disabled_family_is_refused() {
+        let addrs = host(&[("eth0", "10.78.0.11"), ("eth0", "fd00:77::11")]);
+        let v6only = netaddr::Families {
+            v4: false,
+            v6: true,
+            prefer_v4: false,
+        };
+        let lc = |k: &str, val: &str| vec![(k.to_owned(), val.to_owned())];
+        // IPv6 explicit, ms_bind_ipv6=false (the default)
+        let e = resolve_addrs(
+            &v(&[]),
+            &lc("public_addr", "[fd00:77::11]:6820"),
+            v4only(),
+            &addrs,
+            || None,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("public_addr '[fd00:77::11]:6820' is IPv6 but ms_bind_ipv6=false"),
+            "{e}"
+        );
+        // the flag is named when it is the source (the public role has its own address, so its pick is not what fails)
+        let e = resolve_addrs(
+            &v(&[
+                "--public-addr",
+                "10.78.0.11",
+                "--cluster-addr",
+                "fd00:77::11",
+            ]),
+            &[],
+            v4only(),
+            &addrs,
+            || None,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("--cluster-addr 'fd00:77::11' is IPv6 but ms_bind_ipv6=false"),
+            "{e}"
+        );
+        // IPv4 explicit, ms_bind_ipv4=false (the public role has a v6 address, so its pick is not what fails)
+        let e = resolve_addrs(
+            &v(&[]),
+            &[
+                ("public_addr".to_owned(), "fd00:77::11".to_owned()),
+                ("cluster_addr".to_owned(), "10.78.0.11".to_owned()),
+            ],
+            v6only,
+            &addrs,
+            || None,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("cluster_addr '10.78.0.11' is IPv4 but ms_bind_ipv4=false"),
+            "{e}"
+        );
+        // the matching family is accepted (and the cluster address falls back to the public one)
+        let (p, c) = resolve_addrs(
+            &v(&[]),
+            &lc("public_addr", "10.78.0.11"),
+            v4only(),
+            &addrs,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(
+            (n(&p), n(&c)),
+            (
+                vec!["10.78.0.11:0".to_owned()],
+                vec!["10.78.0.11:0".to_owned()]
+            )
+        );
+        let (p, _) = resolve_addrs(
+            &v(&["--public-addr", "[fd00:77::11]"]),
+            &[],
+            v6only,
+            &addrs,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(n(&p), ["[fd00:77::11]:0"]);
+        // dual-stack: the explicit address of one enabled family plus a network for the other stays accepted
+        let lce = vec![
+            ("public_addr".to_owned(), "10.78.0.11:6820".to_owned()),
+            (
+                "public_network".to_owned(),
+                "10.78.0.0/24, fd00:77::/64".to_owned(),
+            ),
+        ];
+        let (p, _) = resolve_addrs(&v(&[]), &lce, dual(false), &addrs, || None).unwrap();
+        assert_eq!(n(&p), ["[fd00:77::11]:6820", "10.78.0.11:6820"]);
+    }
+
     #[test]
     fn knet_flags_validate() {
         assert_eq!(knet_cfg(&v(&["--knet-bufs", "1024"])).unwrap().bufs, 1024);
@@ -1707,7 +1501,6 @@ mod tests {
         for (k, val) in [
             ("--knet-buf-kb", "5000000000"),
             ("--knet-buf-kb", "1"),
-            ("--knet-sockbuf-kb", "5000000000"),
             ("--knet-store-park", "100"),
             ("--knet-store-irq-park", "101"),
         ] {
@@ -1726,6 +1519,36 @@ mod tests {
                 .send_chunk,
             4 << 20
         );
+    }
+
+    /// The listener and socket setup reads its two setup-time Ceph options from the local config: `ms_tcp_rcvbuf`
+    /// (bytes, 0 = kernel autotuning) and `ms_tcp_listen_backlog` (never silently clamped).
+    #[test]
+    fn tcp_rcvbuf_and_listen_backlog_follow_the_config() {
+        let lc = |k: &str, v: &str| vec![(k.to_owned(), v.to_owned())];
+        assert_eq!(tcp_rcvbuf(&[]), Ok(0), "0 = kernel autotuning");
+        assert_eq!(tcp_rcvbuf(&lc("ms_tcp_rcvbuf", "0")), Ok(0));
+        assert_eq!(tcp_rcvbuf(&lc("ms_tcp_rcvbuf", "1048576")), Ok(1 << 20));
+        // the config stores the normalized byte count, a unit is still accepted
+        assert_eq!(tcp_rcvbuf(&lc("ms_tcp_rcvbuf", "8M")), Ok(8 << 20));
+        for bad in ["1.5G", "5G", "-1", "x"] {
+            let e = tcp_rcvbuf(&lc("ms_tcp_rcvbuf", bad)).unwrap_err();
+            assert!(e.contains("ms_tcp_rcvbuf"), "{bad}: {e}");
+        }
+        assert_eq!(listen_backlog(&[]), Ok(LISTEN_BACKLOG));
+        assert_eq!(
+            listen_backlog(&lc("ms_tcp_listen_backlog", "4096")),
+            Ok(4096)
+        );
+        // the conf file's dash spelling is the same option
+        assert_eq!(
+            listen_backlog(&lc("ms-tcp-listen-backlog", "1024")),
+            Ok(1024)
+        );
+        for bad in ["0", "-1", "abc", "4294967296"] {
+            let e = listen_backlog(&lc("ms_tcp_listen_backlog", bad)).unwrap_err();
+            assert!(e.contains("ms_tcp_listen_backlog"), "{bad}: {e}");
+        }
     }
 
     /// Public on eth0/eth1 plus cluster on eth0: one entry per NIC (NIC walk, WARN line and IRQ list stay single).
@@ -1771,6 +1594,13 @@ mod tests {
         assert!(peer_steer(&v(&["--knet-peer-cores", "x"]), 4, &Steer::Hash).is_err());
         assert!(peer_steer(&v(&["--knet-peer-cores", "0"]), 4, &Steer::Hash).is_err());
         assert!(peer_steer(&v(&["--knet-peer-steer", "yes"]), 4, &Steer::Hash).is_err());
+    }
+
+    /// The lab `--data` store runs through the same launcher as a device OSD: it has no shards, so no device queues.
+    #[cfg(feature = "lab")]
+    #[test]
+    fn the_lab_store_boots_without_device_queues() {
+        assert!(LabBoot.queues(1, 0, 1).unwrap().is_empty());
     }
 
     #[test]

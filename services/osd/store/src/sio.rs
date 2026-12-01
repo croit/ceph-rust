@@ -51,14 +51,136 @@ impl Stall {
     }
 
     /// True (and loud) once the wait made no progress for [`STALL_SECS`]; the first check after progress starts the
-    /// stretch.
-    pub(crate) fn expired(&mut self, ctx: std::fmt::Arguments) -> bool {
+    /// stretch. `ctx` is formatted only when the line prints.
+    pub(crate) fn expired(&mut self, ctx: impl std::fmt::Display) -> bool {
         let since = *self.since.get_or_insert_with(std::time::Instant::now);
         let e = since.elapsed().as_secs() >= STALL_SECS;
         if e {
             eprintln!("WARNING TIMEOUT {} exceeded {STALL_SECS}s ({ctx})", self.op);
         }
         e
+    }
+}
+
+/// What a blocking store wait of this thread waits for (adr 0754-store-waits-drive-the-core). The innermost wait
+/// publishes it to the thread's liveness slot ([`bind_wait_slot`]) while it runs, so a core that stops beating names
+/// the wait it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Wait {
+    /// Not in a blocking store wait.
+    None = 0,
+    /// A blocking commit's durable ack.
+    CommitAck,
+    /// The shard's log durable up to a target (`Store::sync`, repair, omap engine drain).
+    Durable,
+    /// A forced checkpoint.
+    Checkpoint,
+    /// A tree page load (blocking read or staging).
+    PageMiss,
+    /// Data a staged op reads back while its write is in flight.
+    DataDurable,
+    /// A synchronous data read.
+    ReadData,
+    /// A device queue slot or IO memory for a synchronous read.
+    ReadSlot,
+    /// Allocation / WAL room of a blocking txn (`Busy`, `WalFull`).
+    Backpressure,
+    /// Page loads of a cold barrier.
+    PageLoads,
+    /// An offline repair step.
+    Repair,
+    /// The omap engine's flush (format upgrade, SplinterDB drain).
+    OmapFlush,
+}
+
+impl Wait {
+    const ALL: [Wait; 12] = [
+        Wait::None,
+        Wait::CommitAck,
+        Wait::Durable,
+        Wait::Checkpoint,
+        Wait::PageMiss,
+        Wait::DataDurable,
+        Wait::ReadData,
+        Wait::ReadSlot,
+        Wait::Backpressure,
+        Wait::PageLoads,
+        Wait::Repair,
+        Wait::OmapFlush,
+    ];
+
+    /// The wait a liveness slot holds (an unknown value reads as `None`).
+    pub fn from_u8(v: u8) -> Wait {
+        Self::ALL.get(v as usize).copied().unwrap_or(Wait::None)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Wait::None => "none",
+            Wait::CommitAck => "commit ack",
+            Wait::Durable => "log durable",
+            Wait::Checkpoint => "checkpoint",
+            Wait::PageMiss => "tree page miss",
+            Wait::DataDurable => "data durable",
+            Wait::ReadData => "data read",
+            Wait::ReadSlot => "read slot",
+            Wait::Backpressure => "txn backpressure",
+            Wait::PageLoads => "page loads",
+            Wait::Repair => "repair",
+            Wait::OmapFlush => "omap flush",
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_SLOT: std::cell::Cell<Option<&'static std::sync::atomic::AtomicU8>> =
+        const { std::cell::Cell::new(None) };
+    /// The innermost blocking store wait of this thread and the shard it runs for ([`note_wait`]).
+    static WAIT_NOW: std::cell::Cell<(Wait, Option<u32>)> =
+        const { std::cell::Cell::new((Wait::None, None)) };
+}
+
+/// Publish this thread's blocking store waits to `slot` (the OSD binds each core thread to its liveness entry).
+pub fn bind_wait_slot(slot: &'static std::sync::atomic::AtomicU8) {
+    WAIT_SLOT.with(|s| s.set(Some(slot)));
+}
+
+/// The innermost blocking store wait of this thread and the shard it runs for (`None` = outside one, or one of no
+/// single shard). Feeds the stall reports of a [`Sio`] IO a wait drives.
+fn current_wait() -> (Wait, Option<u32>) {
+    WAIT_NOW.with(|s| s.get())
+}
+
+/// A published wait; dropping it restores the enclosing one.
+pub(crate) struct WaitNote {
+    /// The liveness slot and its previous value (unbound threads publish nothing).
+    slot: Option<(&'static std::sync::atomic::AtomicU8, u8)>,
+    /// The enclosing wait of the thread.
+    prev: (Wait, Option<u32>),
+}
+
+/// Publish `w` as this thread's current blocking wait until the returned note drops.
+pub(crate) fn note_wait(w: Wait) -> WaitNote {
+    note_wait_on(w, None)
+}
+
+/// As [`note_wait`], naming the shard the wait runs for: the stall reports of the [`Sio`] IO it drives name it.
+pub(crate) fn note_wait_on(w: Wait, shard: Option<u32>) -> WaitNote {
+    use std::sync::atomic::Ordering::Relaxed;
+    let slot = WAIT_SLOT
+        .with(|s| s.get())
+        .map(|slot| (slot, slot.swap(w as u8, Relaxed)));
+    let prev = WAIT_NOW.with(|s| s.replace((w, shard)));
+    WaitNote { slot, prev }
+}
+
+impl Drop for WaitNote {
+    fn drop(&mut self) {
+        if let Some((slot, prev)) = self.slot {
+            slot.store(prev, std::sync::atomic::Ordering::Relaxed);
+        }
+        WAIT_NOW.with(|s| s.set(self.prev));
     }
 }
 
@@ -82,9 +204,10 @@ impl From<Fail> for StoreError {
             Fail::Submit(SubmitError::Unsupported) => {
                 StoreError::Invalid("sio: IO not supported by the device")
             }
-            Fail::Submit(SubmitError::QueueFull | SubmitError::Dead) | Fail::Stuck => {
-                StoreError::Io(IoError::Aborted)
-            }
+            Fail::Submit(
+                SubmitError::QueueFull | SubmitError::NoIoBuffer(_) | SubmitError::Dead,
+            )
+            | Fail::Stuck => StoreError::Io(IoError::Aborted),
         }
     }
 }
@@ -94,6 +217,46 @@ struct Job {
     off_blk: usize,
     lba: u64,
     nlba: u32,
+}
+
+/// The context of a [`Sio::drive`] stall report: the blocking store wait the IO runs in (label, shard), `why` the wait
+/// is short, the IO in flight and the jobs left.
+struct StallCtx {
+    /// The innermost blocking store wait of this thread (`Wait::None` = outside one).
+    wait: Wait,
+    /// The shard the wait runs for.
+    shard: Option<u32>,
+    why: &'static str,
+    inflight: usize,
+    left: usize,
+}
+
+impl std::fmt::Display for StallCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.wait != Wait::None {
+            write!(f, "{}, ", self.wait.name())?;
+        }
+        if let Some(i) = self.shard {
+            write!(f, "shard {i}, ")?;
+        }
+        write!(
+            f,
+            "{}, {} in flight, {} jobs left; still waiting",
+            self.why, self.inflight, self.left
+        )
+    }
+}
+
+/// [`StallCtx`] of this thread's current wait.
+fn stall_ctx(why: &'static str, inflight: usize, left: usize) -> StallCtx {
+    let (wait, shard) = current_wait();
+    StallCtx {
+        wait,
+        shard,
+        why,
+        inflight,
+        left,
+    }
 }
 
 impl<'a, D: BlockDev, C: Clock> Sio<'a, D, C> {
@@ -259,7 +422,8 @@ impl<'a, D: BlockDev, C: Clock> Sio<'a, D, C> {
     /// device or jobs left with nothing in flight that the device takes no more fail the call: it never returns `Ok` with
     /// work undone. Refused memory is backpressure, never a failure: memory held without IO in flight stays within the
     /// budget's read gate, so IO in flight elsewhere returns it; the wait reports each `stall` stretch (`WARNING
-    /// TIMEOUT`) and goes on. It never returns with IO in flight on a live device either: tags are per-call job indexes,
+    /// TIMEOUT`, naming the blocking store wait and its shard, the IO in flight, the jobs left) and goes on. It never
+    /// returns with IO in flight on a live device either: tags are per-call job indexes,
     /// so an abandoned IO would complete into a later call's request (or into the shard's completion stream of the same
     /// queue). Progress of this wait = a completion (a submit only fills the queue). A stretch of `stall` without one
     /// is reported (`WARNING TIMEOUT`) and the wait goes on: a slow device ends it with the completion, a failing one
@@ -288,8 +452,10 @@ impl<'a, D: BlockDev, C: Clock> Sio<'a, D, C> {
                         inflight += 1;
                     }
                     Err(rej) => {
-                        if rej.err != SubmitError::QueueFull {
-                            fail = Some(Fail::Submit(rej.err));
+                        match rej.err {
+                            SubmitError::NoIoBuffer(_) => short = true,
+                            SubmitError::QueueFull => {}
+                            err => fail = Some(Fail::Submit(err)),
                         }
                         break;
                     }
@@ -302,10 +468,13 @@ impl<'a, D: BlockDev, C: Clock> Sio<'a, D, C> {
                     return Err(Fail::Submit(SubmitError::Dead));
                 }
                 if inflight == 0 && short && fail.is_none() {
-                    // memory comes back from IO in flight on other cores (adr 0175 am. 4): report each stretch, wait on
-                    if stall.expired(format_args!(
-                        "no DMA buffer within the budget, nothing in flight, {} of {njobs} jobs left; still waiting",
-                        njobs - next
+                    // Each idle round gives back this shard's own pooled DMA (`clk.idle` drives only the siblings, this
+                    // shard is split out of it); the rest returns from IO in flight on other cores (adr 0175 am. 4).
+                    self.dev.release_pooled();
+                    if stall.expired(stall_ctx(
+                        "no DMA buffer within the budget",
+                        inflight,
+                        njobs - next,
                     )) {
                         stall.progress();
                     }
@@ -325,10 +494,7 @@ impl<'a, D: BlockDev, C: Clock> Sio<'a, D, C> {
                     break;
                 }
                 // report, then the next stretch starts: never abandon IO of a live device
-                if stall.expired(format_args!(
-                    "{inflight} in flight, {} of {njobs} jobs left; still waiting",
-                    njobs - next
-                )) {
+                if stall.expired(stall_ctx("no completion", inflight, njobs - next)) {
                     stall.progress();
                 }
                 let h = self.dev.next_deadline();
@@ -385,6 +551,8 @@ mod tests {
         inner: SimDev,
         /// Result of every read/write/write-zeroes submit when set (the IO is not queued).
         refuse: Option<SubmitError>,
+        /// The shard's pooled DMA is held: in-flight IO buffers are refused until `release_pooled` returns them.
+        pooled: bool,
     }
 
     impl BlockDev for Stub {
@@ -394,6 +562,15 @@ mod tests {
         }
         fn alloc_buf(&mut self, len: usize) -> Vec<u8> {
             self.inner.alloc_buf(len)
+        }
+        fn try_alloc_io_uninit(&mut self, len: usize) -> Option<Vec<u8>> {
+            if self.pooled {
+                return None;
+            }
+            Some(self.inner.alloc_buf_uninit(len))
+        }
+        fn release_pooled(&mut self) {
+            self.pooled = false;
         }
         fn queue_space(&self) -> usize {
             self.inner.queue_space()
@@ -447,6 +624,7 @@ mod tests {
         let stub = Stub {
             inner: disk.queue(),
             refuse: None,
+            pooled: false,
         };
         (disk, stub, SimClock::default())
     }
@@ -539,6 +717,15 @@ mod tests {
         struct NoWz(Stub);
         impl BlockDev for NoWz {
             type Buf = Vec<u8>;
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+            fn note_pass(&mut self, now: u64) {
+                self.0.note_pass(now);
+            }
+            fn oldest_in_flight(&self) -> Option<nvme::OldestIo> {
+                self.0.oldest_in_flight()
+            }
             fn geometry(&self) -> Geometry {
                 self.0.geometry()
             }
@@ -651,6 +838,15 @@ mod tests {
 
     impl BlockDev for Slow {
         type Buf = Vec<u8>;
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn note_pass(&mut self, now: u64) {
+            self.inner.note_pass(now);
+        }
+        fn oldest_in_flight(&self) -> Option<nvme::OldestIo> {
+            self.inner.oldest_in_flight()
+        }
         fn geometry(&self) -> Geometry {
             self.inner.geometry()
         }
@@ -766,5 +962,67 @@ mod tests {
         assert_eq!(r, Ok(()));
         assert_eq!(disk.stats().refused_io_bufs, 55);
         assert_eq!(got, data[..BLK]);
+    }
+
+    /// STORE-6: the stall report of a blocking `Sio` IO names the caller's wait, its shard and the IO in flight, both
+    /// with memory refused and with IO outstanding; outside a store wait only the IO itself is named.
+    #[test]
+    fn the_stall_report_names_the_wait_the_shard_and_the_io_in_flight() {
+        let note = note_wait_on(Wait::Checkpoint, Some(3));
+        let s = stall_ctx("no completion", 2, 5).to_string();
+        assert!(s.contains("checkpoint"), "{s}");
+        assert!(s.contains("shard 3"), "{s}");
+        assert!(s.contains("2 in flight"), "{s}");
+        assert!(s.contains("5 jobs left; still waiting"), "{s}");
+        let s = stall_ctx("no DMA buffer within the budget", 0, 4).to_string();
+        assert!(
+            s.contains("checkpoint, shard 3, no DMA buffer within the budget, 0 in flight"),
+            "{s}"
+        );
+        drop(note);
+        let bare = stall_ctx("no completion", 1, 2).to_string();
+        assert_eq!(
+            bare,
+            "no completion, 1 in flight, 2 jobs left; still waiting"
+        );
+    }
+
+    /// Virtual clock that ends a wait which never makes progress in a panic instead of a hang.
+    struct FuseClock {
+        t: Nanos,
+        idles: usize,
+    }
+
+    impl Clock for FuseClock {
+        fn wall_time(&self) -> bool {
+            false
+        }
+        fn now(&mut self) -> Nanos {
+            self.t
+        }
+        fn idle(&mut self, hint: Option<Nanos>) {
+            self.idles += 1;
+            assert!(self.idles <= 10_000, "idle round without progress");
+            self.t = hint.map_or(self.t + 1_000, |h| h.max(self.t + 1));
+        }
+    }
+
+    /// STORE-5: with nothing in flight the memory the budget refuses can be the waiting shard's own pooled DMA, which
+    /// `clk.idle` does not return (it drives only the other shards). Every idle round of `drive` releases it, so a sync
+    /// IO completes instead of waiting for itself forever.
+    #[test]
+    fn sync_io_with_nothing_in_flight_returns_pooled_memory() {
+        let disk = SimDisk::new(SimConfig::new(4 << 20));
+        let mut dev = Stub {
+            inner: disk.queue(),
+            refuse: None,
+            pooled: true,
+        };
+        let mut clk = FuseClock { t: 0, idles: 0 };
+        let data = vec![0x5au8; 3 * BLK];
+        let mut io = Sio::new(&mut dev, &mut clk);
+        io.write_one(2, &data).unwrap();
+        assert_eq!(io.read_one(2, 3).unwrap(), data);
+        assert!(!io.dev.pooled, "the pooled memory was not returned");
     }
 }

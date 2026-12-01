@@ -14,6 +14,7 @@
 //! Workers (one thread + one `Probe` each, no shared locks on the hot path) keep per-second histograms
 //! and ship them once per second over a channel to the main thread.
 
+use crate::Failure;
 use crate::client::{Done, Opts, Probe, Target};
 use crate::script::ScriptMsg;
 use opwire::{KvMap, OmapValsOut, OsdOp, op as code};
@@ -512,8 +513,7 @@ impl Rec {
 fn connect(o: &Opts, c: &Cfg, t_secs: f64) -> Result<(Probe, i64), String> {
     let mut o = o.clone();
     o.timeout = Duration::from_secs_f64(t_secs);
-    let mut p = Probe::connect(o)?;
-    p.idle_sleep = Duration::from_micros(100);
+    let p = Probe::connect(o)?;
     let id = p
         .osdmap()
         .pool_id_by_name(&c.pool)
@@ -1113,7 +1113,7 @@ pub(crate) fn secs(
 }
 
 /// Entry point of `oprobe omapbench ...` (`a` = remaining args, `pool` = the global -p).
-pub fn cli(mut a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn cli(mut a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let scale: f64 = num(&mut a, "--scale", 1.0)?;
     let sc = |n: u64| ((n as f64 * scale).round() as u64).max(1);
     let now = std::time::SystemTime::now()
@@ -1155,17 +1155,19 @@ pub fn cli(mut a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
             Some("session") => Warm::Session,
             Some("object") => Warm::Object,
             Some(x) => {
-                return Err(format!(
+                return Err(Failure::Usage(format!(
                     "omapbench: --pop-warm none|session|object, not '{x}'"
-                ));
+                )));
             }
         },
         out: PathBuf::from(take(&mut a, "--outdir")?.unwrap_or_else(|| "omapbench-out".into())),
     };
     if let Some(x) = a.first() {
-        return Err(format!("omapbench: unknown argument '{x}'\n{HELP}"));
+        return Err(Failure::Usage(format!(
+            "omapbench: unknown argument '{x}'\n{HELP}"
+        )));
     }
-    run(&o, c)
+    run(&o, c).map_err(Failure::Runtime)
 }
 
 fn run(o: &Opts, c: Cfg) -> Result<ExitCode, String> {

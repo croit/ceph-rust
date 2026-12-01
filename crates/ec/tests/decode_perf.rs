@@ -91,7 +91,7 @@ fn ordered_keys_preserve_reconstruction_and_duplicate_outputs() {
 }
 
 #[test]
-#[ignore = "local decode setup and region benchmark"]
+#[ignore = "T4: local decode setup and region benchmark"]
 fn perf_repeated_decode() {
     for len in [32, 4096] {
         let code = Codec::new(Kind::IsaVan, 8, 3);

@@ -627,7 +627,13 @@ pub struct IntervalInput<'a> {
     pub new: &'a Mapping,
     pub lastmap: &'a dyn OsdMapView,
     pub newmap: &'a dyn OsdMapView,
+    /// The pool's recoverable predicate ([`Recoverable`]), applied to the old acting set.
+    pub recoverable: Recoverable<'a>,
 }
+
+/// Could a PG serve all its data from these shards? Replicated: any member; EC: the code can rebuild every chunk
+/// from them (minimum_to_decode of all chunks), which for non-MDS codes (shec, lrc) is more than "at least k".
+pub type Recoverable<'a> = &'a dyn Fn(&BTreeSet<PgShard>) -> bool;
 
 impl std::fmt::Debug for IntervalInput<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -649,18 +655,10 @@ pub fn check_new_interval(past: &mut PastIntervals, inp: &IntervalInput<'_>) -> 
     if first > last {
         return None;
     }
-    let live = inp
-        .old
-        .acting
-        .iter()
-        .filter(|o| **o != NONE_OSD && **o >= 0)
-        .count() as u32;
+    let old_acting: BTreeSet<PgShard> = to_shards(&inp.old.acting, old_pool.is_erasure).collect();
+    let live = old_acting.len() as u32;
     let primary = inp.old.acting_primary;
-    let could_go_active = if old_pool.is_erasure {
-        live >= old_pool.ec_k
-    } else {
-        live > 0
-    };
+    let could_go_active = (inp.recoverable)(&old_acting);
     // stretch.md 6: a stretch pool's interval went rw only if its acting vector passed can_peer under the old pool
     // and the old map's buckets
     let maybe_went_rw = if live == 0
@@ -709,11 +707,13 @@ pub struct PriorSet {
 }
 
 impl PriorSet {
-    /// `min_present`: replicated 1; EC: k. `up`/`acting`: the PG's current mapping.
+    /// `recoverable`: the pool's predicate over the present members of a past interval (up now or declared lost
+    /// after it started); an interval whose present members fail it while some member is down marks the PG down.
+    /// `up`/`acting`: the PG's current mapping.
     pub fn build(
         past: &PastIntervals,
         ec: bool,
-        min_present: usize,
+        recoverable: Recoverable<'_>,
         les: u32,
         up: &[i32],
         acting: &[i32],
@@ -731,21 +731,21 @@ impl PriorSet {
             }
         }
         for iv in past.intervals_since(les) {
-            let mut present = 0usize;
+            let mut present = BTreeSet::new();
             let mut blockers = BTreeMap::new();
             for m in &iv.acting {
                 let o = m.osd;
                 if map.is_up(o) {
-                    present += 1;
+                    present.insert(*m);
                 } else if !map.exists(o) {
                     // DNE: ignored
                 } else if map.lost_at(o) > iv.first {
-                    present += 1; // declared lost by the admin
+                    present.insert(*m); // declared lost by the admin
                 } else {
                     blockers.insert(o, map.lost_at(o));
                 }
             }
-            if present < min_present && !blockers.is_empty() {
+            if !recoverable(&present) && !blockers.is_empty() {
                 ps.pg_down = true;
                 ps.blocked_by.extend(blockers);
             }

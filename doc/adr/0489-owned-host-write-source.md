@@ -46,8 +46,8 @@ uncertainty preserves DMA ownership when the provider completion is lost.
 - + The default SEND build retains its access policy and accounting.
 - - Faults with uncertain WRITE retirement and abandoned pending handles
   permanently retain registered memory and the device in the process.
-- - No remote application receipt, integrity proof, RADOS placement, GPU or
-  NIXL support follows from this sender primitive.
+- - No remote application receipt, integrity proof, RADOS placement or GPU
+  support follows from this sender primitive.
 
 ## Alternatives
 

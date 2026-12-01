@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -63,12 +63,8 @@ impl Bootstrap {
                 request,
             });
         }
-        if self.state != BootstrapState::Ready {
-            return Err(RejectedMonitorCommand {
-                reason: MonitorCommandError::NotReady,
-                request,
-            });
-        }
+        // Accepted while hunting: the command waits for the next authenticated session, bounded
+        // by its own deadline (stock rados_mon_command waits for a session up to the timeout).
         let now = self.control_now();
         let queue = &mut self.commands.as_mut().unwrap().queue;
         if let Err(reason) = queue.progress(now, 0) {
@@ -136,7 +132,8 @@ impl Bootstrap {
             return;
         };
         let sent = match &mut self.monitor {
-            Some(mon) => mon.try_send_commands_once(dispatch.commands, dispatch.input),
+            // The monitor's MMonCommand carries its input as its own buffer.
+            Some(mon) => mon.try_send_commands_once(dispatch.commands, dispatch.input.into()),
             None => Err(MonSendError::NoSession),
         };
         let queue = &mut self.commands.as_mut().unwrap().queue;
@@ -149,14 +146,20 @@ impl Bootstrap {
                     queue.stop(MonitorCommandError::Protocol);
                 }
             }
+            // No session yet: nothing was sent, so the command stays queued for the next
+            // authenticated session and the dispatch loop stops.
+            Err(MonSendError::NoSession) => {
+                if queue.handoff_deferred(dispatch.token).is_err() {
+                    queue.stop(MonitorCommandError::Protocol);
+                }
+                return;
+            }
             Err(error) => {
                 let reason = match error {
-                    MonSendError::NoSession => MonitorCommandError::NotReady,
                     MonSendError::IdentityExhausted => MonitorCommandError::Identity,
-                    MonSendError::Rejected => MonitorCommandError::Transport,
+                    _ => MonitorCommandError::Transport,
                 };
-                let _ =
-                    queue.handoff_failed(dispatch.token, reason, error != MonSendError::NoSession);
+                let _ = queue.handoff_failed(dispatch.token, reason);
             }
         }
         self.monitor_commands_detach(work);
@@ -196,7 +199,9 @@ impl Bootstrap {
     }
     pub(super) fn monitor_commands_lost(&mut self) {
         if let Some(control) = &mut self.commands {
-            control.queue.fail_pending(MonitorCommandError::MonitorLost);
+            // Stock MonClient resends pending commands: the lost session's hand-offs and still
+            // queued commands both wait for the next session under their original deadline.
+            control.queue.resend_inflight();
         }
         self.monitor_commands_detach(usize::MAX);
     }
@@ -232,6 +237,39 @@ mod tests {
         b.state = BootstrapState::Ready;
         b
     }
+    /// A composition fixture with a held map: `can_sleep` needs a learned map/FSID.
+    fn ready_fixture() -> Bootstrap {
+        const FSID: denc::types::Uuid = denc::types::Uuid([7; 16]);
+        let mut b = fixture();
+        let mut cfg = monc::Config::new("client.command", None);
+        let mut monmap =
+            monc::monmap_from_addrs(&monc::parse_mon_host("v2:127.0.0.1:3300").unwrap());
+        monmap.fsid = FSID;
+        cfg.initial_monmap = Some(monmap);
+        let mut mon = monc::MonClient::new(cfg);
+        let mut map = osdmap::OsdMap::default();
+        map.fsid = FSID;
+        map.epoch = 4;
+        mon.set_osdmap(map);
+        b.monitor = Some(mon);
+        b.fsid = Some(FSID);
+        b.identity = Some(9);
+        b
+    }
+    /// RADOS-5: a command queued while the monitor is not ready may sleep; its own deadline is the
+    /// wake, and the next ready monitor makes the dispatch runnable again.
+    #[test]
+    fn a_queued_command_sleeps_while_the_monitor_is_not_ready() {
+        let mut b = ready_fixture();
+        b.enable_monitor_commands(limits(), 4).unwrap();
+        assert!(b.can_sleep());
+        b.state = BootstrapState::Hunting;
+        b.submit_monitor_command(request(), 100).unwrap();
+        assert!(b.can_sleep());
+        assert_eq!(b.next_timer(), Some(Duration::from_micros(100)));
+        b.state = BootstrapState::Ready;
+        assert!(!b.can_sleep(), "a ready monitor can hand the command off");
+    }
     fn limits() -> MonitorCommandLimits {
         MonitorCommandLimits {
             slots: 4,
@@ -243,7 +281,7 @@ mod tests {
     fn request() -> MonitorCommandRequest {
         MonitorCommandRequest {
             commands: vec!["{}".into()],
-            input: vec![],
+            input: bytes::Bytes::new(),
         }
     }
     fn take(b: &mut Bootstrap) -> crate::MonitorCommandCompletion {
@@ -280,16 +318,98 @@ mod tests {
         b.submit_monitor_command(request(), 100).unwrap();
         assert!(!b.can_sleep());
         assert_eq!(b.next_timer(), Some(Duration::from_micros(100)));
+        // No session: the command waits instead of failing with NotReady.
         b.monitor_commands_dispatch(4);
+        assert_eq!(b.poll_monitor_commands_into(&mut [None]), 0);
+        assert_eq!(b.commands.as_ref().unwrap().queue.outstanding(), 1);
+        // Its own absolute deadline still ends the wait, reported as a loud timeout.
+        b.last_now = Duration::from_micros(100);
+        b.monitor_commands_progress(4);
         assert!(matches!(
             take(&mut b).outcome,
             MonitorCommandOutcome::Failed {
-                error: MonitorCommandError::NotReady,
+                error: MonitorCommandError::Deadline,
                 possibly_sent: false
             }
         ));
         assert!(b.can_sleep());
     }
+    /// RADOS-2: a command submitted while the client is still hunting waits for the session
+    /// (stock rados_mon_command) instead of failing with NotReady.
+    #[test]
+    fn submit_while_hunting_waits_for_ready_and_the_session() {
+        let mut b = fixture();
+        b.enable_monitor_commands(limits(), 4).unwrap();
+        b.state = BootstrapState::Hunting;
+        let token = b.submit_monitor_command(request(), 100).unwrap();
+        b.monitor_commands_dispatch(4);
+        assert_eq!(b.poll_monitor_commands_into(&mut [None]), 0);
+        b.state = BootstrapState::Ready;
+        b.monitor_commands_dispatch(4);
+        assert_eq!(b.poll_monitor_commands_into(&mut [None]), 0);
+        let dispatch = b.commands.as_mut().unwrap().queue.next_dispatch(4).unwrap();
+        assert_eq!(dispatch.token, token);
+        b.commands
+            .as_mut()
+            .unwrap()
+            .queue
+            .mark_dispatched(token, 8)
+            .unwrap();
+        assert!(
+            b.monitor_event(monc::MonEvent::CommandOnceReply {
+                tid: 8,
+                version: 4,
+                r: 0,
+                rs: "ok".into(),
+                cmd: vec!["{}".into()],
+                data: vec![],
+            })
+            .is_none()
+        );
+        let done = take(&mut b);
+        assert_eq!(done.token, token);
+        assert!(matches!(
+            done.outcome,
+            MonitorCommandOutcome::Reply(MonitorCommandReply { result: 0, .. })
+        ));
+    }
+    /// RADOS-1/RADOS-3: a lost session retires neither its handed-off commands nor the queued
+    /// ones; both are sent on the next session and complete normally (stock MonClient resend).
+    #[test]
+    fn loss_keeps_queued_and_handed_off_commands_for_the_next_session() {
+        let mut b = fixture();
+        b.enable_monitor_commands(limits(), 4).unwrap();
+        let handed = flight(&mut b, 1);
+        let queued = b.submit_monitor_command(request(), 100).unwrap();
+        b.monitor_commands_lost();
+        assert_eq!(b.poll_monitor_commands_into(&mut [None]), 0);
+        assert_eq!(b.commands.as_ref().unwrap().queue.outstanding(), 2);
+        let mut tokens = Vec::new();
+        for tid in [8, 9] {
+            let dispatch = b.commands.as_mut().unwrap().queue.next_dispatch(4).unwrap();
+            b.commands
+                .as_mut()
+                .unwrap()
+                .queue
+                .mark_dispatched(dispatch.token, tid)
+                .unwrap();
+            assert!(
+                b.monitor_event(monc::MonEvent::CommandOnceReply {
+                    tid,
+                    version: 4,
+                    r: 0,
+                    rs: "ok".into(),
+                    cmd: vec!["{}".into()],
+                    data: vec![],
+                })
+                .is_none()
+            );
+            tokens.push(take(&mut b).token);
+        }
+        assert!(tokens.contains(&handed));
+        assert!(tokens.contains(&queued));
+    }
+
     #[test]
     fn daemon_command_routing_keeps_internal_command_replies_and_losses() {
         use monc::MonEvent;
@@ -316,6 +436,17 @@ mod tests {
             b.monitor_event(MonEvent::CommandOnceLost { tid: 9 })
                 .is_none()
         );
+        // The lost correlation is resent instead of failing the command.
+        assert_eq!(b.poll_monitor_commands_into(&mut [None]), 0);
+        let dispatch = b.commands.as_mut().unwrap().queue.next_dispatch(4).unwrap();
+        assert_eq!(dispatch.token, token);
+        b.commands
+            .as_mut()
+            .unwrap()
+            .queue
+            .mark_dispatched(token, 11)
+            .unwrap();
+        assert!(b.monitor_event(reply(11)).is_none());
         assert_eq!(take(&mut b).token, token);
         assert!(matches!(
             b.monitor_event(MonEvent::CommandOnceLost { tid: 10 }),
@@ -371,29 +502,37 @@ mod tests {
         ));
     }
     #[test]
-    fn loss_detaches_current_requests_and_close_terminalizes_once() {
+    fn loss_keeps_requests_and_close_terminalizes_once() {
         let mut b = fixture();
         b.enable_monitor_commands(limits(), 4).unwrap();
         flight(&mut b, 1);
+        b.submit_monitor_command(request(), 100).unwrap();
         b.monitor_commands_lost();
-        assert!(matches!(
-            take(&mut b).outcome,
-            MonitorCommandOutcome::Failed {
-                error: MonitorCommandError::MonitorLost,
-                possibly_sent: true
-            }
-        ));
-        let token = b.submit_monitor_command(request(), 100).unwrap();
+        // Neither the handed-off nor the never-sent command is finished by the loss.
+        assert_eq!(b.poll_monitor_commands_into(&mut [None]), 0);
+        assert_eq!(b.commands.as_ref().unwrap().queue.outstanding(), 2);
         b.close();
-        let done = take(&mut b);
-        assert_eq!(done.token, token);
-        assert!(matches!(
-            done.outcome,
-            MonitorCommandOutcome::Failed {
-                error: MonitorCommandError::Closed,
-                possibly_sent: false
-            }
-        ));
+        let mut out = [None, None, None];
+        assert_eq!(b.poll_monitor_commands_into(&mut out), 2);
+        let mut sent = out
+            .into_iter()
+            .flatten()
+            .map(|done| match done.outcome {
+                MonitorCommandOutcome::Failed {
+                    error: MonitorCommandError::Closed,
+                    possibly_sent,
+                } => (MonitorCommandError::Closed, possibly_sent),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        sent.sort_by_key(|(_, possibly_sent)| *possibly_sent);
+        assert_eq!(
+            sent,
+            [
+                (MonitorCommandError::Closed, false),
+                (MonitorCommandError::Closed, true)
+            ]
+        );
         assert_eq!(b.poll_monitor_commands_into(&mut [None]), 0);
         assert_eq!(b.monitor_command_error(), Some(MonitorCommandError::Closed));
     }

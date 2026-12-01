@@ -6,18 +6,22 @@
 //! Multi-shard object store: routing, mount, the public txn/read API.
 
 use super::keys::*;
+use super::onode::{CollInfo, LINK_ATTR};
 use super::shardio::{
-    BUILD_SESSION, CacheDropped, MEDIA_SESSION, STAGE_SESSION, ShardStore, TREE_MISS,
+    BUILD_SESSION, CacheDropped, CoreClk, CoreClock, JOB_SESSION, LEASE_SESSION, MEDIA_SESSION,
+    PfAdm, RUN_MISS, STAGE_SESSION, SWEEP_NS, ShardStore, TREE_MISS,
 };
 pub use super::stage::ScrubResult;
-use super::stage::{Built, Saved, Slot, Stage};
+use super::stage::{Built, Saved, Shared, Slot, Stage};
 use super::txn::{OTxn, TOp};
 use super::{KvList, ObjError, Result};
 use crate::BLK;
-use crate::dev::{BlockDev, Clock, IoBuf};
+use crate::dev::{BlockDev, Clock, IoBuf, PlainRoute};
 use crate::error::StoreError;
-use crate::layout::{Superblock, read_super};
-use crate::shard::{AllocClass, Shard, ShardCfg, ShardMem, Txn};
+use crate::layout::{ShardDir, Superblock};
+use crate::mounting::Mounting;
+use crate::shard::{AllocClass, CommitState, Shard, ShardCfg, ShardMem, SuperDone, Txn};
+use crate::sio::Wait;
 use crate::space::{self, Ask, Cost};
 use crate::wal::ReplayStats;
 use bytes::Bytes;
@@ -55,10 +59,32 @@ impl PreTicket {
     }
 }
 
+/// A fingerprint of store progress ([`Store::progress`]): unchanged = nothing a refused read could wait for moved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    ios: u64,
+    free: u64,
+    released: u64,
+    queued: usize,
+    wake: bool,
+}
+
+impl Progress {
+    /// The fingerprint as words (a store-agnostic caller compares them, adr 0756 step 7).
+    pub fn words(&self) -> [u64; 5] {
+        [
+            self.ios,
+            self.free,
+            self.released,
+            self.queued as u64,
+            u64::from(self.wake),
+        ]
+    }
+}
+
 #[derive(Debug)]
 pub struct QueueBuildContext {
     si: usize,
-    session: Option<(u64, u64)>,
     reads: (bool, bool),
 }
 
@@ -70,15 +96,55 @@ pub struct QueueBuildContext {
 pub trait QueueBuilder<D: BlockDev, C: Clock> {
     fn build(&mut self, store: &mut Store<D, C>) -> Result<Option<OTxn<'_>>>;
     fn retained_bytes(&self) -> usize;
+    fn txn_type(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+    /// Conservative pre-build visibility names, covering every possible output of `build`.
+    /// None keeps the caller's whole-collection fence.
+    fn visibility_fence(&self) -> Option<QueueFence> {
+        None
+    }
     /// Immutable owners of borrowed write bytes; collected only for a parked preparation.
     fn payload_owners(&self) -> Vec<bytes::Bytes> {
         Vec::new()
     }
 }
 
+/// Names a builder can touch, including source operands and collection-wide mutations.
+#[derive(Debug, Default)]
+pub struct QueueFence {
+    pub colls: Vec<CollT>,
+    pub objects: Vec<(CollT, Ghobject)>,
+}
+impl QueueFence {
+    /// Use the same operand classification as the built transaction's parked fence.
+    pub fn add_ops(&mut self, ops: &[TOp<'_>]) {
+        for op in ops {
+            self.objects.extend(
+                op.objects()
+                    .into_iter()
+                    .flatten()
+                    .map(|(c, o)| (*c, o.clone())),
+            );
+            if op.objects()[0].is_none() {
+                self.colls.extend(op.colls().into_iter().flatten().copied());
+            }
+        }
+    }
+}
+
 struct Prepared<B> {
     txn: Txn<B>,
+    cache: Option<Vec<super::shardio::CacheWrite>>,
     ids: Option<Vec<u64>>,
+    /// Cloning work of the staged txn (`stage::Shared`): counted on the shard when it accepts the txn, never per
+    /// staging attempt (a refused attempt is discarded and staged again).
+    shared: Shared,
+    unrefs: u64,
+    pending: u64,
+    /// Collection records the txn's tree puts carry (`stage::Built::colls`): installed in the shard's in-memory copy when
+    /// the shard accepts it (adr 0756 step 13).
+    colls: Vec<(CollT, Option<CollInfo>)>,
 }
 
 struct Preparation<B> {
@@ -110,10 +176,13 @@ struct Parked<D: BlockDev, C: Clock> {
     blocked: (u64, &'static str, &'static str),
     /// Its last try ended at the omap run admission ([`Shard::run_admit_blocks`], object and WAL op bytes): it is tried
     /// again only once that answer changes, not on every other progress of the store.
-    run_wait: Option<(u64, usize)>,
+    run_wait: Option<(OmapId, usize)>,
     /// Stall clock of the head: since when it waits without progress, and the progress it saw then
     /// ([`Store::head_progress`]); `None` until its first try as the head.
     stall: Option<(u64, HeadProgress)>,
+    /// The shard's device completions when this stall stretch started: a completion since then vetoes a device-stall
+    /// verdict (`resume_queue`).
+    completions: u64,
 }
 
 /// What a parked FIFO head's stall clock compares between two of its tries ([`Store::head_progress`]).
@@ -121,8 +190,8 @@ struct Parked<D: BlockDev, C: Clock> {
 struct HeadProgress {
     /// Where the try stopped: phase (build, prepare, submit) and the shard's `WouldBlock` origin.
     at: (&'static str, &'static str),
-    /// Device reads of the head admitted or completed; tree pages loaded while it waits for pages; durable LSN; free
-    /// blocks; run memory released.
+    /// Device reads of the head admitted or completed; tree pages loaded while it waits for the pages of a tree or a
+    /// run miss; durable LSN; free blocks; run memory released.
     n: [u64; 5],
 }
 
@@ -308,6 +377,10 @@ pub struct CompCounters {
 #[derive(Clone, Debug)]
 pub struct StoreCfg {
     pub shard: ShardCfg,
+    /// Root secret of an encrypted store (adr 0763 points 9 and 10): the decoded mon config-key of this store. `None` =
+    /// no key given, which a plain store accepts and an encrypted one refuses ("no key"). Wiped on drop, never printed
+    /// (`crate::encrypt::RootSecret`).
+    pub root_secret: Option<crate::encrypt::RootSecret>,
 }
 
 /// Per-shard outcome of a degraded read-only mount ([`Store::mount_shards_read_only`]).
@@ -329,6 +402,7 @@ impl Default for StoreCfg {
                 max_unit_blocks: 64,
                 ..ShardCfg::default()
             },
+            root_secret: None,
         }
     }
 }
@@ -436,13 +510,25 @@ pub fn shard_of_spg(pool: u64, seed: u32, nshards: u32) -> usize {
     (pool.wrapping_add(seed as u64) % nshards as u64) as usize
 }
 
-/// Add shard context to a shard mount error so the operator sees which shard failed. [`StoreError::WalLost`] already
-/// names its shard; every other mount error is wrapped.
+/// The shard's name on a mount error. A permanent cause keeps its type: the boot classifies what a restart cannot cure
+/// ([`StoreError::WalLost`], [`StoreError::Io`] media/access) and the shard is named in the metadata error's text. Every
+/// other cause (device fault, busy, no space, ...) keeps its own variant too: a flattened `Corrupt` would read as
+/// permanent damage and keep a healthy OSD down.
 fn shard_err(e: StoreError, shard: u32) -> StoreError {
-    if let StoreError::WalLost { .. } = e {
-        return e;
+    match e {
+        StoreError::WalLost { .. } | StoreError::Io(crate::dev::IoError::AccessDenied) => e,
+        StoreError::Io(crate::dev::IoError::Media) => {
+            StoreError::Corrupt(format!("shard {shard}: {e}"))
+        }
+        StoreError::Corrupt(m) => StoreError::Corrupt(format!("shard {shard}: {m}")),
+        e => e,
     }
-    StoreError::Corrupt(format!("shard {shard}: {e}"))
+}
+
+/// A mount failure keeps its [`StoreError`] (`ObjError::Store`): the boot decides from the cause whether a restart can
+/// help (adr 0786), and the runtime `ObjError::Eio` shape a data fault takes has lost it. Mount paths only.
+fn mount_err(e: StoreError) -> ObjError {
+    ObjError::Store(e)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,6 +545,10 @@ pub struct CollStats {
     /// Compressed extents: physical bytes and the logical bytes they stand for (adr 0059 am. 1).
     pub comp: u64,
     pub comp_orig: u64,
+    /// Logical bytes of punched dedup links among `nbytes` (no data here: nothing allocated for them).
+    pub link_bytes: u64,
+    /// Objects that are dedup links (punched or not).
+    pub link_objs: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -490,6 +580,10 @@ pub struct StoreStatfs {
     pub pooled: bool,
 }
 
+/// A store mounted through the at-rest encryption decorator (adr 0763 point 9): [`Store::mount_encrypted`] returns
+/// this type, so a caller of an encrypted store cannot mix it up with the plain device type.
+pub type EncryptedStore<D, C> = Store<crate::dev::EncryptedDev<D>, C>;
+
 pub struct Store<D: BlockDev, C: Clock> {
     prep: Vec<Option<Preparation<D::Buf>>>,
     prep_yielded: Vec<bool>,
@@ -513,20 +607,34 @@ pub struct Store<D: BlockDev, C: Clock> {
     /// All shards are re-added every `SWEEP_NS` so time-driven work (checkpoint interval) is never missed.
     active: Vec<usize>,
     is_active: Vec<bool>,
-    next_sweep: u64,
+    pub(crate) next_sweep: u64,
     woke: bool,
-    /// Specific wakes (page loads, prefetch runs) not yet taken by [`Store::take_wake_set`]; `wtoks.overflowed()` = unknown.
+    /// Specific wakes (page loads, prefetch runs, shard FIFO steps, cleared visibility fences) not yet taken by
+    /// [`Store::take_wake_set`]; `wtoks.overflowed()` = unknown.
     wtoks: crate::toks::Toks<32>,
     /// Read-only calls (`stage`) run non-blocking: a tree miss submits the page read and fails with `WouldBlock`
     /// ([`Store::set_nonblock_reads`]).
     nb_reads: bool,
-    /// Residency leases (adr 0043 am. 18): id -> (shard index, collection). `lease_cur` = the lease of the probes that
-    /// follow ([`Store::lease_use`], 0 = none).
-    leases: crate::fx::FxMap<u64, (usize, CollT)>,
+    /// TEST ONLY (`test-knobs`, [`Store::set_nb_strict`]): a blocking dedup index or object metadata read panics instead of waiting.
+    #[cfg(feature = "test-knobs")]
+    nb_strict: bool,
+    #[cfg(feature = "test-knobs")]
+    getattr_trace: Option<(Option<CollT>, Vec<CollT>)>,
+    /// Residency leases (adr 0043 am. 18): id -> (shard index, the collection it belongs to, `None` for a store-local
+    /// scan of the shard). `lease_cur` = the lease of the probes that
+    /// follow ([`Store::lease_use`], 0 = none), `lease_more` the further ones of a run reading several shards
+    /// ([`Store::lease_use_all`]).
+    leases: crate::fx::FxMap<u64, (usize, Option<CollT>)>,
     lease_next: u64,
     lease_cur: u64,
+    lease_more: Vec<u64>,
+    /// `lease_cur` is a client lease that pins past the client lease budget ([`Store::lease_use_client`]).
+    lease_first: bool,
     /// A read hit `WouldBlock` since [`Store::take_blocked`] last looked.
     blocked: bool,
+    /// The last [`Store::check_txn`] of the current non-blocking bracket refused while the PG's shard had parked
+    /// transactions ([`Store::check_parked`]): diagnostics for the PG's refused-write timeout line.
+    check_parked: bool,
     parked: Vec<ParkQ<D, C>>,
     parked_bytes: Vec<usize>,
     queue_count: usize,
@@ -540,6 +648,11 @@ pub struct Store<D: BlockDev, C: Clock> {
     /// Txns parked in a shard FIFO (lifetime), and `parked_on` probes that had to scan a non-empty FIFO (adr 0021 am. 43).
     pub parks: u64,
     pub park_probes: u64,
+    /// Probes refused at a parked txn's visibility fence, named for it ([`crate::toks::tok_park`]), and fence tokens a
+    /// FIFO step delivered (adr 0082 am. 6).
+    pub park_named: u64,
+    pub park_wakes: u64,
+    pub fence_mismatches: u64,
     /// Blocking queue barriers that found parked txns (`Store::drain_queued`) and the time they held the core.
     pub barriers: u64,
     pub barrier_ns: u64,
@@ -547,29 +660,58 @@ pub struct Store<D: BlockDev, C: Clock> {
     pub lookahead_loads: u64,
     visibility_key: Vec<u8>,
     /// Lending table of a chunked store (adr 0021 am. 49); None for a plain store.
-    #[cfg(feature = "elastic")]
     lend: Option<crate::lend::Lending>,
     /// Pool owner only (adr 0021 am. 52): the table writer with its own queue, and what the cores exchange.
-    #[cfg(feature = "elastic")]
     pool: Option<crate::lend::Pool<D>>,
-    #[cfg(feature = "elastic")]
     lend_out: Vec<crate::lend::LendMsg>,
-    #[cfg(feature = "elastic")]
     lend_scratch: Vec<crate::lend::LendMsg>,
     /// Pool owner: free pool blocks and view revision last announced (`pool_announce`; None = not yet since mount),
     /// and per device shard the `(pool, spare, target, prog)` it was told last.
-    #[cfg(feature = "elastic")]
     pool_said: Option<(u64, u64)>,
-    #[cfg(feature = "elastic")]
     shard_said: Vec<Option<(u64, u64, u64, u64)>>,
     /// Some shard of this store uses the pool (`lend_auto` on a chunked store).
-    #[cfg(feature = "elastic")]
     lend_on: bool,
+    /// Sticky feature bits the queued superblock write must make durable (adr 0756 step 11), 0 = none waiting.
+    feat_want: u64,
+    /// The superblock write of the feature gate in flight ([`FeatFly`]).
+    feat_fly: Option<FeatFly>,
+    /// The last [`Store::feature_poll`] found [`crate::layout::SuperRmw`] held by another store of the device: the
+    /// write in `feat_want` waits for that core, so [`Store::wait_hint`] gives no hint (no immediate poll, no device park).
+    feat_deferred: bool,
+    /// Plaintext route of the two superblock copies (adr 0763 point 4): `None` on a plain store, whose shard device is
+    /// the raw device; `Some` on a mounted encrypted store, whose shard device is the decorator and whose copies go
+    /// below it. The feature gate submits its copies through [`Shard::super_read`]/[`Shard::super_write`] with this.
+    plain_super: Option<PlainRoute<D>>,
+    /// Sticky bits whose queued write failed: no retry before the next mount (compression stays raw, a txn needing data
+    /// version tracking is refused; adr 0059 am. 1, 0593).
+    feat_failed: u64,
+    /// Durable feature writes so far: progress a parked head waits for.
+    feat_epoch: u64,
+    /// The core's exit checkpoint (adr 0756 step 12), `None` until it asked.
+    exit_ck: Option<ExitCk>,
+    /// Slow device commands of the shards (adr 0785): what the `WARNING SLOW IO` rate limit has already taken from each
+    /// shard's [`SlowIo`](crate::shard::SlowIo) count for the log line, and for the OSD's `FLASHSTORE_SLOW_IO` alert.
+    slow_logged: Vec<u64>,
+    slow_taken: Vec<u64>,
+    /// Device commands the shards had reaped at the last poll ([`crate::shard::ShardStats::io_completions`] summed):
+    /// a change frees room on the core's shared ring for every shard's prefetch admission waiters
+    /// ([`Store::poll_inner`]).
+    reaped: u64,
+    /// Store time the next `WARNING SLOW IO` line may print ([`SLOW_IO_LOG_NS`]) and the commands held back since the
+    /// last one.
+    slow_line_next: u64,
+    slow_line_held: u64,
+    /// Device name of the diagnostics (`WARNING SLOW IO ... (dev <name>)`), from the store's device at mount.
+    dev_name: String,
 }
 
-const SWEEP_NS: u64 = 1_000_000;
-/// A parked FIFO head without progress of its own for this long fails (`resume_queue`).
-const STALL_NS: u64 = 30_000_000_000;
+/// A parked FIFO head without progress of its own for this long is reported; it fails only as a device stall
+/// (`resume_queue`, adr 0754 am. 1).
+pub const STALL_NS: u64 = 30_000_000_000;
+
+/// Rate limit of the `WARNING SLOW IO` line of one store (adr 0785): at most one line per device per 10 s, the
+/// commands of the window it holds back follow as `(suppressed N)` on the next line.
+pub const SLOW_IO_LOG_NS: u64 = 10_000_000_000;
 
 impl<D: BlockDev, C: Clock> std::fmt::Debug for Store<D, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -580,9 +722,97 @@ impl<D: BlockDev, C: Clock> std::fmt::Debug for Store<D, C> {
 /// Data bytes of one txn below which the device queue can never be the limit (extents of <= 256 KiB each).
 const MAX_UNCHECKED_DATA: usize = 8 << 20;
 
+/// The queued superblock write of the feature gate (adr 0756 step 11): both copies are read for the union of their
+/// sticky bits (as `heal_super` does, so a bit another core just made durable is not dropped), then copy 0 and copy 1
+/// are written, each durable on its completion. It runs on one shard's device queue in [`Store::poll`], never in a wait.
+struct FeatFly {
+    /// The device's superblock read-modify-write ([`crate::layout::SuperRmw`]), held from before copy 0 is read
+    /// until the last write landed: the other per-core stores of the device (and the mount heal) write the same copies,
+    /// and a write built from an earlier read would drop the bit they made durable meanwhile.
+    _rmw: crate::layout::SuperRmw,
+    bits: u64,
+    /// Mounted shard whose device queue carries the commands.
+    si: usize,
+    step: FeatStep,
+    /// Copy 0 as read; the block written is encoded from it with the union of both copies' sticky bits.
+    read0: Vec<u8>,
+    block: Vec<u8>,
+    /// The step's command is on the device queue.
+    in_flight: bool,
+}
+
+/// Step of [`FeatFly`]: read copy 0, read copy 1, write copy 0, write copy 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeatStep {
+    Read0,
+    Read1,
+    Write0,
+    Write1,
+}
+
+impl FeatStep {
+    /// Engine block of the superblock copy this step reads or writes.
+    fn copy(self) -> u64 {
+        match self {
+            FeatStep::Read0 | FeatStep::Write0 => 0,
+            FeatStep::Read1 | FeatStep::Write1 => 1,
+        }
+    }
+    fn reads(self) -> bool {
+        matches!(self, FeatStep::Read0 | FeatStep::Read1)
+    }
+}
+
+/// State of a sticky feature bit a txn needs (adr 0756 step 11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feat {
+    /// Durable in the superblock: the txn stages its records.
+    On,
+    /// The queued superblock write will make it durable; the txn parks behind it (no store barrier).
+    Queued,
+    /// The write failed: the bit stays off until the next mount (compression writes raw, dedup refuses the txn).
+    Failed,
+}
+
+/// Wait cause of a FIFO head parked behind the feature gate's queued superblock write (adr 0756 am. 12).
+const FEATURE_GATE: &str = "feature gate";
+
+/// Exit checkpoint of one core (adr 0756 step 12): the target LSN of each mounted shard taken when the core asked, and
+/// how far it got. The core's polls ([`Store::exit_checkpoint`]) drive it; nothing waits.
+#[derive(Debug)]
+struct ExitCk {
+    shards: Vec<ExitShard>,
+}
+
+/// One mounted shard's part of [`ExitCk`].
+#[derive(Debug)]
+struct ExitShard {
+    /// Newest record submitted when the core asked.
+    target: u64,
+    /// Checkpoints finished (or running) when the core asked; a background merge needs one that starts after them.
+    checkpoints: u64,
+    /// Background merges wait for a checkpoint since the request (as the blocking form).
+    bg: bool,
+    /// splinterdb: the native omap flush must publish and become durable before the checkpoint may pass its records.
+    #[cfg(feature = "splinterdb")]
+    flush: bool,
+    /// Pile store (adr 0815 am. 15): the in-RAM runs spill first, until `spill_until`; the target then moves to the
+    /// newest record (the spill's), so the checkpoint closes the run window.
+    spill: bool,
+    spill_until: u64,
+    /// The shard's checkpoint was requested.
+    asked: bool,
+    /// Nothing left to do for this shard.
+    done: bool,
+}
+
+/// How long an exit checkpoint waits for a pile store's runs to spill (adr 0815 am. 15) before it checkpoints anyway (the
+/// next mount then replays the run window).
+const EXIT_SPILL_NS: u64 = 10_000_000_000;
+
 /// Stage and submit `t`. `Ok(None)` = a chunk would compress but `FEAT_COMPRESSION` is not durable yet: nothing was
 /// applied, the caller sets the bit and runs the txn again.
-fn run_txn<D: BlockDev, C: Clock>(
+fn run_txn<D: BlockDev, C: CoreClock>(
     s: &mut ShardStore<D>,
     clk: &mut C,
     t: &OTxn,
@@ -592,7 +822,7 @@ fn run_txn<D: BlockDev, C: Clock>(
 }
 
 /// [`run_txn`] of what `f` stages (the store's own txns, e.g. the format upgrade).
-pub(super) fn run_with<'a, D: BlockDev, C: Clock>(
+pub(super) fn run_with<'a, D: BlockDev, C: CoreClock>(
     s: &mut ShardStore<D>,
     clk: &mut C,
     token: u64,
@@ -602,6 +832,10 @@ pub(super) fn run_with<'a, D: BlockDev, C: Clock>(
     let Built {
         mut txn,
         needs_compression,
+        shared,
+        unrefs,
+        pending,
+        mut colls,
     } = {
         let mut st = Stage::new(s, clk);
         f(&mut st)?;
@@ -621,11 +855,16 @@ pub(super) fn run_with<'a, D: BlockDev, C: Clock>(
         match s.sh.submit(txn) {
             Ok(lsn) => {
                 s.cache_tails(tails);
+                s.coll_recs_put(std::mem::take(&mut colls));
+                s.unref_added += unrefs;
+                s.pend_added += pending;
                 for k in 0..s.scratch.ids.len() {
                     let id = s.scratch.ids[k];
                     s.note_write(id, lsn);
                 }
                 s.stats.txns += 1;
+                s.stats.shared_clones += shared.clones;
+                s.stats.shared_ranges += shared.ranges;
                 return Ok(Some(lsn));
             }
             Err((e, t)) => {
@@ -660,7 +899,11 @@ pub(super) fn run_with<'a, D: BlockDev, C: Clock>(
 
 /// [`Store::check_txn`] on its shard: plan the metadata and extent sizes, then the record fit; a page miss waits
 /// ([`ShardStore::miss_wait`]) or, with `s.nonblock`, returns `WouldBlock` with the load submitted.
-fn check_record<D: BlockDev, C: Clock>(s: &mut ShardStore<D>, clk: &mut C, t: &OTxn) -> Result<()> {
+fn check_record<D: BlockDev, C: CoreClock>(
+    s: &mut ShardStore<D>,
+    clk: &mut C,
+    t: &OTxn,
+) -> Result<()> {
     let plan = Stage::new(s, clk).plan(t)?;
     let r = loop {
         match s.sh.check_record_fits(&plan) {
@@ -739,6 +982,92 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         Self::mount_with(open, clk, cfg, |_| true, true, false, None)
     }
 
+    /// Mount an encrypted store (adr 0763 point 9): `open` yields the raw queue handles, and every queue is wrapped in
+    /// [`EncryptedDev`](crate::dev::EncryptedDev) after the superblock was read from the raw device (the superblock
+    /// copies are plaintext, everything else is ciphertext).
+    ///
+    /// The mount refusals ([`crate::encrypt::mount_key`]) run before the first block of the store's data is read: no
+    /// key, a key whose check value differs from the store's key id, a cipher id this build does not know, or a key
+    /// given for a plain store. A plain store is refused here (mount it through [`Store::mount`]); this path always
+    /// decrypts, so it never serves ciphertext as data.
+    ///
+    /// One cipher per queue handle: each queue keeps its own context pool (adr 0763 point 1).
+    pub fn mount_encrypted(
+        open: impl FnMut() -> D,
+        clk: C,
+        cfg: StoreCfg,
+    ) -> Result<(EncryptedStore<D, C>, Vec<ReplayStats>)> {
+        Self::mount_shards_encrypted(open, clk, cfg, |_| true)
+    }
+
+    /// Mount the shards `owned` accepts of an encrypted store: the per-core mount of the daemon (one core owns
+    /// `shard % cores`), the encrypted counterpart of [`Store::mount_shards`].
+    ///
+    /// The superblock is read from the raw device (it is the only plaintext, adr 0763 point 4), the key refusals run
+    /// before any data block is read, and every further queue handle is wrapped in
+    /// [`EncryptedDev`](crate::dev::EncryptedDev) with its own cipher afterwards: a shard this core does not own is
+    /// never opened.
+    pub fn mount_shards_encrypted(
+        open: impl FnMut() -> D,
+        clk: C,
+        cfg: StoreCfg,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<(EncryptedStore<D, C>, Vec<ReplayStats>)> {
+        Self::mount_encrypted_with(open, clk, cfg, owned, None)
+    }
+
+    /// Encrypted counterpart of [`Store::mount_shards_read_only`] for degraded offline export.
+    #[expect(clippy::type_complexity)]
+    pub fn mount_shards_read_only_encrypted(
+        open: impl FnMut() -> D,
+        clk: C,
+        cfg: StoreCfg,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<(EncryptedStore<D, C>, Vec<ReplayStats>, Vec<ShardMountState>)> {
+        let mut report = Vec::new();
+        let (st, stats) = Self::mount_encrypted_with(open, clk, cfg, owned, Some(&mut report))?;
+        Ok((st, stats, report))
+    }
+
+    fn mount_encrypted_with(
+        mut open: impl FnMut() -> D,
+        mut clk: C,
+        mut cfg: StoreCfg,
+        owned: impl Fn(u32) -> bool,
+        report: Option<&mut Vec<ShardMountState>>,
+    ) -> Result<(EncryptedStore<D, C>, Vec<ReplayStats>)> {
+        let read_only = report.is_some();
+        cfg.shard.run_pool.get_or_insert_default();
+        let mut d0 = open();
+        let sb = crate::layout::read_super_only(&mut d0, &mut clk).map_err(mount_err)?;
+        let Some(key) =
+            crate::encrypt::mount_key(&sb, cfg.root_secret.as_ref()).map_err(mount_err)?
+        else {
+            return Err(StoreError::Encryption(
+                "the store is not encrypted (no FEAT_ENCRYPTED): mount it through Store::mount_shards"
+                    .into(),
+            )
+            .into());
+        };
+        let sb = Self::prepare_super(&mut d0, &mut clk, sb, &mut cfg, false, read_only)
+            .map_err(mount_err)?;
+        let mut first = crate::dev::EncryptedDev::new(
+            d0,
+            crate::encrypt::queue_cipher(&key).map_err(mount_err)?,
+        );
+        let dirs = crate::layout::read_dirs(&mut first, &mut clk, &sb).map_err(mount_err)?;
+        let per_queue = move || {
+            let cipher = crate::encrypt::queue_cipher(&key).map_err(mount_err)?;
+            Ok(crate::dev::EncryptedDev::new(open(), cipher))
+        };
+        let (mut st, stats) = Store::<crate::dev::EncryptedDev<D>, C>::mount_prepared(
+            first, sb, dirs, per_queue, clk, cfg, owned, read_only, report,
+        )?;
+        // the two plaintext superblock copies go below the decorator this mount built (adr 0763 point 4)
+        st.plain_super = Some(|d| d);
+        Ok((st, stats))
+    }
+
     fn mount_with(
         mut open: impl FnMut() -> D,
         mut clk: C,
@@ -746,12 +1075,57 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         owned: impl Fn(u32) -> bool,
         upgrade: bool,
         read_only: bool,
-        mut report: Option<&mut Vec<ShardMountState>>,
+        report: Option<&mut Vec<ShardMountState>>,
     ) -> Result<(Store<D, C>, Vec<ReplayStats>)> {
         // the shards of one store share their omap run budget unless the caller shares a wider one
         cfg.shard.run_pool.get_or_insert_default();
         let mut d0 = open();
-        let (mut sb, dirs) = read_super(&mut d0, &mut clk)?;
+        let sb = crate::layout::read_super_only(&mut d0, &mut clk).map_err(mount_err)?;
+        // At-rest encryption (adr 0763 point 9): the refusals run here, before the first block of the store's data is
+        // read (the shard directory is the first of them). This path mounts the raw device, so it can serve a plain
+        // store only; an encrypted one needs the decorator that decrypts every block and mounts through
+        // `mount_encrypted`.
+        if crate::encrypt::mount_key(&sb, cfg.root_secret.as_ref())
+            .map_err(mount_err)?
+            .is_some()
+        {
+            return Err(StoreError::Encryption(
+                "the store is encrypted (FEAT_ENCRYPTED): it mounts only through Store::mount_encrypted, which reads \
+                 the plaintext superblock first and decrypts every other block through the store key"
+                    .into(),
+            )
+            .into());
+        }
+        let dirs = crate::layout::read_dirs(&mut d0, &mut clk, &sb).map_err(mount_err)?;
+        let sb = Self::prepare_super(&mut d0, &mut clk, sb, &mut cfg, upgrade, read_only)
+            .map_err(mount_err)?;
+        Self::mount_prepared(
+            d0,
+            sb,
+            dirs,
+            move || Ok(open()),
+            clk,
+            cfg,
+            owned,
+            read_only,
+            report,
+        )
+    }
+
+    /// The superblock phase of a mount: the format gates (adr 0611), the feature bits this build makes durable at
+    /// mount (adr 0634, 0647) and the heal of both superblock copies.
+    ///
+    /// It reads and writes the two superblock blocks only, so it runs on the raw device before any block of the
+    /// store's data is touched: an encrypted store's superblock is plaintext, everything else is not (adr 0763
+    /// point 4).
+    fn prepare_super(
+        d0: &mut D,
+        clk: &mut C,
+        mut sb: Superblock,
+        cfg: &mut StoreCfg,
+        upgrade: bool,
+        read_only: bool,
+    ) -> std::result::Result<Superblock, StoreError> {
         if !upgrade {
             crate::upgrade::mount_check(&sb)?;
             if cfg.shard.require_current {
@@ -770,15 +1144,32 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         if !read_only {
             sb.features |= crate::layout::FEAT_OMAP_UNCOUNTED | crate::layout::FEAT_OMAP_TOMBS;
         }
-        let lsm = sb.features & crate::layout::FEAT_OMAP_LSM != 0;
+        // native LSM runs of this build carry the format 4 meta extent (adr 0782): durable before the first flush, so an
+        // older build that would refuse such a run as corrupt refuses the store instead. RocksDB / SplinterDB stores
+        // write no native runs and stay readable by older builds. `engine_on` includes an S7 conversion in progress (a
+        // mark an older build made: its resumed conversion flushes are format 4 too).
+        {
+            use crate::layout::{FEAT_OLSM_SKETCH, FEAT_OMAP_ROCKSDB, FEAT_OMAP_SPLINTERDB};
+            if !read_only
+                && crate::upgrade::engine_on(&sb)
+                && sb.features & (FEAT_OMAP_ROCKSDB | FEAT_OMAP_SPLINTERDB) == 0
+            {
+                sb.features |= FEAT_OLSM_SKETCH;
+            }
+        }
         let engine = crate::upgrade::engine_on(&sb);
         if read_only && engine {
             // the omap engines (LSM, RocksDB) flush and compact on their own; the read-only shard guards cover the tree
             // path only, so a degraded read-only mount refuses them instead of risking a write
             return Err(StoreError::Invalid(
                 "degraded read-only mount: stores with an omap engine (LSM/RocksDB) are not supported",
-            )
-            .into());
+            ));
+        }
+        if read_only && sb.features & crate::layout::FEAT_OMAP_PILE != 0 {
+            // a read of an object with pile entries files them into the tree first (adr 0815): a write
+            return Err(StoreError::Invalid(
+                "degraded read-only mount: stores with the omap pile tier are not supported",
+            ));
         }
         if engine {
             // omap lives in the LSM engine (adr 0610): no tree runs; the engine takes its share at shard mount
@@ -790,17 +1181,40 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         // older; a later fallback to it would drop extents or feature bits the shards rely on). No write when equal.
         // A read-only mount never heals (and never writes the feature bits set above).
         if !read_only {
-            crate::layout::heal_super(&mut d0, &mut clk, &sb)?;
+            crate::layout::heal_super(d0, clk, &sb)?;
         }
-        #[cfg(feature = "elastic")]
+        Ok(sb)
+    }
+
+    /// The shard phase of a mount: the lending table, the per-shard queues and the store's own state. `d0` is the
+    /// handle that read the superblock, reused for the first shard; `open` yields the further queue handles.
+    #[expect(clippy::too_many_arguments)]
+    fn mount_prepared(
+        d0: D,
+        sb: Superblock,
+        dirs: Vec<ShardDir>,
+        mut open: impl FnMut() -> Result<D>,
+        mut clk: C,
+        mut cfg: StoreCfg,
+        owned: impl Fn(u32) -> bool,
+        read_only: bool,
+        mut report: Option<&mut Vec<ShardMountState>>,
+    ) -> Result<(Store<D, C>, Vec<ReplayStats>)> {
+        let lsm = sb.features & crate::layout::FEAT_OMAP_LSM != 0;
+        let engine = crate::upgrade::engine_on(&sb);
+        // only the elastic lending table borrows the superblock handle mutably
+        let mut d0 = d0;
         // one table writer per device: the store holding shard 0 (per-core stores all keep the default `lend_owner`)
         let lend =
             if sb.features & crate::layout::FEAT_CHUNKED != 0 && cfg.shard.lend_owner && owned(0) {
-                Some(crate::lend::Lending::load(
-                    &mut crate::sio::Sio::new(&mut d0, &mut clk),
-                    &sb,
-                    &dirs,
-                )?)
+                Some(
+                    crate::lend::Lending::load(
+                        &mut crate::sio::Sio::new(&mut d0, &mut clk),
+                        &sb,
+                        &dirs,
+                    )
+                    .map_err(mount_err)?,
+                )
             } else {
                 None
             };
@@ -830,7 +1244,10 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             if !owned(dir.shard) {
                 continue;
             }
-            let dev = first.take().unwrap_or_else(&mut open);
+            let dev = match first.take() {
+                Some(d) => d,
+                None => open()?,
+            };
             let (sh, st) = match Shard::mount(dev, &mut clk, &sb, dir, cfg.shard.clone(), read_only)
             {
                 Ok(x) => x,
@@ -843,7 +1260,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                         }
                         continue;
                     }
-                    return Err(shard_err(e, dir.shard).into());
+                    return Err(mount_err(shard_err(e, dir.shard)));
                 }
             };
             slot[dir.shard as usize] = shards.len() as u32;
@@ -882,14 +1299,14 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 r[dir.shard as usize] = ShardMountState::Mounted;
             }
         }
-        #[cfg(feature = "elastic")]
         let lend_on = shards.iter().any(|s| s.sh.lend.on);
-        // the pool owner writes the table on a queue of its own (completions must not mix with a shard's);
-        // a read-only mount never creates the pool writer (the degraded export only reads)
-        #[cfg(feature = "elastic")]
+        // the pool owner writes the table on a queue of its own (completions must not mix with a shard's). It exists
+        // whenever this store holds the table (a chunked store) and may write: a grant or return the store queues
+        // (`Store::grant_chunk` / `return_chunk`, adr 0756 step 11) is written even when no shard borrows
+        // (`lend_auto` off). A read-only mount never creates the pool writer (the degraded export only reads).
         let pool = match &lend {
-            Some(l) if lend_on && !read_only => {
-                let p = crate::lend::Pool::new(open(), nsh as u32);
+            Some(l) if !read_only => {
+                let p = crate::lend::Pool::new(open()?, nsh as u32);
                 let hint = l.free_chunks() * l.geom.chunk;
                 for s in shards.iter_mut() {
                     s.sh.lend.pool = hint;
@@ -899,6 +1316,11 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             _ => None,
         };
         let mounted = shards.len();
+        // the device name of this store's diagnostics (the first queue's), before the shards move into the store
+        let dev_name = shards
+            .first_mut()
+            .map(|s| s.sh.dev().name().to_owned())
+            .unwrap_or_default();
         let mut st = Store {
             prep: (0..mounted).map(|_| None).collect(),
             prep_yielded: vec![false; mounted],
@@ -920,14 +1342,27 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             woke: false,
             wtoks: Default::default(),
             nb_reads: false,
+            #[cfg(feature = "test-knobs")]
+            nb_strict: false,
+            #[cfg(feature = "test-knobs")]
+            getattr_trace: None,
             leases: Default::default(),
             lease_next: 0,
             lease_cur: 0,
+            lease_more: Vec::new(),
+            lease_first: false,
             blocked: false,
+            check_parked: false,
             parked: (0..mounted).map(|_| ParkQ::new()).collect(),
             parked_bytes: vec![0; mounted],
             queue_count: 128,
             bg_ns: 0,
+            slow_logged: vec![0; mounted],
+            slow_taken: vec![0; mounted],
+            reaped: 0,
+            slow_line_next: 0,
+            slow_line_held: 0,
+            dev_name,
             queue_bytes: 1 << 30,
             queue_errors: Vec::new(),
             preparing: None,
@@ -936,27 +1371,31 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             barriers: 0,
             barrier_ns: 0,
             park_probes: 0,
+            park_named: 0,
+            park_wakes: 0,
+            fence_mismatches: 0,
             lookahead_loads: 0,
             visibility_key: Vec::with_capacity(256),
-            #[cfg(feature = "elastic")]
             lend,
-            #[cfg(feature = "elastic")]
             pool,
-            #[cfg(feature = "elastic")]
             lend_out: Vec::new(),
-            #[cfg(feature = "elastic")]
             lend_scratch: Vec::new(),
-            #[cfg(feature = "elastic")]
             pool_said: None,
-            #[cfg(feature = "elastic")]
             shard_said: Vec::new(),
-            #[cfg(feature = "elastic")]
             lend_on,
+            feat_want: 0,
+            feat_fly: None,
+            feat_deferred: false,
+            plain_super: None,
+            feat_failed: 0,
+            feat_epoch: 0,
+            exit_ck: None,
         };
         st.scan_placement()?;
         if !read_only {
             st.drop_counter_records()?;
         }
+        st.load_coll_stats()?;
         Ok((st, stats))
     }
 
@@ -964,9 +1403,11 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// shard that has any. Idempotent: a crash before the removal is durable leaves them to the next mount; nothing
     /// reads them meanwhile.
     fn drop_counter_records(&mut self) -> Result<()> {
-        for s in &mut self.shards {
-            if Stage::new(s, &mut self.clk).counter_records()? {
-                run_with(s, &mut self.clk, 0, |st| {
+        for i in 0..self.shards.len() {
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
+            if Stage::new(s, &mut clk).counter_records()? {
+                run_with(s, &mut clk, 0, |st| {
                     st.drop_counter_records();
                     Ok(())
                 })?;
@@ -979,7 +1420,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     fn scan_placement(&mut self) -> Result<()> {
         for i in 0..self.shards.len() {
             let here = self.shards[i].idx;
-            let mut st = Stage::new(&mut self.shards[i], &mut self.clk);
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
+            let mut st = Stage::new(s, &mut clk);
             for c in st.scan_colls()? {
                 if let CollT::Pg(s) | CollT::PgTemp(s) = c
                     && shard_of_spg(s.pgid.pool, s.pgid.seed, self.nsh) != here as usize
@@ -991,6 +1434,32 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         Ok(())
     }
 
+    /// Load every collection record of the mounted shards into the shards' in-memory copies (adr 0756 step 13): one scan
+    /// per shard, after replay, so a collection mounted here is never read from the device again. Mount, boot and the
+    /// offline tools run this; a runtime PG load (`PgSet::load_runtime`, form R) finds its collections loaded. Also the
+    /// refresh after the offline repair rewrote records.
+    pub(crate) fn load_coll_stats(&mut self) -> Result<()> {
+        for i in 0..self.shards.len() {
+            let recs = {
+                let (s, mut clk) =
+                    CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
+                Stage::new(s, &mut clk).scan_coll_records()?
+            };
+            self.shards[i].coll_recs_set(recs.into_iter().collect());
+        }
+        Ok(())
+    }
+
+    /// Update native structural admission and wake parked FIFO heads immediately.
+    pub fn set_olsm_debt(&mut self, cfg: crate::debt::Config) -> Result<()> {
+        cfg.validate()?;
+        for si in 0..self.shards.len() {
+            self.shards[si].sh.set_olsm_debt(cfg)?;
+            self.activate(si);
+        }
+        Ok(())
+    }
+
     /// Apply the LSM range-delete threshold to every shard mounted by this owner core.
     /// Per-core stores update only their owned shards; other stores are unaffected. Future
     /// staging attempts see the new value without restarting, clearing caches or changing
@@ -998,6 +1467,25 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     pub fn set_omap_delete_range_threshold(&mut self, threshold: u64) {
         for shard in &mut self.shards {
             shard.sh.set_omap_delete_range_threshold(threshold);
+        }
+    }
+
+    /// Forward the caller's pass clock after idle waits and before submission ([`BlockDev::note_pass`]). Virtual
+    /// backends advance their submission clock here; real backends stamp their own clock at batch handoff.
+    pub fn note_pass(&mut self, now: u64) {
+        for s in &mut self.shards {
+            s.sh.dev().note_pass(now);
+        }
+    }
+
+    /// `flashstore_slow_io_ms` on every shard (`0` = off): a proven device-latency lower bound at or above it counts
+    /// ([`Store::perf_counters`] `slow_io_*`), prints the store's rate-limited `WARNING SLOW IO` line and feeds the OSD's
+    /// `FLASHSTORE_SLOW_IO` alert (`bluestore_slow_ops_warn_threshold`, adr 0785). Runtime option: every completion reads
+    /// it.
+    pub fn set_slow_io_ms(&mut self, ms: u64) {
+        let ns = ms.saturating_mul(1_000_000);
+        for s in &mut self.shards {
+            s.sh.set_slow_io_ns(ns);
         }
     }
 
@@ -1023,6 +1511,12 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         self.sb.features
     }
 
+    /// Name of the omap engine this store mounted with, from its superblock format bits
+    /// ([`crate::upgrade::omap_engine`]): `btree`, `lsm`, `rocksdb` or `splinterdb` (adr 0610).
+    pub fn omap_engine(&self) -> &'static str {
+        crate::upgrade::omap_engine(&self.sb)
+    }
+
     /// Number of shards of the device (not of this mount).
     pub fn nshards(&self) -> usize {
         self.nsh as usize
@@ -1041,6 +1535,12 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         }
     }
 
+    /// Mounted shard `si` (index into `shards`) with the clock of a blocking operation on it ([`CoreClk`]): direct shard
+    /// access (tools, tests); every wait on the shard drives this store's other shards.
+    pub fn shard_io(&mut self, si: usize) -> (&mut ShardStore<D>, CoreClk<'_, D, C>) {
+        CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si)
+    }
+
     /// Index into `shards` of device shard `s`.
     fn local(&self, s: usize) -> Result<usize> {
         match self.slot.get(s) {
@@ -1054,7 +1554,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         let mut r = None;
         for op in &t.ops {
             let shard = match op {
-                TOp::DedupKv { shard, .. } => Some(*shard as usize),
+                TOp::WalTailLoss { shard, .. }
+                | TOp::DedupKv { shard, .. }
+                | TOp::DedupRecordDel { shard, .. } => Some(*shard as usize),
                 _ => None,
             };
             for s in op
@@ -1116,29 +1618,40 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         }
     }
 
-    /// Nonblocking apply. Pending has no tree/WAL effect; its token completes only through poll/errors.
+    /// Nonblocking apply. Pending has no tree/WAL effect; its token completes only through poll/errors. A shard FIFO at
+    /// its cap refuses with `WouldBlock` (the caller retains the input and retries); input its producer already logged
+    /// uses [`Store::queue_logged`].
     pub fn queue(&mut self, t: &OTxn, token: u64) -> Result<Queued> {
-        self.enqueue::<fn() -> Box<dyn QueueBuilder<D, C>>>(t, token, None)
+        self.enqueue::<fn() -> Box<dyn QueueBuilder<D, C>>>(t, token, None, true)
     }
 
+    /// [`Store::queue`] for input its producer already logged (a PG txn of an admitted event, adr 0756 step 4): never
+    /// refused for the FIFO cap. Admission (`admission_ready_for`, closed before the cap) is its only bound, so the FIFO
+    /// exceeds the cap by at most the txns of the events admitted while it was open (OQ 207).
+    pub fn queue_logged(&mut self, t: &OTxn, token: u64) -> Result<Queued> {
+        self.enqueue::<fn() -> Box<dyn QueueBuilder<D, C>>>(t, token, None, false)
+    }
+
+    /// [`Store::queue_logged`] with adapter-owned input for the parked case (PG input).
     pub fn queue_with_builder<F: FnOnce() -> Box<dyn QueueBuilder<D, C>>>(
         &mut self,
         t: &OTxn,
         token: u64,
         make: F,
     ) -> Result<Queued> {
-        self.enqueue(t, token, Some(make))
+        self.enqueue(t, token, Some(make), false)
     }
 
-    /// Adapter-owned input avoids copying borrowed wire payload when staging yields.
+    /// Adapter-owned input avoids copying borrowed wire payload when staging yields. `capped`: a full shard FIFO refuses.
     fn enqueue<F: FnOnce() -> Box<dyn QueueBuilder<D, C>>>(
         &mut self,
         t: &OTxn,
         token: u64,
         make: Option<F>,
+        capped: bool,
     ) -> Result<Queued> {
         let t0 = crate::diag::t0();
-        let r = self.enqueue_inner(t, token, make);
+        let r = self.enqueue_inner(t, token, make, capped);
         if let Some(t0) = t0 {
             crate::diag::note(38, t0.elapsed().as_nanos() as u64);
         }
@@ -1150,24 +1663,17 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         t: &OTxn,
         token: u64,
         make: Option<F>,
+        capped: bool,
     ) -> Result<Queued> {
         let Some(si) = self.route(t)? else {
             self.shards[0].acked.push(token);
             self.activate(0);
             return Ok(Queued::Submitted(0));
         };
-        if t.ops.iter().any(|o| {
-            matches!(
-                o,
-                TOp::MkColl { .. }
-                    | TOp::RmColl { .. }
-                    | TOp::SetCollBits { .. }
-                    | TOp::SetCollDvTrack { .. }
-            )
-        }) {
-            self.drain_queued()?; // cold structural/feature barrier
-        }
-        self.dedup_gate(si, t)?;
+        // Collection create/remove/bits are state of their own shard (`Stage::coll_ent`): the txn parks behind the
+        // shard's FIFO like any other (adr 0756 step 4), and reads of the collection are fenced until it is applied.
+        // A sticky feature the txn needs (data version tracking) parks it behind its queued superblock write
+        // (`prepare_txn`, adr 0756 step 11): no barrier here.
         self.activate(si);
 
         let large = t
@@ -1184,11 +1690,14 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         } else if large {
             crate::dbg::park_why(3);
         }
+        let mut cause = "";
         let ready = if self.parked[si].is_empty() && !large {
             match self.prepare_txn(si, t, token, &[], false) {
                 Ok(p) => Some(p),
                 Err(ObjError::WouldBlock) => {
                     crate::dbg::park_why(0);
+                    // the cause this head stopped on (the feature gate names itself, a stall report reads it)
+                    cause = self.shards[si].wb_why;
                     None
                 }
                 Err(e) => return Err(e),
@@ -1222,7 +1731,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         } else {
             t.retained_bytes()
         };
-        if !self.queue_room(si, bytes) {
+        if capped && !self.queue_room(si, bytes) {
             if self.parked[si].is_empty() {
                 self.drop_preparation(si, token);
             }
@@ -1253,9 +1762,11 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             warmed: false,
             entries: 0,
             seq: self.parked[si].issue(),
-            blocked: (0, "", ""),
+            // the cause the refused head stopped on (the try above named it)
+            blocked: (0, "", cause),
             run_wait: None,
             stall: None,
+            completions: self.shards[si].sh.stats.io_completions,
         };
         p.names(t);
         p.entries = txn_entries(t);
@@ -1308,17 +1819,20 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Store-local background txn (adr 0593-dedup-deep-scrub-reformat): a reformat rewrite (`TOp::Reformat`, plus the txn's
-    /// `comp`) or dedup records (`TOp::DedupKv`). Staged and submitted now or not at all, never parked (a parked txn's
+    /// `comp`), dedup recording / cleanup (`TOp::DedupRecord`, `TOp::DedupRecordDel`, `TOp::DedupKv`) or a pending index record's conditional delete (`TOp::PendDel`). Staged and submitted now or not at all, never parked (a parked txn's
     /// staging error would be fail-stop): `Ok(true)` = submitted (durable later, `token` is reported by `poll` like any
     /// txn); `Ok(false)` = not applied (the shard has parked txns, the object changed since it was read, the new layout
     /// would not be better, or it would wait: a page miss or a full queue/WAL never blocks the PG core, the loads it
     /// started serve the next try). Other errors are returned as they are and leave nothing staged.
     pub fn try_local(&mut self, t: &OTxn, token: u64) -> Result<bool> {
-        debug_assert!(
-            t.ops
-                .iter()
-                .all(|o| matches!(o, TOp::Reformat { .. } | TOp::DedupKv { .. }))
-        );
+        debug_assert!(t.ops.iter().all(|o| matches!(
+            o,
+            TOp::Reformat { .. }
+                | TOp::DedupKv { .. }
+                | TOp::DedupRecord { .. }
+                | TOp::DedupRecordDel { .. }
+                | TOp::PendDel { .. }
+        )));
         let Some(si) = self.route(t)? else {
             return Ok(false);
         };
@@ -1327,23 +1841,72 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         }
         self.activate(si);
         let run = |st: &mut Self| {
-            let s = &mut st.shards[si];
+            let (s, mut clk) = CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, si);
             let old = std::mem::replace(&mut s.nonblock, true);
-            let r = run_txn(s, &mut st.clk, t, token);
+            let r = run_txn(s, &mut clk, t, token);
             st.shards[si].nonblock = old;
             r
         };
-        let mut r = run(self);
+        let r = run(self);
         if matches!(r, Ok(None)) {
-            // the first compressed chunk of this store: make the bit durable (a blocking store op), then stage again
-            self.enable_compression(si);
-            r = run(self);
+            // the first compressed chunk of this store: the bit is queued as a superblock write (adr 0756 step 11) and
+            // this txn runs again after it, never in a wait here
+            self.feature_begin(crate::layout::FEAT_COMPRESSION);
         }
         match r {
             Ok(Some(_)) => Ok(true),
             Ok(None) | Err(ObjError::Stale | ObjError::WouldBlock) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Local copy placement of an object (`object_blocks` tell command, adr 0787-lab-object-blocks, TEST ONLY): its
+    /// size and either the inline-data marker or its data extents with the device identity and block addresses behind
+    /// them. `Ok(None)` = no such object. Never waits: a cold tree page fails with [`ObjError::WouldBlock`] (the read is
+    /// submitted) and the caller asks again after a store wake.
+    #[cfg(feature = "lab-object-blocks")]
+    pub fn object_blocks(
+        &mut self,
+        cid: &CollT,
+        oid: &Ghobject,
+    ) -> Result<Option<super::ObjBlocks>> {
+        self.stage_object(cid, oid, |st| {
+            let Some(id) = st.lookup(cid, oid)? else {
+                return Ok(None);
+            };
+            let size = st.obj_size(id);
+            let inline = st.is_inline(id);
+            let (device, lba_size) = st.s.sh.dev_ident();
+            let mut out = super::ObjBlocks {
+                size,
+                inline,
+                device: device.to_owned(),
+                lba_size,
+                extents: Vec::new(),
+            };
+            let nblk = super::onode::blocks_for(size);
+            if out.inline || nblk == 0 {
+                return Ok(Some(out));
+            }
+            for (lblk, e) in st.extents_in(id, 0, nblk)? {
+                let offset = lblk * BLK as u64;
+                // the object ends inside its last block: the extent's logical length stops at the object size (the
+                // device run behind it is whole blocks)
+                let length = ((lblk + u64::from(e.span())).min(nblk) * BLK as u64)
+                    .min(size)
+                    .saturating_sub(offset);
+                out.extents.push(super::ObjExtent {
+                    offset,
+                    length,
+                    pba: e.pba,
+                    blocks: e.len(),
+                    compressed: e.comp.is_some(),
+                    shared: e.shared,
+                    crc: e.crcs.first().copied().unwrap_or(0),
+                });
+            }
+            Ok(Some(out))
+        })
     }
 
     /// Layout of `[off, off + len)` of an object (adr 0593-dedup-deep-scrub-reformat): see [`super::SpanStats`].
@@ -1366,6 +1929,17 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         Ok(!self.parked[self.local(self.shard_of(cid))?].is_empty())
     }
 
+    /// The shard of `cid` has nothing applied that is still volatile: its durable prefix covers every txn applied so
+    /// far, so a txn that translates to no write may complete now (its visibility rests on those writes). False = the
+    /// completion must wait for that prefix, like the queued no-op fence in the pump.
+    pub fn shard_durable(&self, cid: &CollT) -> Result<bool> {
+        let sh = &self.shards[self.local(self.shard_of(cid))?].sh;
+        Ok(sh.durable_lsn() >= sh.next_lsn().saturating_sub(1))
+    }
+
+    /// Park `builder` (logged PG input translated at its turn) behind the FIFO of the shard of `colls`.
+    /// `colls` supplies routing and the fallback fence; the builder may supply narrower visibility names.
+    /// Like [`Store::queue_logged`] never refused for the FIFO cap: admission is its bound (OQ 207).
     pub fn queue_builder(
         &mut self,
         colls: &[CollT],
@@ -1383,10 +1957,23 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         {
             return Err(ObjError::CrossShard);
         }
-        let bytes = builder.retained_bytes();
-        if !self.queue_room(si, bytes) {
-            return Err(ObjError::WouldBlock);
+        let mut fence = builder.visibility_fence().unwrap_or_else(|| QueueFence {
+            colls: colls.to_vec(),
+            objects: Vec::new(),
+        });
+        if fence
+            .colls
+            .iter()
+            .chain(fence.objects.iter().map(|(c, _)| c))
+            .any(|c| self.shard_of(c) != self.shards[si].idx as usize)
+        {
+            return Err(ObjError::CrossShard);
         }
+        fence.colls.sort();
+        fence.colls.dedup();
+        fence.objects.sort();
+        fence.objects.dedup();
+        let bytes = builder.retained_bytes();
         let tried = if attempted {
             Some(self.queue_progress(si))
         } else {
@@ -1402,9 +1989,13 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             input: None,
             ready: None,
             builder: Some(builder),
-            objects: Vec::new(),
-            oids: Vec::new(),
-            colls: colls.to_vec(),
+            objects: fence
+                .objects
+                .iter()
+                .map(|(c, o)| (*c, name_key_of(0, o)))
+                .collect(),
+            oids: fence.objects,
+            colls: fence.colls,
             bytes,
             tried,
             deadline,
@@ -1413,6 +2004,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             blocked: (0, "", ""),
             run_wait: None,
             stall: None,
+            completions: self.shards[si].sh.stats.io_completions,
         });
         self.activate(si);
         Ok(Queued::Pending(token))
@@ -1422,6 +2014,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         let old = (self.nb_reads, self.blocked);
         self.nb_reads = true;
         self.blocked = false;
+        self.check_parked = false;
         old
     }
 
@@ -1430,11 +2023,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     fn begin_build(&mut self, si: usize, token: u64) -> QueueBuildContext {
-        let session = self.shards[si].session_context();
         self.shards[si].read_session(Some((BUILD_SESSION, token)), true);
         QueueBuildContext {
             si,
-            session,
             reads: self.begin_nonblock(),
         }
     }
@@ -1446,12 +2037,80 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     pub fn end_queue_build(&mut self, old: QueueBuildContext, blocked: bool) {
         self.shards[old.si].read_session(None, blocked);
-        self.shards[old.si].restore_session(old.session);
         self.end_nonblock(old.reads);
     }
 
     pub fn take_queue_errors(&mut self, out: &mut Vec<(u64, ObjError)>) {
         out.append(&mut self.queue_errors);
+    }
+
+    /// Resident native-omap inventory of the shards owned by this store handle.
+    pub fn olsm_inventory(&self) -> String {
+        self.olsm_inventory_value(false).to_string()
+    }
+
+    pub fn olsm_inventory_value(&self, detail: bool) -> serde_json::Value {
+        let shards: Vec<_> = self
+            .shards
+            .iter()
+            .filter_map(|s| {
+                s.sh.olsm_inventory_detail(detail).map(|mut v| {
+                    v["shard"] = serde_json::json!(s.sh.dir().shard);
+                    v
+                })
+            })
+            .collect();
+        serde_json::json!(shards)
+    }
+
+    /// Start asynchronous native omap compaction across the shards owned by
+    /// this handle. Owners capture their boundaries when they receive the
+    /// request. Use `KeySpan::whole()` to select the entire internal keyspace.
+    pub fn start_manual_compaction(
+        &mut self,
+        job_id: u64,
+        spans: &[crate::olsm::manifest::KeySpan],
+    ) -> crate::olsm::manual::ManualCompactStart {
+        use crate::olsm::manual::ManualCompactStart;
+        match self.omap_engine() {
+            "btree" => return ManualCompactStart::Noop,
+            "lsm" => {}
+            _ => return ManualCompactStart::Unsupported,
+        }
+        if spans
+            .iter()
+            .any(|s| s.hi.as_ref().is_some_and(|hi| *hi < s.lo))
+        {
+            return ManualCompactStart::InvalidRange;
+        }
+        if self.shards.iter().any(|s| s.sh.olsm_manual_active()) {
+            return ManualCompactStart::AlreadyRunning(self.manual_compaction_status());
+        }
+        let nonempty: std::sync::Arc<[_]> = spans
+            .iter()
+            .filter(|s| s.hi.as_ref().is_none_or(|hi| *hi > s.lo))
+            .cloned()
+            .collect();
+        for si in 0..self.shards.len() {
+            self.shards[si]
+                .sh
+                .olsm_start_manual(job_id, nonempty.clone());
+            if self.exit_ck.is_some() {
+                self.shards[si]
+                    .sh
+                    .olsm_manual_fail(&StoreError::Invalid("store is shutting down"));
+            }
+            self.activate(si);
+        }
+        ManualCompactStart::Started(self.manual_compaction_status())
+    }
+
+    /// Latest job per owned shard, including terminal results until replaced.
+    pub fn manual_compaction_status(&self) -> Vec<crate::olsm::manual::ManualCompactStatus> {
+        self.shards
+            .iter()
+            .filter_map(|s| s.sh.olsm_manual_status())
+            .collect()
     }
 
     /// Before polling: `helpers` = helper cores take work, `credit` = how many have room for a job of this core now
@@ -1515,19 +2174,40 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     ) -> Result<Prepared<D::Buf>> {
         self.queue_attempts += 1;
         self.prep_yielded[si] = false;
+        // the try names its own wait cause when it stops (a stall report of the parked head reads it)
+        self.shards[si].wb_why = "";
+        // FEAT_DEDUP durable before a txn that switches data version tracking on (adr 0593, 0756 step 11), creates a PG
+        // collection in a tracked pool, or sets a reserved attr (`stage::Reserved`: the link attr / `F_LINK`, a master's
+        // pending key list and its index record; dedup linking): the bit is queued as a superblock write and the txn parks
+        // behind it; a failed write leaves the records and links refused by `Stage`.
+        if !self.shards[si].dedup
+            && t.ops.iter().any(|o| match o {
+                TOp::SetCollDvTrack { on, .. } => *on,
+                TOp::MkColl {
+                    cid: CollT::Pg(spg),
+                    ..
+                } => self.shards[si].dv_pools.contains(&spg.pgid.pool),
+                TOp::SetAttrs { attrs, .. } => attrs
+                    .iter()
+                    .any(|(k, _)| super::stage::Reserved::of(k).is_some()),
+                _ => false,
+            })
+            && self.feature_begin(crate::layout::FEAT_DEDUP) == Feat::Queued
+        {
+            self.shards[si].wb_why = FEATURE_GATE;
+            return Err(ObjError::WouldBlock);
+        }
         let saved = self.prep[si].take();
-        let s = &mut self.shards[si];
+        let now = self.clk.now();
+        let (s, mut clk) =
+            CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si);
         s.comp_wanted = saved.as_ref().is_some_and(|p| p.wanted);
         s.nonblock = true;
-        let old_session = s.session_context();
         s.read_session(Some((STAGE_SESSION, token)), true);
-        s.sh.state_mut()
-            .tree
-            .dependencies
-            .begin(token, self.clk.now());
+        s.sh.state_mut().tree.dependencies.begin(token, now);
         let r = if let Some(p) = saved {
             assert_eq!(p.token, token, "only the shard FIFO head owns preparation");
-            let mut st = Stage::resume(s, &mut self.clk, p.parts);
+            let mut st = Stage::resume(s, &mut clk, p.parts);
             let r = st.finish_prepare(token, sliced.then_some(&mut self.prep_budget));
             self.prep_yielded[si] = st.cpu_yield;
             if matches!(r, Err(ObjError::WouldBlock)) {
@@ -1544,7 +2224,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             }
             r
         } else {
-            let mut st = Stage::new(s, &mut self.clk);
+            let mut st = Stage::new(s, &mut clk);
             let r = st
                 .apply(t)
                 .and_then(|()| st.finish_prepare(token, sliced.then_some(&mut self.prep_budget)));
@@ -1569,17 +2249,25 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             .finish(matches!(r, Err(ObjError::WouldBlock)));
         s.nonblock = false;
         s.read_session(None, matches!(r, Err(ObjError::WouldBlock)));
-        s.restore_session(old_session);
         let Built {
             txn,
             needs_compression,
+            shared,
+            unrefs,
+            pending,
+            colls,
         } = r?;
         if needs_compression {
-            // The FIFO head is a feature barrier: all earlier entries are applied; later entries stay fenced.
+            // The FIFO head is a feature barrier: all earlier entries are applied; later entries stay fenced. The bit
+            // is queued as a superblock write and the head parks behind it (adr 0756 step 11); a failed write stays raw.
             self.unreserve(si, &txn);
-            if !self.shards[si].compression {
-                self.enable_compression(si);
+            if !self.shards[si].compression
+                && self.feature_begin(crate::layout::FEAT_COMPRESSION) == Feat::Queued
+            {
+                self.shards[si].wb_why = FEATURE_GATE;
+                return Err(ObjError::WouldBlock);
             }
+            // a queued write that failed sets `comp_off` on every shard: this try stages the chunk raw (no second wait)
             return self.prepare_txn(si, t, token, owners, sliced);
         }
         let bytes: usize = txn.data.iter().map(|(_, b)| b.len()).sum::<usize>()
@@ -1594,13 +2282,26 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                     crate::state::Op::RunPut(r) => r.raw().len(),
                     crate::state::Op::RunMerge { a, b, .. } => a.len() + b.len(),
                     crate::state::Op::Omap(o) => o.wal_bytes(),
+                    crate::state::Op::PileSpill { .. } => 8,
+                    crate::state::Op::PileFile(r) => r.raw().len(),
+                    crate::state::Op::PileFileRef(f) => {
+                        f.blob.as_ref().map_or(0, |b| b.raw().len())
+                    }
                 })
                 .sum::<usize>();
         if bytes > self.queue_bytes {
             self.unreserve(si, &txn);
             return Err(ObjError::NoSpace);
         }
-        Ok(Prepared { txn, ids: None })
+        Ok(Prepared {
+            txn,
+            cache: None,
+            ids: None,
+            shared,
+            unrefs,
+            pending,
+            colls,
+        })
     }
 
     fn drop_preparation(&mut self, si: usize, token: u64) {
@@ -1634,7 +2335,15 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         p: Prepared<D::Buf>,
     ) -> std::result::Result<u64, (ObjError, Prepared<D::Buf>)> {
         self.queue_attempts += 1;
-        let Prepared { txn, mut ids } = p;
+        let Prepared {
+            txn,
+            cache,
+            mut ids,
+            shared,
+            unrefs,
+            pending,
+            mut colls,
+        } = p;
         let s = &mut self.shards[si];
         // Forgetting a cache entry before a rejected submit is harmless; it cannot free/reuse media.
         s.sh.state_mut()
@@ -1642,7 +2351,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             .dependencies
             .begin(txn.token, self.clk.now());
         s.forget_freed(&txn.frees);
-        let tails = s.tail_blocks(&txn);
+        let tails = cache.unwrap_or_else(|| s.tail_blocks(&txn));
         let submitted = s.sh.submit(txn);
         s.sh.state_mut()
             .tree
@@ -1651,6 +2360,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         match submitted {
             Ok(lsn) => {
                 s.cache_tails(tails);
+                s.coll_recs_put(std::mem::take(&mut colls));
+                s.unref_added += unrefs;
+                s.pend_added += pending;
                 if let Some(ids) = ids {
                     for id in ids {
                         s.note_write(id, lsn);
@@ -1662,9 +2374,17 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                     }
                 }
                 s.stats.txns += 1;
+                s.stats.shared_clones += shared.clones;
+                s.stats.shared_ranges += shared.ranges;
                 Ok(lsn)
             }
             Err((e, txn)) => {
+                if let Some(reason) = txn.debt_wait.reason {
+                    s.wb_why = match reason {
+                        crate::debt::AdmissionReason::OmapDebtPacing { .. } => "omap-debt-pacing",
+                        crate::debt::AdmissionReason::OmapDebtHard => "omap-debt-hard",
+                    };
+                }
                 if ids.is_none() {
                     ids = Some(s.scratch.ids.clone());
                 }
@@ -1675,76 +2395,127 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                         }
                         e => e.into(),
                     },
-                    Prepared { txn, ids },
+                    Prepared {
+                        txn,
+                        cache: Some(tails),
+                        ids,
+                        shared,
+                        unrefs,
+                        pending,
+                        colls,
+                    },
                 ))
             }
         }
     }
 
     /// Progress a parked head waits for (it is retried when this changes): IO completions, frees, releases, pool answers,
-    /// compactions swapped in, and run memory released anywhere in the device's run pool (run room is the pool's: the
+    /// compactions swapped in, run memory released anywhere in the device's run pool (run room is the pool's: the
     /// members on other cores free it without any IO of this shard; without it a batch parked on run room waited for
-    /// this shard's next timed checkpoint, doc/perf/omap-combo-stall-20261030.md).
+    /// this shard's next timed checkpoint, doc/perf/omap-combo-stall-20261030.md), and a durable or failed sticky
+    /// feature write (a head parked behind it, adr 0756 step 11).
     fn queue_progress(&self, si: usize) -> (u64, u64, u64) {
         let s = &self.shards[si];
         (
             s.sh.stats.io_completions,
             s.sh.state().alloc.n_free(),
-            s.released + s.sh.lend_epoch() + s.sh.stats.run_compactions + s.sh.run_freed(),
+            s.released
+                + s.sh.lend_epoch()
+                + s.sh.stats.run_compactions
+                + s.sh.run_freed()
+                + self.feat_epoch
+                + s.sh.olsm_admission_epoch(),
         )
     }
 
     /// Progress that renews a parked head's stall clock (`resume_queue`): of the head itself (where it stops, its own
-    /// device reads, the tree pages it waits for; CPU-sliced preparation is counted by the caller, its tracked page loads
-    /// by `Dependencies`) or of store state a head waits for (durable LSN, free blocks, run memory). Reads of other
-    /// requests and their releases are not: no head waits for them, and counting them kept the deadline of a head that
-    /// waited on them in the future forever.
+    /// device reads, the pages it waits for of a tree or a run miss; CPU-sliced preparation is counted by the caller,
+    /// its tracked page loads by `Dependencies`) or of store state a head waits for (durable LSN, free blocks, run
+    /// memory). Reads of other requests and their releases are not: no head waits for them, and counting them kept the
+    /// deadline of a head that waited on them in the future forever. A completion of another request still vetoes the
+    /// device-stall verdict that may end a head (`Parked::completions`), so a busy device never fails one.
     fn head_progress(&self, si: usize, phase: &'static str) -> HeadProgress {
         let s = &self.shards[si];
         HeadProgress {
             at: (phase, s.wb_why),
             n: [
                 s.head_reads,
-                if s.wb_why == TREE_MISS {
+                if matches!(s.wb_why, TREE_MISS | RUN_MISS) {
                     s.pages_loaded
                 } else {
                     0
                 },
                 s.sh.durable_lsn(),
                 s.sh.state().alloc.n_free(),
-                s.sh.lend_epoch() + s.sh.stats.run_compactions + s.sh.run_freed(),
+                s.sh.lend_epoch() + s.sh.stats.run_compactions + s.sh.run_freed() + self.feat_epoch,
             ],
         }
     }
 
-    /// Fail a parked head that is stuck: no progress of its own for `STALL_NS` after it was tried again. Its token
+    /// Restart a parked head's stall clock: the next try starts a fresh stretch and the head is tried once more.
+    fn restart_clock(&mut self, si: usize, p: &mut Parked<D, C>, now: u64) {
+        p.stall = None;
+        p.deadline = now.saturating_add(STALL_NS);
+        p.completions = self.shards[si].sh.stats.io_completions;
+        p.tried = None;
+    }
+
+    /// A parked head that waited `STALL_NS` without progress of its own: reported, clock restarted, kept pending. A head
+    /// waits on a dependency that another shard or core moves (device window, WAL behind a window-blocked unit, DMA
+    /// budget, pool grant, run room), so only a device stall of this shard may fail it ([`Store::fail_stuck`], adr 0175:
+    /// pressure throttles, it never fails an op). The line names what the head waits for and repeats once per period.
+    fn head_waiting(&mut self, si: usize, p: &mut Parked<D, C>, now: u64) {
+        let s = &self.shards[si];
+        let why = match (s.wb_why, p.blocked.2) {
+            ("", "") => "an untracked wait",
+            ("", w) | (w, _) => w,
+        };
+        eprintln!(
+            "WARNING TIMEOUT store parked transaction exceeded {}s (shard {si}, token {}, waiting on {why}, no \
+             progress; still waiting)",
+            STALL_NS / 1_000_000_000,
+            p.token
+        );
+        self.restart_clock(si, p, now);
+    }
+
+    /// A device stall may end a parked head: the shard's own device IO is in flight and not one command of it completed
+    /// since the head's stretch started (`Parked::completions`). Every other wait for the same deadline is a dependency
+    /// the head does not drive, which is reported and kept (`head_waiting`).
+    fn device_stalled(&self, si: usize, p: &Parked<D, C>) -> bool {
+        self.shards[si].sh.device_in_flight() > 0
+            && self.shards[si].sh.stats.io_completions == p.completions
+    }
+
+    /// Fail a parked head that is stuck: this shard's own device IO is in flight, not one command of it completed for
+    /// `STALL_NS` and nothing of the head's own progress moved (a device stall, [`Store::head_progress`]). Its token
     /// gets the error; nothing of it was applied.
     fn fail_stuck(&mut self, si: usize, p: Parked<D, C>) -> ObjError {
         self.drop_preparation(si, p.token);
+        self.park_left(si, &p);
         if let Some(ready) = p.ready {
             self.unreserve(si, &ready.txn);
         }
         for namespace in [STAGE_SESSION, BUILD_SESSION] {
             let s = &mut self.shards[si];
-            let old = s.session_context();
             s.read_session(Some((namespace, p.token)), true);
             s.read_session(None, false);
-            s.restore_session(old);
         }
         self.parked_bytes[si] -= p.bytes;
         eprintln!(
-            "WARNING TIMEOUT store parked transaction exceeded {}s (shard {si}, token {}, {} bytes, {} blocked tries, \
-             last at {}:{})",
+            "WARNING TIMEOUT store parked transaction exceeded {}s (shard {}, token {}, {} bytes, {} blocked tries, \
+             last at {}:{}; {})",
             STALL_NS / 1_000_000_000,
+            self.shards[si].idx,
             p.token,
             p.bytes,
             p.blocked.0,
             p.blocked.1,
-            p.blocked.2
+            p.blocked.2,
+            self.shards[si].sh.wait_state()
         );
         let e = ObjError::Eio("parked transaction timed out".into());
         self.queue_errors.push((p.token, e.clone()));
-        self.woke = true;
         e
     }
 
@@ -1755,7 +2526,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         if n == 0 || self.parked[si].len() < 2 {
             return;
         }
-        let s = &mut self.shards[si];
+        let (s, mut clk) =
+            CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si);
         let old = s.nonblock;
         s.nonblock = true;
         for p in self.parked[si].q.iter_mut().skip(1).take(n) {
@@ -1763,7 +2535,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 continue;
             }
             for (c, o) in &p.oids {
-                let r = Stage::new(s, &mut self.clk).warm(c, o, 0, 0);
+                let r = Stage::new(s, &mut clk).warm(c, o, 0, 0);
                 if matches!(r, Err(ObjError::WouldBlock)) {
                     self.lookahead_loads += 1;
                     crate::dbg::rq(6);
@@ -1788,7 +2560,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             if let Some(p) = self.parked[si].q.front_mut()
                 && now >= p.deadline
                 && self.shards[si].sh.page_dma_waiting()
-                && (p.blocked.2 == TREE_MISS
+                && (matches!(p.blocked.2, TREE_MISS | RUN_MISS)
                     || !matches!(
                         self.shards[si]
                             .sh
@@ -1849,14 +2621,25 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                     }
                 }
             }
-            // Stuck = `STALL_NS` without progress of the head's own ([`Store::head_progress`], its tracked pages):
-            // a head that has not been tried since the last store progress is tried first (below: a try that still
-            // finds no progress of its own after the deadline fails it). A process that was stopped (SIGSTOP, a VM
-            // pause) finds its IO completed on resume: wall time alone is not a stuck store.
-            if let Some(p) =
+            // Stuck = `STALL_NS` without progress of the head's own ([`Store::head_progress`], its tracked pages): a head
+            // that has not been tried since the last store progress is tried first (below: a try that still finds no
+            // progress of its own after the deadline fails it, but only as a device stall; a head that waits on a
+            // dependency of another shard or core is reported and keeps waiting). A process that was stopped (SIGSTOP, a
+            // VM pause) finds its IO completed on resume: wall time alone is not a stuck store.
+            if let Some(mut p) =
                 self.parked[si].pop_front_if(|p| p.tried == Some(io) && now >= p.deadline)
             {
-                return Err(self.fail_stuck(si, p));
+                if p.stall
+                    .is_none_or(|(_, o)| o != self.head_progress(si, p.blocked.1))
+                {
+                    // Own progress since the clock started: no report.
+                    self.restart_clock(si, &mut p, now);
+                } else if self.device_stalled(si, &p) {
+                    return Err(self.fail_stuck(si, p));
+                } else {
+                    self.head_waiting(si, &mut p, now);
+                }
+                self.parked[si].push_front(p);
             }
             if self.parked[si].front().is_none_or(|p| p.tried == Some(io)) {
                 if !self.parked[si].is_empty() {
@@ -1905,11 +2688,42 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                         let owners = super::budget::payload_owners(builder.payload_owners());
                         let scope = self.begin_build(si, p.token);
                         self.preparing = Some(scope);
+                        let txn_type = builder.txn_type();
                         let built = builder.build(self);
                         let old = self.preparing.take().unwrap();
                         self.end_queue_build(old, matches!(built, Err(ObjError::WouldBlock)));
                         match built {
                             Ok(Some(t)) => {
+                                // Pre-build fences must cover every built operand, including collection ops.
+                                let covered = t.ops.iter().all(|op| {
+                                    op.objects().into_iter().flatten().all(|(c, o)| {
+                                        p.colls.contains(c)
+                                            || p.objects.contains(&(*c, name_key_of(0, o)))
+                                    }) && (op.objects()[0].is_some()
+                                        || op
+                                            .colls()
+                                            .into_iter()
+                                            .flatten()
+                                            .all(|c| p.colls.contains(c)))
+                                });
+                                if !covered {
+                                    self.fence_mismatches += 1;
+                                    // Process-wide, once per builder type, including release builds.
+                                    static WARNED: std::sync::Mutex<
+                                        std::collections::BTreeSet<&'static str>,
+                                    > = std::sync::Mutex::new(std::collections::BTreeSet::new());
+                                    if WARNED.lock().unwrap().insert(txn_type) {
+                                        eprintln!(
+                                            "ERROR transaction builder {txn_type} exceeded its visibility fence"
+                                        );
+                                    }
+                                }
+                                debug_assert!(covered, "builder exceeded its visibility fence");
+                                // Replace conservative pre-build names with the actual built names.
+                                self.park_free(
+                                    si,
+                                    p.colls.iter().chain(p.objects.iter().map(|(c, _)| c)),
+                                );
                                 p.names(&t);
                                 p.entries = txn_entries(&t);
                                 p.input = Some(t.shared(&owners));
@@ -1925,7 +2739,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                                 }
                                 self.shards[si].acked.push(p.token);
                                 self.parked_bytes[si] -= p.bytes;
-                                self.woke = true;
+                                self.park_left(si, &p);
                                 continue;
                             }
                             Err(e) => {
@@ -1975,7 +2789,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 Err(e) => Err(e),
             };
             p.tried = if self.prep_yielded[si] {
-                self.woke = true;
+                // nothing became visible: only what waits without a named cause is probed again
+                self.wtoks.push(crate::toks::tok_fifo(si));
                 None
             } else {
                 Some(self.queue_progress(si))
@@ -1985,6 +2800,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             let own = self.head_progress(si, phase);
             if self.prep_yielded[si] || p.stall.is_none_or(|(_, o)| o != own) {
                 p.stall = Some((now, own));
+                p.completions = self.shards[si].sh.stats.io_completions;
             }
             let since = p.stall.map_or(now, |(t, _)| t);
             let untracked = match self.shards[si]
@@ -2009,7 +2825,10 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                     p.blocked = (p.blocked.0 + 1, phase, self.shards[si].wb_why);
                     p.run_wait = self.shards[si].wb_run.take();
                     if untracked && now >= p.deadline {
-                        return Err(self.fail_stuck(si, p));
+                        if self.device_stalled(si, &p) {
+                            return Err(self.fail_stuck(si, p));
+                        }
+                        self.head_waiting(si, &mut p, now);
                     }
                     self.parked[si].push_front(p);
                     break;
@@ -2021,7 +2840,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                     }
                     self.queue_errors.push((p.token, e.clone()));
                     self.parked_bytes[si] -= p.bytes;
-                    self.woke = true;
+                    self.park_left(si, &p);
                     // Report before applying another queued txn. A caller can poll again to continue;
                     // the PG adapter fail-stops, preserving its already-logged in-memory prefix (ADR 0066).
                     return Err(e);
@@ -2029,13 +2848,19 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 Ok(()) => {}
             }
             self.parked_bytes[si] -= p.bytes;
-            self.woke = true;
+            self.park_left(si, &p);
         }
         Ok(())
     }
 
     /// Offline/cold barriers only. Acks stay on each shard for the next normal poll.
-    pub fn drain_queued(&mut self) -> Result<()> {
+    pub fn drain_queued(&mut self, _mount: &Mounting) -> Result<()> {
+        self.drain_barrier()
+    }
+
+    /// The barrier itself: the store's own blocking-mode fallbacks ([`Self::check_txn`], [`Self::visibility`]) reach it
+    /// without a token, the public [`Self::drain_queued`] is the gated face (adr 0756 Decision 8).
+    fn drain_barrier(&mut self) -> Result<()> {
         if self.queued_count() == 0 {
             return Ok(());
         }
@@ -2075,7 +2900,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     fn drain_queued_here(&mut self) -> Result<()> {
         // 30 s without a queued txn finishing (as the parked head, `resume_queue`: a stopped process is not a stuck store)
-        let mut deadline = self.clk.now().saturating_add(30_000_000_000);
+        let mut deadline = self.clk.now().saturating_add(STALL_NS);
         let mut left = self.queued_count();
         let mut dma_submits: u64 = self.shards.iter().map(|s| s.sh.page_dma_submits()).sum();
         while self.queued_count() > 0 {
@@ -2092,12 +2917,21 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             if self.queued_count() < left || submitted != dma_submits {
                 left = self.queued_count();
                 dma_submits = submitted;
-                deadline = now.saturating_add(30_000_000_000);
+                deadline = now.saturating_add(STALL_NS);
             }
             if now >= deadline {
+                let shards = self
+                    .shards
+                    .iter()
+                    .map(|s| (s.idx, s.sh.wait_state().to_string()));
                 eprintln!(
-                    "WARNING TIMEOUT store queue barrier exceeded 30s ({} txns still queued)",
-                    self.queued_count()
+                    "{}",
+                    stall_line(
+                        "store queue barrier",
+                        STALL_NS / 1_000_000_000,
+                        format_args!("{} txns still queued, drain_queued", self.queued_count()),
+                        shards
+                    )
                 );
                 if self
                     .shards
@@ -2115,46 +2949,13 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         Ok(())
     }
 
-    /// Stage and submit `t`; returns its LSN. The txn is visible to reads immediately and durable when `token`
-    /// shows up in `poll`. Atomic: on error nothing was applied.
-    pub fn queue_blocking(&mut self, t: &OTxn, token: u64) -> Result<u64> {
-        self.drain_queued()?;
-        let _s = wprof::span(wprof::S::StoreStage);
-        match self.route(t)? {
-            None => {
-                self.shards[0].acked.push(token);
-                Ok(0)
-            }
-            Some(si) => {
-                self.dedup_gate(si, t)?;
-                self.activate(si);
-                let r = run_txn(&mut self.shards[si], &mut self.clk, t, token);
-                #[cfg(feature = "elastic")]
-                let mut r = r;
-                // elastic pool (adr 0021 am. 52): the gate wanted a chunk: take it synchronously, ENOSPC only when the pool is dry
-                #[cfg(feature = "elastic")]
-                while matches!(r, Err(ObjError::NoSpace)) && self.lend_sync(si)? {
-                    r = run_txn(&mut self.shards[si], &mut self.clk, t, token);
-                }
-                if let Some(lsn) = r? {
-                    return Ok(lsn);
-                }
-                self.enable_compression(si);
-                run_txn(&mut self.shards[si], &mut self.clk, t, token)?
-                    .ok_or_else(|| ObjError::Invalid("feature gate".into()))
-            }
-        }
-    }
-
     /// Lending table of a chunked store (adr 0021 am. 49).
-    #[cfg(feature = "elastic")]
     pub fn lending(&self) -> Option<&crate::lend::Lending> {
         self.lend.as_ref()
     }
 
     /// Borrowed chunks of mounted shard `shard` by slot: `(engine block or alloc::HOLE, busy blocks)` (blocks a deallocate
     /// holds count free, [`Shard::lent_slot`]).
-    #[cfg(feature = "elastic")]
     pub fn lent_chunks(&self, shard: u32) -> Result<Vec<(u64, u64)>> {
         let sh = &self.shards[self.local(shard as usize)?].sh;
         Ok((0..sh.state().alloc.lent_slots() as u32)
@@ -2162,69 +2963,38 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             .collect())
     }
 
-    /// Write one staged lending-table change through the queue of local shard `i` (drained first: the blocking write
-    /// must not consume the shard's own completions). Durable on completion (PLP, adr 0008).
-    #[cfg(feature = "elastic")]
-    fn lend_write(&mut self, i: usize, s: &crate::lend::Staged) -> Result<()> {
-        let sh = &mut self.shards[i];
-        sh.wait(&mut self.clk, |s| {
-            let d = s.sh.dev();
-            d.queue_space() == d.queue_depth()
-        })?;
-        crate::sio::Sio::new(sh.sh.dev(), &mut self.clk).write_one(s.addr, &s.buf)?;
-        Ok(())
-    }
-
-    /// Grant a pool chunk to mounted shard `shard` (adr 0021 am. 49): pick (grant order), write the table entry, and only
-    /// after it is durable add the chunk to the shard's allocator (behind its base: used once the base is full).
-    /// `Ok(None)` = the pool is exhausted. Store level, blocking (step 2; the cross-core request path is step 3).
-    #[cfg(feature = "elastic")]
-    pub fn grant_chunk(&mut self, shard: u32) -> Result<Option<u64>> {
+    /// Ask the pool for one chunk for mounted shard `shard` (adr 0021 am. 49, 0756 step 11): the request goes to the
+    /// pool owner (this store, or its core as a `Request`), which stages the table entry and writes it on its own queue;
+    /// the chunk joins the shard's allocator only once that write is durable, when the answer arrives in
+    /// [`Store::poll`]. Nothing waits. `Ok(false)` = nothing was queued (no pool owner here, or a request of this shard
+    /// is already on its way).
+    pub fn grant_chunk(&mut self, shard: u32) -> Result<bool> {
         let i = self.local(shard as usize)?;
-        // async table writes first (one writer per table block; a grant in flight for this shard is answered)
-        self.pool_drain()?;
-        let Some(l) = self.lend.as_mut() else {
+        if self.lend.is_none() {
             return Err(ObjError::Invalid("not a chunked store".into()));
-        };
-        let Some(p) = l.pick(shard) else {
-            return Ok(None);
-        };
-        let slot = l.free_slot(shard);
-        let st = l.stage(
-            p,
-            crate::lend::Entry {
-                owner: shard as u16,
-                slot,
-            },
-        );
-        let r = self.lend_write(i, &st);
-        let l = self.lend.as_mut().unwrap();
-        match r {
-            Ok(()) => {
-                l.commit(&st);
-                let phys = l.geom.phys(p);
-                self.shards[i].sh.lend_add(slot, phys);
-                Ok(Some(phys))
-            }
-            Err(e) => {
-                // the device may hold either generation: memory keeps the chunk free and unused by the shard; a later
-                // write of the block carries the in-memory entry, a remount takes what is on disk (owned but empty, or free); no
-                // grant until then: another block could get the same slot of this shard (`Lending::fail`)
-                l.fail(&st);
-                Err(e)
-            }
         }
+        if !self.shards[i].sh.lend.ask() {
+            return Ok(false);
+        }
+        let shard = self.shards[i].idx;
+        match self.pool.as_mut() {
+            Some(p) => p.request(shard, false),
+            None => self.lend_out.push(crate::lend::LendMsg::Request {
+                shard,
+                short: false,
+            }),
+        }
+        Ok(true)
     }
 
-    /// Return borrowed chunk `phys` of mounted shard `shard` to the pool (adr 0021 am. 49). Only an unused chunk: no
-    /// block allocated, reserved or held (held blocks wait for a checkpoint: `Ok(false)`, retry after one). The shard
-    /// stops using it first, then the free entry is written; a crash before that write is durable leaves it owned
-    /// (and empty) by the shard.
-    #[cfg(feature = "elastic")]
+    /// Return borrowed chunk `phys` of mounted shard `shard` to the pool (adr 0021 am. 49, 0756 step 11). Only an
+    /// unused chunk: no block allocated, reserved or held (held blocks wait for a checkpoint: `Ok(false)`, retry after
+    /// one). The shard stops using it at once, then the pool owner writes the free entry on its own queue; the chunk is
+    /// pool space again once that write is durable. A crash before it is durable leaves the chunk owned (and empty) by
+    /// the shard: a remount takes what is on disk.
     pub fn return_chunk(&mut self, shard: u32, phys: u64) -> Result<bool> {
         let i = self.local(shard as usize)?;
-        self.pool_drain()?;
-        let Some(l) = self.lend.as_mut() else {
+        let Some(l) = self.lend.as_ref() else {
             return Err(ObjError::Invalid("not a chunked store".into()));
         };
         let p = l
@@ -2237,60 +3007,45 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 "chunk {phys} is not lent to shard {shard}"
             )));
         }
-        // the queue first: in-flight IO lands before the chunk can change hands (a deallocate holds its blocks, so
-        // `lend_remove` would refuse the chunk anyway)
-        let sh = &mut self.shards[i];
-        sh.wait(&mut self.clk, |s| {
-            let d = s.sh.dev();
-            d.queue_space() == d.queue_depth()
-        })?;
+        // the shard stops using it first: `lend_remove` refuses a chunk that holds an allocated, reserved or held block
+        // (a deallocate in flight holds its blocks), so nothing can land in it once this returns true
         if !self.shards[i].sh.lend_remove(e.slot) {
             return Ok(false);
         }
-        let l = self.lend.as_mut().unwrap();
-        let st = l.stage(p, crate::lend::Entry::FREE);
-        let r = self.lend_write(i, &st);
-        let l = self.lend.as_mut().unwrap();
-        match r {
-            Ok(()) => {
-                l.commit(&st);
-                Ok(true)
-            }
-            Err(e) => {
-                // memory keeps it lent to the shard (a hole there, never re-granted until returned again): safe for
-                // either generation on disk
-                l.fail(&st);
-                Err(e)
-            }
+        match (self.lend.as_ref(), self.pool.as_mut()) {
+            (Some(l), Some(pool)) => pool.give_back(l, shard, e.slot, phys),
+            // a store without the pool: the owner's core writes the entry (a misrouted return leaves the chunk lent,
+            // a hole, until the next mount, as a lost write would)
+            _ => self.lend_out.push(crate::lend::LendMsg::Return {
+                shard,
+                slot: e.slot,
+                phys,
+            }),
         }
+        Ok(true)
     }
 
     /// Pool owner of this store (adr 0021 am. 52)?
-    #[cfg(feature = "elastic")]
     pub fn is_pool_owner(&self) -> bool {
         self.pool.is_some()
     }
 
     /// The elastic pool is in use by the shards of this store (`lend_auto` on a chunked store).
-    #[cfg(feature = "elastic")]
     pub fn lend_active(&self) -> bool {
         self.lend_on
     }
 
     /// Pool requests waiting or table writes in flight (owner).
-    #[cfg(feature = "elastic")]
     pub fn lend_busy(&self) -> bool {
         self.pool.as_ref().is_some_and(|p| p.busy())
     }
 
     /// Messages for other cores (requests to the pool owner, replies to the cores of the borrowing shards).
-    #[cfg(feature = "elastic")]
     pub fn take_lend_out(&mut self, out: &mut Vec<crate::lend::LendMsg>) {
         out.append(&mut self.lend_out);
     }
 
     /// A pool message from another core: a request (owner only) or the owner's answer for a shard of this store.
-    #[cfg(feature = "elastic")]
     pub fn lend_in(&mut self, m: crate::lend::LendMsg) {
         use crate::lend::LendMsg as M;
         let now = self.clk.now();
@@ -2338,7 +3093,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     /// The owner's view of local shard `i` (am. 82): a raised return target starts its reclaim check at once; more
     /// lendable space wakes writes held for room.
-    #[cfg(feature = "elastic")]
     fn lend_view(&mut self, i: usize, spare: u64, target: u64, prog: u64) {
         let before = self.shards[i].sh.lend.lendable();
         if self.shards[i].sh.lend.view(spare, target, prog) {
@@ -2356,7 +3110,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// OSD full at a quarter of the device).
     /// Since am. 82 the `Size` also carries the owner's view of each shard (`Pool::view`): spare of the others, return
     /// target, progress for a waiter; sent per shard when its view changed.
-    #[cfg(feature = "elastic")]
     fn pool_announce(&mut self) {
         let (Some(l), Some(p)) = (self.lend.as_ref(), self.pool.as_ref()) else {
             return;
@@ -2395,7 +3148,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Apply an answer to its shard here, or hand it on (owner answering a shard of another core).
-    #[cfg(feature = "elastic")]
     fn lend_answer(&mut self, m: crate::lend::LendMsg, now: u64) {
         use crate::lend::LendMsg as M;
         if let M::Grew { shard, pool } = m {
@@ -2440,7 +3192,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     /// Pool round of a poll: the owner reaps / starts table writes, shards below their watermark (or stopped at the
     /// allocation gate) ask. Per poll: one flag check when nothing is wanted.
-    #[cfg(feature = "elastic")]
     fn lend_poll(&mut self, now: u64) {
         let mut buf = std::mem::take(&mut self.lend_scratch);
         if let (Some(l), Some(p)) = (self.lend.as_mut(), self.pool.as_mut())
@@ -2475,7 +3226,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     /// Reclaim on demand (am. 82): what the shards could give back, and their evacuation progress, go to the pool owner
     /// (here, or as `Spare` to its core) when it changed.
-    #[cfg(feature = "elastic")]
     fn spare_out(&mut self, now: u64) {
         for si in 0..self.shards.len() {
             let Some((chunks, prog)) = self.shards[si].spare_report(now) else {
@@ -2494,7 +3244,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Reclaim (adr 0021 am. 57): slots the shards made holes go to the pool owner (here, or as `Return` to its core).
-    #[cfg(feature = "elastic")]
     fn reclaim_out(&mut self) {
         for si in 0..self.shards.len() {
             let shard = self.shards[si].idx;
@@ -2510,7 +3259,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Pool owner counters: durable returns, returns dropped as not matching the table.
-    #[cfg(feature = "elastic")]
     pub fn pool_returns(&self) -> (u64, u64) {
         self.pool
             .as_ref()
@@ -2518,120 +3266,229 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Pool owner counter: short requests that waited for a chunk given back on demand (am. 82).
-    #[cfg(feature = "elastic")]
     pub fn pool_waits(&self) -> u64 {
         self.pool.as_ref().map_or(0, |p| p.waits)
     }
 
-    /// Blocking: run the pool owner until no request waits and no table write is in flight (answers delivered: applied
-    /// here or queued in `lend_out`). Before a synchronous grant/return: the table has one writer per block, and a
-    /// grant staged by the pool holds a slot the synchronous one must not reuse.
-    #[cfg(feature = "elastic")]
-    fn pool_drain(&mut self) -> Result<()> {
-        let deadline = self.clk.now().saturating_add(30_000_000_000);
-        while self.pool.as_ref().is_some_and(|p| p.busy()) {
-            let now = self.clk.now();
-            if now >= deadline {
-                eprintln!(
-                    "WARNING TIMEOUT store elastic pool drain exceeded 30s (pool request still busy)"
-                );
-                return Err(ObjError::Invalid("pool drain timed out".into()));
-            }
-            let mut buf = std::mem::take(&mut self.lend_scratch);
-            if let (Some(l), Some(p)) = (self.lend.as_mut(), self.pool.as_mut()) {
-                p.pump(l, now, &mut buf);
-            }
-            for m in buf.drain(..) {
-                self.lend_answer(m, now);
-            }
-            self.lend_scratch = buf;
-            if self.pool.as_ref().is_some_and(|p| p.busy()) {
-                self.idle();
-            }
-        }
-        Ok(())
+    /// Are the sticky feature `bits` durable (adr 0756 step 11)? Compression and data version tracking are per shard's
+    /// view (`compression`, `dedup`), any other bit is the superblock's.
+    fn feature_on(&self, bits: u64) -> bool {
+        use crate::layout::{FEAT_COMPRESSION, FEAT_DEDUP};
+        let other = bits & !(FEAT_COMPRESSION | FEAT_DEDUP);
+        (bits & FEAT_COMPRESSION == 0 || self.shards.iter().all(|s| s.compression))
+            && (bits & FEAT_DEDUP == 0 || self.shards.iter().all(|s| s.dedup))
+            && (other == 0 || self.sb.features & other == other)
     }
 
-    /// Blocking path: the txn of local shard `si` hit the allocation gate with the pool open: take a chunk now (step 2
-    /// `grant_chunk`; only a store that owns the pool can). True = retry the txn.
-    #[cfg(feature = "elastic")]
-    fn lend_sync(&mut self, si: usize) -> Result<bool> {
-        if self.lend.is_none() || !self.shards[si].sh.lend.want {
-            return Ok(false);
+    /// The store needs sticky feature `bit` durable before a txn that uses it is submitted (adr 0059 am. 1, 0593): the
+    /// superblock write is queued here and runs in [`Store::poll`] ([`Store::feature_poll`]); a caller whose txn needs
+    /// the bit parks it behind the write ([`Feat::Queued`]) and is tried again after it ([`Store::feat_epoch`]). No
+    /// store call on this core waits for the device.
+    fn feature_begin(&mut self, bit: u64) -> Feat {
+        if self.feature_on(bit) {
+            return Feat::On;
         }
-        // a request of this shard may be in flight on the pool (a poll sent it): its answer first, then retry the txn
-        let e0 = self.shards[si].sh.lend.epoch;
-        self.pool_drain()?;
-        if self.shards[si].sh.lend.epoch != e0 {
-            return Ok(true);
+        // a read-only mount never writes (nothing there queues a txn either: this keeps the gate honest)
+        if self.shards[0].sh.read_only() {
+            return Feat::Failed;
         }
-        let shard = self.shards[si].idx;
-        let g = self.grant_chunk(shard)?;
-        if g.is_none()
-            && let Some(p) = self.pool.as_mut()
-        {
-            p.note_denied(shard);
+        if self.feat_failed & bit != 0 {
+            return Feat::Failed;
         }
-        let pool = self
-            .lend
-            .as_ref()
-            .map_or(0, |l| l.free_chunks() * l.geom.chunk);
-        let now = self.clk.now();
-        let s = &mut self.shards[si].sh;
-        // grant_chunk already added the chunk to the shard: only the controller state is left
-        s.lend.reply(g.is_some(), pool, now);
-        Ok(g.is_some())
+        if self.feat_want & bit == 0 {
+            self.feat_want |= bit;
+            self.activate(0);
+        }
+        Feat::Queued
     }
 
-    /// First compressed chunk of this store (adr 0059 am. 1): make `FEAT_COMPRESSION` durable before a txn that needs it is
-    /// submitted. On failure the store keeps writing raw until the next mount.
-    fn enable_compression(&mut self, si: usize) {
-        if self
-            .enable_feature(si, crate::layout::FEAT_COMPRESSION)
-            .is_err()
-        {
-            self.shards[si].comp_off = true;
+    /// The feature gate's superblock write (adr 0756 step 11): read both copies for the union of their sticky bits (as
+    /// `heal_super` does), then write copy 0 and copy 1, each durable on its completion; once both landed the bits are
+    /// in effect for every shard of this store. One command is in flight at a time; a refused submit (full queue, no
+    /// IO memory) is retried at the next poll, and a failed command aborts the write (no retry before the next mount).
+    /// Every step (a command issued or refused, a completion taken) is a store wake: the gate is queued work of this
+    /// core, and a driver that stops polling on "nothing happened" would leave the write half done (adr 0756 am. 12).
+    fn feature_poll(&mut self) {
+        let Some(mut job) = self.feat_fly.take() else {
+            let bits = self.feat_want;
+            // nothing to write, or a bit a txn asked for again while its write was in flight already landed: no second
+            // write of the same superblock
+            if bits == 0 || self.feature_on(bits) {
+                self.feat_want &= !bits;
+                self.feat_deferred = false;
+                return;
+            }
+            // compression and data version tracking come on first use; a third bit would have no way in
+            debug_assert!(
+                bits & (crate::layout::FEAT_COMPRESSION | crate::layout::FEAT_DEDUP) == bits
+            );
+            // one superblock read-modify-write at a time per device: a busy lock means another store of the device is
+            // between its reads and its writes, so this core defers to its next poll
+            let Some(rmw) = crate::layout::SuperRmw::try_lock(self.shards[0].sh.rmw_domain())
+            else {
+                // deferred, not a step: nothing of this store moved, so no wake (a wake re-runs every parked probe and a
+                // simulated driver would count it as progress); `feat_want` stays set, so `quiet` is false, but
+                // `wait_hint` gives no hint: the core idles as for other work it waits on and retries at its next poll
+                // (a holder that never ends shows as the parked txn's stall line, `STALL_NS`, cause `feature gate`)
+                self.feat_deferred = true;
+                return;
+            };
+            self.feat_deferred = false;
+            self.feat_want &= !bits;
+            self.feat_fly = Some(FeatFly {
+                _rmw: rmw,
+                bits,
+                si: 0,
+                step: FeatStep::Read0,
+                read0: Vec::new(),
+                block: Vec::new(),
+                in_flight: false,
+            });
+            self.feature_poll();
+            return;
+        };
+        let si = job.si;
+        if job.in_flight {
+            let Some(done) = self.shards[si].sh.take_super_done() else {
+                self.feat_fly = Some(job);
+                return;
+            };
+            job.in_flight = false;
+            // the gate moved: the driver polls again for the next step (the parked txn behind it waits for the last one)
+            self.woke = true;
+            match (job.step, done) {
+                (FeatStep::Read0, SuperDone::Read(_, bytes)) => {
+                    job.read0 = bytes;
+                    job.step = FeatStep::Read1;
+                }
+                (FeatStep::Read1, SuperDone::Read(_, bytes)) => {
+                    let mut sb = self.sb.clone();
+                    sb.features |= job.bits;
+                    for copy in [&job.read0, &bytes] {
+                        if let Some(on_disk) = Superblock::decode(copy) {
+                            // a bit another core made durable between our mount and now must survive our write
+                            sb.features |= on_disk.features & crate::layout::FEATURES_STICKY;
+                        }
+                    }
+                    job.block = sb.encode();
+                    job.step = FeatStep::Write0;
+                }
+                (FeatStep::Write0, SuperDone::Written(_)) => job.step = FeatStep::Write1,
+                (FeatStep::Write1, SuperDone::Written(_)) => {
+                    let bits = job.bits;
+                    self.sb.features |= bits;
+                    for s in &mut self.shards {
+                        s.compression |= bits & crate::layout::FEAT_COMPRESSION != 0;
+                        s.dedup |= bits & crate::layout::FEAT_DEDUP != 0;
+                    }
+                    self.feature_moved();
+                    return;
+                }
+                (step, SuperDone::Failed(copy, e)) => {
+                    eprintln!(
+                        "WARNING store: superblock copy {copy} ({}) failed on shard {}: {e:?}; feature {:?} stays off \
+                         until the next mount (compression writes raw, a txn needing data version tracking fails: \
+                         adr 0059 am. 1, 0756 am. 12)",
+                        if step.reads() { "read" } else { "write" },
+                        self.shards[job.si].idx,
+                        crate::layout::feature_names(job.bits)
+                    );
+                    if job.bits & crate::layout::FEAT_COMPRESSION != 0 {
+                        // Deliberate design, not a downgrade of this step: adr 0059 (`FEAT_COMPRESSION` bullet,
+                        // "failure = raw until remount") makes compression opportunistic, and classic BlueStore
+                        // writes the same object uncompressed when compression cannot be applied. Nothing is
+                        // refused, lost or silently counted as compressed: the raw bytes, statfs and the
+                        // `bluestore` counters report what was really stored, and the bit stays off until the
+                        // next mount (no silent retry; doc/90-open-questions.md 247). FEAT_DEDUP is different:
+                        // its records cannot exist without the bit, so such a txn fails (`Stage`, Decision 5).
+                        for s in &mut self.shards {
+                            s.comp_off = true;
+                        }
+                    }
+                    self.feat_failed |= job.bits;
+                    self.feature_moved();
+                    return;
+                }
+                (_, SuperDone::Read(..)) | (_, SuperDone::Written(_)) => {
+                    unreachable!("superblock command of step {:?}", job.step)
+                }
+            }
+        }
+        let step = job.step;
+        let plain = self.plain_super;
+        let submitted = if step.reads() {
+            self.shards[si].sh.super_read(plain, step.copy())
+        } else {
+            self.shards[si]
+                .sh
+                .super_write(plain, step.copy(), &job.block)
+        };
+        job.in_flight = submitted;
+        // a command is on the queue (or was refused and is retried at the next poll): the gate is still moving
+        self.woke = true;
+        self.activate(si);
+        self.feat_fly = Some(job);
+    }
+
+    /// A queued feature write ended (durable or failed): parked txns of every shard re-evaluate their gate, drivers wake.
+    fn feature_moved(&mut self) {
+        self.feat_epoch += 1;
+        self.woke = true;
+        for si in 0..self.shards.len() {
+            self.activate(si);
         }
     }
 
-    /// First data version tracking of this store (adr 0593-dedup-deep-scrub-reformat): `FEAT_DEDUP` is made durable before
-    /// the txn that switches tracking on, so no record that needs the bit exists without it.
-    fn dedup_gate(&mut self, si: usize, t: &OTxn) -> Result<()> {
-        if !self.shards[si].dedup
-            && t.ops
-                .iter()
-                .any(|o| matches!(o, TOp::SetCollDvTrack { on: true, .. }))
-        {
-            self.enable_feature(si, crate::layout::FEAT_DEDUP)?;
-        }
-        Ok(())
-    }
-
-    /// Make the sticky feature `bit` durable (both superblock copies, copy 0 first, each durable on completion) and switch
-    /// it on for every core's shard view. Cold, once per mount and core: the shard's queue is drained first so the blocking
-    /// writes see no foreign completions.
-    fn enable_feature(&mut self, si: usize, bit: u64) -> Result<()> {
-        let mut sb = self.sb.clone();
-        sb.features |= bit;
-        let s = &mut self.shards[si];
-        s.wait(&mut self.clk, |s| {
-            let d = s.sh.dev();
-            d.queue_space() == d.queue_depth()
-        })
-        .and_then(|()| Ok(crate::layout::heal_super(s.sh.dev(), &mut self.clk, &sb)?))?;
-        self.sb = sb;
+    /// Data version tracking of `pool` (adr 0593-dedup-deep-scrub-reformat, collection): PG collections of the pool that
+    /// are created from now on track from their creation (`TOp::MkColl`); `on` = false stops that. Existing collections:
+    /// [`Store::switch_pool_dv`].
+    pub fn set_pool_dv(&mut self, pool: u64, on: bool) {
         for s in &mut self.shards {
-            s.compression |= bit == crate::layout::FEAT_COMPRESSION;
-            s.dedup |= bit == crate::layout::FEAT_DEDUP;
+            s.dv_pools.retain(|p| *p != pool);
+            if on {
+                s.dv_pools.push(pool);
+            }
         }
-        Ok(())
     }
 
-    /// Longest omap key / attribute store key a txn may carry (longer = `NameTooLong`: the txn can never be applied).
+    /// Set data version tracking of every PG collection of `pool` to `on` (and the creation default, [`Store::set_pool_dv`]).
+    /// The collections that differ are grouped by device shard: one txn per shard holds all their `SetCollDvTrack` ops
+    /// (a txn routes to one shard, and a txn with one drains the queue first, so this is one barrier per shard, not one
+    /// per collection). Returns the number of txns queued.
+    pub fn switch_pool_dv(&mut self, pool: u64, on: bool) -> Result<usize> {
+        self.set_pool_dv(pool, on);
+        let mut txns: BTreeMap<usize, OTxn> = BTreeMap::new();
+        for c in self.list_colls()? {
+            let CollT::Pg(s) = c else { continue };
+            if s.pgid.pool != pool || self.coll_dv_on(&c)? == Some(on) {
+                continue;
+            }
+            let si = self.shard_of(&c);
+            txns.entry(si)
+                .or_default()
+                .push(TOp::SetCollDvTrack { cid: c, on });
+        }
+        for t in txns.values() {
+            self.next_token += 1;
+            let tok = self.next_token;
+            self.queue(t, tok)?;
+        }
+        Ok(txns.len())
+    }
+
+    /// Longest attribute store key a transaction may carry, including the attribute namespace prefix.
     pub fn max_item_key(&self) -> usize {
         self.shards
             .first()
             .map_or(usize::MAX, |s| s.sh.max_key().saturating_sub(15))
+    }
+
+    /// Longest OMAP user key a transaction may carry.
+    pub fn max_omap_key(&self) -> usize {
+        self.shards.first().map_or(usize::MAX, |s| {
+            let overhead = if s.omap_lsm { 15 } else { OMAP_PREFIX_LEN };
+            s.sh.max_key().saturating_sub(overhead)
+        })
     }
 
     /// Can the store name `oid` (name key within the tree key limit)? `false` = any txn touching it is refused.
@@ -2651,50 +3508,69 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Wire bytes of a client txn up to which [`Store::check_txn`] cannot refuse it for size (each op is >= 6 wire
-    /// bytes and touches at most one tree page; the record is about its wire size).
+    /// bytes and touches at most one tree page; the record is about its wire size). Bounded by the omap publication
+    /// limit too: above it a txn's own memtable growth could never be published, so it must reach the real check.
     pub fn check_wire_floor(&self) -> usize {
         self.shards.first().map_or(0, |s| {
             let pages = s.sh.txn_page_budget() / 2;
             let ring = (s.sh.ring_bytes() / 16) as usize;
-            pages.saturating_mul(6).min(ring)
+            pages
+                .saturating_mul(6)
+                .min(ring)
+                .min(s.sh.omap_publication_bytes() / 2)
         })
     }
 
     /// Payload bytes of a client txn up to which [`Store::check_txn`] cannot refuse it for size: payload goes to data
-    /// extents (not the record), bounded by the unchecked-data cap and a WAL-ring fraction (tiny rings stay strict).
+    /// extents (not the record), bounded by the unchecked-data cap, a WAL-ring fraction (tiny rings stay strict) and
+    /// the omap publication limit (half of [`Shard::omap_publication_bytes`], see [`Store::check_wire_floor`]).
     pub fn check_data_floor(&self) -> usize {
         self.shards.first().map_or(0, |s| {
-            MAX_UNCHECKED_DATA.min((s.sh.ring_bytes() / 16) as usize)
+            MAX_UNCHECKED_DATA
+                .min((s.sh.ring_bytes() / 16) as usize)
+                .min(s.sh.omap_publication_bytes() / 2)
         })
     }
 
     /// Cheap size estimate of `t`: can it get anywhere near the limits [`Store::check_txn`] judges? `false` = no
     /// (ordinary client writes; no staging needed). Weights: one tree op per omap key / attr / fragment, payload bytes.
+    /// An omap txn whose key payload alone exceeds [`Shard::omap_publication_bytes`] takes the check too: the growth
+    /// it charges could never be published, and only the real record check can judge it.
     pub fn txn_needs_check(&self, t: &OTxn) -> bool {
         let Ok(Some(si)) = self.route(t) else {
             return false;
         };
         let sh = &self.shards[si].sh;
         let (mut weight, mut rec, mut data) = (0usize, 0usize, 0usize);
+        let mut omap = false;
         for op in &t.ops {
             match op {
                 TOp::Clone { .. } | TOp::CloneRange { .. } => return true,
                 TOp::OmapSetKeys { pairs, .. } => {
+                    omap = true;
                     for (k, v) in pairs {
                         weight += 2 + v.len() / 1500;
                         rec += k.len() + v.len() + 8;
                     }
                 }
                 TOp::OmapSetRun { run, .. } => {
+                    omap = true;
                     for (_, v) in run.view().iter() {
                         weight += 2 + v.len() / 1500;
                     }
                     rec += run.bytes();
                 }
                 TOp::OmapRmKeys { keys, .. } => {
+                    omap = true;
                     weight += keys.len();
                     rec += keys.iter().map(|k| k.len() + 8).sum::<usize>();
                 }
+                TOp::OmapRmKeyRange { first, last, .. } => {
+                    omap = true;
+                    weight += 1;
+                    rec += first.len() + last.len();
+                }
+                TOp::OmapClear { .. } => omap = true,
                 TOp::SetAttrs { attrs, .. } => {
                     for (k, v) in attrs {
                         weight += 2 + v.len() / 1500;
@@ -2708,7 +3584,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 _ => weight += 1,
             }
         }
-        weight * 4 > sh.txn_page_budget()
+        (omap && rec > sh.omap_publication_bytes())
+            || weight * 4 > sh.txn_page_budget()
             || rec as u64 * 8 > sh.ring_bytes()
             || data > MAX_UNCHECKED_DATA
     }
@@ -2722,22 +3599,25 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// still fits. For big txns only: callers gate on size; plans metadata and exact extent sizes without preparing device
     /// buffers.
     pub fn check_txn(&mut self, t: &OTxn) -> Result<()> {
+        self.check_parked = false;
         let Some(si) = self.route(t)? else {
             return Ok(());
         };
         if !self.parked[si].is_empty() {
             if self.nb_reads {
                 self.blocked = true;
+                self.check_parked = true;
                 self.shards[si].rm_progress = true;
                 return Err(ObjError::WouldBlock);
             }
-            self.drain_queued()?;
+            self.drain_barrier()?;
         }
         self.activate(si);
-        let s = &mut self.shards[si];
+        let (s, mut clk) =
+            CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si);
         let old = s.nonblock;
         s.nonblock = old || self.nb_reads;
-        let r = check_record(s, &mut self.clk, t);
+        let r = check_record(s, &mut clk, t);
         self.shards[si].nonblock = old;
         if matches!(r, Err(ObjError::WouldBlock)) {
             self.blocked = true;
@@ -2810,11 +3690,73 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         crate::diag::tl_set(v);
     }
 
+    /// The `WARNING SLOW IO` line of the device commands that were counted as slow since the last line, if one is due:
+    /// one line per [`SLOW_IO_LOG_NS`] naming the newest command, the count the rate limit held back follows as
+    /// `(suppressed N)` (adr 0785). The store prints it at the end of its poll; `perf`/`perf dump` carries the counters
+    /// (`slow_io_count`, `slow_io_max_ns`, `slow_io_last_op`/`_lba`/`_ns`).
+    pub(crate) fn slow_io_line(&mut self, now: u64) -> Option<String> {
+        let mut new = 0;
+        let mut last = None;
+        for (i, s) in self.shards.iter().enumerate() {
+            let io = &s.sh.stats.slow_io;
+            new += io.count - self.slow_logged[i];
+            self.slow_logged[i] = io.count;
+            if let Some(l) = io.last
+                && last.is_none_or(|m: crate::shard::SlowIoRec| l.at >= m.at)
+            {
+                last = Some(l);
+            }
+        }
+        if new == 0 && self.slow_line_held == 0 {
+            return None;
+        }
+        if now < self.slow_line_next {
+            self.slow_line_held += new;
+            return None;
+        }
+        self.slow_line_next = now.saturating_add(SLOW_IO_LOG_NS);
+        let held = std::mem::take(&mut self.slow_line_held);
+        let r = last?;
+        let mut line = format!(
+            "WARNING SLOW IO {} lba={} {} ms (dev {})",
+            r.op.name(),
+            r.lba,
+            r.ns / 1_000_000,
+            self.dev_name
+        );
+        if held > 0 {
+            line.push_str(&format!(" (suppressed {held})"));
+        }
+        Some(line)
+    }
+
+    /// Every mounted shard has headroom for background work that adds to its deferred work (adr 0524 am. 8): see
+    /// [`crate::shard::Shard::olsm_bg_calm`].
+    pub fn bg_calm(&self) -> bool {
+        self.shards.iter().all(|s| s.sh.olsm_bg_calm())
+    }
+
+    /// Slow device commands of the store's shards since the last call and the worst latency seen, ns: `(count, worst)`.
+    /// Drained once per store poll by the OSD for its `FLASHSTORE_SLOW_IO` alert window (adr 0785); the device counters
+    /// themselves are lifetime values in [`Store::perf_counters`].
+    pub fn take_slow_io(&mut self) -> (u64, u64) {
+        let (mut n, mut worst) = (0, 0);
+        for (i, s) in self.shards.iter().enumerate() {
+            let io = &s.sh.stats.slow_io;
+            n += io.count - self.slow_taken[i];
+            self.slow_taken[i] = io.count;
+            worst = worst.max(io.max_ns);
+        }
+        (n, worst)
+    }
+
     fn poll_inner(&mut self, acked: &mut Vec<u64>) -> Result<()> {
         let diag = crate::diag::on();
         let now = self.clk.now();
-        #[cfg(feature = "elastic")]
-        if self.lend_on {
+        // the sticky feature gate's superblock write (adr 0756 step 11): issue the next copy, apply what landed
+        self.feature_poll();
+        if self.lend_on || self.pool.is_some() {
+            // a borrowing shard asks (its request goes to the owner's core), and a store holding the table answers
             self.lend_poll(now);
         }
         if now >= self.next_sweep {
@@ -2824,16 +3766,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             self.is_active.fill(true);
             let t = diag.then(std::time::Instant::now);
             for s in &mut self.shards {
-                // the tree page budget follows demand across the device's shards (adr 0062 am. 3); before the data
-                // cache fits what the tree lends it
-                s.sh.page_exchange(now);
-                s.pf_expire(now);
-                // the run cache's share follows the data cache's held bytes (adr 0633 am. 5), also while the shard is
-                // quiescent and its driver pass does not run
-                s.sh.olsm_fit_cache();
-                // DMA buffers parked on this core go back when another core ran short (adr 0175 am. 4), also while
-                // this core allocates nothing
-                s.sh.release_pooled();
+                s.sweep(now);
             }
             if let Some(t) = t {
                 crate::diag::note(4, t.elapsed().as_nanos() as u64);
@@ -2843,7 +3776,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         let mut res = Ok(());
         // checkpoint work of this core (adr 0021 am. 40): one budget for all its shards per poll
         let mut ck_left = usize::MAX;
-        #[cfg(feature = "elastic")]
         let mut rets = false;
         for i in 0..self.active.len() {
             let si = self.active[i];
@@ -2863,6 +3795,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 res = res.and(Err(e.clone()));
                 while let Some(p) = self.parked[si].pop_front() {
                     self.drop_preparation(si, p.token);
+                    self.park_left(si, &p);
                     if let Some(ready) = p.ready {
                         self.unreserve(si, &ready.txn);
                     }
@@ -2891,7 +3824,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 self.shards[si].sh.bg_since(t_bg);
             }
             let s = &mut self.shards[si];
-            #[cfg(feature = "elastic")]
             {
                 rets |= !s.df.returned.is_empty();
             }
@@ -2909,11 +3841,27 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             }
         }
         self.active.truncate(keep);
-        #[cfg(feature = "elastic")]
+        // The kernel tier's queues on one thread share its ring (`BlockDev::queue_space` is capped by its SQE headroom):
+        // any shard's reaped command can make room for another shard's admission waiters, which may be inactive (no IO
+        // of their own in flight, so their own completion count never moves).
+        let reaped: u64 = self.shards.iter().map(|s| s.sh.stats.io_completions).sum();
+        if reaped != self.reaped {
+            self.reaped = reaped;
+            for s in &mut self.shards {
+                if s.pf_waiters() > 0 {
+                    s.pf_freed();
+                    self.wtoks.merge(&s.wtoks);
+                    s.wtoks.clear();
+                }
+            }
+        }
+        // slow device commands since the last line (rate-limited per store, adr 0785)
+        if let Some(line) = self.slow_io_line(now) {
+            eprintln!("{line}");
+        }
         if rets {
             self.reclaim_out();
         }
-        #[cfg(feature = "elastic")]
         if self.lend_on {
             self.spare_out(now);
         }
@@ -2957,8 +3905,16 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// am. 1, polled devices). `None` = no device estimate (a shard is active without device IO, a queue has none, or
     /// work is queued): the caller keeps its own wait policy. `Some(0)` = a completion is due: poll.
     pub fn wait_hint(&mut self) -> Option<std::time::Duration> {
-        #[cfg(feature = "elastic")]
         if self.pool.as_ref().is_some_and(|p| p.busy()) || !self.lend_out.is_empty() {
+            return None;
+        }
+        // a feature write to issue or to retry (the device refused the last submit): poll now, it waits for no completion.
+        // One deferred behind another store's superblock read-modify-write waits for that core: neither "poll now" nor a
+        // device estimate (a long one would park the core past the holder's release), the caller's own idle policy.
+        if self.feat_fly.is_some() || (self.feat_want != 0 && !self.feat_deferred) {
+            return Some(std::time::Duration::ZERO);
+        }
+        if self.feat_want != 0 {
             return None;
         }
         let mut best: Option<std::time::Duration> = None;
@@ -2980,38 +3936,68 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     /// Advance virtual/real time while idle (sim clocks jump to the next device completion).
     pub fn idle(&mut self) {
-        #[cfg_attr(not(feature = "elastic"), allow(unused_mut))]
         let mut i = self
             .shards
             .iter_mut()
             .filter_map(|s| s.sh.dev().next_deadline())
             .min();
-        #[cfg(feature = "elastic")]
         if let Some(p) = self.pool.as_ref() {
             i = i.into_iter().chain(p.tq.next_deadline()).min();
         }
+        i = i
+            .into_iter()
+            .chain(
+                self.shards
+                    .iter()
+                    .filter_map(|s| s.sh.olsm_admission_deadline()),
+            )
+            .min();
         self.clk.idle(i);
     }
 
-    /// Queue + wait for durability.
-    pub fn commit(&mut self, t: &OTxn) -> Result<()> {
+    /// Queue `t`, drive the core until it is durable, and return its outcome (mount, offline tools and tests only: this
+    /// is the one remaining blocking form of a write, adr 0756 Decision 8). A txn that parks at the allocation gate,
+    /// behind a sticky feature write or behind the shard FIFO is driven here by the barrier's polls; a txn whose gate
+    /// ends in `NoSpace` or another error answers that error, as the blocking apply did.
+    pub fn commit(&mut self, _mount: &Mounting, t: &OTxn) -> Result<()> {
         self.next_token += 1;
         let tok = self.next_token;
+        self.drain_barrier()?;
+        self.queue(t, tok)?;
+        // a parked txn (allocation gate with the pool open, a queued superblock write, an earlier txn of the shard) needs
+        // the core's polls: the barrier below drives them, and drops a gate that ended without a chunk
+        self.drain_barrier()?;
         let si = self.route(t)?.unwrap_or(0);
-        self.drain_queued()?;
-        self.queue_blocking(t, tok)?;
-        let s = &mut self.shards[si];
-        s.wait(&mut self.clk, |s| s.acked.contains(&tok))?;
+        // the barrier collects acks on shard 0; those of a txn submitted afterwards come to its own shard
+        for s in &mut self.shards {
+            if s.acked.contains(&tok) {
+                s.acked.retain(|t| *t != tok);
+                return Ok(());
+            }
+        }
+        let (s, mut clk) =
+            CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si);
+        s.wait(&mut clk, Wait::CommitAck, |s| s.acked.contains(&tok))?;
         s.acked.retain(|t| *t != tok);
         Ok(())
     }
 
     /// Wait until everything queued is durable.
-    pub fn sync(&mut self) -> Result<()> {
-        self.drain_queued()?;
-        for s in &mut self.shards {
+    pub fn sync(&mut self, _mount: &Mounting) -> Result<()> {
+        self.drain_barrier()?;
+        // a queued sticky-feature write is durable state the caller asked for (adr 0756 step 11): its polls are this
+        // barrier's (mount, offline tools, tests; no event-loop core calls this, Decision 8)
+        let mut acked = Vec::new();
+        while self.feat_want != 0 || self.feat_fly.is_some() {
+            self.poll(&mut acked)?;
+            acked.clear();
+            self.idle();
+        }
+        for i in 0..self.shards.len() {
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
             let target = s.sh.next_lsn() - 1;
-            s.wait(&mut self.clk, |s| s.sh.durable_lsn() >= target)?;
+            s.wait(&mut clk, Wait::Durable, |s| s.sh.durable_lsn() >= target)?;
         }
         Ok(())
     }
@@ -3060,7 +4046,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         );
         let mut wal_hw = 0u64;
         // leaf delta state (adr 0021 S6): chain RAM, delta pages and their bound, segments
-        let mut dl = [0u64; 4];
+        let mut dl = [0u64; 7];
         // free blocks, in whole free windows, in windows without a `FRAG_SHORT` run; shortest longest run (adr 0475, bounded walk)
         let mut frag = [0, 0, 0, u64::MAX];
         let (mut dirty_max, mut wal_pct_max, mut running, mut parked_max) = (0, 0, 0, 0);
@@ -3092,6 +4078,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             dl[1] += tr.delta_pages() as u64;
             dl[2] += tr.delta_max_pages() as u64;
             dl[3] += tr.delta_segments() as u64;
+            dl[4] += tr.delta_cap() as u64;
+            dl[5] += tr.delta_chains() as u64;
+            dl[6] += tr.delta_lent_pages() as u64;
             let t = &s.sh.stats;
             wal_hw = wal_hw.max(t.wal_hw_blocks * 100 / x.wal_blocks.max(1));
             st.merge(t);
@@ -3112,9 +4101,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             run_vcomp[0] += vc.1;
             run_vcomp[1] += vc.0;
         }
-        #[cfg(feature = "elastic")]
         let (mut lend_req, mut lend_grant, mut lend_deny, mut lend_slots) = (0, 0, 0, 0);
-        #[cfg(feature = "elastic")]
         for s in self.shards.iter() {
             lend_req += s.sh.lend.requests;
             lend_grant += s.sh.lend.grants;
@@ -3123,12 +4110,84 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         }
         let b = st.busy;
         let tr = self.tree_stats();
+        // omap pile tier (adr 0815), zero on stores without it: counters, then runs / bytes / waiting objects (gauges)
+        let mut pl = [0u64; 50];
+        for s in self.shards.iter() {
+            if let Some(x) = s.sh.pile_stats() {
+                for (a, y) in pl.iter_mut().zip([
+                    x.spills,
+                    x.spilled_ents,
+                    x.spilled_bytes,
+                    x.spill_refused,
+                    x.filings,
+                    x.filed_ents,
+                    x.file_records,
+                    x.file_refused,
+                    x.reads,
+                    x.read_bytes,
+                    x.pressed,
+                    x.freed_runs,
+                    x.aborted,
+                    x.file_wait_dirty,
+                    x.file_refused_busy,
+                    x.file_refused_miss,
+                    x.file_refused_other,
+                    x.file_wait_reads,
+                    x.file_wait_durable,
+                    x.pile_gets,
+                    x.merges_started,
+                    x.merges,
+                    x.merged_ents,
+                    x.merge_dropped,
+                    x.merge_refused,
+                ]) {
+                    *a += y;
+                }
+                pl[28] += x.gate_runs;
+                pl[29] += x.idle_filings;
+                pl[30] += x.spill_aborts;
+                pl[31] += x.spill_slices;
+                pl[32] += x.range_cuts;
+                pl[33] += x.scan_ahead;
+                pl[34] += x.gcache_clears;
+                pl[35] += x.gcache_evicted;
+                pl[36] += x.gcache_refetched;
+                pl[37] += x.gcache_stale;
+                pl[38] += x.scan_miss_chunk;
+                pl[39] += x.scan_miss_durable;
+                pl[40] += x.scan_miss_tree;
+                pl[41] += x.chunk_wake_all;
+                pl[42] += x.scan_pile_ents;
+                pl[43] += x.scan_pile_removals;
+                pl[44] += x.merge_removals;
+                pl[45] += x.merge_removals_dropped;
+                pl[46] += x.merge_bloom_waits;
+                pl[47] += x.scan_filings_queued;
+                pl[48] += x.ref_fallbacks;
+                pl[49] += x.replayed_refs;
+            }
+            if let Some((r, by, w)) = s.sh.pile_gauges() {
+                pl[25] += r as u64;
+                pl[26] += by;
+                pl[27] += w as u64;
+            }
+        }
         // omap LSM engine (adr 0610), zero on stores without it
+        let mut merge_counts = crate::olsm::job::MergeCounts::default();
+        for stats in self.shards.iter().filter_map(|s| s.sh.olsm_stats()) {
+            merge_counts.add(&stats.merge_counts);
+        }
         let ol =
             self.shards
                 .iter()
                 .filter_map(|s| s.sh.olsm_stats())
-                .fold([0u64; 42], |mut a, o| {
+                .fold([0u64; 83], |mut a, o| {
+                    // State and clocks are worst-shard gauges, not additive values.
+                    let worst = [
+                        a[56].max(o.debt_state),
+                        a[57].max(o.debt_deadline_ns),
+                        a[58].max(o.debt_unit_delay_ns),
+                    ];
                     for (x, y) in a.iter_mut().zip([
                         o.flushes,
                         o.merges,
@@ -3172,9 +4231,51 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                         o.scan_prefetch_shrinks,
                         o.gc_prefixes,
                         o.merges_refused,
+                        o.idle_gc_picks,
+                        o.checked.hits,
+                        o.checked.partial,
+                        o.checked.misses,
+                        o.man_wal_full,
+                        o.man_busy,
+                        o.man_miss,
+                        o.floor_pinned_blocks,
+                        o.floor_credit_blocks,
+                        o.floor_credit_used,
+                        o.debt,
+                        o.debt_tier0,
+                        o.debt_excess,
+                        o.debt_tiers,
+                        o.debt_state,
+                        o.debt_deadline_ns,
+                        o.debt_unit_delay_ns,
+                        o.debt_transitions,
+                        o.debt_delayed_txns,
+                        o.debt_stopped_txns,
+                        o.debt_refusals,
+                        o.debt_slow_ns,
+                        o.debt_stopped_ns,
+                        o.debt_wait_ns,
+                        o.debt_no_merge_ns,
+                        o.debt_admitted_bytes,
+                        o.debt_mergeable_groups,
+                        o.debt_candidate_bytes,
+                        o.debt_locked_groups,
+                        o.debt_locked_bytes,
+                        o.list.keys,
+                        o.list.point_tombstones,
+                        o.list.shadowed_versions,
+                        o.idle_tombstone_flushes,
+                        o.density_gc_picks,
+                        o.tombstone_flushes_foreground,
+                        o.density_gc_picks_routine,
+                        o.tombstone_flush_quiescent,
+                        o.density_gc_routine_gated,
+                        o.tombstone_flush_gated,
+                        o.merge_discards,
                     ]) {
                         *x += y;
                     }
+                    a[56..59].copy_from_slice(&worst);
                     a
                 });
         // leaves written whole by checkpoints by key space (first key byte = tag, keys.rs)
@@ -3213,6 +4314,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("barriers", false, self.barriers),
             ("barrier_ns", false, self.barrier_ns),
             ("park_probes", false, self.park_probes),
+            ("park_named", false, self.park_named),
+            ("park_wakes", false, self.park_wakes),
+            ("fence_mismatches", false, self.fence_mismatches),
             ("lookahead_loads", false, self.lookahead_loads),
             // listings on the PG core (adr 0021 S5, S8): leaves read scan-resistant, passes continued from a scan memo,
             // passes ended by the CPU slice
@@ -3222,6 +4326,48 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 self.shards
                     .iter()
                     .map(|s| s.sh.tree_stats().scan_loads)
+                    .sum(),
+            ),
+            // listing leaf misses (each parks the listing until the leaf lands) and those whose leaf the read-ahead
+            // window had already asked for
+            (
+                "scan_misses",
+                false,
+                self.shards
+                    .iter()
+                    .map(|s| s.sh.tree_stats().scan_misses)
+                    .sum(),
+            ),
+            (
+                "scan_late",
+                false,
+                self.shards
+                    .iter()
+                    .map(|s| s.sh.tree_stats().scan_late)
+                    .sum(),
+            ),
+            (
+                "scan_reads_next",
+                false,
+                self.shards
+                    .iter()
+                    .map(|s| s.sh.tree_stats().scan_reads_next)
+                    .sum(),
+            ),
+            (
+                "scan_reads_prev",
+                false,
+                self.shards
+                    .iter()
+                    .map(|s| s.sh.tree_stats().scan_reads_prev)
+                    .sum(),
+            ),
+            (
+                "scan_reads_near",
+                false,
+                self.shards
+                    .iter()
+                    .map(|s| s.sh.tree_stats().scan_reads_near)
                     .sum(),
             ),
             // omap batches staged as runs (removal batches included, also in run_rms), and staging retries that
@@ -3251,6 +4397,16 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 false,
                 self.shards.iter().map(|s| s.stats.scan_slices).sum(),
             ),
+            (
+                "scan_wake_holds",
+                false,
+                self.shards.iter().map(|s| s.stats.scan_wake_holds).sum(),
+            ),
+            (
+                "scan_quick_resumes",
+                false,
+                self.shards.iter().map(|s| s.stats.scan_quick_resumes).sum(),
+            ),
             // omap runs (adr 0476): tree merge slices and entries, compactions and their output entries, compactions dropped
             // because an input left (inline and helper), re-logs; gauges: live entries, run memory (`Shard::run_gauges`)
             ("run_merges", false, st.run_merges),
@@ -3271,6 +4427,57 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("run_merge_floor", false, st.run_merge_starts[2]),
             ("run_merge_idle", false, st.run_merge_starts[3]),
             ("run_merge_dirty_waits", false, st.run_merge_dirty_waits),
+            // omap pile tier (adr 0815)
+            ("pile_spills", false, pl[0]),
+            ("pile_spilled_ents", false, pl[1]),
+            ("pile_spilled_bytes", false, pl[2]),
+            ("pile_spill_refused", false, pl[3]),
+            ("pile_filings", false, pl[4]),
+            ("pile_filed_ents", false, pl[5]),
+            ("pile_file_records", false, pl[6]),
+            ("pile_file_refused", false, pl[7]),
+            ("pile_reads", false, pl[8]),
+            ("pile_read_bytes", false, pl[9]),
+            ("pile_pressed", false, pl[10]),
+            ("pile_freed_runs", false, pl[11]),
+            ("pile_aborted", false, pl[12]),
+            ("pile_file_wait_dirty", false, pl[13]),
+            ("pile_file_refused_busy", false, pl[14]),
+            ("pile_file_refused_miss", false, pl[15]),
+            ("pile_file_refused_other", false, pl[16]),
+            ("pile_file_wait_reads", false, pl[17]),
+            ("pile_file_wait_durable", false, pl[18]),
+            ("pile_gets", false, pl[19]),
+            ("pile_merges_started", false, pl[20]),
+            ("pile_merges", false, pl[21]),
+            ("pile_merged_ents", false, pl[22]),
+            ("pile_merge_dropped", false, pl[23]),
+            ("pile_merge_refused", false, pl[24]),
+            ("pile_gate_runs", false, pl[28]),
+            ("pile_idle_filings", false, pl[29]),
+            ("pile_spill_aborts", false, pl[30]),
+            ("pile_spill_slices", false, pl[31]),
+            ("pile_range_cuts", false, pl[32]),
+            ("pile_scan_ahead", false, pl[33]),
+            ("pile_gcache_clears", false, pl[34]),
+            ("pile_gcache_evicted", false, pl[35]),
+            ("pile_gcache_refetched", false, pl[36]),
+            ("pile_gcache_stale", false, pl[37]),
+            ("pile_scan_miss_chunk", false, pl[38]),
+            ("pile_scan_miss_durable", false, pl[39]),
+            ("pile_scan_miss_tree", false, pl[40]),
+            ("pile_chunk_wake_all", false, pl[41]),
+            ("pile_scan_pile_ents", false, pl[42]),
+            ("pile_scan_pile_removals", false, pl[43]),
+            ("pile_merge_removals", false, pl[44]),
+            ("pile_merge_removals_dropped", false, pl[45]),
+            ("pile_merge_bloom_waits", false, pl[46]),
+            ("pile_scan_filings_queued", false, pl[47]),
+            ("pile_file_ref_fallbacks", false, pl[48]),
+            ("pile_replayed_refs", false, pl[49]),
+            ("pile_runs", true, pl[25]),
+            ("pile_bytes", true, pl[26]),
+            ("pile_waiting_objs", true, pl[27]),
             // merge steps with runs left that moved nothing, by reason (`ShardStats::run_merge_skips`); idle marks taken
             ("run_merge_skip_unwanted", false, st.run_merge_skips[0]),
             ("run_merge_skip_loads", false, st.run_merge_skips[1]),
@@ -3304,10 +4511,14 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("ckpt_slices", false, st.ckpt_slices),
             ("ckpt_deferred", false, st.ckpt_deferred),
             ("ckpt_start_slices", false, st.ckpt_start_slices),
+            ("ckpt_start_max_ns", false, st.ckpt_start_max_ns),
             ("ckpt_ns", false, st.ckpt_ns),
             ("ckpt_max_ns", false, st.ckpt_max_ns),
             ("ckpt_sync_ns", false, st.ckpt_sync_ns),
             ("ckpt_sync_max_ns", false, st.ckpt_sync_max_ns),
+            ("delta_cap_bytes", true, dl[4]),
+            ("delta_chains", true, dl[5]),
+            ("delta_lent_pages", true, dl[6]),
             ("delta_chain_bytes", true, dl[0]),
             ("delta_pages", true, dl[1]),
             ("delta_max_pages", true, dl[2]),
@@ -3317,6 +4528,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("ckpt_delta_declined", false, tr.delta_declined),
             ("ckpt_declined_chain", false, tr.declined_chain),
             ("ckpt_declined_room", false, tr.declined_room),
+            ("ckpt_declined_ram", false, tr.declined_ram),
+            ("ckpt_declined_pages", false, tr.declined_pages),
             ("ckpt_delta_folded", false, tr.delta_folded),
             ("ckpt_delta_relog_chains", false, tr.relog_chains),
             ("ckpt_delta_relog_segs", false, tr.relog_segs),
@@ -3342,6 +4555,27 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("dev_qpairs", true, self.shards.len() as u64),
             ("dev_busy_ns", false, st.dev_busy_ns),
             ("dev_completions", false, st.io_completions),
+            // Slow device commands (adr 0785): lifetime count / maximum proven lower bound and
+            // the newest one: its op code (`nvme::Op::code`: 0 write, 1 read, 2 deallocate, 3 write zeroes), first LBA
+            // and latency in ns (last_* are gauges)
+            ("slow_io_count", false, st.slow_io.count),
+            ("slow_io_max_ns", false, st.slow_io.max_ns),
+            (
+                "slow_io_last_op",
+                true,
+                st.slow_io.last.map_or(0, |l| l.op.code()),
+            ),
+            (
+                "slow_io_last_lba",
+                true,
+                st.slow_io.last.map_or(0, |l| l.lba),
+            ),
+            ("slow_io_last_ns", true, st.slow_io.last.map_or(0, |l| l.ns)),
+            (
+                "slow_io_last_observed_ns",
+                true,
+                st.slow_io.last.map_or(0, |l| l.observed_ns),
+            ),
             ("view_copy_bytes", false, st.view_copy_bytes),
             ("dev_read_bytes", false, st.dev_read_bytes),
             ("dev_write_bytes", false, st.dev_write_bytes),
@@ -3362,17 +4596,48 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("olsm_flushes", false, ol[0]),
             ("olsm_merges", false, ol[1]),
             ("olsm_merges_refused", false, ol[41]),
+            ("olsm_merge_discards", false, ol[82]),
             ("olsm_written_blocks", false, ol[2]),
             ("olsm_freed_blocks", false, ol[3]),
             ("olsm_alloc_waits", false, ol[4]),
             ("olsm_manifest_retries", false, ol[5]),
+            ("olsm_manifest_retries_wal_full", false, ol[46]),
+            ("olsm_manifest_retries_busy", false, ol[47]),
+            ("olsm_manifest_retries_miss", false, ol[48]),
+            ("olsm_wal_floor_pinned_blocks", true, ol[49]),
+            ("olsm_wal_floor_credit_blocks", true, ol[50]),
+            ("olsm_wal_floor_credit_used", false, ol[51]),
+            (
+                "olsm_manifest_oldest_blocked_ns",
+                true,
+                self.shards
+                    .iter()
+                    .filter_map(|s| s.sh.olsm_stats())
+                    .map(|s| s.man_oldest_ns)
+                    .max()
+                    .unwrap_or(0),
+            ),
             ("olsm_throttled", false, ol[6]),
+            ("olsm_list_keys_visited", false, ol[72]),
+            ("olsm_list_point_tombstones_skipped", false, ol[73]),
+            ("olsm_list_shadowed_versions_skipped", false, ol[74]),
             ("olsm_reads", false, ol[7]),
             ("olsm_read_blocks", false, ol[8]),
             ("olsm_helper_rounds", false, ol[9]),
             ("olsm_inline_rounds", false, ol[10]),
             ("olsm_gc_merges", false, ol[11]),
             ("olsm_gc_prefixes", false, ol[40]),
+            ("olsm_idle_gc_picks", false, ol[42]),
+            ("olsm_idle_tombstone_flushes", false, ol[75]),
+            ("olsm_density_gc_picks", false, ol[76]),
+            ("olsm_tombstone_flushes_foreground", false, ol[77]),
+            ("olsm_density_gc_picks_routine", false, ol[78]),
+            ("olsm_density_gc_routine_gated", false, ol[80]),
+            ("olsm_tombstone_flush_quiescent", false, ol[79]),
+            ("olsm_tombstone_flush_gated", false, ol[81]),
+            ("olsm_run_cache_checked_hits", false, ol[43]),
+            ("olsm_run_cache_checked_partial", false, ol[44]),
+            ("olsm_run_cache_misses", false, ol[45]),
             ("olsm_gc_bytes_reclaimed", false, ol[12]),
             ("olsm_chunks_lt16", false, ol[13]),
             ("olsm_space_live_bytes", true, ol[14]),
@@ -3401,6 +4666,26 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("olsm_scan_prefetch_window_chunks", true, ol[37]),
             ("olsm_scan_prefetch_grows", false, ol[38]),
             ("olsm_scan_prefetch_shrinks", false, ol[39]),
+            ("olsm_debt", true, ol[52]),
+            ("olsm_debt_tier0", true, ol[53]),
+            ("olsm_debt_excess", true, ol[54]),
+            ("olsm_debt_tiers", true, ol[55]),
+            ("olsm_debt_state", true, ol[56]),
+            ("olsm_debt_deadline_ns", true, ol[57]),
+            ("olsm_debt_unit_delay_ns", true, ol[58]),
+            ("olsm_debt_transitions", false, ol[59]),
+            ("olsm_debt_delayed_txns", false, ol[60]),
+            ("olsm_debt_stopped_txns", false, ol[61]),
+            ("olsm_debt_refusals", false, ol[62]),
+            ("olsm_debt_slow_ns", false, ol[63]),
+            ("olsm_debt_stopped_ns", false, ol[64]),
+            ("olsm_debt_wait_ns", false, ol[65]),
+            ("olsm_debt_no_merge_ns", false, ol[66]),
+            ("olsm_debt_admitted_bytes", false, ol[67]),
+            ("olsm_debt_mergeable_groups", true, ol[68]),
+            ("olsm_debt_candidate_bytes", true, ol[69]),
+            ("olsm_debt_locked_groups", true, ol[70]),
+            ("olsm_debt_locked_bytes", true, ol[71]),
             ("busy_omap_mem", false, b[10]),
             ("dev_wr_root", false, st.dev_write_kind[4]),
             ("wal_unit_bytes", false, st.wal_bytes),
@@ -3445,6 +4730,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("trim_cand_windows", true, trim[3]),
             ("trim_waits", false, st.trim_waits),
         ];
+        v.extend(merge_counts.perf_counters());
         #[cfg(not(feature = "rocksdb"))]
         let rocks = [0u64; 37];
         #[cfg(feature = "rocksdb")]
@@ -3738,7 +5024,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("pre_live", true, pre_live),
         ]);
         // elastic pool (adr 0021 am. 52/56): requests, answers, borrowed chunk slots (holes included) of the mounted shards
-        #[cfg(feature = "elastic")]
         v.extend([
             ("lend_requests", false, lend_req),
             ("lend_grants", false, lend_grant),
@@ -3748,7 +5033,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("lend_waits", false, self.pool_waits()),
         ]);
         // reclaim (adr 0021 am. 57): borrowed chunks held now (holes excluded), returns, evacuations
-        #[cfg(feature = "elastic")]
         {
             let mut r = [0u64; 5];
             for s in self.shards.iter() {
@@ -3799,6 +5083,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("adm_outstanding_bytes", true, ao),
             ("adm_waits", false, ast.waits),
             ("adm_free", false, ast.free),
+            ("adm_window", false, ast.window),
+            ("adm_reserve", false, ast.reserve),
+            ("adm_refused", false, ast.refused),
             ("adm_probes", false, ast.probes),
             ("adm_grows", false, ast.grows),
             ("adm_shrinks", false, ast.shrinks),
@@ -3807,6 +5094,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("defrag_cell_sweeps", false, df.cell_sweeps),
             ("defrag_moved_extents", false, df.moved_extents),
             ("defrag_moved_blocks", false, df.moved_blocks),
+            // shared runs moved / skipped for an owner the pass did not see (adr 0853)
+            ("defrag_shared_moves", false, df.shared_moves),
+            ("defrag_shared_incomplete", false, df.shared_incomplete),
             // the drain of a cell sweep / evacuation has no deadline (adr 0021 S6): one that cannot end shows here
             ("defrag_drains_waiting", true, df.drain_waiting),
             ("defrag_drains_on_readers", true, df.drain_readers),
@@ -3884,6 +5174,28 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("tree_cache_aged_pages", false, tp[3]),
             ("tree_hand_steps", false, tp[4]),
         ]);
+        // read admission (adr 0043): the prefetch admission queue, the waits it gives and the reads that never fit it
+        let mut wa = PfAdm::default();
+        let mut wn = 0u64;
+        for s in &self.shards {
+            wa.merge(s.pf_adm());
+            wn += s.pf_waiters() as u64;
+        }
+        let skip: u64 = self.shards.iter().map(|s| s.stats.pf_skips).sum();
+        let syncs: u64 = self.shards.iter().map(|s| s.stats.sync_calls).sum();
+        let syncb: u64 = self.shards.iter().map(|s| s.stats.sync_blocks).sum();
+        let syncn: u64 = self.shards.iter().map(|s| s.stats.sync_ns).sum();
+        v.extend([
+            ("pf_waiters", true, wn),
+            ("pf_waiters_max", true, wa.max),
+            ("pf_wait_ns", false, wa.wait_ns),
+            ("pf_wait_max_ns", false, wa.wait_max_ns),
+            ("pf_wait_n", false, wa.wait_n),
+            ("pf_skip", false, skip),
+            ("sync_calls", false, syncs),
+            ("sync_blocks", false, syncb),
+            ("sync_ns", false, syncn),
+        ]);
         v
     }
 
@@ -3944,6 +5256,18 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         a
     }
 
+    /// TEST ONLY: make metadata cold while retaining written data and its eviction receipts.
+    #[cfg(feature = "test-knobs")]
+    pub fn drop_metadata_caches(&mut self) -> u64 {
+        self.shards
+            .iter_mut()
+            .map(|s| {
+                s.hot = None;
+                s.sh.drop_tree_clean().0
+            })
+            .sum()
+    }
+
     /// Page-load count of the collection's physical shard; unrelated cache misses do not make it cold.
     pub fn shard_page_loads(&self, cid: &CollT) -> Result<u64> {
         let si = self.local(self.shard_of(cid))?;
@@ -3958,6 +5282,11 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             a.loads += t.loads;
             a.scan_loads += t.scan_loads;
             a.scan_evictions += t.scan_evictions;
+            a.scan_misses += t.scan_misses;
+            a.scan_late += t.scan_late;
+            a.scan_reads_next += t.scan_reads_next;
+            a.scan_reads_prev += t.scan_reads_prev;
+            a.scan_reads_near += t.scan_reads_near;
             a.evictions += t.evictions;
             a.splits += t.splits;
             a.grows += t.grows;
@@ -3973,6 +5302,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             a.delta_declined += t.delta_declined;
             a.declined_chain += t.declined_chain;
             a.declined_room += t.declined_room;
+            a.declined_ram += t.declined_ram;
+            a.declined_pages += t.declined_pages;
             a.delta_folded += t.delta_folded;
             a.relog_chains += t.relog_chains;
             a.relog_segs += t.relog_segs;
@@ -3980,6 +5311,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             a.fz_whole_leaves += t.fz_whole_leaves;
             a.fz_whole_ints += t.fz_whole_ints;
             a.merged += t.merged;
+            a.prefetch_visits += t.prefetch_visits;
         }
         a
     }
@@ -4017,6 +5349,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             a.ckpt_bytes += m.ckpt_bytes;
             a.run_entries += m.run_entries;
             a.run_bytes += m.run_bytes;
+            a.olsm_memtable_bytes += m.olsm_memtable_bytes;
+            a.olsm_cache_bytes += m.olsm_cache_bytes;
+            a.olsm_meta_bytes += m.olsm_meta_bytes;
         }
         a
     }
@@ -4027,12 +5362,125 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Force a checkpoint of every shard and wait (clean shutdown / tests).
-    pub fn checkpoint(&mut self) -> Result<()> {
-        self.sync()?;
-        for s in &mut self.shards {
-            s.checkpoint(&mut self.clk)?;
+    pub fn checkpoint(&mut self, _mount: &Mounting) -> Result<()> {
+        self.sync(_mount)?;
+        for i in 0..self.shards.len() {
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
+            s.checkpoint(&mut clk)?;
         }
         Ok(())
+    }
+
+    /// Ask every mounted shard for its exit checkpoint (adr 0756 step 12), the non-blocking form of [`Self::checkpoint`]:
+    /// each shard targets the newest record submitted when the core asked, and the caller's polls drive it
+    /// ([`Self::exit_checkpoint`]). Nothing waits. `Err` = a shard can never finish one (read-only mount, failed store):
+    /// the caller reports the checkpoint skipped and exits.
+    pub fn request_exit_checkpoint(&mut self) -> Result<()> {
+        if self.exit_ck.is_some() {
+            return Ok(());
+        }
+        let mut shards = Vec::with_capacity(self.shards.len());
+        let now = self.clk.now();
+        for s in &self.shards {
+            if s.sh.is_failed() {
+                return Err(StoreError::Failed.into());
+            }
+            if s.sh.read_only() {
+                return Err(StoreError::Invalid("read-only mount: checkpoint refused").into());
+            }
+            shards.push(ExitShard {
+                target: s.sh.next_lsn() - 1,
+                // background merges: one checkpoint that starts after them (as the blocking form counts)
+                checkpoints: s.sh.stats.checkpoints + u64::from(s.sh.ckpt_active()),
+                bg: s.sh.bg_dirty(),
+                #[cfg(feature = "splinterdb")]
+                flush: s.sh.splinter_selected(),
+                spill: s.sh.pile_on(),
+                spill_until: now.saturating_add(EXIT_SPILL_NS),
+                asked: false,
+                done: false,
+            });
+        }
+        for s in &mut self.shards {
+            s.sh.olsm_manual_fail(&StoreError::Invalid("store is shutting down"));
+        }
+        for (i, _) in shards.iter().enumerate().filter(|(_, e)| e.spill) {
+            // adr 0815 am. 15: the runs spill before the checkpoint is asked (the polls drive the spill)
+            self.shards[i].sh.exit_spill_pending();
+            self.activate(i);
+        }
+        #[cfg(feature = "splinterdb")]
+        for (i, e) in shards.iter().enumerate().filter(|(_, e)| e.flush) {
+            // the native omap flush publishes the records the checkpoint must carry (adr 0100): the blocking form waits
+            // for it before it checkpoints, so this one may not request the checkpoint before the flush drained
+            self.shards[i].sh.request_omap_flush();
+            self.activate(i);
+        }
+        self.exit_ck = Some(ExitCk { shards });
+        Ok(())
+    }
+
+    /// One step of the exit checkpoint ([`Self::request_exit_checkpoint`]): start what is due on the device and report
+    /// whether every mounted shard finished (`true`), never waiting for a device, a load or another shard.
+    pub fn exit_checkpoint(&mut self) -> Result<bool> {
+        if self.exit_ck.is_none() {
+            return Ok(true);
+        }
+        let now = self.clk.now();
+        let Some(ck) = &mut self.exit_ck else {
+            return Ok(true);
+        };
+        let mut done = true;
+        let mut started = Vec::new();
+        for (i, e) in ck.shards.iter_mut().enumerate() {
+            if e.done {
+                continue;
+            }
+            let s = &mut self.shards[i];
+            if s.sh.is_failed() {
+                return Err(StoreError::Failed.into());
+            }
+            #[cfg(feature = "splinterdb")]
+            if e.flush {
+                if !(s.sh.splinter_drained() && s.sh.durable_lsn() >= e.target) {
+                    done = false;
+                    continue;
+                }
+                e.flush = false;
+            }
+            if e.spill {
+                if s.sh.exit_spill_pending() && now < e.spill_until {
+                    started.push(i);
+                    done = false;
+                    continue;
+                }
+                // the spill's record (with whatever the polls logged since the request) is in the checkpoint
+                e.spill = false;
+                s.sh.exit_spill_end();
+                e.target = e.target.max(s.sh.next_lsn() - 1);
+            }
+            if !e.asked {
+                s.sh.request_checkpoint();
+                started.push(i);
+                e.asked = true;
+                done = false;
+                continue;
+            }
+            if s.sh.ckpt_lsn() >= e.target
+                && (!e.bg || s.sh.stats.checkpoints > e.checkpoints)
+                && !s.sh.ckpt_active()
+                && !s.sh.ckpt_starting()
+            {
+                e.done = true;
+                continue;
+            }
+            done = false;
+        }
+        for i in started {
+            self.activate(i);
+        }
+        Ok(done)
     }
 
     // ------------------------------------------------------------------ reads
@@ -4070,25 +5518,76 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         Ok(hit)
     }
 
+    /// A probe or non-blocking run refused at the visibility fence on `cid` waits for that fence's token (adr 0082 am. 6).
+    fn cause_park(&mut self, cid: &CollT) {
+        if let Ok(si) = self.local(self.shard_of(cid)) {
+            self.shards[si].cause_push(crate::toks::tok_park(si, cid));
+            self.park_named += 1;
+        }
+    }
+
+    /// The collections of `colls` that no txn parked in shard `si`'s FIFO holds as a whole any more get their fence
+    /// token ([`crate::toks::tok_park`]): a probe refused at the fence on one of them may pass now (one that waits for a
+    /// parked txn naming its object is probed again and named again). Called when a txn naming them left the FIFO
+    /// for good or was renamed (its names are its built txn's objects now); every change of a fence is one of these, the
+    /// FIFO index changes only on push and pop. While another parked txn holds the collection as a whole (the PG's next
+    /// builder txn), every probe on it would be refused again: no token.
+    fn park_free<'a>(&mut self, si: usize, colls: impl Iterator<Item = &'a CollT>) {
+        let mut last = None;
+        for c in colls {
+            if last == Some(c) {
+                continue;
+            }
+            last = Some(c);
+            if !self.parked[si].idx.get(c).is_some_and(|e| e.whole > 0) {
+                self.wtoks.push(crate::toks::tok_park(si, c));
+                self.park_wakes += 1;
+            }
+        }
+    }
+
+    /// Txn `p` left shard `si`'s FIFO for good (submitted, failed, acked as a no-op): its fences may be clear, and the
+    /// FIFO moved (`tok_fifo` wakes the gated ops without a named cause: admission room). Never the store-wide `woke`
+    /// (= `all`, every gated op of the core probed) for a FIFO step (adr 0082 am. 6).
+    fn park_left(&mut self, si: usize, p: &Parked<D, C>) {
+        self.wtoks.push(crate::toks::tok_fifo(si));
+        self.park_free(si, p.colls.iter().chain(p.objects.iter().map(|(c, _)| c)));
+    }
+
     /// A read behind a parked txn: refused in a nonblocking run (`take_blocked`), else the queue is drained first.
     fn visibility(&mut self, cid: &CollT, oid: Option<&Ghobject>) -> Result<()> {
         if self.parked_on(cid, oid)? {
+            if oid.is_some() && self.lease_session_on(cid)? {
+                return self.list_visibility(cid); // a lease session's object reads wait like its listing
+            }
             let si = self.local(self.shard_of(cid))?;
             if self.nb_reads {
                 self.blocked = true;
                 self.shards[si].rm_progress = true; // an admission wait must never force a blocking read fallback
+                self.cause_park(cid);
                 return Err(ObjError::WouldBlock);
             }
-            self.drain_queued()?;
+            self.drain_barrier()?;
         }
         Ok(())
+    }
+
+    /// The current non-blocking run is one of a lease session ([`Store::lease_session`]) on `cid`'s shard.
+    fn lease_session_on(&self, cid: &CollT) -> Result<bool> {
+        if !self.nb_reads {
+            return Ok(false);
+        }
+        let si = self.local(self.shard_of(cid))?;
+        Ok(self.shards[si]
+            .session_context()
+            .is_some_and(|s| s.0 == LEASE_SESSION))
     }
 
     fn stage_object<R>(
         &mut self,
         cid: &CollT,
         oid: &Ghobject,
-        f: impl FnOnce(&mut Stage<'_, '_, D, C>) -> Result<R>,
+        f: impl FnOnce(&mut Stage<'_, '_, D, CoreClk<'_, D, C>>) -> Result<R>,
     ) -> Result<R> {
         self.visibility(cid, Some(oid))?;
         self.stage(cid, f)
@@ -4097,16 +5596,18 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     fn stage<R>(
         &mut self,
         cid: &CollT,
-        f: impl FnOnce(&mut Stage<'_, '_, D, C>) -> Result<R>,
+        f: impl FnOnce(&mut Stage<'_, '_, D, CoreClk<'_, D, C>>) -> Result<R>,
     ) -> Result<R> {
         let si = self.local(self.shard_of(cid))?;
         if !self.nb_reads {
             #[cfg(feature = "splinterdb")]
             self.shards[si].sh.splinter_begin_blocking_read();
-            let r = f(&mut Stage::new(&mut self.shards[si], &mut self.clk));
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si);
+            let r = f(&mut Stage::new(s, &mut clk));
             #[cfg(feature = "splinterdb")]
             self.shards[si].sh.splinter_end_blocking_read();
-            #[cfg(feature = "splinterdb")]
+            #[cfg(any(feature = "splinterdb", feature = "rocksdb"))]
             if self.shards[si].local_wait && matches!(r, Err(ObjError::WouldBlock)) {
                 self.blocked = true;
                 self.activate(si); // An IO fallback may encounter a local credit dependency.
@@ -4116,9 +5617,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             }
             return r;
         }
-        self.shards[si].nonblock = true;
-        let r = f(&mut Stage::new(&mut self.shards[si], &mut self.clk));
-        self.shards[si].nonblock = false;
+        let r = self.nb_run(si, f);
         if matches!(r, Err(ObjError::WouldBlock)) {
             self.blocked = true;
         }
@@ -4136,8 +5635,40 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         self.nb_reads = on;
     }
 
-    /// The current run of an executor request (after [`Store::read_session`]) lists without CPU slice (adr 0021 S8): it
-    /// holds later ops of its object, so ending a pass early only delays them (adr 0522). Cold leaves still refuse it.
+    /// The last refusal reason every shard recorded ([`ShardStore::wb_why`]: a tree page miss, an omap run block miss
+    /// (`run miss`), backpressure, a foreign read credit, a gate) as `Vec<(shard, reason)>`: what a form R read that
+    /// made no progress waits on. The reason is the shard's LAST refusal's, from any caller - it may be stale (it
+    /// stays until the shard's next transaction begins).
+    pub fn refusal_reasons(&self) -> Vec<(u32, String)> {
+        self.shards
+            .iter()
+            .filter(|s| !s.wb_why.is_empty())
+            .map(|s| (s.idx, s.wb_why.to_string()))
+            .collect()
+    }
+
+    /// TEST ONLY (`test-knobs`): panic on blocking dedup index scans or object metadata reads
+    /// (adr 0756 step 10). Simulations switch it on so an operator command that ever waits for the device on an
+    /// event-loop core fails loudly.
+    #[cfg(feature = "test-knobs")]
+    pub fn set_nb_strict(&mut self, on: bool) {
+        self.nb_strict = on;
+    }
+
+    /// TEST ONLY: trace attribute / data-version probes and optionally force non-blocking probes of one collection cold.
+    #[cfg(feature = "test-knobs")]
+    pub fn trace_getattr(&mut self, cold: Option<CollT>) {
+        self.getattr_trace = Some((cold, Vec::new()));
+    }
+
+    /// TEST ONLY: finish attribute tracing and return the collections probed.
+    #[cfg(feature = "test-knobs")]
+    pub fn take_getattr_trace(&mut self) -> Vec<CollT> {
+        self.getattr_trace.take().map_or_else(Vec::new, |(_, v)| v)
+    }
+
+    /// Give a listing holding later ordered ops priority over the background listing share.
+    /// Native LSM scans still yield at their hard visited-key quantum, retaining the request memo.
     pub fn list_whole(&mut self) {
         for s in &mut self.shards {
             s.list_whole = true;
@@ -4146,24 +5677,99 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     /// Retain completed ranges across one executor request's retries; release on success/error.
     /// Abandoned requests expire with the prefetch TTL.
+    ///
+    /// One request's non-blocking reads are one session (`(conn, tid)`, opened before its state load and closed after its
+    /// write's checks and plan, adr 0756 am. 21): the results a re-run needs stay reachable, so a value block it reads
+    /// twice per run (a `V_EXT` SnapSet: the state load, then the clone's size check) is read once. A sessionless
+    /// non-blocking read is one-shot: its result is consumed by the first hit, and a re-run reads it again (the `V_EXT`
+    /// livelock). A nested run (the FIFO head's preparation, a residency lease's reads, a job) restores the session it
+    /// runs over. `keep` = the request was refused and runs again; [`Store::read_session_release`] releases it when it
+    /// leaves the refusal cycle without a run.
     pub fn read_session(&mut self, session: Option<(u64, u64)>, keep: bool) {
         for s in &mut self.shards {
             s.read_session(session, keep);
         }
     }
 
-    /// Tree page loads of any shard are still in flight: a run refused by a cold page is better repeated when they are
-    /// all in (one run per batch of parallel loads, not one per completed page).
+    /// Release session `key` at once (a refused request dropped, parked elsewhere, an interval change, teardown): its
+    /// rolling read slot and its retained reads go back, instead of lingering until the prefetch TTL.
+    pub fn read_session_release(&mut self, key: (u64, u64)) {
+        for s in &mut self.shards {
+            s.session_release(key);
+        }
+    }
+
+    /// Request sessions the store still holds (a retained rolling read or a slot ticket of a session that is not one of
+    /// the store's own namespaces). At the executor's idle point this is 0: a request that leaves the refusal cycle
+    /// releases its session ([`Store::read_session_release`]).
+    pub fn client_session_keys(&self) -> Vec<(u64, u64)> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.client_session_keys())
+            .collect()
+    }
+
+    pub fn client_sessions(&self) -> usize {
+        self.shards.iter().map(|s| s.client_sessions()).sum()
+    }
+
+    /// TEST ONLY (`test-knobs`): panic when a non-blocking rolling read runs without a read session (see
+    /// [`Store::read_session`]); simulations switch it on so a sibling that reintroduces a sessionless read fails.
+    #[cfg(feature = "test-knobs")]
+    pub fn set_nb_session_strict(&mut self, on: bool) {
+        for s in &mut self.shards {
+            s.nb_session_strict = on;
+        }
+    }
+
+    /// Start a run of the read session of background job `job` (a queued PG split or merge, adr 0756 step 4): its
+    /// non-blocking reads keep their completed loads across the runs that are refused. The caller ends the run with
+    /// [`Store::read_session`]`(None, refused)`; an abandoned session expires with the prefetch TTL.
+    pub fn job_session(&mut self, job: u64) {
+        self.read_session(Some((JOB_SESSION, job)), true);
+    }
+
+    /// Start a run of the read session of residency lease `lease` (adr 0756 form R: the reads of a PG primary pass that
+    /// wait for store loads, run again after the wake). Its non-blocking listings and object reads wait only for the txns
+    /// parked before the session's first run (its [`Store::list`] barrier, taken here), so writes queued while it waits
+    /// cannot starve it; a read may thus miss a write queued later, which the pass accounts for itself (uncommitted
+    /// writes, adr 0756 step 2). It lists without CPU slice (the pass bounds its listing itself). The caller ends the run
+    /// with [`Store::read_session`]`(None, refused)`; releasing the lease cancels its session on every shard.
+    pub fn lease_session(&mut self, lease: u64) {
+        let session = (LEASE_SESSION, lease);
+        self.read_session(Some(session), true);
+        self.list_whole();
+        for (s, q) in self.shards.iter_mut().zip(&self.parked) {
+            s.list_barrier(session, q.seq);
+        }
+    }
+
+    /// Tree page reads of any shard are queued or in flight, including lazy frees.
     pub fn loads_pending(&self) -> bool {
         self.shards.iter().any(|s| s.sh.loads_pending())
+    }
+
+    /// Tree page reads that can wake a refused run are still queued or in flight.
+    /// The executor can batch retries until these reads land.
+    pub fn wake_loads_pending(&self) -> bool {
+        self.shards.iter().any(|s| s.sh.wake_loads_pending())
+    }
+
+    /// May the executor request `session` run again after a wake (adr 0818)? False while its omap listing, parked on a
+    /// cold leaf, waits for half of the read-ahead its pass requested (`ShardStore::listing_ready`); true for any other
+    /// request.
+    pub fn listing_ready(&mut self, session: (u64, u64)) -> bool {
+        self.shards.iter_mut().all(|s| s.listing_ready(session))
     }
 
     /// Wait until no tree page load of any shard is in flight (after non-blocking probes that queued several: one wait
     /// for all of them). Acks reaped meanwhile stay queued for the next [`Store::poll`].
     pub fn wait_loads(&mut self) -> Result<()> {
-        for s in &mut self.shards {
+        for i in 0..self.shards.len() {
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
             if s.sh.loads_pending() {
-                s.wait(&mut self.clk, |s| !s.sh.loads_pending())?;
+                s.wait(&mut clk, Wait::PageLoads, |s| !s.sh.loads_pending())?;
             }
         }
         Ok(())
@@ -4173,18 +5779,29 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     pub fn take_blocked(&mut self) -> bool {
         std::mem::take(&mut self.blocked)
     }
+    /// Did the last [`Store::check_txn`] of the current non-blocking bracket refuse because the PG's shard had parked
+    /// transactions (not a cold page)? Set by that check, cleared by [`Store::begin_nonblock`]: diagnostics for the
+    /// PG's refused-write timeout line, never a decision.
+    pub fn check_parked(&self) -> bool {
+        self.check_parked
+    }
     /// The refused OMAP read needs another local request's ownership release.
     pub fn take_local_wait(&mut self) -> bool {
-        #[cfg(feature = "splinterdb")]
+        #[cfg(any(feature = "splinterdb", feature = "rocksdb"))]
         {
             self.shards
                 .iter_mut()
                 .fold(false, |p, s| p | std::mem::take(&mut s.local_wait))
         }
-        #[cfg(not(feature = "splinterdb"))]
+        #[cfg(not(any(feature = "splinterdb", feature = "rocksdb")))]
         {
             false
         }
+    }
+
+    /// Data version tracking of the collection (`CollInfo::dv_on`); `None` = no such collection.
+    pub fn coll_dv_on(&mut self, cid: &CollT) -> Result<Option<bool>> {
+        self.stage(cid, |st| Ok(st.coll_info(cid)?.map(|i| i.dv_on)))
     }
 
     pub fn coll_exists(&mut self, cid: &CollT) -> Result<bool> {
@@ -4199,24 +5816,45 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Per-collection counters (objects, bytes, compression), O(1): maintained in the collection record by every txn at
-    /// staging (adr/0609-pgstats-counters). A snapshot of the staged state: txns still parked are not in it, so no queue barrier is taken
-    /// (the periodic PG stats read must never drain the shard FIFO on the PG core); the next read counts them.
-    pub fn coll_stats(&mut self, cid: &CollT) -> Result<Option<CollStats>> {
-        self.stage(cid, |st| {
-            Ok(st.coll_info(cid)?.map(|i| CollStats {
-                bits: i.bits,
-                nobj: i.nobj.max(0) as u64,
-                nbytes: i.nbytes.max(0) as u64,
-                comp: i.comp.max(0) as u64,
-                comp_orig: i.comp_orig.max(0) as u64,
-            }))
-        })
+    /// staging (adr/0609-pgstats-counters). Read from the shard's in-memory record ([`CollRec`], adr 0756 step 13), so the
+    /// call touches no device page and never waits: no queue barrier is taken (the periodic PG stats read must never drain
+    /// the shard FIFO on the PG core) and a cold store answers the same numbers. The record moves with every acked txn
+    /// (txns still parked are not in it); the next read counts them.
+    pub fn coll_stats(&self, cid: &CollT) -> Result<Option<CollStats>> {
+        let si = self.local(self.shard_of(cid))?;
+        // TEST ONLY (`test-knobs`, [`Store::set_nb_strict`]): the read must not touch the tree at all (adr 0756 step 13); a
+        // regression that looks the collection record up again fails loudly in the simulations instead of waiting on a core.
+        #[cfg(feature = "test-knobs")]
+        if self.nb_strict {
+            let locates = self.shards[si].sh.tree_stats().locates;
+            let r = self.shards[si].coll_rec_stats(cid);
+            assert_eq!(
+                self.shards[si].sh.tree_stats().locates,
+                locates,
+                "collection stats read the collection record from the tree"
+            );
+            return Ok(r);
+        }
+        Ok(self.shards[si].coll_rec_stats(cid))
+    }
+
+    /// Take the incident snapshots of the shards owned by this store at mount.
+    pub fn take_wal_tail_loss(&mut self) -> crate::wal_tail_loss::Snapshot {
+        let mut all = crate::wal_tail_loss::Snapshot::default();
+        for shard in &mut self.shards {
+            let snapshot = shard.sh.take_wal_tail_loss();
+            all.entries.extend(snapshot.entries);
+            all.origins.extend(snapshot.origins);
+            all.reported.extend(snapshot.reported);
+        }
+        all
     }
 
     /// Dedup records with keys in `[a, b)` of every shard of this store, merged in key order, at most `max` (adr
     /// 0593-dedup-deep-scrub-reformat). Each entry carries its device shard (prunes go back to it). `nonblock`: a tree
-    /// page miss submits the load and returns `WouldBlock` (the shard is activated so the load is polled) instead of
-    /// waiting on the core.
+    /// page miss submits the load and answers `WouldBlock` (the shard is activated so the load is polled) instead of
+    /// waiting on the core; the scan then runs under the residency leases in use ([`Store::lease_use_all`], one per
+    /// dedup shard), so the pages its re-run needs stay resident like any form R read (adr 0756 step 10).
     #[expect(clippy::type_complexity)]
     pub fn dedup_scan(
         &mut self,
@@ -4225,15 +5863,24 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         max: usize,
         nonblock: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>, u32)>> {
+        #[cfg(feature = "test-knobs")]
+        assert!(
+            !(self.nb_strict && !nonblock),
+            "blocking dedup index scan on an event-loop core"
+        );
         let mut out = Vec::new();
         for i in 0..self.shards.len() {
             if !self.shards[i].dedup {
                 continue;
             }
             let shard = self.shards[i].idx;
-            self.shards[i].nonblock = nonblock;
-            let r = Stage::new(&mut self.shards[i], &mut self.clk).dedup_scan(a, b, max);
-            self.shards[i].nonblock = false;
+            let r = if nonblock {
+                self.nb_run(i, |st| st.dedup_scan(a, b, max))
+            } else {
+                let (s, mut clk) =
+                    CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
+                Stage::new(s, &mut clk).dedup_scan(a, b, max)
+            };
             if matches!(r, Err(ObjError::WouldBlock)) {
                 self.activate(i);
             }
@@ -4244,7 +5891,56 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         Ok(out)
     }
 
+    /// The dedup record `key` of collection `cid`'s shard (records live in the shard of the PG they were taken in), or
+    /// `None`. Honors [`Store::set_nonblock_reads`] like the object reads (a page miss refuses the read and is reported
+    /// by [`Store::take_blocked`]).
+    pub fn dedup_get(&mut self, cid: &CollT, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut end = key.to_vec();
+        end.push(0);
+        self.stage(cid, |st| {
+            Ok(st
+                .dedup_scan(key, &end, 1)?
+                .into_iter()
+                .next()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v))
+        })
+    }
+
+    /// Best-effort point lookup of an object's dedup record on its collection's shard. A cold page submits a load
+    /// and returns `WouldBlock` without marking the caller's read as blocked.
+    pub fn dedup_get_by_object(
+        &mut self,
+        cid: &CollT,
+        pool: i64,
+        id: u64,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let si = self.local(self.shard_of(cid))?;
+        let r = self.nb_run(si, |st| st.dedup_get_by_object(pool, id));
+        if matches!(r, Err(ObjError::WouldBlock)) || self.shards[si].sh.olsm_reads_pending() {
+            self.activate(si);
+        }
+        r
+    }
+
+    /// The store has `FEAT_DEDUP` (sticky): only then can an object carry a link attr or a record exist.
+    pub fn dedup_on(&self) -> bool {
+        self.shards.iter().any(|s| s.dedup)
+    }
+
     /// Device shard ids of this store whose dedup records it may hold (`FEAT_DEDUP` durable).
+    /// UNREF index puts made visible by this store since mount (every shard; monotonic): a change tells the OSD's UNREF
+    /// drain that new records may exist (doc/spec/dedup-linking.md 8).
+    pub fn unref_added(&self) -> u64 {
+        self.shards.iter().map(|s| s.unref_added).sum()
+    }
+
+    /// Pending index puts made visible by this store since mount (every shard; monotonic): a change tells the OSD's pending
+    /// resolver that new masters with pending keys may exist (doc/spec/dedup-linking.md 7).
+    pub fn pend_added(&self) -> u64 {
+        self.shards.iter().map(|s| s.pend_added).sum()
+    }
+
     pub fn dedup_shards(&self) -> Vec<u32> {
         self.shards
             .iter()
@@ -4253,16 +5949,70 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             .collect()
     }
 
+    /// Collections of this store's shards, in shard order. Honors [`Store::set_nonblock_reads`] like the object reads: a
+    /// tree page miss submits the load and answers `WouldBlock` instead of waiting on the core (the shard is activated so
+    /// the load is polled). Under the residency leases in use ([`Store::lease_use_all`], one per shard) the pages a
+    /// re-run needs stay resident, so a collection listing is a form R read like any other (adr 0756 step 13).
     pub fn list_colls(&mut self) -> Result<Vec<CollT>> {
+        // (per shard: [`Self::list_colls_in_shard`])
+        self.list_colls_of(0..self.shards.len())
+    }
+
+    /// Collections of ONE store shard: a tool tells the two copies of a duplicated PG apart by the shard they live in
+    /// (adr 0780).
+    pub fn list_colls_in_shard(&mut self, shard: u32) -> Result<Vec<CollT>> {
+        let i = self.local(shard as usize)?;
+        self.list_colls_of(i..i + 1)
+    }
+
+    fn list_colls_of(&mut self, shards: std::ops::Range<usize>) -> Result<Vec<CollT>> {
+        // Whole-collection fences cover structural operations, including a collection
+        // that does not exist yet. Looking only at scan_colls would miss queued creates.
+        for i in shards.clone() {
+            let colls: Vec<_> = self.parked[i]
+                .idx
+                .iter()
+                .filter(|(_, e)| e.whole > 0)
+                .map(|(c, _)| *c)
+                .collect();
+            if !colls.is_empty() {
+                if self.nb_reads {
+                    self.blocked = true;
+                    self.shards[i].rm_progress = true;
+                    for cid in colls {
+                        self.cause_park(&cid);
+                    }
+                    return Err(ObjError::WouldBlock);
+                }
+                self.drain_barrier()?;
+            }
+        }
         let mut out = Vec::new();
-        for i in 0..self.shards.len() {
-            let mut st = Stage::new(&mut self.shards[i], &mut self.clk);
-            out.extend(st.scan_colls()?);
+        for i in shards {
+            let r = if self.nb_reads {
+                self.nb_run(i, |st| st.scan_colls())
+            } else {
+                let (s, mut clk) =
+                    CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
+                Stage::new(s, &mut clk).scan_colls()
+            };
+            if matches!(r, Err(ObjError::WouldBlock)) {
+                if self.nb_reads {
+                    self.blocked = true;
+                }
+                self.activate(i); // the demanded loads must be polled
+            }
+            out.extend(r?);
         }
         Ok(out)
     }
 
     pub fn stat(&mut self, cid: &CollT, oid: &Ghobject) -> Result<Option<ObjStat>> {
+        #[cfg(feature = "test-knobs")]
+        assert!(
+            !self.nb_strict || self.nb_reads,
+            "blocking metadata read on an event-loop core"
+        );
         self.stage_object(cid, oid, |st| {
             Ok(st.lookup(cid, oid)?.map(|id| ObjStat {
                 size: st.obj_size(id),
@@ -4277,9 +6027,28 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         cid: &CollT,
         oid: &Ghobject,
     ) -> Result<Option<super::DataVersion>> {
+        #[cfg(feature = "test-knobs")]
+        assert!(
+            !self.nb_strict || self.nb_reads,
+            "blocking metadata read on an event-loop core"
+        );
+        #[cfg(feature = "test-knobs")]
+        if let Some((cold, probes)) = &mut self.getattr_trace {
+            probes.push(*cid);
+            if self.nb_reads && cold.as_ref() == Some(cid) {
+                return Err(ObjError::WouldBlock);
+            }
+        }
         self.stage_object(cid, oid, |st| match st.lookup(cid, oid)? {
             Some(id) => Ok(Some(st.data_version(cid, id)?)),
             None => Ok(None),
+        })
+    }
+
+    /// Does the object carry the dedup link attr (`F_LINK`, doc/spec/dedup-linking.md 4)? `None` for a missing object.
+    pub fn is_linked(&mut self, cid: &CollT, oid: &Ghobject) -> Result<Option<bool>> {
+        self.stage_object(cid, oid, |st| {
+            Ok(st.lookup(cid, oid)?.map(|id| st.is_linked(id)))
         })
     }
 
@@ -4297,8 +6066,10 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// ready (the real op reports them). Never waits (thread-per-core, adr 0006).
     pub fn warm(&mut self, cid: &CollT, oid: &Ghobject, off: u64, len: u64) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // named for the fence: the FIFO step that clears it wakes the probe (`tok_park`); a probe never latches
+            // `blocked` (a later run would read it as its own refusal and wait for a wake that never comes, adr 0043
+            // am. 8)
+            self.cause_park(cid);
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4309,8 +6080,10 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// `false` = reads submitted, retry after [`Store::take_wake`].
     pub fn warm_rm(&mut self, cid: &CollT, oid: &Ghobject) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // named for the fence: the FIFO step that clears it wakes the probe (`tok_park`); a probe never latches
+            // `blocked` (a later run would read it as its own refusal and wait for a wake that never comes, adr 0043
+            // am. 8)
+            self.cause_park(cid);
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4321,9 +6094,28 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// [`Store::take_wake`].
     pub fn warm_omap(&mut self, cid: &CollT, oid: &Ghobject, keys: &[&[u8]]) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // named for the fence: the FIFO step that clears it wakes the probe (`tok_park`); a probe never latches
+            // `blocked` (a later run would read it as its own refusal and wait for a wake that never comes, adr 0043
+            // am. 8)
+            self.cause_park(cid);
             return Ok(false);
+        }
+        let si = self.local(self.shard_of(cid))?;
+        Ok(self.nb_probe(si, |st| st.warm_omap(cid, oid, keys)))
+    }
+
+    /// [`Store::warm_omap`] for keys a new txn only writes (a PG log append, adr 0082 am. 5): a parked txn that names
+    /// `oid` is no wait for it. The visibility fence holds reads of state the parked txn has not applied yet; a write
+    /// reads nothing now, its txn queues behind the parked one in the shard FIFO (`parked_on` implies a non-empty FIFO)
+    /// and is staged after it, when the FIFO lookahead has loaded the pages it lands on.
+    pub fn warm_omap_append(
+        &mut self,
+        cid: &CollT,
+        oid: &Ghobject,
+        keys: &[&[u8]],
+    ) -> Result<bool> {
+        if self.parked_on(cid, Some(oid))? {
+            return Ok(true);
         }
         let si = self.local(self.shard_of(cid))?;
         Ok(self.nb_probe(si, |st| st.warm_omap(cid, oid, keys)))
@@ -4334,8 +6126,10 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// The real [`Store::read`] then finds the data without waiting on the device (ADR 0043).
     pub fn warm_data(&mut self, cid: &CollT, oid: &Ghobject, off: u64, len: u64) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // named for the fence: the FIFO step that clears it wakes the probe (`tok_park`); a probe never latches
+            // `blocked` (a later run would read it as its own refusal and wait for a wake that never comes, adr 0043
+            // am. 8)
+            self.cause_park(cid);
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4352,8 +6146,10 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         len: u64,
     ) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // named for the fence: the FIFO step that clears it wakes the probe (`tok_park`); a probe never latches
+            // `blocked` (a later run would read it as its own refusal and wait for a wake that never comes, adr 0043
+            // am. 8)
+            self.cause_park(cid);
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4361,24 +6157,42 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// Run a non-blocking residency probe on shard `si` (`warm*`): `true` = resident (errors count as resident, the real op
-    /// reports them). Under a lease ([`Store::lease_use`]) the pages it missed are pinned and the prefetch runs it found or
-    /// submitted are held for the lease.
+    /// reports them). Under a lease the probe pins what it missed ([`Store::nb_run`]).
     fn nb_probe(
         &mut self,
         si: usize,
-        f: impl FnOnce(&mut Stage<'_, '_, D, C>) -> Result<()>,
+        f: impl FnOnce(&mut Stage<'_, '_, D, CoreClk<'_, D, C>>) -> Result<()>,
     ) -> bool {
         self.activate(si);
-        let lease = self.lease_cur;
-        let leased = lease != 0 && self.leases.get(&lease).is_some_and(|l| l.0 == si);
+        !matches!(self.nb_run(si, f), Err(ObjError::WouldBlock))
+    }
+
+    /// Run `f` on shard `si` without waiting for the device: a miss submits its load and returns `WouldBlock`. Under a
+    /// lease of this shard ([`Store::lease_use`]) the tree pages the run missed are pinned and the prefetch runs it found
+    /// or submitted are held for the lease (adr 0043 am. 18), so its re-run after the wake gets further: a leased read
+    /// or probe ends after at most as many refusals as it has cold pages (adr 0756 form R).
+    fn nb_run<R>(
+        &mut self,
+        si: usize,
+        f: impl FnOnce(&mut Stage<'_, '_, D, CoreClk<'_, D, C>>) -> Result<R>,
+    ) -> Result<R> {
+        let lease = std::iter::once(self.lease_cur)
+            .chain(self.lease_more.iter().copied())
+            .find(|l| *l != 0 && self.leases.get(l).is_some_and(|x| x.0 == si))
+            .unwrap_or(0);
+        let leased = lease != 0;
+        let first = self.lease_first && lease == self.lease_cur;
         let sh = &mut self.shards[si];
         sh.nonblock = true;
         if leased {
             sh.lease = lease;
+            sh.lease_first = first;
             let buf = std::mem::take(&mut sh.pin_scratch);
             sh.sh.pin_log(Some(buf));
         }
-        let r = f(&mut Stage::new(&mut self.shards[si], &mut self.clk));
+        let (s, mut clk) =
+            CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si);
+        let r = f(&mut Stage::new(s, &mut clk));
         let sh = &mut self.shards[si];
         sh.nonblock = false;
         if leased {
@@ -4387,8 +6201,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             missed.clear();
             sh.pin_scratch = missed;
             sh.lease = 0;
+            sh.lease_first = false;
         }
-        !matches!(r, Err(ObjError::WouldBlock))
+        r
     }
 
     /// Open a residency lease for an op of collection `cid` that waits for its loads (adr 0043 am. 18): the probes run
@@ -4397,20 +6212,73 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// a refused prefetch admission keeps its place in the queue and is woken when capacity frees.
     pub fn lease_open(&mut self, cid: &CollT) -> Result<u64> {
         let si = self.local(self.shard_of(cid))?;
-        self.lease_next += 1;
-        let id = self.lease_next;
-        self.leases.insert(id, (si, *cid));
-        self.shards[si].lease_open(id);
-        Ok(id)
+        Ok(self.lease_new(si, Some(*cid), false))
     }
 
-    /// The lease of the `warm*` probes that follow (0 = none).
+    /// [`Store::lease_open`] for a client op of the PG executor that waits for its loads (adr 0756 step 6): a client
+    /// lease pins and holds only while the client leases of its shard stay within the shard's budget (half its tree page
+    /// share, half the prefetch block cap), unless it is used as its engine's first ([`Store::lease_use_client`]). A run
+    /// refused room pins nothing, names the shard's lease token as its cause (`toks::tok_lease`) and is woken by the next
+    /// release of a client lease of the shard.
+    pub fn lease_open_client(&mut self, cid: &CollT) -> Result<u64> {
+        let si = self.local(self.shard_of(cid))?;
+        Ok(self.lease_new(si, Some(*cid), true))
+    }
+
+    fn lease_new(&mut self, si: usize, cid: Option<CollT>, client: bool) -> u64 {
+        self.lease_next += 1;
+        let id = self.lease_next;
+        self.leases.insert(id, (si, cid));
+        self.shards[si].lease_open(id, client);
+        id
+    }
+
+    /// Open a residency lease for a store-local scan of device shard `shard` that waits for its index pages (the dedup
+    /// info records, which belong to no collection; adr 0756 step 10): like [`Store::lease_open`], the non-blocking
+    /// scans under it pin the tree pages they miss until [`Store::lease_release`]. `Err(NotMounted)` for a shard this
+    /// store does not mount.
+    pub fn lease_open_shard(&mut self, shard: u32) -> Result<u64> {
+        let si = self.local(shard as usize)?;
+        Ok(self.lease_new(si, None, false))
+    }
+
+    /// The lease of the `warm*` probes and non-blocking reads that follow (0 = none).
     pub fn lease_use(&mut self, id: u64) {
         self.lease_cur = id;
+        self.lease_more.clear();
+        self.lease_first = false;
+    }
+
+    /// [`Store::lease_use`] for a client lease ([`Store::lease_open_client`]); `first`: the oldest lease of its PG
+    /// engine, which pins and holds past the client lease budget, so every engine completes one waiting op at a time
+    /// whatever the cache size and the other leases (adr 0756 step 6).
+    pub fn lease_use_client(&mut self, id: u64, first: bool) {
+        self.lease_use(id);
+        self.lease_first = first && id != 0;
+    }
+
+    /// The leases of non-blocking reads that follow on several shards (a read on a shard uses the lease of its shard,
+    /// adr 0756 step 4); empty = none.
+    pub fn lease_use_all(&mut self, ids: &[u64]) {
+        self.lease_use(ids.first().copied().unwrap_or(0));
+        self.lease_more.extend(ids.iter().skip(1));
+    }
+
+    /// Lease `id` is open (not released, also not by [`Store::lease_release_coll`]).
+    pub fn lease_held(&self, id: u64) -> bool {
+        self.leases.contains_key(&id)
+    }
+
+    /// The shard index of open lease `id`.
+    pub fn lease_shard(&self, id: u64) -> Option<usize> {
+        self.leases.get(&id).map(|(si, _)| *si)
     }
 
     /// Release lease `id` (the op consumed its data or is gone); unknown ids are ignored.
     pub fn lease_release(&mut self, id: u64) {
+        // Primary-pass sessions are opened on every shard. A cancelled pass must not leave a ticket on a shard other
+        // than the lease's home (or wait for TTL to release retained reads).
+        self.read_session_release((LEASE_SESSION, id));
         if let Some((si, _)) = self.leases.remove(&id) {
             self.shards[si].lease_release(id);
             self.activate(si);
@@ -4418,6 +6286,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         if self.lease_cur == id {
             self.lease_cur = 0;
         }
+        self.lease_more.retain(|l| *l != id);
     }
 
     /// Release every lease of collection `cid` (interval change, PG teardown).
@@ -4425,7 +6294,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         let ids: Vec<u64> = self
             .leases
             .iter()
-            .filter(|(_, (_, c))| c == cid)
+            .filter(|(_, (_, c))| c.as_ref() == Some(cid))
             .map(|(&id, _)| id)
             .collect();
         for id in ids {
@@ -4482,30 +6351,68 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// No shard has work queued, in flight, loading or checkpointing (as of the last [`poll`](Self::poll)); time-driven
     /// work waits for the next sweep (`SWEEP_NS` after the last one), so a caller may sleep up to that long.
     pub fn quiet(&self) -> bool {
-        #[cfg(feature = "elastic")]
         if self.pool.as_ref().is_some_and(|p| p.busy()) || !self.lend_out.is_empty() {
+            return false;
+        }
+        // a feature write still to issue or in flight (adr 0756 step 11): its polls must run
+        if self.feat_want != 0 || self.feat_fly.is_some() {
             return false;
         }
         self.active.is_empty()
     }
 
+    /// Store progress a refused non-blocking run of background work waits for (adr 0756 step 4: a queued PG split or
+    /// merge runs a refused step again only after it changed): of every shard the progress a parked head waits for
+    /// ([`Store::queue_progress`]: IO completions, frees, releases, pool answers, run memory), the FIFO lengths and a wake
+    /// not yet taken.
+    pub fn progress(&self) -> Progress {
+        let mut p = Progress {
+            queued: self.queued_count(),
+            wake: self.woke || !self.wtoks.is_empty(),
+            ..Progress::default()
+        };
+        for si in 0..self.shards.len() {
+            let (ios, free, rel) = self.queue_progress(si);
+            p.ios = p.ios.wrapping_add(ios);
+            p.free = p.free.wrapping_add(free);
+            p.released = p.released.wrapping_add(rel);
+            p.wake |= self.shards[si].woke || !self.shards[si].wtoks.is_empty();
+        }
+        p
+    }
+
     /// A tree page load, prefetch run or other store progress finished since the last call (ops parked on
     /// [`Store::warm`] may run).
     pub fn take_wake(&mut self) -> bool {
+        self.gather_shard_wakes();
         let t = !self.wtoks.is_empty();
         self.wtoks.clear();
         std::mem::take(&mut self.woke) || t
     }
 
-    /// [`Store::take_wake`] with the specific part: `out` gets the tokens of the page loads and prefetch runs that
-    /// completed (wake only the probes that logged them, see [`Store::cause_take`]); `true` in `all` = something else
-    /// changed or the token set overflowed: wake every probe. Returns whether anything woke.
+    /// [`Store::take_wake`] with the specific part: `out` gets the tokens of the store progress that resolved (page
+    /// loads, prefetch runs, a shard FIFO step, a cleared visibility fence; `store::toks`), so a probe runs again only
+    /// for what it logged ([`Store::cause_take`]); `true` in `all` = something else changed or the token set overflowed:
+    /// wake every probe. Returns whether anything woke.
     pub fn take_wake_set(&mut self, out: &mut crate::toks::Toks<32>, all: &mut bool) -> bool {
+        self.gather_shard_wakes();
         let t = !self.wtoks.is_empty();
         out.merge(&self.wtoks);
         *all |= std::mem::take(&mut self.woke) || self.wtoks.overflowed();
         self.wtoks.clear();
         t || *all
+    }
+
+    /// Gather wakes raised outside `pump` (consuming prefetch capacity, releasing an admission lease): `poll` merges
+    /// only active shards; an inactive one must deliver its named wake too.
+    fn gather_shard_wakes(&mut self) {
+        for s in &mut self.shards {
+            self.woke |= std::mem::take(&mut s.woke);
+            if !s.wtoks.is_empty() {
+                self.wtoks.merge(&s.wtoks);
+                s.wtoks.clear();
+            }
+        }
     }
 
     /// Start collecting what the next probe (`warm*`, a refused read run) waits on.
@@ -4521,6 +6428,28 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         for s in &self.shards {
             s.cause_collect(out);
         }
+    }
+
+    /// The state of this core's store when a store commit is reported slow ([`CommitState`]): its shards folded in and
+    /// the txns parked in their FIFOs. Read-only, no allocation, for the slow path only.
+    pub fn commit_state(&self) -> CommitState {
+        let mut s = CommitState::default();
+        for sh in &self.shards {
+            sh.sh.commit_state(&mut s);
+        }
+        s.parked = self.queued_count() as u64;
+        s
+    }
+
+    /// Per-device-shard native diagnostics, including tier maxima and debt state.
+    pub fn olsm_shard_stats(&self) -> Vec<(u32, crate::shard::OlsmStats, Vec<usize>)> {
+        self.shards
+            .iter()
+            .filter_map(|s| {
+                s.sh.olsm_stats()
+                    .map(|stats| (s.idx, stats, s.sh.olsm_debt_tier_maxima()))
+            })
+            .collect()
     }
 
     /// Wake / prefetch / durability state of every shard (diagnostics).
@@ -4543,14 +6472,16 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                     )
                 });
                 format!(
-                    "s{i}[active={} queued={} prepared={} progress={:?} tried={:?}{} {}]",
+                    "s{i}[active={} queued={} prepared={} progress={:?} tried={:?}{} {}{} debt={:?}]",
                     self.is_active[i],
                     self.parked[i].len(),
                     self.parked[i].front().is_some_and(|p| p.ready.is_some()),
                     self.prep[i].as_ref().map(|p| p.parts.progress()),
                     self.parked[i].front().and_then(|p| p.tried),
                     head.unwrap_or_default(),
-                    s.diag()
+                    s.diag(),
+                    s.sh.olsm_run_diag().unwrap_or_default(),
+                    s.sh.olsm_stats().map(|o| (o.debt, o.debt_state, s.sh.olsm_debt_tier_maxima(), o.debt_no_merge_ns))
                 )
             })
             .collect();
@@ -4564,6 +6495,69 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     pub fn exists(&mut self, cid: &CollT, oid: &Ghobject) -> Result<bool> {
         Ok(self.stat(cid, oid)?.is_some())
+    }
+
+    /// Written cache is part of the data cache, capped further by this per-core byte ceiling.
+    pub fn set_write_cache_budget(&mut self, bytes: u64) {
+        let n = self.shards.len().max(1) as u64;
+        let per_shard = bytes / n;
+        for (s, parked) in self.shards.iter_mut().zip(&mut self.parked) {
+            let cap = s.dc_cap();
+            if s.dc.pending_blocks() > (cap / 4).min(per_shard / BLK as u64) {
+                for p in &mut parked.q {
+                    if let Some(cache) = p.ready.as_mut().and_then(|p| p.cache.as_mut()) {
+                        // Keep the snapshot initialized so submit retry does not copy these runs again.
+                        cache.retain(|w| !w.is_written());
+                    }
+                }
+            }
+            s.dc.set_cap(cap);
+            s.dc.set_write_limit(per_shard);
+        }
+    }
+
+    pub fn write_cache_budget(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| (s.dc_cap() / 4).min(s.dc.write_limit()) * BLK as u64)
+            .sum()
+    }
+
+    pub fn write_cache_usage(&self) -> (u64, u64, u64) {
+        self.shards.iter().fold((0, 0, 0), |a, s| {
+            (
+                a.0 + (s.dc.written_blocks() + s.dc.pending_blocks()) * BLK as u64,
+                a.1 + s.dc.written_peak,
+                a.2 + s.dc.written_bytes,
+            )
+        })
+    }
+
+    pub fn write_receipt(
+        &mut self,
+        cid: &CollT,
+        id: u64,
+    ) -> Option<std::sync::Arc<super::WriteReceipt>> {
+        let si = self.local(self.shard_of(cid)).ok()?;
+        self.shards[si].dc.take_receipt(id)
+    }
+
+    /// Cache-only background read: never submits data IO and never promotes a cached run.
+    pub fn read_written(
+        &mut self,
+        cid: &CollT,
+        oid: &Ghobject,
+        off: u64,
+        len: u64,
+    ) -> Result<super::SharedRead> {
+        let si = self.local(self.shard_of(cid))?;
+        self.shards[si].cache_only = true;
+        let result = self.read_shared(cid, oid, off, len);
+        self.shards[si].cache_only = false;
+        result.map(|parts| super::SharedRead {
+            parts,
+            block_crcs: None,
+        })
     }
 
     /// Read `[off, off+len)`, clamped to the object size (checksums verified; mismatch = `Eio`).
@@ -4596,7 +6590,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         session: u64,
     ) -> Result<(Vec<u8>, Option<u32>)> {
         let si = self.local(self.shard_of(cid))?;
-        let old_session = self.shards[si].session_context();
         self.shards[si].read_session(Some((MEDIA_SESSION, session)), true);
         let old_media = self.shards[si].media;
         self.shards[si].media = true;
@@ -4605,7 +6598,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         self.end_nonblock(old);
         self.shards[si].media = old_media;
         self.shards[si].read_session(None, matches!(result, Err(ObjError::WouldBlock)));
-        self.shards[si].restore_session(old_session);
         result
     }
 
@@ -4613,10 +6605,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// their own pins and DMA accounting until completion.
     pub fn cancel_media_read(&mut self, cid: &CollT, session: u64) -> Result<()> {
         let si = self.local(self.shard_of(cid))?;
-        let old = self.shards[si].session_context();
         self.shards[si].read_session(Some((MEDIA_SESSION, session)), true);
         self.shards[si].read_session(None, false);
-        self.shards[si].restore_session(old);
         Ok(())
     }
 
@@ -4718,6 +6708,13 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     pub fn getattr(&mut self, cid: &CollT, oid: &Ghobject, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        #[cfg(feature = "test-knobs")]
+        if let Some((cold, probes)) = &mut self.getattr_trace {
+            probes.push(*cid);
+            if self.nb_reads && cold.as_ref() == Some(cid) {
+                return Err(ObjError::WouldBlock);
+            }
+        }
         self.stage_object(cid, oid, |st| {
             let id = st.lookup(cid, oid)?.ok_or(ObjError::NoEnt)?;
             st.get_val(id, Slot::Attr, name)
@@ -4741,7 +6738,42 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         })
     }
 
+    /// [`Self::getattr_pair`] plus the dedup link attr ([`LINK_ATTR`]) when the onode carries `F_LINK` (other objects:
+    /// `None` without a lookup).
+    #[expect(clippy::type_complexity)]
+    pub fn getattr_pair_link(
+        &mut self,
+        cid: &CollT,
+        oid: &Ghobject,
+        a: &[u8],
+        b: &[u8],
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> {
+        self.stage_object(cid, oid, |st| {
+            let id = st.lookup(cid, oid)?.ok_or(ObjError::NoEnt)?;
+            let x = st.get_val(id, Slot::Attr, a)?;
+            let y = st.get_val(id, Slot::Attr, b)?;
+            let l = if st.is_linked(id) {
+                st.get_val(id, Slot::Attr, LINK_ATTR)?
+            } else {
+                None
+            };
+            Ok((x, y, l))
+        })
+    }
+
     pub fn getattrs(&mut self, cid: &CollT, oid: &Ghobject) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        #[cfg(feature = "test-knobs")]
+        if let Some((cold, probes)) = &mut self.getattr_trace {
+            probes.push(*cid);
+            if self.nb_reads && cold.as_ref() == Some(cid) {
+                return Err(ObjError::WouldBlock);
+            }
+        }
+        #[cfg(feature = "test-knobs")]
+        assert!(
+            !self.nb_strict || self.nb_reads,
+            "blocking metadata read on an event-loop core"
+        );
         self.stage_object(cid, oid, |st| {
             let id = st.lookup(cid, oid)?.ok_or(ObjError::NoEnt)?;
             Ok(st
@@ -4800,7 +6832,14 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     ) -> Result<(KvList, bool)> {
         self.stage_object(cid, oid, |st| {
             let id = st.lookup(cid, oid)?.ok_or(ObjError::NoEnt)?;
-            st.scan_omap_range(id, from, prefix, max, max_bytes, values)
+            st.scan_omap_range(
+                OmapId::new(cid, oid, id),
+                from,
+                prefix,
+                max,
+                max_bytes,
+                values,
+            )
         })
     }
 
@@ -4822,7 +6861,15 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     ) -> Result<(Vec<u8>, usize, bool)> {
         self.stage_object(cid, oid, |st| {
             let id = st.lookup(cid, oid)?.ok_or(ObjError::NoEnt)?;
-            st.scan_omap_enc(id, from, prefix, max, max_bytes, values, head)
+            st.scan_omap_enc(
+                OmapId::new(cid, oid, id),
+                from,
+                prefix,
+                max,
+                max_bytes,
+                values,
+                head,
+            )
         })
     }
 
@@ -4842,8 +6889,15 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         values: bool,
     ) -> Result<Bytes> {
         self.stage_object(cid, oid, |st| {
-            let id = st.lookup(cid, oid)?.ok_or(ObjError::NoEnt)?;
-            st.scan_omap_reply(id, from, prefix, max, max_bytes, values)
+            let id = st.lookup_listed(cid, oid)?.ok_or(ObjError::NoEnt)?;
+            st.scan_omap_reply(
+                OmapId::new(cid, oid, id),
+                from,
+                prefix,
+                max,
+                max_bytes,
+                values,
+            )
         })
     }
 
@@ -4860,7 +6914,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         self.stage_object(cid, oid, |st| {
             let id = st.lookup(cid, oid)?.ok_or(ObjError::NoEnt)?;
             st.scan_omap_recovery(
-                id,
+                OmapId::new(cid, oid, id),
                 from,
                 max,
                 usize::try_from(max_bytes).unwrap_or(usize::MAX),
@@ -4971,7 +7025,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 .fullest_shard_pct
                 .max(100.0 * f.pooled_fill_ratio() as f32);
         }
-        #[cfg(feature = "elastic")]
         if self.lend_on {
             r.pooled = true;
             // free pool chunks are capacity nobody uses yet: the owner counts them once for the device
@@ -4996,7 +7049,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// Elastic pool: `bytes` the deferred moves into device shard `shard` need (0 = none): the shard borrows chunks
     /// until its migration room covers them (adr 0031 am. 4). Set again periodically while deferred: a shard whose
     /// pool request was denied asks again after the retry delay.
-    #[cfg(feature = "elastic")]
     pub fn mig_want(&mut self, shard: u32, bytes: u64) {
         if let Ok(i) = self.local(shard as usize) {
             self.shards[i].sh.set_mig_want(bytes.div_ceil(BLK as u64));
@@ -5044,8 +7096,20 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         let Ok(i) = self.local(self.shard_of(c)) else {
             return false;
         };
-        let v = self.shards[i].sh.room_view(class);
-        space::fits(&v, self.parked[i].rsv, Cost::of(Ask { bytes, entries }))
+        let s = &self.shards[i];
+        let v = s.sh.room_view(class);
+        let held = self.parked[i].rsv;
+        let mut cost = Cost::of(Ask { bytes, entries });
+        let tree_entries = entries.saturating_add(held.entries);
+        if !s.omap_lsm && tree_entries != 0 {
+            // As in State::prepare, each visited leaf can split once before additional
+            // payload splits. Allow the wider omap prefix, record header and inline value tag.
+            let page_bytes = BLK as u64 * v.meta_bpp.max(1);
+            let key_bytes = tree_entries.saturating_mul((OMAP_PREFIX_LEN + 5) as u64);
+            let splits = tree_entries.min(v.meta_used) + key_bytes.saturating_mul(2) / page_bytes;
+            cost.pages += splits + splits / 8;
+        }
+        space::fits(&v, held, cost)
     }
 }
 
@@ -5072,6 +7136,301 @@ const CM_NAMES: [(&str, &str, &str); 20] = [
     ("cm_lat_b18", "cm_wal_b18", "cm_data_b18"),
     ("cm_lat_b19", "cm_wal_b19", "cm_data_b19"),
 ];
+
+#[cfg(test)]
+mod dedup_notification_tests {
+    use super::*;
+    use crate::dev::{SimClock, SimConfig, SimDev, SimDisk};
+    use crate::layout::{MkfsParams, mkfs};
+    use denc::types::{Hobject, PgT, ShardId, SnapId, SpgT};
+
+    fn object(name: &[u8]) -> Ghobject {
+        Ghobject::new(
+            Hobject::new(name, SnapId::NOSNAP, 7, 1, b""),
+            Ghobject::NO_GEN,
+            ShardId::NO_SHARD,
+        )
+    }
+
+    fn store() -> (Store<SimDev, SimClock>, CollT) {
+        store_with(StoreCfg::default())
+    }
+
+    fn store_with(cfg: StoreCfg) -> (Store<SimDev, SimClock>, CollT) {
+        let disk = SimDisk::new(SimConfig::new(128 << 20));
+        mkfs(
+            &mut disk.queue(),
+            &mut SimClock::default(),
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 512,
+                align_blocks: 1,
+                meta_pct: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mut st, _) = Store::mount(move || disk.queue(), SimClock::default(), cfg).unwrap();
+        let cid = CollT::Pg(SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId::NO_SHARD,
+        });
+        st.set_pool_dv(1, true);
+        let mut t = OTxn::new();
+        t.mkcoll(cid);
+        t.touch(cid, &object(b"source"));
+        t.touch(cid, &object(b"master"));
+        // LinkAttr v1: tier, SHA-256, digest, master incarnation, link id, size.
+        let mut e = denc::Encoder::new();
+        e.versioned(1, 1, |e| {
+            e.i64(4)?;
+            e.u8(1)?;
+            e.bytes(&[7; 32])?;
+            e.u64(5)?;
+            e.u64(1)?;
+            e.u64(0)
+        })
+        .unwrap();
+        let link = e.into_inner();
+        t.setattr(cid, &object(b"source"), denc::dedup::LINK_ATTR, &link);
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        (st, cid)
+    }
+
+    /// A prepared transaction may wait in the submit queue after the walker consumed its notification. Once
+    /// submitted it must supply a fresh notification, otherwise the new record remains invisible to the idle walker.
+    fn check_visible_submission(pending: bool) {
+        let (mut st, cid) = store();
+        let mut t = OTxn::new();
+        t.unref = true;
+        if pending {
+            // The pending-index hook only needs a non-empty pending-id list.
+            t.setattr(
+                cid,
+                &object(b"master"),
+                denc::dedup::ATTR_PEND,
+                &[1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            );
+        } else {
+            t.push(TOp::Remove {
+                cid,
+                oid: object(b"source"),
+            });
+        }
+        let before = (st.unref_added(), st.pend_added());
+        let ready = st.prepare_txn(0, &t, 100, &[], false).unwrap();
+        let range = if pending {
+            super::super::dedup::pend_range()
+        } else {
+            super::super::dedup::unref_range()
+        };
+        assert!(
+            st.dedup_scan(&range.0, &range.1, 10, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            (st.unref_added(), st.pend_added()),
+            before,
+            "a prepared index entry is not visible yet; pending={pending}"
+        );
+        assert!(st.submit_prepared(0, ready).is_ok());
+        assert_eq!(
+            (st.unref_added(), st.pend_added()),
+            (
+                before.0 + u64::from(!pending),
+                before.1 + u64::from(pending)
+            ),
+            "visible records must wake the corresponding idle walker"
+        );
+        assert_eq!(
+            st.dedup_scan(&range.0, &range.1, 10, false).unwrap().len(),
+            1
+        );
+        st.sync(&crate::Mounting::for_tests()).unwrap();
+    }
+
+    #[test]
+    fn dedup_index_notifications_unref_follows_visible_submission() {
+        check_visible_submission(false);
+    }
+
+    #[test]
+    fn dedup_index_notifications_pending_follows_visible_submission() {
+        check_visible_submission(true);
+    }
+
+    fn busy_total(st: &Store<SimDev, SimClock>) -> u64 {
+        st.perf_counters()
+            .iter()
+            .filter(|c| c.0.starts_with("busy"))
+            .map(|c| c.2)
+            .sum()
+    }
+
+    #[test]
+    fn reducing_write_budget_drops_a_parked_submit_snapshot() {
+        let mut cfg = StoreCfg::default();
+        cfg.shard.dirty_hard_pages = 2;
+        let (mut st, cid) = store_with(cfg);
+        let budget = 64 << 20;
+        st.set_write_cache_budget(budget);
+        let oid = object(b"candidate");
+        let data = vec![7; 2 * BLK];
+        let mut t = OTxn::new();
+        t.write(cid, &oid, 0, &data);
+        t.cache_writes.push((cid, oid.clone(), 1));
+        assert!(matches!(st.queue(&t, 200).unwrap(), Queued::Pending(_)));
+        assert_eq!(st.shards[0].dc.pending_blocks(), 2);
+        assert_eq!(st.write_cache_usage().0, data.len() as u64);
+
+        st.set_write_cache_budget(0);
+        assert_eq!(st.queued_count(), 1);
+        assert_eq!(st.write_cache_usage().0, 0);
+        st.set_write_cache_budget(budget);
+        st.drain_queued(&crate::Mounting::for_tests()).unwrap();
+        assert_eq!(st.write_cache_usage().2, data.len() as u64);
+        assert!(st.write_receipt(&cid, 1).is_none());
+        assert_eq!(st.read(&cid, &oid, 0, data.len() as u64).unwrap(), data);
+    }
+
+    /// A txn prepared by `queue` whose submit is then refused (dirty-page backpressure) parks with its counted index
+    /// puts. Nothing may be notified or visible while it waits; the acknowledgement notifies exactly once.
+    fn check_rejected_submission(pending: bool) {
+        // Two dirty pages are the hard limit: the fixture commit leaves the shard at it, so the next submit is Busy
+        // until a checkpoint cleans the tree.
+        let mut cfg = StoreCfg::default();
+        cfg.shard.dirty_hard_pages = 2;
+        let (mut st, cid) = store_with(cfg);
+        let mut t = OTxn::new();
+        t.unref = true;
+        if pending {
+            t.setattr(
+                cid,
+                &object(b"master"),
+                denc::dedup::ATTR_PEND,
+                &[1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+            );
+        } else {
+            t.push(TOp::Remove {
+                cid,
+                oid: object(b"source"),
+            });
+        }
+        let range = if pending {
+            super::super::dedup::pend_range()
+        } else {
+            super::super::dedup::unref_range()
+        };
+        let before = (st.unref_added(), st.pend_added());
+        let busy = busy_total(&st);
+        // Nothing is parked, so `queue` prepares in-line; the only way to end up pending without a refused submit
+        // is a failed preparation, which does not move the busy counters.
+        assert!(matches!(st.queue(&t, 200).unwrap(), Queued::Pending(_)));
+        assert!(
+            busy_total(&st) > busy,
+            "the submit of the prepared txn must have been refused; pending={pending}"
+        );
+        assert_eq!(st.queued_count(), 1);
+        assert_eq!((st.unref_added(), st.pend_added()), before);
+        assert!(
+            st.dedup_scan(&range.0, &range.1, 10, false)
+                .unwrap()
+                .is_empty()
+        );
+        // Poll until the retry went through and the txn is acknowledged. Notification is due at submission, which may
+        // precede the acknowledgement; it must happen exactly once.
+        let visible = (
+            before.0 + u64::from(!pending),
+            before.1 + u64::from(pending),
+        );
+        let mut acked = Vec::new();
+        for _ in 0..100_000 {
+            st.poll(&mut acked).unwrap();
+            let now = (st.unref_added(), st.pend_added());
+            if now == before {
+                assert!(acked.is_empty(), "acknowledged without notification");
+                assert!(
+                    st.dedup_scan(&range.0, &range.1, 10, false)
+                        .unwrap()
+                        .is_empty(),
+                    "parked txn visible; pending={pending}"
+                );
+            } else {
+                assert_eq!(now, visible, "exactly one notification per put");
+            }
+            if !acked.is_empty() {
+                break;
+            }
+            st.idle();
+        }
+        assert_eq!(acked, [200], "parked txn never acknowledged");
+        assert_eq!((st.unref_added(), st.pend_added()), visible);
+        assert_eq!(
+            st.dedup_scan(&range.0, &range.1, 10, false).unwrap().len(),
+            1
+        );
+        st.sync(&crate::Mounting::for_tests()).unwrap();
+    }
+
+    #[test]
+    fn dedup_index_notifications_follow_retried_submission_after_rejection() {
+        check_rejected_submission(false);
+        check_rejected_submission(true);
+    }
+
+    #[test]
+    fn dedup_index_notifications_ignore_planning_and_failed_preparation() {
+        for pending in [false, true] {
+            let (mut st, cid) = store();
+            let mut t = OTxn::new();
+            t.unref = true;
+            if pending {
+                t.setattr(
+                    cid,
+                    &object(b"master"),
+                    denc::dedup::ATTR_PEND,
+                    &[1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+                );
+            } else {
+                t.push(TOp::Remove {
+                    cid,
+                    oid: object(b"source"),
+                });
+            }
+            let before = (st.unref_added(), st.pend_added());
+            st.check_txn(&t).unwrap();
+            assert_eq!(
+                (st.unref_added(), st.pend_added()),
+                before,
+                "dry-run plan must not notify"
+            );
+            let mut bad = t.clone();
+            bad.push(TOp::Clone {
+                cid,
+                src: object(b"missing"),
+                dst: object(b"destination"),
+            });
+            assert!(matches!(
+                st.prepare_txn(0, &bad, 101, &[], false),
+                Err(ObjError::NoEnt)
+            ));
+            assert_eq!(
+                (st.unref_added(), st.pend_added()),
+                before,
+                "failed preparation must not notify"
+            );
+            st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+            assert_eq!(
+                (st.unref_added(), st.pend_added()),
+                (
+                    before.0 + u64::from(!pending),
+                    before.1 + u64::from(pending)
+                )
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod mem_tests {
@@ -5218,6 +7577,85 @@ pub fn size_shrunk(label: u64, dev: u64) -> Option<(u64, u64)> {
     (dev > 0 && label >= dev + BLK as u64).then_some((label, dev))
 }
 
+/// The `WARNING TIMEOUT` line of a store-level blocking wait: `what` made no progress for `secs`, `detail` names the
+/// caller and what still runs, and every shard involved reports its state (`[shard i: state]`, as [`CoreClk`] names the
+/// core's shards).
+fn stall_line(
+    what: &str,
+    secs: u64,
+    detail: std::fmt::Arguments<'_>,
+    shards: impl Iterator<Item = (u32, String)>,
+) -> String {
+    let mut out = format!("WARNING TIMEOUT {what} exceeded {secs}s ({detail}");
+    for (i, state) in shards {
+        out.push_str(&format!("; [shard {i}: {state}]"));
+    }
+    out.push(')');
+    out
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::stall_line;
+    use super::{RUN_MISS, Store, StoreCfg, TREE_MISS};
+    use crate::dev::{SimClock, SimConfig, SimDisk};
+    use crate::layout::{MkfsParams, mkfs};
+
+    /// STORE-6: a store-level stall line names the caller and the shards' state, not only a count.
+    #[test]
+    fn the_stall_line_names_the_caller_and_the_shards() {
+        let shards = [
+            (0u32, "lsn durable 7".to_string()),
+            (3, "in flight 2".to_string()),
+        ];
+        let s = stall_line(
+            "store queue barrier",
+            30,
+            format_args!("4 txns still queued, drain_queued"),
+            shards.into_iter(),
+        );
+        assert!(s.contains("store queue barrier exceeded 30s"), "{s}");
+        assert!(s.contains("drain_queued"), "{s}");
+        assert!(s.contains("[shard 3: in flight 2]"), "{s}");
+        let s = stall_line(
+            "store elastic pool drain",
+            30,
+            format_args!("lend sync, request still busy"),
+            [(1u32, "in flight 0".to_string())].into_iter(),
+        );
+        assert!(s.contains("lend sync"), "{s}");
+        assert!(s.contains("[shard 1: in flight 0]"), "{s}");
+    }
+
+    /// The stall clock of a parked head counts the shard's page loads while it waits for the pages of a miss: a tree
+    /// miss and a run miss alike (a run miss is a demand read in flight like a tree miss), any other wait none (no
+    /// head waits for another request's pages). The page-DMA gate of `resume_queue` takes the same two labels.
+    #[test]
+    fn head_progress_counts_page_loads_of_a_tree_or_run_miss() {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        mkfs(
+            &mut disk.queue(),
+            &mut SimClock::default(),
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 512,
+                align_blocks: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mut st, _) =
+            Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+        st.shards[0].pages_loaded = 7;
+        for (why, want) in [(TREE_MISS, 7), (RUN_MISS, 7), ("backpressure", 0), ("", 0)] {
+            st.shards[0].wb_why = why;
+            let p = st.head_progress(0, "prepare");
+            assert_eq!(p.at, ("prepare", why));
+            assert_eq!(p.n[1], want, "why='{why}'");
+        }
+    }
+}
+
 #[cfg(test)]
 mod size_tests {
     use super::size_shrunk;
@@ -5232,6 +7670,14 @@ mod size_tests {
         assert_eq!(size_shrunk(g, 0), None, "unknown size");
     }
 }
+
+#[cfg(test)]
+#[path = "core_wait_tests.rs"]
+mod core_wait_tests;
+
+#[cfg(test)]
+#[path = "feature_gate_tests.rs"]
+mod feature_gate_tests;
 
 #[cfg(all(test, feature = "splinterdb"))]
 mod splinter_poll_tests {
@@ -5289,11 +7735,11 @@ mod splinter_poll_tests {
         txn.sys = true;
         txn.ops
             .push(crate::state::Op::Omap(crate::olsm::wire::OOp::Put {
-                id: 19,
+                id: OmapId::test(19),
                 n: count,
                 blob: Bytes::from(blob),
             }));
-        st.shards[0].sh.submit(txn).unwrap();
+        st.shards[0].sh.submit(txn).map_err(|(e, _)| e).unwrap();
         st.activate(0);
         let target = st.shards[0].sh.next_lsn() - 1;
         let end = Instant::now() + Duration::from_secs(10);
@@ -5319,10 +7765,12 @@ mod splinter_poll_tests {
         st.shards[0].sh.splinter_hold_completions(true);
         st.set_nonblock_reads(true);
         let r = st.stage(&CollT::Meta, |s| {
-            s.s.sh.olsm_get(None, 19, b"absent").map_err(|e| match e {
-                StoreError::Miss => ObjError::WouldBlock,
-                e => e.into(),
-            })
+            s.s.sh
+                .olsm_get(None, OmapId::test(19), b"absent")
+                .map_err(|e| match e {
+                    StoreError::Miss => ObjError::WouldBlock,
+                    e => e.into(),
+                })
         });
         assert_eq!(r, Err(ObjError::WouldBlock));
         assert!(!st.quiet());
@@ -5341,7 +7789,9 @@ mod splinter_poll_tests {
         assert_eq!(st.next_sweep, sweep);
         assert!(st.take_wake(), "actual completion propagates a wake");
         let r = st.stage(&CollT::Meta, |s| {
-            s.s.sh.olsm_get(None, 19, b"absent").map_err(Into::into)
+            s.s.sh
+                .olsm_get(None, OmapId::test(19), b"absent")
+                .map_err(Into::into)
         });
         assert_eq!(r.unwrap(), None);
     }
@@ -5377,7 +7827,7 @@ mod splinter_poll_tests {
             let result = loop {
                 st.read_session(Some((7, 1)), false);
                 let r = st.stage(&CollT::Meta, |s| {
-                    s.scan_omap_range(19, b"", b"", 1024, usize::MAX, true)
+                    s.scan_omap_range(OmapId::test(19), b"", b"", 1024, usize::MAX, true)
                 });
                 st.read_session(None, matches!(r, Err(ObjError::WouldBlock)));
                 match r {
@@ -5430,7 +7880,7 @@ mod splinter_poll_tests {
             let r = loop {
                 st.read_session(Some((8, i as u64)), false);
                 let r = st.stage(&CollT::Meta, |s| {
-                    s.scan_omap_range(19, b"", b"", max, bytes, values)
+                    s.scan_omap_range(OmapId::test(19), b"", b"", max, bytes, values)
                 });
                 st.read_session(None, matches!(r, Err(ObjError::WouldBlock)));
                 match r {
@@ -5450,7 +7900,9 @@ mod splinter_poll_tests {
         }
         let (pairs, next) = loop {
             st.read_session(Some((8, 99)), false);
-            let r = st.stage(&CollT::Meta, |s| s.scan_omap_recovery(19, b"", 10, 10));
+            let r = st.stage(&CollT::Meta, |s| {
+                s.scan_omap_recovery(OmapId::test(19), b"", 10, 10)
+            });
             st.read_session(None, matches!(r, Err(ObjError::WouldBlock)));
             match r {
                 Err(ObjError::WouldBlock) => {
@@ -5511,11 +7963,11 @@ mod splinter_poll_tests {
                 st.cause_begin();
                 st.read_session(Some(session), false);
                 let credit_wait = st.shards[0].sh.splinter_credit_blocked();
-                st.set_nonblock_reads(!credit_wait); // Deliberately select blocking fallback for waiters.
+                st.set_nonblock_reads(!credit_wait); // Deliberately select blocking reads for waiters.
                 let t = Instant::now();
                 let r = st.stage(&CollT::Meta, |s| {
                     s.scan_omap_range(
-                        19,
+                        OmapId::test(19),
                         &(lane * 2048).to_be_bytes(),
                         b"",
                         1024,
@@ -5609,6 +8061,95 @@ mod scan_prefetch_tests {
     use crate::dev::{SimClock, SimConfig, SimDisk};
     use crate::layout::{MkfsParams, mkfs};
 
+    #[test]
+    fn list_whole_cached_tombstones_bound_visits_per_owner_turn() {
+        use crate::olsm::read::TEST_VISITS;
+        use crate::olsm::wire::{OOp, del_blob, put_blob};
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        mkfs(
+            &mut disk.queue(),
+            &mut SimClock::default(),
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 1024,
+                align_blocks: 1,
+                omap_lsm: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mut st, _) =
+            Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+        let keys: Vec<_> = (0..20_000u64).map(u64::to_be_bytes).collect();
+        let mut txn = crate::shard::Txn::new(1);
+        txn.ops.push(crate::state::Op::Omap(OOp::Del {
+            id: OmapId::test(1),
+            blob: del_blob(&keys),
+        }));
+        let (n, blob) = put_blob(&[(b"z-live".to_vec(), b"value".to_vec())]);
+        txn.ops.push(crate::state::Op::Omap(OOp::Put {
+            id: OmapId::test(1),
+            n,
+            blob,
+        }));
+        st.shards[0].sh.submit(txn).map_err(|(e, _)| e).unwrap();
+        st.compaction_helpers(true, 1);
+        st.activate(0);
+        for _ in 0..10_000 {
+            st.poll(&mut Vec::new()).unwrap();
+            if let Some(mut job) = st.shards[0].sh.take_compaction(true) {
+                while !job.step(4096) {}
+                st.shards[0].sh.return_compaction(job, true);
+                st.activate(0);
+            }
+            if st.shards[0].sh.olsm_flushed() {
+                break;
+            }
+            st.idle();
+        }
+        assert!(st.shards[0].sh.olsm_flushed(), "tombstones are in a run");
+        let expected = st
+            .stage(&CollT::Meta, |s| {
+                s.scan_omap_range(OmapId::test(1), b"", b"", 1, usize::MAX, true)
+            })
+            .unwrap();
+        assert_eq!(expected.0, vec![(b"z-live".to_vec(), b"value".to_vec())]);
+        let mut turns = 0;
+        loop {
+            turns += 1;
+            assert!(turns < 100);
+            st.read_session(Some((7, 1)), true);
+            st.list_whole();
+            st.set_nonblock_reads(true);
+            TEST_VISITS.set(0);
+            let result = st.stage(&CollT::Meta, |s| {
+                s.scan_omap_range(OmapId::test(1), b"", b"", 1, usize::MAX, true)
+            });
+            assert!(
+                TEST_VISITS.get() <= 4096,
+                "hard visits per owner turn: {}",
+                TEST_VISITS.get()
+            );
+            st.set_nonblock_reads(false);
+            st.read_session(None, matches!(result, Err(ObjError::WouldBlock)));
+            match result {
+                Ok(got) => {
+                    assert_eq!(got, expected);
+                    break;
+                }
+                Err(ObjError::WouldBlock) => {
+                    st.poll(&mut Vec::new()).unwrap();
+                    st.idle();
+                }
+                Err(e) => panic!("listing: {e:?}"),
+            }
+        }
+        assert!(
+            turns >= 5,
+            "cached tombstones crossed in bounded owner turns"
+        );
+    }
+
     /// A successful warm listing can submit hints on an inactive shard. Poll them without another
     /// client request, in both read API modes and device submission styles.
     #[test]
@@ -5636,7 +8177,7 @@ mod scan_prefetch_tests {
                 let batch: Vec<_> = (0..256)
                     .map(|i| {
                         (
-                            1,
+                            OmapId::test(1),
                             Bytes::from(format!("k{i:04}")),
                             Bytes::from(vec![7; 1024]),
                         )
@@ -5654,7 +8195,7 @@ mod scan_prefetch_tests {
                 assert!(st.shards[0].sh.olsm_flushed());
                 st.stage(&CollT::Meta, |s| {
                     loop {
-                        match s.s.sh.olsm_list(None, 1, b"", false, b"", 1) {
+                        match s.s.sh.olsm_list(None, OmapId::test(1), b"", false, b"", 1) {
                             Err(StoreError::Miss) => s.s.miss_wait(s.clk)?,
                             r => break r.map_err(Into::into),
                         }
@@ -5675,7 +8216,7 @@ mod scan_prefetch_tests {
                 let page = st
                     .stage(&CollT::Meta, |s| {
                         s.s.sh
-                            .olsm_list(None, 1, b"", false, b"", 1)
+                            .olsm_list(None, OmapId::test(1), b"", false, b"", 1)
                             .map_err(Into::into)
                     })
                     .unwrap();
@@ -5707,5 +8248,214 @@ mod scan_prefetch_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod debt_queue_tests {
+    use super::*;
+    use crate::dev::{SimClock, SimConfig, SimDev, SimDisk};
+    use crate::layout::{MkfsParams, mkfs};
+    use crate::olsm::wire::{OOp, put_blob};
+    use crate::shard::Txn;
+    use crate::state::Op;
+    use denc::types::{Hobject, PgT, ShardId, SnapId, SpgT};
+
+    #[test]
+    fn debt_pacing_deadline_wakes_fifo_without_device_completion_and_disable_wakes() {
+        let disk = SimDisk::new(SimConfig::new(128 << 20));
+        mkfs(
+            &mut disk.queue(),
+            &mut SimClock::default(),
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 512,
+                align_blocks: 1,
+                omap_lsm: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mut st, _) = Store::<SimDev, SimClock>::mount(
+            || disk.queue(),
+            SimClock::default(),
+            StoreCfg::default(),
+        )
+        .unwrap();
+        let cid = CollT::Pg(SpgT {
+            pgid: PgT::new(1, 0),
+            shard: ShardId::NO_SHARD,
+        });
+        let oid = Ghobject::new(
+            Hobject::new(b"paced", SnapId::NOSNAP, 7, 1, b""),
+            Ghobject::NO_GEN,
+            ShardId::NO_SHARD,
+        );
+        let mut init = OTxn::new();
+        init.mkcoll(cid);
+        init.touch(cid, &oid);
+        init.omap_set(cid, &oid, b"existing", b"value");
+        st.commit(&crate::Mounting::for_tests(), &init).unwrap();
+        // Build actual indebted runs while withholding the merge helper, then leave no IO in flight.
+        let sh = &mut st.shards[0].sh;
+        sh.compaction_helpers(true, 1);
+        for token in 100..111 {
+            let (n, blob) = put_blob(&[(b"seed".to_vec(), vec![1; 4096])]);
+            let mut t = Txn::new(token);
+            t.ops.push(Op::Omap(OOp::Put {
+                id: OmapId::test(999),
+                n,
+                blob,
+            }));
+            sh.submit(t).unwrap();
+            sh.olsm_flush_for_test();
+            for _ in 0..1000 {
+                let mut events = Vec::new();
+                sh.poll(st.clk.t, &mut events);
+                if let Some(mut j) = sh.take_compaction(true) {
+                    while !j.step(4096) {}
+                    sh.return_compaction(j, true);
+                }
+                st.clk.idle(sh.dev().next_deadline());
+                if sh.olsm_flushed() && sh.device_in_flight() == 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(sh.olsm_stats().unwrap().debt, 11);
+        // Check the durable manifest's first admission after mount, before a driver pass.
+        st.end_pass();
+        for _ in 0..100 {
+            st.poll(&mut Vec::new()).unwrap();
+            st.clk.t += 100_000;
+        }
+        let crash = SimDisk::from_image(&disk.image(), disk.config());
+        let mut cfg = StoreCfg::default();
+        cfg.shard.olsm_debt = crate::debt::Config {
+            resume: 8,
+            soft: 9,
+            hard: 10,
+            ..Default::default()
+        };
+        let (mut mounted, _) =
+            Store::<SimDev, SimClock>::mount(|| crash.queue(), SimClock::default(), cfg).unwrap();
+        let (n, blob) = put_blob(&[(b"mount".to_vec(), vec![1])]);
+        let mut txn = Txn::new(9999);
+        txn.ops.push(Op::Omap(OOp::Put {
+            id: OmapId::test(999),
+            n,
+            blob,
+        }));
+        let (error, txn) = mounted.shards[0].sh.submit(txn).unwrap_err();
+        assert_eq!(error, StoreError::Busy);
+        assert_eq!(
+            txn.debt_wait.reason,
+            Some(crate::debt::AdmissionReason::OmapDebtHard)
+        );
+
+        let mut remove = OTxn::new();
+        remove.remove(cid, &oid);
+        mounted.queue(&remove, 12345).unwrap();
+        assert_eq!(
+            mounted.queued_count(),
+            1,
+            "real foreground remove must park"
+        );
+        assert!(mounted.shards[0].sh.olsm_stats().unwrap().debt_stopped_txns >= 2);
+        let prepared = &mounted.parked[0]
+            .front()
+            .unwrap()
+            .ready
+            .as_ref()
+            .unwrap()
+            .txn;
+        assert!(
+            prepared.sys && prepared.shrink,
+            "removal retains reserve privileges"
+        );
+        assert!(prepared.debt_eligible());
+
+        mounted
+            .set_olsm_debt(crate::debt::Config {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut removed = Vec::new();
+        for _ in 0..1000 {
+            mounted.poll(&mut removed).unwrap();
+            if removed.contains(&12345) {
+                break;
+            }
+            mounted.idle();
+        }
+        assert_eq!(removed.iter().filter(|t| **t == 12345).count(), 1);
+
+        st.set_olsm_debt(crate::debt::Config {
+            resume: 8,
+            soft: 10,
+            hard: 14,
+            ..Default::default()
+        })
+        .unwrap();
+        let payload = vec![2; 64 << 10];
+        let mut first = OTxn::new();
+        first.omap_set(cid, &oid, b"a", &payload);
+        st.queue(&first, 1).unwrap();
+        let mut second = OTxn::new();
+        second.omap_set(cid, &oid, b"b", b"second");
+        st.queue(&second, 2).unwrap();
+        let mut third = OTxn::new();
+        third.omap_set(cid, &oid, b"c", b"third");
+        st.queue(&third, 3).unwrap();
+        assert_eq!(st.queued_count(), 2);
+        let until = st.shards[0]
+            .sh
+            .olsm_admission_deadline()
+            .expect("paced FIFO head");
+        st.end_pass();
+        // Reap first write without advancing to the admission deadline.
+        let mut acks = Vec::new();
+        for _ in 0..1000 {
+            st.poll(&mut acks).unwrap();
+            if st.shards[0].sh.device_in_flight() == 0 {
+                break;
+            }
+            st.clk.idle(st.shards[0].sh.dev().next_deadline());
+        }
+        assert!(st.clk.t < until);
+        assert_eq!(st.queued_count(), 2);
+        assert_eq!(st.shards[0].sh.device_in_flight(), 0);
+        let completed = st.shards[0].sh.stats.io_completions;
+        st.idle();
+        assert_eq!(st.clk.t, until);
+        st.poll(&mut acks).unwrap();
+        assert_eq!(st.shards[0].sh.stats.io_completions, completed);
+        assert!(
+            st.queued_count() < 2,
+            "{} now={} until={} epoch={} deadline={:?}",
+            st.diag(),
+            st.clk.t,
+            until,
+            st.shards[0].sh.olsm_admission_epoch(),
+            st.shards[0].sh.olsm_admission_deadline()
+        );
+        st.set_olsm_debt(crate::debt::Config {
+            enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+        st.poll(&mut acks).unwrap();
+        assert_eq!(st.queued_count(), 0);
+        st.end_pass();
+        for _ in 0..1000 {
+            st.poll(&mut acks).unwrap();
+            if acks.contains(&3) {
+                break;
+            }
+            st.idle();
+        }
+        let ours: Vec<_> = acks.into_iter().filter(|t| (1..=3).contains(t)).collect();
+        assert_eq!(ours, vec![1, 2, 3]);
     }
 }

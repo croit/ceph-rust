@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Independent cryptsetup interchange fixture; never prints key material.
@@ -18,8 +18,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err("invalid algorithm".into()),
             };
             let (header, load) = match args[0].as_str() {
-                "create1" => luks::luks1_create(&passphrase, alg),
-                _ => luks::luks2_create(&passphrase, alg),
+                "create1" => luks::luks1_create(&passphrase, alg, 4 << 20),
+                _ => luks::luks2_create(&passphrase, alg, 4 << 20),
             }
             .map_err(|_| "format failed")?;
             let mut image = fs::File::create(&args[1])?;

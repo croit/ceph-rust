@@ -8,7 +8,7 @@
 //! decoded [`ScrubMap`]s; no PG state.
 
 use denc::types::{Eversion, Hobject, SnapId};
-use replwire::scrubmsgs::ScrubMap;
+use replwire::scrubmsgs::{DIGEST_SEED, ScrubMap, ScrubObject};
 use replwire::{ObjectInfo, SnapSet, flag as oi_flag};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,10 +69,10 @@ pub mod oerr {
     /// Clones without a head object.
     pub const HEADLESS_CLONE: u32 = 1 << 3;
     pub const CLONE_SIZE_MISMATCH: u32 = 1 << 4;
-    /// No shard holds a usable copy: not repairable by scrub.
+    /// Scrub found no authoritative copy for repair.
     pub const NO_AUTH: u32 = 1 << 5;
-    /// Mode O deep scrub: the shard digests violate the CRC linearity of the code (prim spec E.6). Object level only, a
-    /// deep error, never repaired from this finding.
+    /// Mode O deep scrub: a parity CRC equation failed without identifying the bad shard. A deep error that
+    /// leaves the object without repair authority.
     pub const DATA_DIGESTS: u32 = 1 << 6;
     /// Nonempty clone list with an unset snapshot sequence; trim cannot process it.
     pub const SNAPSET_SEQ: u32 = 1 << 7;
@@ -82,7 +82,7 @@ pub mod oerr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjReport {
     pub soid: Hobject,
-    /// OSD holding the authoritative copy (`None`: no usable copy).
+    /// OSD holding the authoritative copy, if one was established.
     pub auth: Option<i32>,
     pub auth_version: Eversion,
     pub obj_errors: u32,
@@ -127,6 +127,11 @@ pub struct ChunkReport {
     pub omap_bytes: u64,
     /// At least one object lacks trustworthy local key lengths (peer wire maps carry value bytes only).
     pub omap_incomplete: bool,
+    /// Logical `(num_bytes, num_object_clones)` of the chunk (adr 0781, spec replication.md 5.4): every head's `oi.size`
+    /// (a whiteout head 0) plus the unique bytes of each clone the chunk holds, and the number of those clones. `None`
+    /// when an object had no authoritative copy or a headless clone group left the value unknown: the total over all
+    /// chunks is then not exact and must not replace the PG's counters.
+    pub stat: Option<(u64, u64)>,
     pub large_omap: u64,
     /// First large-omap object of the chunk `(hobject text, key count, value bytes)`: one cluster log line per chunk.
     pub large_omap_first: Option<(String, u64, u64)>,
@@ -136,6 +141,8 @@ pub struct ChunkReport {
     /// Of those: shard errors a repair can fix.
     pub fixable_shallow: u64,
     pub fixable_deep: u64,
+    /// Objects for which at least one mode O parity equation could not be checked.
+    pub parity_unverified: u64,
 }
 
 struct Cand<'a> {
@@ -186,8 +193,22 @@ pub(crate) fn hobj_str(h: &Hobject) -> String {
 fn is_head(h: &Hobject) -> bool {
     h.snap == SnapId::NOSNAP
 }
-fn digests_recorded(oi: &ObjectInfo) -> u32 {
-    (oi.flags & oi_flag::DATA_DIGEST != 0) as u32 + (oi.flags & oi_flag::OMAP_DIGEST != 0) as u32
+/// Only a recorded digest verified against this copy is authority evidence. EC wire digests
+/// describe shards (and use an OMAP sentinel), so neither verifies an object-info digest.
+fn verified_digests(c: &Cand<'_>, deep: bool, ec: Option<&EcGeom>) -> u32 {
+    if !deep || ec.is_some() {
+        return 0;
+    }
+    let Some(oi) = &c.oi else { return 0 };
+    u32::from(
+        oi.flags & oi_flag::DATA_DIGEST != 0
+            && c.obj.digest_present
+            && c.obj.digest == oi.data_digest,
+    ) + u32::from(
+        oi.flags & oi_flag::OMAP_DIGEST != 0
+            && c.obj.omap_digest_present
+            && c.obj.omap_digest == oi.omap_digest,
+    )
 }
 
 /// Erasure-coded pool geometry for the comparison (shard files are `ceil(size/S) * C` bytes, their digests are shard
@@ -201,9 +222,8 @@ pub struct EcGeom {
     /// Mode O (adr 0067): raw shard index of every OSD in the maps (per-shard sizes, nonprimary shards carry only a
     /// possibly older `_`, shard digests differ by design). `None` = legacy layout.
     pub opt: Option<BTreeMap<i32, u32>>,
-    /// Mode O deep scrub: the plugin has the CRC encode/decode property (isa reed_sol_van, isa cauchy m=1), so the
-    /// shard digests must satisfy the first-parity XOR identity (prim spec E.6).
-    pub crc_check: bool,
+    /// Mode O deep scrub: the actual m × k coding matrix, when peers supply whole-shard CRCs for this profile.
+    pub crc_matrix: Option<Vec<u8>>,
 }
 
 impl EcGeom {
@@ -214,6 +234,15 @@ impl EcGeom {
     fn np(&self, osd: i32) -> bool {
         self.raw(osd)
             .is_some_and(|r| r >= 1 && (r as usize) < self.k)
+    }
+
+    fn opt_size_matches(&self, raw: u32, o: &ScrubObject, logical: u64) -> bool {
+        o.size
+            == ec::geom::opt_shard_size(logical, self.stripe_width, self.chunk, self.k as u32, raw)
+            // A shard still in the legacy layout can be padded to whole stripes.
+            || (self.stripe_width > 0
+                && o.attrs.contains_key(replwire::ecscrub::HINFO_KEY)
+                && o.size == logical.div_ceil(self.stripe_width) * self.chunk)
     }
 }
 
@@ -229,7 +258,7 @@ fn eval<'a>(
     if o.stat_error {
         errs |= err::STAT_ERROR;
     }
-    if o.read_error {
+    if o.read_error || (deep && ec.is_none() && o.attrs.contains_key(denc::dedup::ATTR_BROKEN)) {
         errs |= err::READ_ERROR;
     }
     if o.ec_hash_mismatch {
@@ -257,26 +286,16 @@ fn eval<'a>(
             }
         }
         if let Some(x) = &oi {
-            let want = match ec {
-                Some(g) if g.opt.is_some() => ec::geom::opt_shard_size(
-                    x.size,
-                    g.stripe_width,
-                    g.chunk,
-                    g.k as u32,
-                    g.raw(osd).unwrap_or(0),
-                ),
-                Some(g) if g.stripe_width > 0 => x.size.div_ceil(g.stripe_width) * g.chunk,
-                _ => x.size,
+            let size_matches = match ec {
+                Some(g) if g.opt.is_some() => {
+                    g.opt_size_matches(g.raw(osd).unwrap_or(0), o, x.size)
+                }
+                Some(g) if g.stripe_width > 0 => {
+                    o.size == x.size.div_ceil(g.stripe_width) * g.chunk
+                }
+                _ => o.size == x.size,
             };
-            // mode O: a shard still in the legacy layout (written before allow_ec_optimizations flipped, spec 2.4)
-            // keeps hinfo and may be padded to whole stripes
-            let legacy = ec.is_some_and(|g| {
-                g.opt.is_some()
-                    && g.stripe_width > 0
-                    && o.attrs.contains_key(&b"hinfo_key"[..])
-                    && o.size == x.size.div_ceil(g.stripe_width) * g.chunk
-            });
-            if o.size != want && !legacy {
+            if !size_matches {
                 errs |= err::SIZE_INFO_MISMATCH;
             }
             // the digest of an EC shard is a shard hash: never comparable with the object digest in object_info
@@ -299,42 +318,94 @@ fn eval<'a>(
     Cand { obj: o, oi, errs }
 }
 
-/// Prim spec E.6, mode O deep scrub: zero-extend every shard digest (crc32c seed -1 of the shard file) to the longest
-/// shard and unseed it, which gives crc32c seed 0 of the zero-extended shard: GF(2)-linear in the bytes. The first
-/// parity shard (raw k, coefficient row of ones) must then be the XOR of the k data shards. `false` when a needed
-/// digest is absent (nothing to check; upstream decodes there through non-XOR rows, U-P5).
-fn crc_linearity_broken(g: &EcGeom, cands: &[(i32, Cand)]) -> bool {
-    let mut by_raw: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
-    for (osd, c) in cands {
-        let Some(r) = g.raw(*osd) else { continue };
-        if r as usize <= g.k && c.obj.digest_present && !c.obj.read_error && !c.obj.stat_error {
-            by_raw.insert(r, (c.obj.size, c.obj.digest));
-        }
-    }
-    if by_raw.len() != g.k + 1 {
-        return false;
-    }
-    let len = by_raw.values().map(|v| v.0).max().unwrap_or(0);
-    let zero = crc::crc32c_zeros(0xFFFF_FFFF, len as usize);
-    let u = |(size, d): (u64, u32)| crc::crc32c_zeros(d, (len - size) as usize) ^ zero;
-    let data = (0..g.k as u32).fold(0, |a, r| a ^ u(by_raw[&r]));
-    data != u(by_raw[&(g.k as u32)])
+#[derive(Default)]
+struct ParityCheck {
+    inconsistent: bool,
+    unverified: bool,
 }
 
-fn user_attrs(o: &replwire::scrubmsgs::ScrubObject) -> BTreeMap<&[u8], &[u8]> {
+/// Mode O deep scrub (spec scrub.md 6.3). A whole-shard CRC can verify a bytewise XOR row after zero-extension
+/// and unseeding. Multiplication by other field coefficients does not commute with CRC32C.
+fn check_parity(g: &EcGeom, cands: &[(i32, Cand)], logical: Option<u64>) -> ParityCheck {
+    let (Some(matrix), Some(logical)) = (&g.crc_matrix, logical) else {
+        return ParityCheck {
+            unverified: true,
+            ..Default::default()
+        };
+    };
+    let mut by_raw = vec![None; g.k + matrix.len() / g.k];
+    for (osd, c) in cands {
+        let Some(raw) = g.raw(*osd) else { continue };
+        // The equation assumes the expected shard extent. Check it against the metadata reference even
+        // when this shard's own object info is missing or corrupt.
+        if c.obj.digest_present
+            && !c.obj.read_error
+            && !c.obj.stat_error
+            && g.opt_size_matches(raw, c.obj, logical)
+        {
+            by_raw[raw as usize] = Some((c.obj.size, c.obj.digest));
+        }
+    }
+
+    let len = by_raw
+        .iter()
+        .flatten()
+        .map(|(size, _)| *size)
+        .max()
+        .unwrap_or(0);
+    let zero = crc::crc32c_shift(DIGEST_SEED, len);
+    for (size, digest) in by_raw.iter_mut().flatten() {
+        *digest = crc::crc32c_shift(*digest, len - *size) ^ zero;
+    }
+
+    let mut result = ParityCheck::default();
+    let (data, parity) = by_raw.split_at(g.k);
+    for (row, actual) in matrix.chunks_exact(g.k).zip(parity) {
+        let Some((_, actual)) = actual else {
+            result.unverified = true;
+            continue;
+        };
+        let expected = row.iter().zip(data).try_fold(0, |sum, (&c, d)| match c {
+            0 => Some(sum),
+            1 => d.map(|(_, crc)| sum ^ crc),
+            _ => None,
+        });
+        match expected {
+            Some(expected) => result.inconsistent |= expected != *actual,
+            None => result.unverified = true,
+        }
+    }
+    result
+}
+
+/// The attrs compared by name and value across copies: user xattrs (`_<name>`) and the replicated dedup linking attrs
+/// (link attr, master attrs; doc/spec/dedup-linking.md 9). `_` and `snapset` have their own checks.
+fn compared_attrs(o: &replwire::scrubmsgs::ScrubObject) -> BTreeMap<&[u8], &[u8]> {
     o.attrs
         .iter()
-        .filter(|(k, _)| k.len() > 1 && k[0] == b'_')
+        .filter(|(k, _)| {
+            (k.len() > 1 && k[0] == b'_')
+                || replwire::scrubmsgs::DEDUP_ATTRS.contains(&k.as_slice())
+        })
         .map(|(k, v)| (k.as_slice(), v.as_slice()))
         .collect()
 }
 
-fn same_group(a: &Hobject, b: &Hobject) -> bool {
+/// The dedup linking attrs of a copy (part of the authority vote: a copy with a corrupt link attr is outvoted).
+fn dedup_attrs(o: &replwire::scrubmsgs::ScrubObject) -> Vec<(&[u8], &[u8])> {
+    replwire::scrubmsgs::DEDUP_ATTRS
+        .iter()
+        .filter_map(|n| o.attrs.get(*n).map(|v| (*n, v.as_slice())))
+        .collect()
+}
+
+/// Same object (a head and its clones): the fields that identify one object across snapshots.
+pub(crate) fn same_group(a: &Hobject, b: &Hobject) -> bool {
     a.pool == b.pool && a.hash == b.hash && a.nspace == b.nspace && a.key == b.key && a.oid == b.oid
 }
 
 /// Compare the per-shard maps of one chunk. `maps` is keyed by OSD id; `primary` is tried first when picking
-/// the authoritative copy. `deep` = the maps carry digests.
+/// a comparison reference. `deep` = the maps carry digests.
 pub fn compare_chunk(
     maps: &BTreeMap<i32, ScrubMap>,
     primary: i32,
@@ -354,6 +425,34 @@ pub fn compare_chunk_ec(
     ec: EcGeom,
 ) -> ChunkReport {
     compare_chunk_x(maps, primary, deep, max_object_size, Some(ec))
+}
+
+/// Vote signature of one candidate: the facts all shards of an object must agree on. `size` and the data digest are
+/// shard-local on EC and `None` there; mode O nonprimary shards hold no user attrs, so their user-attr component is
+/// `None` too (an absent attr set is not evidence and must not vote for a primary that lost its attrs).
+type Sig<'a> = (
+    Option<u64>,
+    Option<u32>,
+    Option<u32>,
+    Option<&'a Vec<u8>>,
+    Option<&'a Vec<u8>>,
+    Option<BTreeMap<&'a [u8], &'a [u8]>>,
+);
+
+fn vote_sig<'a>(ec: Option<&EcGeom>, osd: i32, c: &Cand<'a>) -> Sig<'a> {
+    (
+        ec.is_none().then_some(c.obj.size),
+        c.obj
+            .digest_present
+            .then_some(c.obj.digest)
+            .filter(|_| ec.is_none()),
+        c.obj.omap_digest_present.then_some(c.obj.omap_digest),
+        c.obj.attrs.get(&b"_"[..]),
+        c.obj.attrs.get(&b"snapset"[..]),
+        ec.as_ref()
+            .is_none_or(|g| !g.np(osd))
+            .then(|| compared_attrs(c.obj)),
+    )
 }
 
 fn compare_chunk_x(
@@ -387,51 +486,52 @@ fn compare_chunk_x(
                 Some(o) => cands.push((*osd, eval(soid, o, deep, ec.as_ref(), *osd))),
             }
         }
-        // auth: newest version, then most digests recorded, then the copy most shards agree on (so a single
-        // corrupt primary does not overwrite two good replicas), primary first
-        let sig = |c: &Cand| {
-            (
-                c.obj.size,
-                c.obj.digest_present.then_some(c.obj.digest),
-                c.obj.omap_digest_present.then_some(c.obj.omap_digest),
-                c.obj.attrs.get(&b"_"[..]).cloned(),
-                c.obj.attrs.get(&b"snapset"[..]).cloned(),
-            )
-        };
+        // Rank candidates by version, verified digests, then agreement across shards. User and dedup attrs
+        // join `_` and snapset in the vote. EC excludes shard size and data digest because they vary by shard.
         let votes: Vec<usize> = cands
             .iter()
-            .map(|(_, c)| {
+            .map(|(osd, c)| {
                 if c.errs & err::NOT_CANDIDATE != 0 {
                     return 0;
                 }
-                let s = sig(c);
+                let (s, l) = (vote_sig(ec.as_ref(), *osd, c), dedup_attrs(c.obj));
                 cands
                     .iter()
-                    .filter(|(_, d)| d.errs & err::NOT_CANDIDATE == 0 && sig(d) == s)
+                    .filter(|(dosd, d)| {
+                        d.errs & err::NOT_CANDIDATE == 0
+                            && vote_sig(ec.as_ref(), *dosd, d) == s
+                            && dedup_attrs(d.obj) == l
+                    })
                     .count()
             })
             .collect();
+        let rank = |i: usize| {
+            let c = &cands[i].1;
+            c.oi.as_ref()
+                .map(|oi| (oi.version, verified_digests(c, deep, ec.as_ref()), votes[i]))
+        };
         let mut best: Option<usize> = None;
         for (i, (cosd, c)) in cands.iter().enumerate() {
             // mode O: a nonprimary shard is never authoritative (its `_` may be an older version)
             if c.errs & err::NOT_CANDIDATE != 0 || ec.as_ref().is_some_and(|g| g.np(*cosd)) {
                 continue;
             }
-            let Some(oi) = &c.oi else { continue };
-            let better = match best {
-                None => true,
-                Some(b) => {
-                    let boi = cands[b].1.oi.as_ref().expect("candidate has oi");
-                    (oi.version, digests_recorded(oi), votes[i])
-                        > (boi.version, digests_recorded(boi), votes[b])
-                }
-            };
-            if better {
+            if rank(i) > best.and_then(rank) {
                 best = Some(i);
             }
         }
+        // A quarantine is a durable data-loss verdict, not a repairable attr discrepancy. Never select an
+        // unmarked replicated copy to erase the mark through repair (classic scrub does not check it either).
+        if deep
+            && ec.is_none()
+            && cands
+                .iter()
+                .any(|(_, c)| c.obj.attrs.contains_key(denc::dedup::ATTR_BROKEN))
+        {
+            best = None;
+        }
         // EC: repairing a bad shard needs k good ones
-        let best = match (best, ec.as_ref()) {
+        let reference = match (best, ec.as_ref()) {
             (Some(_), Some(g))
                 if cands
                     .iter()
@@ -445,34 +545,17 @@ fn compare_chunk_x(
             }
             (b, _) => b,
         };
-        let mut obj_errors = 0u32;
-        let (auth, auth_version) = match best {
-            Some(b) => (
-                Some(cands[b].0),
-                cands[b]
-                    .1
-                    .oi
-                    .as_ref()
-                    .map(|o| o.version)
-                    .unwrap_or_default(),
-            ),
-            None => {
-                obj_errors |= oerr::NO_AUTH;
-                rep.omap_incomplete |= deep;
-                (None, Eversion::default())
-            }
-        };
-        if let Some(b) = best {
+        // Use the first highest-ranked copy to report differences. In a replicated pool, a disagreement
+        // at that same rank leaves the object without a repair source.
+        let mut tied_disagreement = false;
+        if let Some(b) = reference {
             let a = &cands[b].1;
             let aoi = a.oi.as_ref().expect("oi");
-            let logical = if ec.is_some() { aoi.size } else { a.obj.size };
-            if logical > max_object_size {
-                obj_errors |= oerr::SIZE_TOO_LARGE;
-            }
+            let best_rank = rank(b);
             let a_oi_raw = a.obj.attrs.get(&b"_"[..]);
             let a_ss_raw = a.obj.attrs.get(&b"snapset"[..]);
-            let a_user = user_attrs(a.obj);
-            for (osd, c) in &cands {
+            let a_cmp = compared_attrs(a.obj);
+            for (i, (osd, c)) in cands.iter().enumerate() {
                 let mut e = c.errs;
                 if *osd != cands[b].0 {
                     let np = ec.as_ref().is_some_and(|g| g.np(*osd));
@@ -512,10 +595,29 @@ fn compare_chunk_x(
                         e |= err::SIZE_MISMATCH;
                     }
                     if !np && !c.obj.stat_error {
-                        let u = user_attrs(c.obj);
-                        if u.keys().ne(a_user.keys()) {
+                        let u = compared_attrs(c.obj);
+                        if u.keys().ne(a_cmp.keys()) {
                             e |= err::ATTR_NAME_MISMATCH;
-                        } else if u != a_user {
+                        } else if u != a_cmp {
+                            e |= err::ATTR_VALUE_MISMATCH;
+                        }
+                    }
+                    // a nonprimary shard compares only `dedup_link`: present with the authority's value on every Z+
+                    // shard, absent on a zero-size one (adr 0777-ec-dedup-source-linking 1, 7)
+                    if np && !c.obj.stat_error {
+                        let g = ec.as_ref().expect("np implies ec");
+                        let z = ec::geom::opt_shard_size(
+                            aoi.size,
+                            g.stripe_width,
+                            g.chunk,
+                            g.k as u32,
+                            g.raw(*osd).unwrap_or(0),
+                        ) > 0;
+                        let want = a.obj.attrs.get(denc::dedup::LINK_ATTR).filter(|_| z);
+                        let got = c.obj.attrs.get(denc::dedup::LINK_ATTR);
+                        if want.is_some() != got.is_some() {
+                            e |= err::ATTR_NAME_MISMATCH;
+                        } else if want != got {
                             e |= err::ATTR_VALUE_MISMATCH;
                         }
                     }
@@ -549,8 +651,37 @@ fn compare_chunk_x(
                     }
                 }
                 if e != 0 {
+                    tied_disagreement |= ec.is_none()
+                        && e != c.errs
+                        && c.errs & err::NOT_CANDIDATE == 0
+                        && rank(i) == best_rank;
                     shard_errs.insert(*osd, e);
                 }
+            }
+        } else {
+            for (osd, c) in &cands {
+                if c.errs != 0 {
+                    shard_errs.insert(*osd, c.errs);
+                }
+            }
+        }
+
+        let mut obj_errors = 0u32;
+        if deep && let Some(g) = ec.as_ref().filter(|g| g.opt.is_some()) {
+            let logical = best.and_then(|b| cands[b].1.oi.as_ref()).map(|oi| oi.size);
+            let check = check_parity(g, &cands, logical);
+            rep.parity_unverified += u64::from(check.unverified);
+            if check.inconsistent {
+                obj_errors |= oerr::DATA_DIGESTS;
+            }
+        }
+        let best = reference.filter(|_| !tied_disagreement);
+        let (auth, auth_version) = if let Some(b) = best {
+            let a = &cands[b].1;
+            let aoi = a.oi.as_ref().expect("oi");
+            let logical = if ec.is_some() { aoi.size } else { a.obj.size };
+            if logical > max_object_size {
+                obj_errors |= oerr::SIZE_TOO_LARGE;
             }
             if deep {
                 let local = cands
@@ -587,30 +718,26 @@ fn compare_chunk_x(
                     }
                 }
             }
-            if deep
-                && ec.as_ref().is_some_and(|g| g.crc_check && g.opt.is_some())
-                && crc_linearity_broken(ec.as_ref().expect("ec"), &cands)
-            {
-                obj_errors |= oerr::DATA_DIGESTS;
-            }
             auth_views.insert(
                 soid,
                 AuthView {
                     size: logical,
                     snapset: if is_head(soid) {
-                        a_ss_raw.and_then(|b| denc::from_slice::<SnapSet>(b).ok())
+                        a.obj
+                            .attrs
+                            .get(&b"snapset"[..])
+                            .and_then(|b| denc::from_slice::<SnapSet>(b).ok())
                     } else {
                         None
                     },
                 },
             );
+            (Some(cands[b].0), aoi.version)
         } else {
-            for (osd, c) in &cands {
-                if c.errs != 0 {
-                    shard_errs.insert(*osd, c.errs);
-                }
-            }
-        }
+            obj_errors |= oerr::NO_AUTH;
+            rep.omap_incomplete |= deep;
+            (None, Eversion::default())
+        };
         let user_version = best
             .and_then(|b| cands[b].1.oi.as_ref())
             .map_or(0, |o| o.user_version);
@@ -708,7 +835,24 @@ fn compare_chunk_x(
         }
     }
 
-    for (_, r) in by_obj {
+    for (_, mut r) in by_obj {
+        // A failed parity equation does not locate the bad bytes, even when metadata errors name a shard.
+        // Otherwise count sources after classification, since recovery excludes every shard marked missing.
+        if r.obj_errors & oerr::DATA_DIGESTS != 0
+            || ec.as_ref().is_some_and(|g| {
+                maps.iter()
+                    .filter(|(osd, map)| {
+                        map.objects.contains_key(&r.soid) && !r.shards.contains_key(*osd)
+                    })
+                    .count()
+                    < g.k
+            })
+        {
+            r.auth = None;
+            r.auth_oi.clear();
+            r.obj_errors |= oerr::NO_AUTH;
+            rep.omap_incomplete |= deep;
+        }
         if r.obj_errors == 0 && r.shards.is_empty() {
             continue;
         }
@@ -725,19 +869,71 @@ fn compare_chunk_x(
         rep.shallow_errors +=
             (r.obj_errors & !(oerr::NO_AUTH | oerr::DATA_DIGESTS)).count_ones() as u64;
         rep.deep_errors += u64::from(r.obj_errors & oerr::DATA_DIGESTS != 0);
-        if r.shards.is_empty() && r.obj_errors & oerr::NO_AUTH != 0 {
+        if r.shards.is_empty()
+            && r.obj_errors & (oerr::NO_AUTH | oerr::DATA_DIGESTS) == oerr::NO_AUTH
+        {
             rep.shallow_errors += 1;
         }
         rep.objects.push(r);
     }
+    rep.stat = local_stat(maps.get(&primary), &names);
     rep
+}
+
+/// Logical `(num_bytes, num_object_clones)` of the chunk as this primary holds it (adr 0781, spec replication.md 5.4): a head counts `oi.size`
+/// (whiteout 0), each clone counts the unique bytes its head's SnapSet gives it. Read from the primary's own map and not
+/// from the authoritative vote: the count describes the objects this OSD has, so a copy the scrub found inconsistent still
+/// counts itself, and a scrub never fails to repair the stat it was asked to repair. `None` when the primary's map misses an
+/// object a peer has (a recovery in flight): those bytes are not knowable here, and counting the rest would leave the PG
+/// permanently short once the object arrives (recovery applies no delta).
+fn local_stat(local: Option<&ScrubMap>, names: &BTreeSet<&Hobject>) -> Option<(u64, u64)> {
+    let local = local?;
+    if !names.iter().all(|n| local.objects.contains_key(*n)) {
+        return None;
+    }
+    // objects sort with a clone's snaps ascending and its head (NOSNAP) last, so a head and its clones are one contiguous
+    // group (`same_group`), which the chunker never splits
+    let keys: Vec<&Hobject> = local.objects.keys().collect();
+    let mut stat: Option<(u64, u64)> = Some((0, 0));
+    let mut i = 0;
+    while i < keys.len() {
+        let mut j = i + 1;
+        while j < keys.len() && same_group(keys[i], keys[j]) {
+            j += 1;
+        }
+        let group = &keys[i..j];
+        i = j;
+        // a group without its head (headless clones, a lone snapdir): the SnapSet that gives the clones' unique bytes is
+        // not here, so the count is not exact
+        let head = group.iter().find(|h| h.snap == SnapId::NOSNAP)?;
+        let o = &local.objects[*head];
+        // a head object without a readable `object_info`: its bytes are unknown
+        let oi = o
+            .attrs
+            .get(&b"_"[..])
+            .and_then(|b| denc::from_slice::<ObjectInfo>(b).ok())?;
+        let held = group.iter().filter(|h| h.snap != SnapId::NOSNAP).count();
+        let ss = match o.attrs.get(&b"snapset"[..]) {
+            Some(b) => denc::from_slice::<SnapSet>(b).ok()?,
+            // no stored SnapSet is the empty one, unless clones sit under the head
+            None if held == 0 => SnapSet::default(),
+            None => return None,
+        };
+        // every clone the SnapSet lists must be in the map, else its unique bytes cannot be counted
+        if !ss.clones.iter().all(|c| group.iter().any(|h| h.snap == *c)) {
+            return None;
+        }
+        let st = replwire::snap::obj_stat(Some(&oi), &ss);
+        let (b, clones) = (st.bytes, st.clones);
+        stat = stat.and_then(|(n, k)| Some((n.checked_add(b)?, k + clones)));
+    }
+    stat
 }
 
 #[cfg(test)]
 #[expect(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use replwire::scrubmsgs::ScrubObject;
 
     fn oi_bytes(h: &Hobject, ver: u64, size: u64) -> Vec<u8> {
         let mut o = ObjectInfo::new(h.clone());
@@ -773,7 +969,7 @@ mod tests {
     ) -> (BTreeMap<i32, ScrubMap>, EcGeom, bool) {
         let c = 4096u32;
         let be = ecback::Backend::from_parts(
-            tech_plugin(tech),
+            "isa",
             tech,
             (k, m),
             (k * c, c),
@@ -809,30 +1005,28 @@ mod tests {
             chunk: u64::from(c),
             k: k as usize,
             opt: Some((0..(k + m) as i32).map(|o| (o, o as u32)).collect()),
-            crc_check: true,
+            crc_matrix: be.coding_matrix().map(<[u8]>::to_vec),
         };
         (maps(v), g, flipped)
     }
-    fn tech_plugin(_t: &str) -> &'static str {
-        "isa"
-    }
 
-    /// Prim spec E.6: clean O shards pass the CRC linearity check for every geometry and size; one flipped byte on a
-    /// data shard or the first parity shard is an object-level deep error (never a repairable shard); a flip on parity
-    /// >= 1 is not visible to it (upstream weakness UI-9).
+    /// Every XOR row can expose corruption. Non-XOR rows leave verification incomplete even for intact data.
     #[test]
     fn opt_crc_linearity() {
-        for (tech, k, m) in [
-            ("reed_sol_van", 2, 1),
-            ("reed_sol_van", 2, 2),
-            ("reed_sol_van", 3, 2),
-            ("reed_sol_van", 4, 2),
-            ("reed_sol_van", 6, 3),
-            ("cauchy", 3, 1),
+        for (tech, k, m, xor_rows) in [
+            ("reed_sol_van", 2, 1, 1),
+            ("reed_sol_van", 2, 2, 1),
+            ("reed_sol_van", 3, 2, 1),
+            ("reed_sol_van", 4, 2, 1),
+            ("reed_sol_van", 6, 3, 1),
+            ("reed_sol_van", 2, 5, 0), // Cauchy fallback
+            ("cauchy", 3, 1, 1),
         ] {
+            let unverified = u64::from(xor_rows < m);
             for n in [1usize, 5000, 3 * 4096 * k as usize + 100, 64 * 4096] {
                 let (mp, g, _) = o_maps(tech, k, m, n, None);
                 let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
+                assert_eq!(r.parity_unverified, unverified, "{tech} k{k}m{m} n{n}");
                 assert!(
                     r.objects.is_empty(),
                     "{tech} k{k}m{m} n{n}: clean flagged {:?}",
@@ -841,36 +1035,204 @@ mod tests {
                 for flip in 0..(k + m) as usize {
                     let (mp, g, flipped) = o_maps(tech, k, m, n, Some(flip));
                     let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g.clone());
-                    if flipped && flip <= k as usize {
+                    assert_eq!(
+                        r.parity_unverified, unverified,
+                        "{tech} k{k}m{m} n{n} flip {flip}"
+                    );
+                    if flipped && xor_rows > 0 && flip < (k + xor_rows) as usize {
                         assert_eq!(r.objects.len(), 1, "{tech} k{k}m{m} n{n} flip {flip}");
                         let o = &r.objects[0];
-                        assert_eq!(o.obj_errors, oerr::DATA_DIGESTS);
+                        assert_eq!(o.obj_errors, oerr::DATA_DIGESTS | oerr::NO_AUTH);
+                        assert_eq!(o.auth, None);
                         assert!(o.shards.is_empty() && o.bad_shards().is_empty());
                         assert_eq!((r.deep_errors, r.shallow_errors), (1, 0));
                     } else {
                         assert!(r.objects.is_empty(), "{tech} k{k}m{m} n{n} flip {flip}");
                     }
-                    // shallow scrub and plugins without the CRC property never run it
-                    assert!(
-                        compare_chunk_ec(&mp, 0, false, 1 << 27, g.clone())
-                            .objects
-                            .is_empty()
-                    );
-                    let mut off = g.clone();
-                    off.crc_check = false;
-                    assert!(
-                        compare_chunk_ec(&mp, 0, true, 1 << 27, off)
-                            .objects
-                            .is_empty()
-                    );
+                    let shallow = compare_chunk_ec(&mp, 0, false, 1 << 27, g.clone());
+                    assert!(shallow.objects.is_empty());
+                    assert_eq!(shallow.parity_unverified, 0);
+                    let mut off = g;
+                    off.crc_matrix = None;
+                    let no_crc = compare_chunk_ec(&mp, 0, true, 1 << 27, off);
+                    assert!(no_crc.objects.is_empty());
+                    assert_eq!(no_crc.parity_unverified, 1);
                 }
             }
         }
     }
 
-    /// A missing digest (absent shard) skips the check instead of guessing.
+    /// EC auth vote: shard size and data digest differ per shard by design, so a primary whose snapset alone differs is
+    /// outvoted by the other shards and is the bad shard (repair must not push its copy over theirs).
     #[test]
-    fn opt_crc_linearity_skips_without_all_digests() {
+    fn ec_vote_outvotes_a_lone_corrupt_primary() {
+        let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 20000, None);
+        mp.get_mut(&0).unwrap().objects.values_mut().for_each(|o| {
+            let ss = SnapSet {
+                seq: 9,
+                ..Default::default()
+            };
+            o.attrs
+                .insert(b"snapset".to_vec(), denc::to_vec(&ss).unwrap());
+        });
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
+        assert_eq!(r.objects.len(), 1, "{:?}", r.objects);
+        assert_ne!(r.objects[0].auth, Some(0), "{:?}", r.objects);
+        assert_eq!(r.objects[0].bad_shards(), vec![0]);
+    }
+
+    #[test]
+    fn ec_unverifiable_digest_flag_does_not_override_metadata_majority() {
+        for deep in [false, true] {
+            let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 20000, None);
+            let o = mp.get_mut(&0).unwrap().objects.values_mut().next().unwrap();
+            let mut oi: ObjectInfo = denc::from_slice(&o.attrs[b"_".as_slice()]).unwrap();
+            oi.flags ^= oi_flag::OMAP_DIGEST;
+            o.attrs.insert(b"_".to_vec(), denc::to_vec(&oi).unwrap());
+            let r = compare_chunk_ec(&mp, 0, deep, 1 << 27, g);
+            let o = &r.objects[0];
+            assert_ne!(o.auth, Some(0));
+            assert!(o.auth.is_some());
+            assert_eq!(o.shards, BTreeMap::from([(0, err::INFO_MISMATCH)]));
+            assert_eq!(o.bad_shards(), vec![0]);
+            assert_eq!(r.fixable_shallow, 1);
+        }
+    }
+
+    #[test]
+    fn ec_final_classification_must_preserve_k_sources() {
+        let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 20000, None);
+        // All five are individually valid, but the newest authority disagrees with all
+        // four peers. Candidate counting alone would permit an unrecoverable repair.
+        let o = mp.get_mut(&0).unwrap().objects.values_mut().next().unwrap();
+        let mut oi: ObjectInfo = denc::from_slice(&o.attrs[b"_".as_slice()]).unwrap();
+        oi.version.version += 1;
+        o.attrs.insert(b"_".to_vec(), denc::to_vec(&oi).unwrap());
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
+        let o = &r.objects[0];
+        assert_eq!(o.auth, None);
+        assert_ne!(o.obj_errors & oerr::NO_AUTH, 0);
+        assert_eq!(o.shards.len(), 4);
+        assert!(o.bad_shards().is_empty());
+        assert_eq!((r.fixable_shallow, r.fixable_deep), (0, 0));
+    }
+
+    #[test]
+    fn replicated_unverified_digest_flag_does_not_override_metadata_majority() {
+        let h = h("unverified-omap");
+        for deep in [false, true] {
+            let mut good = so(&h, 3, b"xyz");
+            // No computed OMAP evidence, even if this is a deep map.
+            good.omap_digest_present = false;
+            let mut bad = good.clone();
+            let mut oi: ObjectInfo = denc::from_slice(&bad.attrs[b"_".as_slice()]).unwrap();
+            oi.flags ^= oi_flag::OMAP_DIGEST;
+            bad.attrs.insert(b"_".to_vec(), denc::to_vec(&oi).unwrap());
+            let mp = maps(vec![
+                (0, vec![(h.clone(), bad)]),
+                (1, vec![(h.clone(), good.clone())]),
+                (2, vec![(h.clone(), good)]),
+            ]);
+            let r = compare_chunk(&mp, 0, deep, 1 << 27);
+            assert_eq!(r.objects[0].auth, Some(1));
+            assert_eq!(r.objects[0].bad_shards(), vec![0]);
+            assert_eq!(r.objects[0].shards[&0], err::INFO_MISMATCH);
+        }
+    }
+
+    /// Same for a corrupt user xattr on the primary: the primary-capable shards carry the good attr and outvote it; the
+    /// mode O nonprimary shards (which store only `_`) carry no attr evidence either way.
+    #[test]
+    fn ec_vote_outvotes_a_corrupt_primary_xattr() {
+        let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 20000, None);
+        for o in mp.get_mut(&3).unwrap().objects.values_mut() {
+            o.attrs.insert(b"_user".to_vec(), b"good".to_vec());
+        }
+        for o in mp.get_mut(&4).unwrap().objects.values_mut() {
+            o.attrs.insert(b"_user".to_vec(), b"good".to_vec());
+        }
+        mp.get_mut(&0).unwrap().objects.values_mut().for_each(|o| {
+            o.attrs.insert(b"_user".to_vec(), b"bad".to_vec());
+        });
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
+        assert_eq!(r.objects.len(), 1, "{:?}", r.objects);
+        assert_ne!(r.objects[0].auth, Some(0), "{:?}", r.objects);
+        assert_eq!(r.objects[0].bad_shards(), vec![0]);
+        assert_eq!(r.objects[0].shards[&0], err::ATTR_VALUE_MISMATCH);
+    }
+
+    /// EC source links (adr 0777-ec-dedup-source-linking 7): a linked object has no shard digests (data not read) and
+    /// `dedup_link` on every Z+ shard, nonprimary included, never on a zero-size one; a shard that misses or differs is an
+    /// attr mismatch (shallow, repaired by the recovery push).
+    #[test]
+    fn ec_link_attr_on_every_z_plus_shard() {
+        // k3 m2, 5000 bytes: raw 0 holds 4096, raw 1 904, raw 2 nothing; parity 3 and 4 4096
+        let linked = |v: u8| {
+            let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 5000, None);
+            for (osd, m) in mp.iter_mut() {
+                for o in m.objects.values_mut() {
+                    o.digest_present = false;
+                    if o.size > 0 {
+                        let v = if *osd == 1 { v } else { 7 };
+                        o.attrs.insert(b"dedup_link".to_vec(), vec![v; 4]);
+                    }
+                }
+            }
+            (mp, g)
+        };
+        let (mp, g) = linked(7);
+        assert_eq!(mp[&2].objects.values().next().unwrap().size, 0);
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g.clone());
+        assert!(r.objects.is_empty(), "{:?}", r.objects);
+        // the NP shard misses the attr
+        let (mut mp, _) = linked(7);
+        mp.get_mut(&1).unwrap().objects.values_mut().for_each(|o| {
+            o.attrs.remove(&b"dedup_link"[..]);
+        });
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g.clone());
+        assert_eq!(r.objects[0].shards[&1], err::ATTR_NAME_MISMATCH);
+        assert_eq!((r.deep_errors, r.shallow_errors), (0, 1));
+        // another value
+        let (mp, _) = linked(8);
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g.clone());
+        assert_eq!(r.objects[0].shards[&1], err::ATTR_VALUE_MISMATCH);
+        assert_eq!(r.objects[0].shards.len(), 1);
+        // a zero-size shard without the attr is clean, one carrying it is not
+        let (mut mp, _) = linked(7);
+        mp.get_mut(&2).unwrap().objects.values_mut().for_each(|o| {
+            o.attrs.insert(b"dedup_link".to_vec(), vec![7; 4]);
+        });
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g.clone());
+        assert_eq!(r.objects[0].shards[&2], err::ATTR_NAME_MISMATCH);
+        // the NP shard has the link, the authority does not (unlinked object): mismatch too
+        let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 5000, None);
+        mp.get_mut(&1).unwrap().objects.values_mut().for_each(|o| {
+            o.attrs.insert(b"dedup_link".to_vec(), vec![7; 4]);
+        });
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
+        assert_eq!(r.objects[0].shards[&1], err::ATTR_NAME_MISMATCH);
+        // the primary alone carries a link (unlinked object) or alone lacks it (linked object): the other
+        // primary-capable shards outvote it, the primary is the bad shard (its link must not be pushed over the data)
+        let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 5000, None);
+        mp.get_mut(&0).unwrap().objects.values_mut().for_each(|o| {
+            o.digest_present = false;
+            o.attrs.insert(b"dedup_link".to_vec(), vec![7; 4]);
+        });
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g.clone());
+        assert_eq!(r.objects[0].auth, Some(3), "{:?}", r.objects);
+        assert_eq!(r.objects[0].bad_shards(), vec![0]);
+        let (mut mp, _) = linked(7);
+        mp.get_mut(&0).unwrap().objects.values_mut().for_each(|o| {
+            o.attrs.remove(&b"dedup_link"[..]);
+        });
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
+        assert_eq!(r.objects[0].auth, Some(3), "{:?}", r.objects);
+        assert_eq!(r.objects[0].bad_shards(), vec![0]);
+    }
+
+    /// Missing inputs leave their equations unverified while other rows can still find inconsistencies.
+    #[test]
+    fn opt_crc_linearity_with_a_missing_digest() {
         let (mut mp, g, _) = o_maps("reed_sol_van", 3, 2, 20000, Some(0));
         mp.get_mut(&1)
             .unwrap()
@@ -878,15 +1240,104 @@ mod tests {
             .values_mut()
             .for_each(|o| o.digest_present = false);
         let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
-        assert!(
-            r.objects
-                .iter()
-                .all(|o| o.obj_errors & oerr::DATA_DIGESTS == 0)
-        );
+        assert!(r.objects.is_empty());
+        assert_eq!(r.parity_unverified, 1);
+
+        // Exercise a synthetic second XOR row, P1 = D0, even though the real ISA row
+        // needs field multiplication. P0 is unverified because D1's digest is absent.
+        let (mut mp, mut g, _) = o_maps("reed_sol_van", 2, 2, 20000, None);
+        g.crc_matrix.as_mut().unwrap()[2..].copy_from_slice(&[1, 0]);
+        let obj = h("a");
+        mp.get_mut(&1)
+            .unwrap()
+            .objects
+            .get_mut(&obj)
+            .unwrap()
+            .digest_present = false;
+        let d0 = mp[&0].objects[&obj].digest;
+        mp.get_mut(&3)
+            .unwrap()
+            .objects
+            .get_mut(&obj)
+            .unwrap()
+            .digest = d0;
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g.clone());
+        assert_eq!(r.parity_unverified, 1);
+        assert!(r.objects.is_empty());
+
+        mp.get_mut(&3)
+            .unwrap()
+            .objects
+            .get_mut(&obj)
+            .unwrap()
+            .digest ^= 1;
+        let r = compare_chunk_ec(&mp, 0, true, 1 << 27, g);
+        assert_eq!(r.parity_unverified, 1);
+        assert_eq!(r.objects[0].obj_errors, oerr::DATA_DIGESTS | oerr::NO_AUTH);
     }
 
     fn h(n: &str) -> Hobject {
         Hobject::new(n.as_bytes(), SnapId::NOSNAP, 7, 1, b"")
+    }
+
+    /// adr 0781 am. 2: the recount is exact only when every clone's accounting metadata is in the primary's map.
+    #[test]
+    fn local_stat_is_inexact_without_clone_metadata() {
+        let head = h("a");
+        let clone = Hobject::new(b"a", SnapId(3), 7, 1, b"");
+        let ss = SnapSet {
+            seq: 3,
+            clones: vec![SnapId(3)],
+            clone_size: [(SnapId(3), 8)].into(),
+            ..Default::default()
+        };
+        let obj = |h: &Hobject, size: u64, ss: Option<Vec<u8>>| {
+            let mut o = so(h, 2, &vec![0; size as usize]);
+            o.attrs.remove(&b"snapset"[..]);
+            if let Some(b) = ss {
+                o.attrs.insert(b"snapset".to_vec(), b);
+            }
+            o
+        };
+        let run = |v: Vec<(&Hobject, ScrubObject)>| {
+            let m = ScrubMap {
+                objects: v.into_iter().map(|(h, o)| (h.clone(), o)).collect(),
+                ..Default::default()
+            };
+            let names: BTreeSet<&Hobject> = m.objects.keys().collect();
+            local_stat(Some(&m), &names)
+        };
+        let enc = |s: &SnapSet| Some(denc::to_vec(s).unwrap());
+        // complete group: head 4 + clone 8 unique, one clone
+        assert_eq!(
+            run(vec![
+                (&head, obj(&head, 4, enc(&ss))),
+                (&clone, obj(&clone, 8, None)),
+            ]),
+            Some((12, 1))
+        );
+        // headless clone group
+        assert_eq!(run(vec![(&clone, obj(&clone, 8, None))]), None);
+        // clones under a head without any SnapSet
+        assert_eq!(
+            run(vec![
+                (&head, obj(&head, 4, None)),
+                (&clone, obj(&clone, 8, None)),
+            ]),
+            None
+        );
+        // undecodable SnapSet
+        assert_eq!(
+            run(vec![
+                (&head, obj(&head, 4, Some(vec![1, 2, 3]))),
+                (&clone, obj(&clone, 8, None)),
+            ]),
+            None
+        );
+        // a clone the SnapSet lists is not in the map
+        assert_eq!(run(vec![(&head, obj(&head, 4, enc(&ss)))]), None);
+        // a head without clones needs no SnapSet
+        assert_eq!(run(vec![(&head, obj(&head, 4, None))]), Some((4, 0)));
     }
     fn maps(v: Vec<(i32, Vec<(Hobject, ScrubObject)>)>) -> BTreeMap<i32, ScrubMap> {
         v.into_iter()
@@ -915,20 +1366,22 @@ mod tests {
     }
 
     #[test]
-    fn digest_mismatch_blames_the_odd_one_but_primary_wins_ties() {
+    fn replicated_digest_tie_reports_inconsistency_without_repair() {
         let a = h("a");
-        let mut bad = so(&a, 3, b"xyz");
-        bad.digest ^= 1;
         let m = maps(vec![
-            (0, vec![(a.clone(), so(&a, 3, b"xyz"))]),
-            (1, vec![(a.clone(), bad)]),
+            (0, vec![(a.clone(), so(&a, 3, b"bad"))]),
+            (1, vec![(a.clone(), so(&a, 3, b"xyz"))]),
         ]);
         let r = compare_chunk(&m, 0, true, 1 << 27);
         assert_eq!(r.objects.len(), 1);
-        assert_eq!(r.objects[0].auth, Some(0));
-        assert_eq!(r.objects[0].bad_shards(), vec![1]);
-        assert_eq!(r.objects[0].shards[&1], err::DATA_DIGEST_MISMATCH);
+        let o = &r.objects[0];
+        assert_eq!(o.soid, a);
+        assert_eq!(o.auth, None);
+        assert_eq!(o.obj_errors, oerr::NO_AUTH);
+        assert!(o.bad_shards().is_empty());
+        assert_eq!(o.shards[&1], err::DATA_DIGEST_MISMATCH);
         assert_eq!((r.deep_errors, r.shallow_errors), (1, 0));
+        assert_eq!((r.fixable_deep, r.fixable_shallow), (0, 0));
     }
 
     #[test]
@@ -953,14 +1406,15 @@ mod tests {
             let r = compare_chunk(&m, 0, true, 1 << 27);
             assert_eq!(r.objects.len(), 1);
             let r = &r.objects[0];
-            assert_eq!(r.bad_shards(), vec![1]);
+            assert_eq!(r.auth, recorded.then_some(0));
+            assert_eq!(r.bad_shards(), if recorded { vec![1] } else { vec![] });
             let arg = crate::scrubls::LsArg {
                 interval: 0,
                 get_snapsets: false,
                 start_after: (vec![], vec![], 0),
                 max_return: 0,
             };
-            let vals = crate::scrubls::ls(std::slice::from_ref(r), 0, &|o| (o, -1), &arg).unwrap();
+            let vals = crate::scrubls::ls(std::slice::from_ref(r), 0, &|o| (o, -1), &arg);
             let bytes = &vals[0];
             assert_eq!(
                 u64::from_le_bytes(bytes[6..14].try_into().unwrap()),
@@ -1005,16 +1459,101 @@ mod tests {
     #[test]
     fn majority_beats_a_corrupt_primary() {
         let a = h("a");
-        let mut bad = so(&a, 3, b"xyz");
-        bad.digest ^= 1;
         let m = maps(vec![
-            (0, vec![(a.clone(), bad)]),
+            (0, vec![(a.clone(), so(&a, 3, b"bad"))]),
             (1, vec![(a.clone(), so(&a, 3, b"xyz"))]),
             (2, vec![(a.clone(), so(&a, 3, b"xyz"))]),
         ]);
         let r = compare_chunk(&m, 0, true, 1 << 27);
         assert_eq!(r.objects[0].auth, Some(1));
         assert_eq!(r.objects[0].bad_shards(), vec![0]);
+        assert_eq!(r.objects[0].shards[&0], err::DATA_DIGEST_MISMATCH);
+        assert_eq!((r.deep_errors, r.fixable_deep), (1, 1));
+    }
+
+    /// A corrupt user xattr on the primary is the only difference: two matching replicas carry the good value, so the
+    /// vote must not fall back to "primary wins ties" (that would repair the corrupt attr over both replicas).
+    #[test]
+    fn corrupt_primary_xattr_does_not_win_authority() {
+        let a = h("xattr");
+        let good = || {
+            let mut o = so(&a, 3, b"xyz");
+            o.attrs.insert(b"_user".to_vec(), b"good".to_vec());
+            o
+        };
+        let mut bad = good();
+        bad.attrs.insert(b"_user".to_vec(), b"bad".to_vec());
+        let m = maps(vec![
+            (0, vec![(a.clone(), bad)]),
+            (1, vec![(a.clone(), good())]),
+            (2, vec![(a.clone(), good())]),
+        ]);
+        for deep in [false, true] {
+            let r = compare_chunk(&m, 0, deep, 1 << 27);
+            assert_eq!(r.objects.len(), 1, "deep {deep}");
+            let o = &r.objects[0];
+            assert_ne!(o.auth, Some(0), "deep {deep}: {:?}", o);
+            assert_eq!(o.bad_shards(), vec![0], "deep {deep}");
+            assert_eq!(o.shards[&0], err::ATTR_VALUE_MISMATCH, "deep {deep}");
+        }
+    }
+
+    /// Dedup links (doc/spec/dedup-linking.md 9): a linked copy has no data digest; the link attr is compared like a
+    /// user xattr (a missing one = name mismatch, another value = value mismatch) and votes for the authority.
+    #[test]
+    fn link_attr_mismatch() {
+        let a = h("a");
+        let link = |v: u8| {
+            let mut o = so(&a, 3, b"xyz");
+            o.digest_present = false;
+            o.attrs.insert(b"dedup_link".to_vec(), vec![v; 4]);
+            o
+        };
+        let clean = maps(vec![
+            (0, vec![(a.clone(), link(1))]),
+            (1, vec![(a.clone(), link(1))]),
+        ]);
+        let r = compare_chunk(&clean, 0, true, 1 << 27);
+        assert!(r.objects.is_empty());
+        let m = maps(vec![
+            (0, vec![(a.clone(), link(1))]),
+            (1, vec![(a.clone(), link(2))]),
+            (2, vec![(a.clone(), so(&a, 3, b"xyz"))]),
+        ]);
+        let r = compare_chunk(&m, 0, true, 1 << 27);
+        assert_eq!(r.objects[0].auth, None);
+        assert!(r.objects[0].bad_shards().is_empty());
+        assert_eq!(r.objects[0].shards[&1], err::ATTR_VALUE_MISMATCH);
+        assert_eq!(r.objects[0].shards[&2], err::ATTR_NAME_MISMATCH);
+        assert_eq!((r.deep_errors, r.shallow_errors), (0, 2));
+        // a corrupt link attr on the primary is outvoted by two equal replicas
+        let m = maps(vec![
+            (0, vec![(a.clone(), link(2))]),
+            (1, vec![(a.clone(), link(1))]),
+            (2, vec![(a.clone(), link(1))]),
+        ]);
+        let r = compare_chunk(&m, 0, true, 1 << 27);
+        assert_eq!(r.objects[0].auth, Some(1));
+        assert_eq!(r.objects[0].bad_shards(), vec![0]);
+    }
+
+    #[test]
+    fn a_quarantine_mark_cannot_be_cleared_by_repair_from_an_unmarked_copy() {
+        let a = h("master");
+        let mut marked = so(&a, 3, b"xyz");
+        // A classic member does not set read_error for this attr; comparison must still retain the verdict.
+        marked.attrs.insert(
+            denc::dedup::ATTR_BROKEN.to_vec(),
+            7u64.to_le_bytes().to_vec(),
+        );
+        let m = maps(vec![
+            (0, vec![(a.clone(), marked)]),
+            (1, vec![(a.clone(), so(&a, 3, b"xyz"))]),
+        ]);
+        let r = compare_chunk(&m, 0, true, 1 << 27);
+        assert_eq!(r.objects[0].auth, None);
+        assert!(r.objects[0].bad_shards().is_empty());
+        assert!(r.deep_errors > 0);
     }
 
     #[test]
@@ -1046,7 +1585,7 @@ mod tests {
             chunk: 4096,
             k: 2,
             opt: None,
-            crc_check: false,
+            crc_matrix: None,
         };
         for hash_error in [false, true] {
             let mut bad = good();
@@ -1072,7 +1611,7 @@ mod tests {
                 start_after: (vec![], vec![], 0),
                 max_return: 0,
             };
-            let vals = crate::scrubls::ls(&r.objects, 1, &|o| (o, o as i8), &arg).unwrap();
+            let vals = crate::scrubls::ls(&r.objects, 1, &|o| (o, o as i8), &arg);
             let bytes = &vals[0];
             let union = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
             assert_eq!(union, if hash_error { 1 << 12 } else { 1 << 13 });
@@ -1125,7 +1664,7 @@ mod tests {
                     start_after: (vec![], vec![], 0),
                     max_return: 0,
                 };
-                let page = crate::scrubls::ls(&r.objects, 0, &|o| (o, -1), &arg).unwrap();
+                let page = crate::scrubls::ls(&r.objects, 0, &|o| (o, -1), &arg);
                 assert_eq!(page.len(), 1);
                 assert_eq!(
                     u64::from_le_bytes(page[0][6..14].try_into().unwrap()),

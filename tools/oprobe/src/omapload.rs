@@ -13,6 +13,7 @@
 //! completion (not construction/validation). Successful runs drain all requests.
 //! Connection setup is excluded. No hidden producer/controller thread.
 
+use crate::Failure;
 use crate::client::{Done, Opts, Probe};
 use crate::omapbench::{Hist, target, value};
 use crate::script::ScriptMsg;
@@ -39,7 +40,6 @@ pub const HELP: &str = "omap-load -p POOL --operation put|get|scan [options]\n\
   --generation N            exact value generation written/expected (default 0)\n\
   --scan-passes N            complete traversals/object across ALL workers (default 8)\n\
   --order shuffled|sequential  point-access order (default shuffled)\n\
-  --idle-us N                client idle polling sleep (default 100)\n\
   --max-seconds N            hard worker workload deadline (default 300)\n\
   --gate-dir PATH            write ready-I after setup; wait for PATH/go (30s)\n\
   --format plain|json|json-pretty\n\
@@ -65,7 +65,6 @@ struct Cfg {
     scan_passes: u64,
     shuffled: bool,
     object_first: bool,
-    idle_us: u64,
     max_seconds: u64,
     rpc_timeout: Duration,
     gate: Option<PathBuf>,
@@ -132,7 +131,6 @@ impl Cfg {
             scan_passes: num(&mut m, "--scan-passes", 8)?,
             shuffled,
             object_first,
-            idle_us: num(&mut m, "--idle-us", 100)?,
             max_seconds: num(&mut m, "--max-seconds", 300)?,
             rpc_timeout: Duration::from_secs(5),
             gate,
@@ -157,7 +155,6 @@ impl Cfg {
             || c.scan_passes == 0
             || c.max_seconds == 0
             || c.max_seconds > 3600
-            || c.idle_us > 1_000_000
         {
             return Err("invalid workload bounds (see --help)".into());
         }
@@ -450,8 +447,7 @@ fn unix_ns() -> u64 {
 }
 
 fn connect(o: Opts, c: &Cfg) -> Result<(Probe, i64), String> {
-    let mut p = Probe::connect(o)?;
-    p.idle_sleep = Duration::from_micros(c.idle_us);
+    let p = Probe::connect(o)?;
     let pool = p
         .osdmap()
         .pool_id_by_name(&c.pool)
@@ -550,7 +546,7 @@ fn workload(mut p: Probe, pool: i64, c: &Cfg, worker: u64) -> Result<Report, Str
 }
 
 /// Parse and execute one process's share. Any incomplete/invalid run exits nonzero.
-pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, a) = outfmt::extract(&a, false)?;
     let mut c = Cfg::parse(a)?;
     c.pool = pool.ok_or("omap-load: -p POOL required")?;
@@ -640,7 +636,7 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
         "qd_per_worker":c.qd,"batch":c.batch,"value_bytes":c.value_bytes,"key_bytes":64,
         "generation":c.generation,"scan_passes":c.scan_passes,"order":if c.shuffled {"shuffled"} else {"sequential"},
         "partition":if c.object_first {"objects"} else {"keys"},
-        "idle_us":c.idle_us,"max_seconds":c.max_seconds,
+        "max_seconds":c.max_seconds,
         "rpc_timeout_seconds":c.rpc_timeout.as_secs_f64(),"latency_scope":"RPC submission to completion; throughput includes build/validation",
         "total_seconds_including_setup":setup_start.elapsed().as_secs_f64(),
         "latency_us":{"p50":hist.pct(0.5),"p95":hist.pct(0.95),"p99":hist.pct(0.99),"max":hist.max},

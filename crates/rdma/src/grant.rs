@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Credit grants of one core (0469-rdma-transport, design D7 "Scaling"): the sessions of a core share one SRQ of `depth`
@@ -11,7 +11,8 @@
 //! - no overcommit: the sum of granted credits (`sum`, pending shrinks included) never exceeds `depth`; a credit is a
 //!   posted receive slot, and a consumed slot is re-posted before its credit is owed back ([`crate::credit`]);
 //! - a removed session's credits stay reserved (in `sum`, not lendable) until its QP is destroyed ([`Pool::remove`],
-//!   [`Pool::release`]): the dead QP's peer may still land SENDs in the shared SRQ until then;
+//!   [`Pool::release`]): the dead QP's peer may still land SENDs in the shared SRQ until then; its session slot stays
+//!   taken as well, so a QP in teardown still fits the core's completion queue ([`crate::verbs`] `fit_cq_sessions`);
 //! - lending stops `headroom` short of `depth`, so a new session always finds room for its minimum window while the
 //!   existing sessions shrink;
 //! - every session keeps at least [`MIN_WINDOW`] credits (deadlock freedom of the reserved credit-only SEND);
@@ -97,6 +98,9 @@ pub struct Pool {
     sess: Vec<Option<Sess>>,
     free: Vec<u32>,
     live: u32,
+    /// Sessions removed ([`Pool::remove`]) whose QP is not destroyed yet: their slab slot stays taken until
+    /// [`Pool::release`], so `live + detached` never exceeds the sessions the core's CQ was sized for.
+    detached: u32,
     /// Sum of the granted credits of all sessions, plus `reserved`.
     sum: u32,
     /// Credits of removed sessions whose QP is not destroyed yet ([`Pool::remove`]): its peer may still consume them.
@@ -122,6 +126,7 @@ impl Pool {
             sess: (0..n).map(|_| None).collect(),
             free: (0..n as u32).rev().collect(),
             live: 0,
+            detached: 0,
             sum: 0,
             reserved: 0,
             want: vec![0; n],
@@ -158,13 +163,20 @@ impl Pool {
         self.reserved
     }
 
+    /// Sessions removed whose QP is not destroyed yet; they count against the core's CQ budget like live ones.
+    pub fn detached(&self) -> u32 {
+        self.detached
+    }
+
     /// New session `key` (the QP number); `peer_window` is what the peer granted us. The peer holds [`MIN_WINDOW`] credits
     /// (the endpoint record); the session starts with `min(max_window, MIN_WINDOW + fair share of the free pool)`: the
     /// extra credits are owed and travel with the first SEND or credit-only SEND after the peer's first message (never
-    /// before: the peer may not have attached its end yet). `None` when no room is left (no slab slot, or the minimum
-    /// windows of all sessions fill the pool).
+    /// before: the peer may not have attached its end yet). `None` when no room is left (every session slot is taken, or
+    /// the minimum windows of all sessions fill the pool).
     pub fn admit(&mut self, key: u32, peer_window: u32) -> Option<Sid> {
-        if self.free.is_empty() {
+        // a detached session whose QP is in teardown can still flush a full SQ into the core's CQ (`crate::verbs`
+        // `fit_cq_sessions`): its slot counts until `release`
+        if self.live + self.detached >= self.sess.len() as u32 {
             return None;
         }
         // credits that were never sent (initial extras of fresh sessions) make room at once
@@ -205,9 +217,10 @@ impl Pool {
         got
     }
 
-    /// The session ended: its slab slot is free at once, its granted credits stay reserved and are returned: the peer
-    /// may still hold them and land SENDs in the shared SRQ until the session's QP is destroyed, so lending them to
-    /// another session before would let that session's peer find no posted slot (RNR). Hand them to
+    /// The session ended: its granted credits stay reserved and are returned: the peer may still hold them and land SENDs
+    /// in the shared SRQ until the session's QP is destroyed, so lending them to another session before would let that
+    /// session's peer find no posted slot (RNR). Its slab slot stays taken as well: the QP in teardown can still flush
+    /// up to one SQ depth of completions into the core's CQ, which is sized for the sessions it admits. Hand both to
     /// [`Pool::release`] once no SEND of the old QP can land any more (destroy confirmed, its receive completions
     /// processed); never, if the destroy failed.
     #[must_use = "the credits stay reserved until released"]
@@ -218,12 +231,14 @@ impl Pool {
         let g = s.c.granted();
         self.reserved += g;
         self.live -= 1;
-        self.free.push(sid.0);
+        self.detached += 1;
         g
     }
 
-    /// Credits reserved by [`Pool::remove`] go back to the pool.
-    pub fn release(&mut self, credits: u32) {
+    /// Credits reserved by [`Pool::remove`] go back to the pool; `session` is the slab slot of the ended session whose QP
+    /// was just destroyed, so that slot is free again. `None`: the QP never held a session (a refused attach, a connect
+    /// that failed, an upgrade that never attached), so it returns only credits and leaves every teardown slot taken.
+    pub fn release(&mut self, credits: u32, session: Option<Sid>) {
         assert!(
             credits <= self.reserved,
             "release of {credits} credits, {} reserved",
@@ -231,6 +246,14 @@ impl Pool {
         );
         self.reserved -= credits;
         self.sum -= credits;
+        if let Some(sid) = session {
+            debug_assert!(
+                self.sess[sid.0 as usize].is_none(),
+                "release of live session {sid:?}"
+            );
+            self.detached -= 1;
+            self.free.push(sid.0);
+        }
     }
 
     fn s(&mut self, sid: Sid) -> &mut Sess {
@@ -329,6 +352,15 @@ impl Pool {
                 continue;
             };
             let eff = s.c.effective();
+            if !s.c.heard() {
+                // The peer sent nothing yet: its end may not be attached, so a SEND of ours (and every credit it
+                // returned) could be dropped (`crate::credit`). Keep the window as it is; the extras are still owed and
+                // stay reclaimable by admission (`Pool::reclaim_owed`).
+                *w = eff;
+                s.arrived = 0;
+                desire += u64::from(*w - MIN_WINDOW);
+                continue;
+            }
             s.quiet = if s.arrived == 0 {
                 s.quiet.saturating_add(1)
             } else {
@@ -381,6 +413,9 @@ impl Pool {
         // 3. shrink first (frees credits as far as they are owed here), then lend what is free
         for (s, w) in self.sess.iter_mut().zip(&self.want) {
             let Some(s) = s else { continue };
+            if !s.c.heard() {
+                continue; // nothing was granted out yet that could be taken back
+            }
             let (eff, t) = (s.c.effective(), target(*w));
             if t < eff {
                 self.sum -= s.c.shrink(eff - t);
@@ -753,7 +788,7 @@ mod tests {
             pool.admit(101, MIN_WINDOW).is_none(),
             "the ended session's credits stay reserved until its QP is destroyed"
         );
-        pool.release(reserved);
+        pool.release(reserved, Some(ids[3].unwrap()));
         assert!(
             pool.admit(101, MIN_WINDOW).is_some(),
             "room again after the ended session's QP is destroyed"
@@ -781,7 +816,7 @@ mod tests {
         let extras = 96 - pool.headroom - ga - MIN_WINDOW;
         pool.tick(|_| {});
         assert!(pool.level == u32::MAX || pool.level <= extras);
-        pool.release(ga);
+        pool.release(ga, Some(a));
         assert_eq!((pool.granted(), pool.reserved()), (gb, 0));
         assert_eq!(pool.free(), 96 - pool.headroom - gb);
     }
@@ -794,7 +829,63 @@ mod tests {
             max_window: 64,
             max_sessions: 4,
         });
-        pool.release(1);
+        pool.release(1, None);
+    }
+
+    /// A QP that never held a session (a refused attach, a failed connect, an upgrade that never attached) is destroyed
+    /// with `Release::default()`: it frees no session slot, so the slot of a session still in teardown stays taken and
+    /// the core's CQ budget (`fit_cq_sessions`) keeps counting that QP's flush.
+    #[test]
+    fn a_qp_without_a_session_frees_no_slot() {
+        let mut pool = Pool::new(GrantCfg {
+            depth: 96,
+            max_window: 64,
+            max_sessions: 2,
+        });
+        let a = pool.admit(1, MIN_WINDOW).unwrap();
+        let b = pool.admit(2, MIN_WINDOW).unwrap();
+        assert!(pool.admit(3, MIN_WINDOW).is_none(), "both slots are taken");
+        let ga = pool.remove(a);
+        assert_eq!(
+            (pool.sessions(), pool.detached()),
+            (1, 1),
+            "a's QP is in teardown"
+        );
+        assert!(
+            pool.admit(4, MIN_WINDOW).is_none(),
+            "a's slot stays taken while its QP may still flush"
+        );
+        // a QP that never had a session hands back an empty Release: a's teardown slot must stay taken
+        let empty = crate::Release::default();
+        assert!(empty.session.is_none(), "no session in an empty Release");
+        pool.release(empty.credits, empty.session);
+        assert_eq!(
+            (pool.sessions(), pool.detached()),
+            (1, 1),
+            "a foreign Release freed a's slot"
+        );
+        assert!(
+            pool.admit(4, MIN_WINDOW).is_none(),
+            "the CQ still has to hold a's flush"
+        );
+        // a's own release frees exactly its slot, once
+        pool.release(ga, Some(a));
+        assert_eq!((pool.sessions(), pool.detached()), (1, 0));
+        let d = pool
+            .admit(4, MIN_WINDOW)
+            .expect("room after a's destroy was proven");
+        assert_eq!(pool.sessions(), 2);
+        // b and d stay the only live sessions; their slots are the ones that were free
+        assert!(pool.admit(5, MIN_WINDOW).is_none());
+        let gb = pool.remove(b);
+        pool.release(gb, Some(b));
+        let gd = pool.remove(d);
+        pool.release(gd, Some(d));
+        assert_eq!(
+            (pool.sessions(), pool.detached(), pool.reserved()),
+            (0, 0, 0)
+        );
+        assert_eq!(pool.granted(), 0, "every credit came back");
     }
 
     #[test]
@@ -864,6 +955,15 @@ mod tests {
     fn burst_after_idle_reaches_the_ceiling_within_round_trips_not_ticks() {
         // 4 sessions idle until every window is back at the minimum, then one bursts; the tick never runs again
         let mut sim = Sim::new(320, 16, 4);
+        // every session carried its first SEND (a session whose peer never spoke keeps its admission window: nothing
+        // may leave before the peer is heard, `grant::Pool::tick`)
+        for i in 0..4 {
+            sim.peers[i].left = 1;
+        }
+        assert!(
+            sim.run_until_done(10_000, 1),
+            "the first SENDs went through"
+        );
         sim.ticks(300, 1);
         for i in 0..4 {
             assert_eq!(sim.effective_of(i), MIN_WINDOW);
@@ -913,6 +1013,80 @@ mod tests {
             "lending stops at the headroom"
         );
         assert!(pool.sessions_iter().all(|(_, _, e)| e >= MIN_WINDOW));
+    }
+
+    #[test]
+    fn an_unheard_session_keeps_its_window_and_sends_nothing() {
+        // a session admitted into a pool whose other sessions saturate it (their desire exceeds the extras)
+        let mut pool = Pool::new(GrantCfg {
+            depth: 48,
+            max_window: 16,
+            max_sessions: 8,
+        });
+        let ids: Vec<Sid> = (0..6).map(|k| pool.admit(k, MIN_WINDOW).unwrap()).collect();
+        let target = ids[0];
+        let granted = pool.credits(target).granted();
+        assert_eq!(granted, 16, "the first session holds the ceiling");
+        // every other session heard its peer: they are rebalanced (shrunk), the unheard one is not
+        for &sid in &ids[1..] {
+            pool.on_recv(sid, Imm::Credits(0).encode(), false).unwrap();
+            pool.on_reposted(sid);
+        }
+        let mut touched = Vec::new();
+        pool.tick(|k| touched.push(k));
+        assert!(
+            touched.contains(&1),
+            "a heard session is rebalanced: {touched:?}"
+        );
+        assert!(
+            !touched.contains(&0),
+            "the unheard session must not be shrunk: a shrink drops owed credits the peer never receives"
+        );
+        assert_eq!(pool.credits(target).granted(), granted);
+        assert!(pool.credits(target).owed() > 0, "its extras stay owed");
+        assert_eq!(
+            pool.next_send(target),
+            None,
+            "a credit SEND left before the peer's first SEND"
+        );
+        pool.tick(|k| touched.push(k));
+        assert_eq!(pool.next_send(target), None);
+        // the peer's first SEND arrives: the owed extras leave with our next SEND, so nothing is lost
+        pool.on_recv(target, Imm::Credits(0).encode(), true)
+            .unwrap();
+        pool.on_reposted(target);
+        let imm = pool.next_send(target).expect("the owed credits go out now");
+        assert!(matches!(Imm::decode(imm), Some(Imm::Credits(n)) if n > 0));
+    }
+
+    /// Client sizing (am. 7): 2048 receive slots of 16 KiB (32 MiB, unchanged) hold 512 sessions at the minimum window,
+    /// keep the lending headroom and still cap the 513th; the 4 MiB session window (256 credits) stays below the
+    /// window ceiling `depth / MIN_CONNECTIONS`.
+    #[test]
+    fn client_sizing_holds_512_sessions_and_the_lending_headroom() {
+        let depth = 2048;
+        let mut pool = Pool::new(GrantCfg {
+            depth,
+            max_window: 256,
+            max_sessions: 512,
+        });
+        assert_eq!(pool.headroom, 128, "depth / 16 kept for new sessions");
+        assert_eq!(GrantCfg::capacity(depth), 682);
+        assert_eq!(pool.capacity(), 512);
+        assert!(
+            512 * MIN_WINDOW + pool.headroom <= depth,
+            "512 sessions at the minimum window fit beside the headroom"
+        );
+        for key in 0..512 {
+            pool.admit(key, MIN_WINDOW)
+                .expect("session admitted at a full cap");
+        }
+        assert!(pool.admit(512, MIN_WINDOW).is_none(), "a 513th is capped");
+        assert!(
+            pool.granted() <= depth,
+            "a grant never overcommits the slots"
+        );
+        assert!(depth / crate::budget::MIN_CONNECTIONS >= 256, "window fits");
     }
 
     /// The receiver of the poll loop: per completion `on_recv`, dispatch (work), re-post, credit SEND; returns for

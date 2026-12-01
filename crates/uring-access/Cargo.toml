@@ -7,7 +7,11 @@ version.workspace = true
 edition.workspace = true
 license = "LGPL-3.0-only"
 publish.workspace = true
-description = "Host io_uring access policy (kernel.io_uring_disabled / io_uring_group, seccomp): why io_uring_setup is refused and the exact host fix"
+description = "Host io_uring policy for every ring of the process: why io_uring_setup is refused and the exact host fix, and the fatal check of a ring whose completions the kernel had to drop"
 
 [lints]
 workspace = true
+
+# `sched_getcpu` of the dropped-CQE panic line (`sched_getcpu` is a Linux call; elsewhere the core is unknown).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.190"

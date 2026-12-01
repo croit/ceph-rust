@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -173,10 +173,38 @@ fn remote_reconnect_failure_never_recreates_missing_watch() {
         let a = l.poll_action(5, false).unwrap();
         l.sent(a, 6);
         assert!(l.complete(a, result, 7));
-        assert_eq!(l.state(), WatchLifecycleState::Failed(expected));
+        // Stock keeps the linger on a rejected RECONNECT: last_error is set and the watch does not
+        // fail; the next map-driven reconnect retries RECONNECT, never a fresh WATCH.
+        assert_eq!(l.state(), WatchLifecycleState::Connected);
+        assert_eq!(l.last_error(), Some(expected));
         l.transport_lost(8);
-        assert!(l.poll_action(9, false).is_none());
+        let retry = l.poll_action(9, false).unwrap();
+        assert_eq!(retry.kind(), WatchActionKind::Reconnect);
+        assert_eq!(retry.generation(), 2);
+        assert_eq!(l.last_error(), Some(expected));
     }
+}
+
+#[test]
+fn failed_ping_keeps_registration_and_reconnect_clears_last_error() {
+    let mut l = connected();
+    let ping = l.poll_action(12, false).unwrap();
+    assert!(l.sent(ping, 13));
+    assert!(l.complete(ping, -13, 14));
+    // A failed PING records last_error once and suppresses further pings until a reconnect.
+    assert_eq!(l.state(), WatchLifecycleState::Connected);
+    assert_eq!(l.last_error(), Some(WatchLifecycleError::Remote(-13)));
+    assert_eq!(l.valid_through(), Some(2));
+    assert!(l.poll_action(15, false).is_none());
+    assert_eq!(l.next_timer(), None);
+    // The error survives a successful PING (stock leaves last_error untouched there).
+    l.transport_lost(16);
+    let reconnect = l.poll_action(17, false).unwrap();
+    assert_eq!(reconnect.kind(), WatchActionKind::Reconnect);
+    assert!(l.sent(reconnect, 18));
+    assert!(l.complete(reconnect, 0, 19));
+    assert_eq!(l.state(), WatchLifecycleState::Connected);
+    assert_eq!(l.last_error(), None);
 }
 #[test]
 fn invalid_clock_unsent_reply_server_disconnect_and_stop_are_terminal() {
@@ -198,12 +226,17 @@ fn invalid_clock_unsent_reply_server_disconnect_and_stop_are_terminal() {
         l.state(),
         WatchLifecycleState::Failed(WatchLifecycleError::Protocol)
     );
+    // A server DISCONNECT keeps the linger: ENOTCONN is recorded and a reconnect is scheduled.
     let mut l = connected();
     l.disconnected(4);
-    assert_eq!(
-        l.state(),
-        WatchLifecycleState::Failed(WatchLifecycleError::Disconnected)
-    );
+    assert_eq!(l.state(), WatchLifecycleState::Reconnecting);
+    assert_eq!(l.last_error(), Some(WatchLifecycleError::Disconnected));
+    let reconnect = l.poll_action(5, false).unwrap();
+    assert_eq!(reconnect.kind(), WatchActionKind::Reconnect);
+    assert!(l.sent(reconnect, 6));
+    assert!(l.complete(reconnect, 0, 7));
+    assert_eq!(l.state(), WatchLifecycleState::Connected);
+    assert_eq!(l.last_error(), None);
     let mut l = connected();
     l.stop();
     l.transport_lost(9);

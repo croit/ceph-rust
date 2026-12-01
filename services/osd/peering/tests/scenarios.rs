@@ -444,7 +444,12 @@ fn unchanged_pg_stats_republish_after_epoch_bound() {
     let prim = s.primary_of(pg.pgid);
     let other = (0..4).find(|o| !s.acting_of(pg.pgid).contains(o)).unwrap();
     for n in s.nodes.values_mut() {
-        n.set.set_stats_report(3_600 * 1_000_000_000, 2, 8 << 20);
+        n.set.set_stats_periods(
+            3_600 * 1_000_000_000,
+            3_600 * 1_000_000_000,
+            3_600 * 1_000_000_000,
+        );
+        n.set.set_stats_report(2, 8 << 20);
         n.set.push_cfg_to_pgs();
     }
     s.run_for(1_000 * MS);
@@ -988,7 +993,7 @@ fn client_io_reaches_the_periodic_pg_stats() {
     };
     s.nodes.get_mut(&prim).unwrap().set.note_io(pg, &io);
     s.nodes.get_mut(&prim).unwrap().set.note_io(pg, &io);
-    let iv = s.nodes[&prim].cfg.stats_interval;
+    let iv = s.nodes[&prim].cfg.stats_publish_period(false);
     s.run_for(iv + 100 * MS);
     let (from, st) = &s.pgstats[&pg];
     assert_eq!(*from, prim);

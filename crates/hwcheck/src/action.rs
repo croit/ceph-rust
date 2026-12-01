@@ -116,18 +116,41 @@ impl<X: Runner> HostSys<X> {
     }
 }
 
+/// Identity a recorded IRQ undo operation is bound to ([`RevertOp::Write`] under `/proc/irq/`): the boot it was applied
+/// on and the device that owned the interrupt then. An IRQ number is only meaningful inside one boot, and the device
+/// behind it can change (a driver rebind, a different card in the slot): replaying such a record would retune another
+/// device's interrupt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrqGuard {
+    /// `/proc/sys/kernel/random/boot_id` at apply time.
+    pub boot: String,
+    /// `"<pci address> <driver>"` of the device that owned the IRQ at apply time, `None` without a PCI MSI source
+    /// (legacy INTx).
+    pub device: Option<String>,
+}
+
 /// One undo operation recorded in the state file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RevertOp {
     Exec(Vec<String>),
-    Write { path: String, value: String },
+    Write {
+        path: String,
+        value: String,
+        /// Set for an IRQ write: the boot and device the operation belongs to.
+        guard: Option<IrqGuard>,
+    },
 }
 
 impl RevertOp {
     pub fn to_json(&self) -> Value {
         match self {
             RevertOp::Exec(a) => json!({"exec": a}),
-            RevertOp::Write { path, value } => json!({"write": path, "value": value}),
+            RevertOp::Write { path, value, guard } => match guard {
+                Some(IrqGuard { boot, device }) => json!({
+                    "write": path, "value": value, "boot": boot, "device": device,
+                }),
+                None => json!({"write": path, "value": value}),
+            },
         }
     }
     pub fn from_json(v: &Value) -> Option<RevertOp> {
@@ -138,23 +161,68 @@ impl RevertOp {
                     .collect::<Option<_>>()?,
             ));
         }
-        Some(RevertOp::Write {
-            path: v.get("write")?.as_str()?.to_string(),
-            value: v.get("value")?.as_str()?.to_string(),
-        })
+        let path = v.get("write")?.as_str()?.to_string();
+        let value = v.get("value")?.as_str()?.to_string();
+        let guard = v.get("boot").and_then(Value::as_str).map(|boot| IrqGuard {
+            boot: boot.to_string(),
+            device: v.get("device").and_then(Value::as_str).map(str::to_string),
+        });
+        Some(RevertOp::Write { path, value, guard })
     }
     pub fn describe(&self) -> String {
         match self {
             RevertOp::Exec(a) => a.join(" "),
-            RevertOp::Write { path, value } => format!("echo {value} > /{path}"),
+            RevertOp::Write { path, value, .. } => format!("echo {value} > /{path}"),
         }
     }
     pub fn run<X: Runner>(&self, h: &mut HostSys<X>) -> Result<(), String> {
         match self {
             RevertOp::Exec(a) => h.exec(a).map(|_| ()),
-            RevertOp::Write { path, value } => h.write(path, value),
+            RevertOp::Write { path, value, .. } => h.write(path, value),
         }
     }
+}
+
+/// The boot id of the running kernel (`/proc/sys/kernel/random/boot_id`), `None` when it is unreadable.
+pub fn boot_id<X: Runner>(h: &HostSys<X>) -> Option<String> {
+    h.read("proc/sys/kernel/random/boot_id")
+        .filter(|b| !b.is_empty())
+}
+
+/// PCI address (`0000:41:00.0`) of the MSI/MSI-X source of interrupt `irq`: the chip column of its `/proc/interrupts`
+/// line (`PCI-MSIX-<bdf>`, `PCI-MSI-<bdf>`), `None` for an interrupt without one.
+fn irq_pci<X: Runner>(h: &HostSys<X>, irq: u32) -> Option<String> {
+    let list = h.read("proc/interrupts")?;
+    let line = list.lines().find(|l| {
+        l.split_once(':')
+            .and_then(|(n, _)| n.trim().parse::<u32>().ok())
+            == Some(irq)
+    })?;
+    line.split_whitespace()
+        .find_map(|t| {
+            t.strip_prefix("PCI-MSIX-")
+                .or_else(|| t.strip_prefix("PCI-MSI-"))
+        })
+        .map(str::to_string)
+}
+
+/// Identity of the device that owns interrupt `irq` right now: its PCI address and the driver bound to it. `None` when
+/// the interrupt has no PCI source; the driver is `?` when it cannot be read (the identity still names the card).
+pub fn irq_device<X: Runner>(h: &HostSys<X>, irq: u32) -> Option<String> {
+    let bdf = irq_pci(h, irq)?;
+    let driver =
+        h.fs.link_name(&format!("sys/bus/pci/devices/{bdf}/driver"))
+            .unwrap_or_else(|| "?".into());
+    Some(format!("{bdf} {driver}"))
+}
+
+/// The interrupt number of a `/proc/irq/<n>/...` state path.
+pub fn irq_of(path: &str) -> Option<u32> {
+    path.strip_prefix("proc/irq/")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// How a step would be made persistent across reboot (`--emit-persist`; never installed by the tool).
@@ -175,6 +243,20 @@ pub enum Persist {
 pub enum Cmp {
     Eq,
     AtLeast,
+    AtMost,
+}
+
+/// True when the value `cur` already satisfies `cmp` against the target `want`.
+fn cmp_done(cmp: Cmp, cur: &str, want: &str) -> bool {
+    match cmp {
+        Cmp::Eq => cur == want,
+        Cmp::AtLeast => {
+            matches!((cur.parse::<u64>(), want.parse::<u64>()), (Ok(c), Ok(w)) if c >= w)
+        }
+        Cmp::AtMost => {
+            matches!((cur.parse::<u64>(), want.parse::<u64>()), (Ok(c), Ok(w)) if c <= w)
+        }
+    }
 }
 
 /// One mechanical host change. Every variant renders its command text ([`Step::commands`]) and executes ([`Step::apply`])
@@ -208,7 +290,7 @@ pub enum Step {
         iface: String,
         combined: u32,
     },
-    /// `ethtool -G iface tcp-data-split on` (header/data split, zcrx).
+    /// `ethtool -G iface tcp-data-split on hds-thresh 0` (header/data split at threshold 0; zcrx needs both).
     TcpDataSplit {
         iface: String,
     },
@@ -287,9 +369,11 @@ fn parse_feature(out: &str, f: &str) -> Option<bool> {
     })
 }
 
-/// `(rx, tx, tcp-data-split)` of the "Current hardware settings" block of `ethtool -g`.
-fn parse_rings(out: &str) -> (Option<u32>, Option<u32>, Option<String>) {
-    let (mut rx, mut tx, mut tds) = (None, None, None);
+/// `(rx, tx, tcp-data-split, hds-thresh)` of the "Current hardware settings" block of `ethtool -g`. `hds-thresh` is
+/// `None` when the driver does not report it (ethtool or kernel too old for `ETHTOOL_A_RINGS_HDS_THRESH`): never a
+/// default, because zcrx needs it and an unread prior could not be restored.
+fn parse_rings(out: &str) -> (Option<u32>, Option<u32>, Option<String>, Option<u32>) {
+    let (mut rx, mut tx, mut tds, mut hds) = (None, None, None, None);
     let mut cur = false;
     for l in out.lines() {
         let l = l.trim();
@@ -304,10 +388,12 @@ fn parse_rings(out: &str) -> (Option<u32>, Option<u32>, Option<String>) {
                 tx = v.trim().parse().ok();
             } else if let Some(v) = l.strip_prefix("TCP data split:") {
                 tds = Some(v.trim().to_string());
+            } else if let Some(v) = l.strip_prefix("HDS thresh:") {
+                hds = v.trim().parse().ok();
             }
         }
     }
-    (rx, tx, tds)
+    (rx, tx, tds, hds)
 }
 
 /// `Combined:` of the current block of `ethtool -l`.
@@ -405,7 +491,9 @@ impl Step {
             Step::Channels { iface, combined } => {
                 vec![format!("ethtool -L {iface} combined {combined}")]
             }
-            Step::TcpDataSplit { iface } => vec![format!("ethtool -G {iface} tcp-data-split on")],
+            Step::TcpDataSplit { iface } => {
+                vec![format!("ethtool -G {iface} tcp-data-split on hds-thresh 0")]
+            }
             Step::RssEqual { iface, queues } => vec![format!("ethtool -X {iface} equal {queues}")],
             Step::FlowRules {
                 iface,
@@ -454,9 +542,11 @@ impl Step {
     /// Target value in the same notation as [`Probe::current`].
     pub fn target(&self) -> String {
         match self {
-            Step::Sysctl { want, cmp, .. } => {
-                format!("{}{want}", if *cmp == Cmp::AtLeast { ">= " } else { "" })
-            }
+            Step::Sysctl { want, cmp, .. } => match cmp {
+                Cmp::Eq => want.clone(),
+                Cmp::AtLeast => format!(">= {want}"),
+                Cmp::AtMost => format!("<= {want}"),
+            },
             Step::Write { want, .. } => want.clone(),
             Step::Features { want, .. } => want
                 .iter()
@@ -465,7 +555,7 @@ impl Step {
                 .join(" "),
             Step::Rings { rx, tx, .. } => format!("rx {rx} tx {tx}"),
             Step::Channels { combined, .. } => format!("combined {combined}"),
-            Step::TcpDataSplit { .. } => "on".into(),
+            Step::TcpDataSplit { .. } => "tcp-data-split on hds-thresh 0".into(),
             Step::RssEqual { queues, .. } => format!("queues 0-{}", queues.saturating_sub(1)),
             Step::FlowRules {
                 start,
@@ -513,12 +603,7 @@ impl Step {
         match self {
             Step::Sysctl { key, want, cmp } => {
                 let cur = h.read(&format!("proc/sys/{}", key.replace('.', "/")))?;
-                let done = match cmp {
-                    Cmp::Eq => cur == *want,
-                    Cmp::AtLeast => {
-                        matches!((cur.parse::<u64>(), want.parse::<u64>()), (Ok(c), Ok(w)) if c >= w)
-                    }
-                };
+                let done = cmp_done(*cmp, &cur, want);
                 Some(Probe { current: cur, done })
             }
             Step::Write {
@@ -550,7 +635,7 @@ impl Step {
                 })
             }
             Step::Rings { iface, rx, tx } => {
-                let (r, t, _) = parse_rings(&h.exec(&sv(&["ethtool", "-g", iface])).ok()?);
+                let (r, t, _, _) = parse_rings(&h.exec(&sv(&["ethtool", "-g", iface])).ok()?);
                 Some(Probe {
                     current: format!(
                         "rx {} tx {}",
@@ -568,11 +653,15 @@ impl Step {
                 })
             }
             Step::TcpDataSplit { iface } => {
-                let (_, _, t) = parse_rings(&h.exec(&sv(&["ethtool", "-g", iface])).ok()?);
+                let (_, _, t, hds) = parse_rings(&h.exec(&sv(&["ethtool", "-g", iface])).ok()?);
                 let t = t?;
                 Some(Probe {
-                    done: t == "on",
-                    current: t,
+                    // zcrx needs the split AND threshold 0; an unreported threshold is never done
+                    done: t == "on" && hds == Some(0),
+                    current: format!(
+                        "tcp-data-split {t} hds-thresh {}",
+                        hds.map_or("?".into(), |v| v.to_string())
+                    ),
                 })
             }
             Step::RssEqual { iface, queues } => {
@@ -671,40 +760,55 @@ impl Step {
         }
     }
 
-    /// Runs the change and retains undo for each successful mutation even on failure.
+    /// Runs the change and retains undo for each successful mutation even on failure. `skipped` receives every part
+    /// that is left unchanged because the prior value its undo needs is unreadable (or, for an IRQ pin, the boot it
+    /// would be bound to): a change that cannot be reverted is never applied.
     pub fn apply<X: Runner>(
         &self,
         h: &mut HostSys<X>,
         undo: &mut Vec<RevertOp>,
+        skipped: &mut Vec<String>,
     ) -> Result<(), String> {
         let completed: Result<Vec<RevertOp>, String> = match self {
             Step::Sysctl { key, want, .. } => {
-                let prior = h.read(&format!("proc/sys/{}", key.replace('.', "/")));
+                let Some(prior) = h.read(&format!("proc/sys/{}", key.replace('.', "/"))) else {
+                    skipped.push(format!("sysctl {key}"));
+                    return Ok(());
+                };
                 h.exec(&sv(&["sysctl", "-w", &format!("{key}={want}")]))?;
-                Ok(prior
-                    .map(|p| RevertOp::Exec(sv(&["sysctl", "-w", &format!("{key}={p}")])))
-                    .into_iter()
-                    .collect())
+                Ok(vec![RevertOp::Exec(sv(&[
+                    "sysctl",
+                    "-w",
+                    &format!("{key}={prior}"),
+                ]))])
             }
             Step::Write {
                 path,
                 want,
                 bracket,
             } => {
-                let prior = h
-                    .read(path)
-                    .map(|r| if *bracket { bracket_sel(&r) } else { r });
+                let Some(read) = h.read(path) else {
+                    skipped.push(format!("write {path}"));
+                    return Ok(());
+                };
+                let prior = if *bracket { bracket_sel(&read) } else { read };
                 h.write(path, want)?;
-                Ok(prior
-                    .map(|value| RevertOp::Write {
-                        path: path.clone(),
-                        value,
-                    })
-                    .into_iter()
-                    .collect())
+                Ok(vec![RevertOp::Write {
+                    path: path.clone(),
+                    value: prior,
+                    guard: None,
+                }])
             }
             Step::Features { iface, want } => {
-                let out = h.exec(&sv(&["ethtool", "-k", iface])).unwrap_or_default();
+                let Ok(out) = h.exec(&sv(&["ethtool", "-k", iface])) else {
+                    skipped.push(format!("features {iface}"));
+                    return Ok(());
+                };
+                // a wanted feature whose prior is missing would be set without a way back: no change at all
+                if want.iter().any(|(f, _)| parse_feature(&out, f).is_none()) {
+                    skipped.push(format!("features {iface}"));
+                    return Ok(());
+                }
                 let undo: Vec<(String, bool)> = want
                     .iter()
                     .filter_map(|(f, w)| {
@@ -721,33 +825,40 @@ impl Step {
                 })
             }
             Step::Rings { iface, rx, tx } => {
-                let (r, t, _) =
+                let (r, t, _, _) =
                     parse_rings(&h.exec(&sv(&["ethtool", "-g", iface])).unwrap_or_default());
-                h.exec(&sv(&[
-                    "ethtool",
-                    "-G",
-                    iface,
-                    "rx",
-                    &rx.to_string(),
-                    "tx",
-                    &tx.to_string(),
-                ]))?;
-                Ok(match (r, t) {
-                    (Some(r), Some(t)) => vec![RevertOp::Exec(sv(&[
-                        "ethtool",
-                        "-G",
-                        iface,
-                        "rx",
-                        &r.to_string(),
-                        "tx",
-                        &t.to_string(),
-                    ]))],
-                    _ => vec![],
-                })
+                // Raise only a dimension below the target: the probe accepts a larger ring as done, and a ring
+                // resize resets the link, so a ring that already exceeds the target is left alone. A dimension whose
+                // prior is unreadable is left alone too: its undo could not be recorded.
+                let (mut argv, mut ops) = (sv(&["ethtool", "-G", iface]), Vec::new());
+                for (dim, prior, want) in [("rx", r, *rx), ("tx", t, *tx)] {
+                    match prior {
+                        Some(v) if v >= want => {}
+                        Some(v) => {
+                            argv.extend(sv(&[dim, &want.to_string()]));
+                            ops.push(RevertOp::Exec(sv(&[
+                                "ethtool",
+                                "-G",
+                                iface,
+                                dim,
+                                &v.to_string(),
+                            ])));
+                        }
+                        None => skipped.push(format!("rings {iface} {dim}")),
+                    }
+                }
+                if argv.len() > 3 {
+                    h.exec(&argv)?;
+                }
+                Ok(ops)
             }
             Step::Channels { iface, combined } => {
                 let prior =
                     parse_combined(&h.exec(&sv(&["ethtool", "-l", iface])).unwrap_or_default());
+                let Some(prior) = prior else {
+                    skipped.push(format!("channels {iface}"));
+                    return Ok(());
+                };
                 h.exec(&sv(&[
                     "ethtool",
                     "-L",
@@ -755,29 +866,64 @@ impl Step {
                     "combined",
                     &combined.to_string(),
                 ]))?;
-                Ok(prior
-                    .map(|c| {
-                        RevertOp::Exec(sv(&["ethtool", "-L", iface, "combined", &c.to_string()]))
-                    })
-                    .into_iter()
-                    .collect())
+                Ok(vec![RevertOp::Exec(sv(&[
+                    "ethtool",
+                    "-L",
+                    iface,
+                    "combined",
+                    &prior.to_string(),
+                ]))])
             }
             Step::TcpDataSplit { iface } => {
-                let prior =
-                    parse_rings(&h.exec(&sv(&["ethtool", "-g", iface])).unwrap_or_default()).2;
-                h.exec(&sv(&["ethtool", "-G", iface, "tcp-data-split", "on"]))?;
-                Ok(match prior.as_deref() {
-                    Some(p @ ("off" | "auto")) => {
-                        vec![RevertOp::Exec(sv(&[
+                let (_, _, tds, hds) =
+                    parse_rings(&h.exec(&sv(&["ethtool", "-g", iface])).unwrap_or_default());
+                // the undo needs every prior value: an option this ethtool/kernel or driver does not report cannot be
+                // set, so the step is not applied at all (never a silent pass with a stale threshold)
+                let Some(tds) = tds else {
+                    skipped.push(format!(
+                        "tcp-data-split {iface}: ethtool -g reports no \"TCP data split\" (ethtool too old or driver without support)"
+                    ));
+                    return Ok(());
+                };
+                let Some(hds) = hds else {
+                    skipped.push(format!(
+                        "tcp-data-split {iface}: NIC does not report HDS thresh (ethtool too old or driver without support)"
+                    ));
+                    return Ok(());
+                };
+                // one `-G` call sets both dimensions; each dimension is only sent when its prior is readable and differs
+                let (mut argv, mut ops) = (sv(&["ethtool", "-G", iface]), Vec::new());
+                match tds.as_str() {
+                    "on" => {}
+                    p @ ("off" | "auto") => {
+                        argv.extend(sv(&["tcp-data-split", "on"]));
+                        ops.push(RevertOp::Exec(sv(&[
                             "ethtool",
                             "-G",
                             iface,
                             "tcp-data-split",
                             p,
-                        ]))]
+                        ])));
                     }
-                    _ => vec![],
-                })
+                    _ => {
+                        skipped.push(format!("tcp-data-split {iface}"));
+                        return Ok(());
+                    }
+                }
+                if hds != 0 {
+                    argv.extend(sv(&["hds-thresh", "0"]));
+                    ops.push(RevertOp::Exec(sv(&[
+                        "ethtool",
+                        "-G",
+                        iface,
+                        "hds-thresh",
+                        &hds.to_string(),
+                    ])));
+                }
+                if argv.len() > 3 {
+                    h.exec(&argv)?;
+                }
+                Ok(ops)
             }
             Step::RssEqual { iface, queues } => {
                 h.exec(&sv(&["ethtool", "-X", iface, "equal", &queues.to_string()]))?;
@@ -863,18 +1009,31 @@ impl Step {
                 Ok(vec![])
             }
             Step::Governor { want } => {
-                let prior = h.read("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+                let Some(prior) = h.read("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                else {
+                    skipped.push(format!("governor {want}"));
+                    return Ok(());
+                };
                 h.exec(&sv(&["cpupower", "frequency-set", "-g", want]))?;
-                Ok(prior
-                    .map(|p| RevertOp::Exec(sv(&["cpupower", "frequency-set", "-g", &p])))
-                    .into_iter()
-                    .collect())
+                Ok(vec![RevertOp::Exec(sv(&[
+                    "cpupower",
+                    "frequency-set",
+                    "-g",
+                    &prior,
+                ]))])
             }
             Step::CpuIdleMax { max } => {
                 for (path, _) in cpuidle_files(&h.fs).into_iter().filter(|(_, k)| k > max) {
                     if let Some(prior) = h.read(&path).filter(|p| p != "1") {
                         h.write(&path, "1")?;
-                        undo.insert(0, RevertOp::Write { path, value: prior });
+                        undo.insert(
+                            0,
+                            RevertOp::Write {
+                                path,
+                                value: prior,
+                                guard: None,
+                            },
+                        );
                     }
                 }
                 return Ok(());
@@ -891,14 +1050,38 @@ impl Step {
                 h.exec(&sv(&["modprobe", name]))?;
                 Ok(vec![RevertOp::Exec(sv(&["modprobe", "-r", name]))])
             }
-            Step::IrqAffinity { pairs, .. } => {
-                for (irq, cpu) in pairs {
+            Step::IrqAffinity { iface, pairs } => {
+                // every prior first: one pin that cannot be undone keeps the whole step from running. The undo also
+                // names the boot and the device that owns the IRQ: an IRQ number only means this device on this boot
+                // (`--revert` refuses a record of another boot or of a device that changed).
+                let Some(boot) = boot_id(h) else {
+                    skipped.push(format!(
+                        "irq-affinity {iface} (no /proc/sys/kernel/random/boot_id)"
+                    ));
+                    return Ok(());
+                };
+                let mut priors = Vec::with_capacity(pairs.len());
+                for (irq, _) in pairs {
                     let path = format!("proc/irq/{irq}/smp_affinity_list");
-                    let prior = h.read(&path);
+                    let Some(prior) = h.read(&path) else {
+                        skipped.push(format!("irq-affinity {iface}"));
+                        return Ok(());
+                    };
+                    priors.push((path, prior, irq_device(h, *irq)));
+                }
+                for ((_, cpu), (path, prior, device)) in pairs.iter().zip(priors) {
                     h.write(&path, &cpu.to_string())?;
-                    if let Some(value) = prior {
-                        undo.insert(0, RevertOp::Write { path, value });
-                    }
+                    undo.insert(
+                        0,
+                        RevertOp::Write {
+                            path,
+                            value: prior,
+                            guard: Some(IrqGuard {
+                                boot: boot.clone(),
+                                device,
+                            }),
+                        },
+                    );
                 }
                 return Ok(());
             }
@@ -956,8 +1139,23 @@ mod tests {
 
     #[test]
     fn parsers() {
-        let g = "Ring parameters for eth0:\nPre-set maximums:\nRX:\t\t8191\nTX:\t\t2047\nCurrent hardware settings:\nRX:\t\t511\nTX:\t\t511\nTCP data split:\toff\n";
-        assert_eq!(parse_rings(g), (Some(511), Some(511), Some("off".into())));
+        let g = "Ring parameters for eth0:\nPre-set maximums:\nRX:\t\t8191\nTX:\t\t2047\nCurrent hardware settings:\nRX:\t\t511\nTX:\t\t511\nTCP data split:\toff\nHDS thresh:\t640\n";
+        assert_eq!(
+            parse_rings(g),
+            (Some(511), Some(511), Some("off".into()), Some(640))
+        );
+        // zcrx-ready: split on and threshold 0
+        let ready = "Ring parameters for eth0:\nPre-set maximums:\nRX:\t\t8191\nTX:\t\t2047\nCurrent hardware settings:\nRX:\t\t511\nTX:\t\t511\nTCP data split:\ton\nHDS thresh:\t0\n";
+        assert_eq!(
+            parse_rings(ready),
+            (Some(511), Some(511), Some("on".into()), Some(0))
+        );
+        // no "HDS thresh" line (old ethtool / driver without support): None, never a default
+        let old = "Ring parameters for eth0:\nPre-set maximums:\nRX:\t\t8191\nTX:\t\t2047\nCurrent hardware settings:\nRX:\t\t511\nTX:\t\t511\nTCP data split:\toff\n";
+        assert_eq!(
+            parse_rings(old),
+            (Some(511), Some(511), Some("off".into()), None)
+        );
         assert_eq!(
             parse_combined(
                 "Pre-set maximums:\nCombined:\t16\nCurrent hardware settings:\nCombined:\t8\n"

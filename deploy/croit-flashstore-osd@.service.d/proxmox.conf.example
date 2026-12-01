@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: LGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 croit GmbH
+# SPDX-FileContributor: Martin Verges, croit GmbH
+# Example drop-in for a Proxmox VE node: /etc/systemd/system/croit-flashstore-osd@.service.d/proxmox.conf   (docs/how-to/proxmox.md)
+# /etc/ceph/ceph.conf is a symlink into /etc/pve (pmxcfs), which only exists once pve-cluster.service runs: order after it.
+# (The unit already copies the conf as root at every start, so the file mode behind the symlink does not matter.)
+[Unit]
+After=pve-cluster.service
+Requires=pve-cluster.service

@@ -12,14 +12,14 @@ use cls::rgw::index::ERR_BUSY_RESHARDING;
 use cls::rgw::keys;
 use cls::rgw::types::*;
 use common::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 
 const O: &str = ".dir.v.0";
 const T0: u32 = 1_800_000_000;
 
 fn init() -> MemStore {
     let mut s = MemStore::new();
-    s.env.now = UTime::new(T0, 0);
+    s.env.now = Time::new(i64::from(T0), 0);
     ok(&mut s, O, "rgw", "bucket_init_index", &[]);
     s
 }

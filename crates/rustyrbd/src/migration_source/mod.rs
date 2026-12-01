@@ -1,29 +1,39 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Import-only migration source codecs: `raw` and `qcow` (v1, v2, v3) over
-//! the `file` stream.
+//! the `file`, `http`, `s3` and `nbd` streams.
 //!
-//! Spec: `doc/spec/rustyrbd/migration-source-raw-qcow-file.md`.
+//! Spec: `doc/spec/rustyrbd/migration-source-raw-qcow-file.md` (codecs,
+//! grammar) and `doc/spec/rustyrbd/migration-source-http-s3-nbd.md` (the
+//! `http`, `s3` and `nbd` streams).
 //!
 //! The codec is read-only: [`Source::open`] builds and opens every revision
 //! stream and parses all metadata, so every structural failure is a
 //! prepare-time [`OpenError`] (a negative Linux errno); [`Source::read`] and
 //! [`Source::list_snaps`] answer the execute-time queries, their failures
-//! plain negative errnos. `http`, `s3` and `nbd` streams plug into the same
-//! [`SourceStream`] interface (WP-10b, WP-10c); `file` is the only
-//! implementation in this step.
+//! plain negative errnos.
 
 mod file;
+mod http;
+mod http_client;
 pub mod nbd;
+mod nbd_stream;
 pub mod nbd_uri;
 mod qcow;
 mod raw;
+mod s3;
 mod spec;
+#[cfg(test)]
+mod testserver;
+mod tls;
+mod url;
 
 use rand::Rng;
+use rustyrados::diag;
 use serde_json::Value;
 
+use crate::journal_backend::EIO;
 use crate::snapshot_query::SnapshotNamespace;
 
 /// The pinned Linux errnos this module reports; they are the wire-visible
@@ -35,18 +45,35 @@ pub use spec::canonical_json;
 /// `CEPH_NOSNAP` (2^64-1): the HEAD revision.
 pub const CEPH_NOSNAP: u64 = u64::MAX;
 
-/// `ENOSYS`: a `native` dispatch, a stream type this build does not
-/// implement (`http`, `s3`, `nbd` before WP-10b/WP-10c) or an unknown one.
-pub const ENOSYS: i32 = -38;
+/// `ENOSYS`: a `native` dispatch or a stream type this build does not
+/// implement (an unknown one).
+pub const ENOSYS: i32 = -denc::errno::ENOSYS;
 
 /// `ENOTSUP`: a qcow backing file, an external data file, an extended L2
 /// entry, or a v1 container in a build without v1 support. Same value as
 /// `EOPNOTSUPP` on Linux.
-pub const ENOTSUP: i32 = -95;
+pub const ENOTSUP: i32 = -denc::errno::EOPNOTSUPP;
 
 /// `ENOMEM`: a buffer sized by the caller or by the container header
 /// cannot be allocated.
-pub const ENOMEM: i32 = -12;
+pub const ENOMEM: i32 = -denc::errno::ENOMEM;
+
+/// `EACCES`: the peer refused the credentials (an HTTP 403).
+pub const EACCES: i32 = -denc::errno::EACCES;
+
+/// `ETIMEDOUT`: a connect or I/O idle timeout expired (the loud
+/// `WARNING TIMEOUT` case).
+pub const ETIMEDOUT: i32 = -denc::errno::ETIMEDOUT;
+
+/// Connect (and resolve, and TLS-handshake) timeout of every network stream.
+///
+/// One pair of constants for `http`, `s3` and `nbd` (spec "Lead decisions",
+/// 2): fixed, not client options.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// I/O idle timeout of every network stream: the longest one request may
+/// wait for the peer to make progress.
+pub const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A prepare-time (open) failure: a negative Linux errno the caller maps to
 /// the destination prepare result.
@@ -117,10 +144,14 @@ pub struct RevisionDelta {
 
 /// A read-only byte stream behind one source revision.
 ///
-/// Implementations are opened exactly once and report negative Linux errnos;
-/// a short read or EOF is always `-ERANGE`. Streams are shared read-only by
-/// every view of one import destination, so they are `Send + Sync`; `read`
-/// takes `&self` and each extent is an independent positional read.
+/// Implementations are opened exactly once and report negative Linux errnos.
+/// A read that ends before the requested bytes is the stream's own EOF
+/// errno: `-ERANGE` for `file`, `-EINVAL` for a `http`/`s3` body shorter
+/// than its range, `-EINVAL` for an `nbd` request past the export end.
+///
+/// Streams are shared read-only by every view of one import destination, so
+/// they are `Send + Sync`; `read` takes `&self` and each extent is an
+/// independent positional read.
 pub trait SourceStream: std::fmt::Debug + Send + Sync {
     /// Establish the stream; `-errno` on failure.
     fn open(&mut self) -> Result<(), i32>;
@@ -130,19 +161,45 @@ pub trait SourceStream: std::fmt::Debug + Send + Sync {
 
     /// Read `extents` (offset, length) in list order into `out`, whose
     /// length must equal the sum of the extent lengths. A short read or EOF
-    /// at any point clears `out` and is `-ERANGE`; any other read error is
-    /// `-errno` (`-EIO`, `-EISDIR`, ...). A zero-length extent is a no-op.
+    /// at any point clears `out` and reports the stream's EOF errno (see the
+    /// trait documentation); any other read error is `-errno` (`-EIO`,
+    /// `-EISDIR`, ...). A zero-length extent is a no-op.
     fn read(&self, extents: &[(u64, u64)], out: &mut [u8]) -> Result<(), i32>;
+
+    /// The ZEROED sub-intervals of the requested byte extents; every byte
+    /// outside them is DATA. The default reports none, which is what `http`
+    /// and `s3` do (a byte range of a remote object has no hole
+    /// information); `file` reports its `SEEK_HOLE`/`SEEK_DATA` holes and
+    /// `nbd` its block-status zeroes. Errors are ignored by the `raw` codec
+    /// (stock ignores the sparse-listing errno of every stream), so a
+    /// failing stream simply reads as all DATA.
+    fn list_sparse(&self, _extents: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, i32> {
+        Ok(Vec::new())
+    }
 
     /// Release the stream; always 0.
     fn close(&mut self) -> i32;
 }
 
+/// What the caller knows when a source is opened: the monitor config-key
+/// lookup the `s3` stream resolves `config://` credential references with.
+///
+/// rbd-ffi implements this for its `MonCommand` over the **destination**
+/// cluster handle, so there is one mon-command path, not two.
+pub trait OpenContext {
+    /// The raw value of one monitor config key, as bytes and without
+    /// trimming; `-ENOENT` when the key does not exist.
+    fn config_key_get(&self, key: &str) -> Result<Vec<u8>, i32>;
+}
+
 /// Build the stream of one revision spec object. `-EINVAL` when its
 /// `stream` key is missing or not an object, the stream `type` is absent or
-/// not a string, or a `file` stream has no string `file_path`; `-ENOSYS`
-/// for `http`, `s3`, `nbd` and unknown types.
-pub fn build_stream(revision: &Value) -> Result<Box<dyn SourceStream>, i32> {
+/// not a string, or a stream's own keys are missing or mistyped; `-ENOSYS`
+/// for an unknown stream type.
+pub fn build_stream(
+    revision: &Value,
+    context: &dyn OpenContext,
+) -> Result<Box<dyn SourceStream>, i32> {
     let stream = revision.get("stream").ok_or(EINVAL)?;
     if !stream.is_object() {
         return Err(EINVAL);
@@ -155,6 +212,15 @@ pub fn build_stream(revision: &Value) -> Result<Box<dyn SourceStream>, i32> {
                 .and_then(Value::as_str)
                 .ok_or(EINVAL)?;
             Ok(Box::new(file::FileStream::new(path)))
+        }
+        "http" => {
+            let url = stream.get("url").and_then(Value::as_str).ok_or(EINVAL)?;
+            Ok(Box::new(http::HttpStream::new(url)))
+        }
+        "s3" => Ok(Box::new(s3::S3Stream::from_spec(stream, context)?)),
+        "nbd" => {
+            let uri = stream.get("uri").and_then(Value::as_str).ok_or(EINVAL)?;
+            Ok(Box::new(nbd_stream::NbdStream::new(uri)))
         }
         _ => Err(ENOSYS),
     }
@@ -176,19 +242,41 @@ pub struct Source {
 impl Source {
     /// Build and open every revision stream and parse all metadata from the
     /// source spec. Every structural failure is a prepare error.
-    pub fn open(spec: &str) -> Result<Self, OpenError> {
+    ///
+    /// `context` supplies the monitor config-key lookup for `s3`
+    /// `config://` credentials. `expected_size` is the size the destination
+    /// recorded at prepare for an execute-time reopen (`None` at prepare,
+    /// where the source defines the size): a source whose HEAD size changed
+    /// since then is refused `-EIO` with a `WARNING` line naming both sizes,
+    /// never imported silently truncated or extended.
+    pub fn open(
+        spec: &str,
+        context: &dyn OpenContext,
+        expected_size: Option<u64>,
+    ) -> Result<Self, OpenError> {
         let root = spec::parse_root(spec).map_err(OpenError)?;
         let ty = root
             .get("type")
             .and_then(Value::as_str)
             .ok_or(OpenError(EINVAL))?;
         let kind = match ty {
-            "raw" => raw::RawSource::open(&root).map(Kind::Raw),
-            "qcow" => qcow::QcowSource::open(&root).map(Kind::Qcow),
+            "raw" => raw::RawSource::open(&root, context).map(Kind::Raw),
+            "qcow" => qcow::QcowSource::open(&root, context).map(Kind::Qcow),
             _ => Err(ENOSYS),
         }
         .map_err(OpenError)?;
-        Ok(Self { kind })
+        let source = Self { kind };
+        if let Some(expected) = expected_size {
+            let actual = source.image_size(CEPH_NOSNAP).map_err(OpenError)?;
+            if actual != expected {
+                diag!(
+                    "WARNING migration source HEAD size changed at reopen: prepared {expected} \
+                     bytes, now {actual} bytes"
+                );
+                return Err(OpenError(EIO));
+            }
+        }
+        Ok(source)
     }
 
     /// The snapshots, ids ascending; HEAD is not a snapshot.
@@ -218,18 +306,43 @@ impl Source {
     }
 
     /// The per-revision sparse deltas of the requested ids over the
-    /// requested image extents, ids ascending with HEAD last. Each
-    /// requested revision is compared with the previous requested one
-    /// (the empty baseline for the first). `-ENOENT` for an unknown
-    /// requested id.
+    /// requested image regions, ids ascending with HEAD last. `regions` are
+    /// `(start, end)` byte intervals, not the `(offset, length)` extents of
+    /// [`Source::read`]; the codecs convert once where they meet the stream
+    /// seam's `(offset, length)` extents. Each requested revision is
+    /// compared with the previous requested one (the empty baseline for the
+    /// first). `-ENOENT` for an unknown requested id.
     pub fn list_snaps(
         &self,
-        extents: &[(u64, u64)],
+        regions: &[(u64, u64)],
         snap_ids: &[u64],
     ) -> Result<Vec<RevisionDelta>, i32> {
         match &self.kind {
-            Kind::Raw(raw) => raw.list_snaps(extents, snap_ids),
-            Kind::Qcow(qcow) => qcow.list_snaps(extents, snap_ids),
+            Kind::Raw(raw) => raw.list_snaps(regions, snap_ids),
+            Kind::Qcow(qcow) => qcow.list_snaps(regions, snap_ids),
+        }
+    }
+
+    /// The ZEROED byte intervals of one revision over its whole size, offset
+    /// ascending; every byte outside them is DATA. This is the read-side
+    /// view of the sparse seam: the import execute path copies only the DATA
+    /// intervals and writes zeroes elsewhere, so a hole never becomes a
+    /// written destination object.
+    ///
+    /// A `raw` revision reports its stream's holes (`file`
+    /// `SEEK_HOLE`/`SEEK_DATA`, `nbd` block-status zeroes; `http`/`s3`
+    /// none). A `qcow` revision reports none because its own read path
+    /// already resolves every cluster from the L2 tables and never reads an
+    /// unallocated or zero-flagged cluster. `-ENOENT` for an unknown id; a
+    /// failing stream listing is all DATA, never an error (spec: the sparse
+    /// errno of every stream is ignored).
+    pub fn zeroed_extents(&self, snap_id: u64) -> Result<Vec<(u64, u64)>, i32> {
+        match &self.kind {
+            Kind::Raw(raw) => raw.zeroed_extents(snap_id),
+            Kind::Qcow(qcow) => {
+                qcow.image_size(snap_id)?;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -266,6 +379,28 @@ pub(crate) fn zero_buffer(length: usize) -> Result<Vec<u8>, i32> {
     Ok(out)
 }
 
+/// The big-endian readers shared by the `qcow` and `nbd` codecs.
+pub(crate) fn be_u16(buf: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([buf[at], buf[at + 1]])
+}
+
+pub(crate) fn be_u32(buf: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+}
+
+pub(crate) fn be_u64(buf: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes([
+        buf[at],
+        buf[at + 1],
+        buf[at + 2],
+        buf[at + 3],
+        buf[at + 4],
+        buf[at + 5],
+        buf[at + 6],
+        buf[at + 7],
+    ])
+}
+
 /// Merge intervals into sorted, disjoint ones.
 pub(crate) fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut sorted: Vec<(u64, u64)> = intervals
@@ -300,6 +435,32 @@ pub(crate) fn intersect(intervals: &[(u64, u64)], region: &[(u64, u64)]) -> Vec<
             i += 1;
         } else {
             j += 1;
+        }
+    }
+    out
+}
+
+/// Subtract the sorted, disjoint `holes` from the sorted, disjoint
+/// `intervals`.
+pub(crate) fn subtract(intervals: &[(u64, u64)], holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut hole = 0usize;
+    for &(start, end) in intervals {
+        let mut at = start;
+        while hole < holes.len() && holes[hole].1 <= at {
+            hole += 1;
+        }
+        let mut probe = hole;
+        while probe < holes.len() && holes[probe].0 < end {
+            let (hole_start, hole_end) = holes[probe];
+            if hole_start > at {
+                out.push((at, hole_start));
+            }
+            at = at.max(hole_end);
+            probe += 1;
+        }
+        if at < end {
+            out.push((at, end));
         }
     }
     out
@@ -347,7 +508,7 @@ pub(crate) fn requested_positions(chain_ids: &[u64], ids: &[u64]) -> Result<Vec<
 pub(crate) fn uuid_string() -> String {
     let mut bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut bytes);
-    let hex = hex::encode(bytes);
+    let hex = crate::hex::encode(&bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &hex[0..8],
@@ -399,7 +560,7 @@ mod tests {
 
     /// Assert that `Source::open` fails with exactly `errno`.
     fn assert_open_errno(spec: &str, errno: i32) {
-        let OpenError(actual) = Source::open(spec).expect_err("open must fail");
+        let OpenError(actual) = testutil::open(spec).expect_err("open must fail");
         assert_eq!(actual, errno, "spec: {spec}");
     }
 
@@ -428,9 +589,15 @@ mod tests {
             (r#"5"#, EINVAL),
             (r#"{"file_path":"x"}"#, EINVAL),
             (r#"{"type":5}"#, EINVAL),
-            (r#"{"type":"http"}"#, ENOSYS),
-            (r#"{"type":"s3"}"#, ENOSYS),
-            (r#"{"type":"nbd"}"#, ENOSYS),
+            // A `http` stream needs a string `url`.
+            (r#"{"type":"http"}"#, EINVAL),
+            (r#"{"type":"http","url":5}"#, EINVAL),
+            // An `s3` stream needs `url`, `access_key` and `secret_key`.
+            (r#"{"type":"s3"}"#, EINVAL),
+            (r#"{"type":"s3","url":"http://h/x"}"#, EINVAL),
+            // An `nbd` stream needs a string `uri`.
+            (r#"{"type":"nbd"}"#, EINVAL),
+            (r#"{"type":"nbd","uri":5}"#, EINVAL),
             (r#"{"type":"ftp"}"#, ENOSYS),
         ] {
             let spec = format!(r#"{{"type":"raw","stream":{stream}}}"#);
@@ -454,12 +621,72 @@ mod tests {
     }
 }
 
+/// Big-endian pokes for the qcow fixtures: shared by this crate's tests and
+/// the rbd-ffi import tests, which enable the `migration-testkit` feature.
+#[cfg(any(test, feature = "migration-testkit"))]
+pub fn be16_at(buf: &mut [u8], offset: usize, value: u16) {
+    buf[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+}
+
+#[cfg(any(test, feature = "migration-testkit"))]
+pub fn be32_at(buf: &mut [u8], offset: usize, value: u32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+#[cfg(any(test, feature = "migration-testkit"))]
+pub fn be64_at(buf: &mut [u8], offset: usize, value: u64) {
+    buf[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
-    //! Shared helpers for the codec unit tests: unique temp dirs and qcow
-    //! byte builders (the spec's vectors build the bytes themselves).
+    //! Shared helpers for the codec unit tests: unique temp dirs, qcow byte
+    //! builders, the test open context and the hard test deadline.
 
     use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::journal_backend::ENOENT;
+    use crate::migration_source::{OpenContext, OpenError, Source};
+
+    /// The open context of the tests: the configured config keys.
+    #[derive(Default)]
+    pub(crate) struct TestContext {
+        pub(crate) keys: Vec<(String, Vec<u8>)>,
+    }
+
+    impl OpenContext for TestContext {
+        fn config_key_get(&self, key: &str) -> Result<Vec<u8>, i32> {
+            self.keys
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+                .ok_or(ENOENT)
+        }
+    }
+
+    /// Open a source spec at prepare (no config keys, no expected size).
+    pub(crate) fn open(spec: &str) -> Result<Source, OpenError> {
+        Source::open(spec, &TestContext::default(), None)
+    }
+
+    /// Run one test body with a hard deadline; a body that overruns panics
+    /// with a loud `WARNING TIMEOUT` line instead of hanging the suite.
+    pub(crate) fn deadline<T: Send + 'static>(
+        name: &str,
+        seconds: u64,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(body());
+        });
+        match receiver.recv_timeout(Duration::from_secs(seconds)) {
+            Ok(value) => value,
+            Err(_) => panic!("WARNING TIMEOUT test {name} exceeded {seconds}s"),
+        }
+    }
 
     /// A unique temp dir for one test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -496,17 +723,7 @@ pub(crate) mod testutil {
         path.to_str().expect("utf-8 path").to_owned()
     }
 
-    pub fn be16_at(buf: &mut [u8], offset: usize, value: u16) {
-        buf[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
-    }
-
-    pub fn be32_at(buf: &mut [u8], offset: usize, value: u32) {
-        buf[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
-    }
-
-    pub fn be64_at(buf: &mut [u8], offset: usize, value: u64) {
-        buf[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
-    }
+    pub(crate) use super::{be16_at, be32_at, be64_at};
 
     /// Spec vector 4: a 2048-byte qcow2 file, `cluster_bits` 9, `size`
     /// 4096, `l1_size` 1, L1 at 512 -> L2 at 1024, L2 entry 0 = 1536,

@@ -7,7 +7,9 @@
 //! check never commits a WAL cut (`--accept-wal-loss`) or a new epoch. Memory grows with the blocks the mount writes
 //! (the post-replay checkpoint): a tool, never the OSD.
 
-use super::{BlockDev, Completion, Geometry, IoBuf, Nanos, Op, Rejected, Submit, SubmitError};
+use super::{
+    BlockDev, Completion, Geometry, IoBuf, Nanos, OldestIo, Op, Rejected, Submit, SubmitError,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -29,6 +31,12 @@ pub struct CowDev<D: BlockDev> {
 }
 
 impl<D: BlockDev> CowDev<D> {
+    /// The wrapped device (tests).
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &D {
+        &self.inner
+    }
+
     pub fn new(inner: D, over: Overlay) -> CowDev<D> {
         let g = inner.geometry();
         CowDev {
@@ -61,6 +69,15 @@ impl<D: BlockDev> CowDev<D> {
 impl<D: BlockDev> BlockDev for CowDev<D> {
     type Buf = D::Buf;
 
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn rmw_domain(&self) -> u64 {
+        self.inner.rmw_domain()
+    }
+    fn note_pass(&mut self, now: Nanos) {
+        self.inner.note_pass(now);
+    }
     fn geometry(&self) -> Geometry {
         self.inner.geometry()
     }
@@ -76,6 +93,15 @@ impl<D: BlockDev> BlockDev for CowDev<D> {
     fn try_alloc_io_uninit(&mut self, len: usize) -> Option<Self::Buf> {
         self.inner.try_alloc_io_uninit(len)
     }
+    fn try_alloc_staging(&mut self, len: usize) -> Result<Self::Buf, Option<u64>> {
+        self.inner.try_alloc_staging(len)
+    }
+    fn recycles_io_bufs(&self) -> bool {
+        self.inner.recycles_io_bufs()
+    }
+    fn io_buf_release_epoch(&self) -> Option<u64> {
+        self.inner.io_buf_release_epoch()
+    }
     fn release_pooled(&mut self) {
         self.inner.release_pooled()
     }
@@ -85,8 +111,8 @@ impl<D: BlockDev> BlockDev for CowDev<D> {
     fn alloc_buf_ram_uninit(&mut self, len: usize) -> Self::Buf {
         self.inner.alloc_buf_ram_uninit(len)
     }
-    fn trim_ram(&mut self) {
-        self.inner.trim_ram()
+    fn trim_ram(&mut self, consumer: u32, budget: u64) {
+        self.inner.trim_ram(consumer, budget)
     }
     fn view_buf(&mut self, data: &bytes::Bytes) -> Option<Self::Buf> {
         self.inner.view_buf(data)
@@ -96,6 +122,12 @@ impl<D: BlockDev> BlockDev for CowDev<D> {
     }
     fn queue_depth(&self) -> usize {
         self.inner.queue_depth()
+    }
+    fn in_flight(&self) -> usize {
+        self.inner.in_flight()
+    }
+    fn oldest_in_flight(&self) -> Option<OldestIo> {
+        self.inner.oldest_in_flight()
     }
     fn submit_write(&mut self, lba: u64, buf: Self::Buf, tag: u64) -> Submit<Self::Buf> {
         let n = (buf.len() / self.lba) as u64;
@@ -109,8 +141,12 @@ impl<D: BlockDev> BlockDev for CowDev<D> {
         self.done.push(Completion {
             tag,
             op: Op::Write,
+            lba,
             result: Ok(()),
             buf: Some(buf),
+            // served by this decorator, no device command behind it
+            latency_ns: 0,
+            device_latency_ns: 0,
         });
         Ok(())
     }
@@ -130,6 +166,11 @@ impl<D: BlockDev> BlockDev for CowDev<D> {
             self.inner.wait_hint()
         } else {
             Some(std::time::Duration::ZERO)
+        }
+    }
+    fn wait_completion(&mut self, max: std::time::Duration) {
+        if self.done.is_empty() {
+            self.inner.wait_completion(max);
         }
     }
     /// Read-only view: no runtime deallocate (`dealloc_limits` is off, the store never trims through it).
@@ -194,8 +235,11 @@ impl<D: BlockDev> CowDev<D> {
         self.done.push(Completion {
             tag,
             op,
+            lba,
             result: Ok(()),
             buf: None,
+            latency_ns: 0,
+            device_latency_ns: 0,
         });
         Ok(())
     }

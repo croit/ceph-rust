@@ -17,14 +17,15 @@
 //! (`Action::SubWritesAborted`, `flow_aborted`) and its credit returns then; a map returns the credits of PGs that left
 //! the core (`flow_after_map`). There is no expiry timer. Perf dump (`osd`) shows the lanes with requests waiting for
 //! credit and the age of the oldest credit (`repop_credit_blocked_lanes`, `repop_credit_oldest_ms`): a leaked credit
-//! would show as an age that only grows.
+//! would show as an age that only grows. `dump_peer_links` adds, per peer OSD, the credits still out and the age of the
+//! oldest one next to the output still queued on the cluster link to it.
 use crate::backend::Backend;
 use crate::osd::{FastMap, Osd};
 use crate::xcore::DataX;
 use denc::types::{PgT, SpgT};
 use messages::Segments;
 use peering::Body;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 /// Receiver window per physical shard (`ingress`): the budgets of all croit-flashstore-osd peers must fit into it.
@@ -252,6 +253,18 @@ impl Flow {
     /// When the oldest credit still out was charged.
     fn oldest(&self) -> Option<Duration> {
         self.sent.values().map(|s| s.at).min()
+    }
+
+    /// Per peer: the credited requests still out (sent, unanswered) and when the oldest of them was charged. What the
+    /// `dump_peer_links` part of this core reports as in flight and their age; allocates, admin path only.
+    pub(crate) fn out_by_peer(&self) -> BTreeMap<i32, (usize, Duration)> {
+        let mut m: BTreeMap<i32, (usize, Duration)> = BTreeMap::new();
+        for (k, s) in self.sent.iter() {
+            let e = m.entry(k.0).or_insert((0, s.at));
+            e.0 += 1;
+            e.1 = e.1.min(s.at);
+        }
+        m
     }
 }
 

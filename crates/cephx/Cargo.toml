@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 croit GmbH
 # SPDX-FileContributor: Martin Verges, croit GmbH
 # SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -7,7 +7,7 @@
 name = "cephx"
 version.workspace = true
 edition.workspace = true
-license = "MPL-2.0"
+license = "MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only"
 publish.workspace = true
 
 [lints]
@@ -21,3 +21,4 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 proptest = "1.12.0"
+wirefuzz-kit = { path = "../wirefuzz-kit" }

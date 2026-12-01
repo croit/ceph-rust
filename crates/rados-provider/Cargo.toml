@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 croit GmbH
+# SPDX-FileContributor: Martin Verges, croit GmbH
+[package]
+name = "rados-provider"
+version.workspace = true
+edition.workspace = true
+license = "MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only"
+publish.workspace = true
+description = "Run-time librados provider resolver and C++ bufferlist helper shared by the FFI adapters"
+
+[features]
+# `ceph::bufferlist` reader/builder over the loaded librados (C++ ABI layers).
+cxx = ["dep:diag", "dep:gnucxx"]
+
+[lints]
+workspace = true
+
+[dependencies]
+diag = { path = "../diag", optional = true }
+gnucxx = { version = "0.0.0", path = "../gnucxx", optional = true }
+libc = "0.2.191"

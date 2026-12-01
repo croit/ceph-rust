@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -39,19 +39,18 @@ fn frame_header(e: &mut Encoder, byte: u8, header_len: usize) -> Vec<u8> {
     w
 }
 
+fn write(loan: &mut SecureRxBuffer, chunk: &[u8]) {
+    for (slot, byte) in loan.spare_capacity_mut().iter_mut().zip(chunk) {
+        slot.write(*byte);
+    }
+    // SAFETY: the complete next chunk was initialized above; no writer remains.
+    unsafe { loan.commit_initialized(chunk.len()) };
+}
+
 fn fill(loan: &mut SecureRxBuffer, wire: &[u8]) {
     assert_eq!(wire.len(), loan.remaining());
-    for (i, chunk) in wire.chunks(4093).enumerate() {
-        if i % 2 == 0 {
-            for (slot, byte) in loan.spare_capacity_mut().iter_mut().zip(chunk) {
-                slot.write(*byte);
-            }
-            // SAFETY: the complete next chunk was initialized above; no writer remains.
-            unsafe { loan.commit_initialized(chunk.len()) };
-        } else {
-            loan.recv_buf()[..chunk.len()].copy_from_slice(chunk);
-            loan.commit(chunk.len());
-        }
+    for chunk in wire.chunks(4093) {
+        write(loan, chunk);
     }
     assert_eq!(loan.remaining(), 0);
 }
@@ -74,7 +73,10 @@ fn secure_transport_loan_preserves_allocation_authentication_and_following_nonce
         assert_eq!(d.secure_want(), first.len() - prefix);
         let expected_append = d.recv_buf(1).as_ptr();
         let mut loan = d.secure_take().unwrap();
-        assert_eq!(loan.recv_buf().as_ptr(), expected_append);
+        assert_eq!(
+            loan.spare_capacity_mut().as_ptr().cast::<u8>(),
+            expected_append
+        );
         let allocation = expected_append as usize - prefix;
         assert_eq!(d.secure_want(), 0);
         assert!(d.secure_take().is_none());
@@ -240,8 +242,7 @@ fn positive_loan_receive_progress_refreshes_idle_timeout_without_early_delivery(
         for (progress, timer) in [(t(6), t(8)), (t(10), t(13))] {
             let n = 4093;
             if let Some(loan) = secure.as_mut() {
-                loan.recv_buf()[..n].copy_from_slice(&wire[pos..pos + n]);
-                loan.commit(n);
+                write(loan, &wire[pos..pos + n]);
             } else {
                 let (v, sum) = crc.as_mut().unwrap();
                 v.extend_from_slice(&wire[pos..pos + n]);

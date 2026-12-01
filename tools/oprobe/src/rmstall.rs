@@ -6,6 +6,7 @@
 //! (before / during / after the delete) and the slowest ops with their offset from the delete command, to correlate with
 //! OSD-side counters. See `HELP` and doc/perf/pg-remove-stall-20261023.md.
 
+use crate::Failure;
 use crate::client::{Opts, Probe};
 use crate::omapbench::{Hist, MAX_CLIENTS, MAX_QD, Rng, flag, num, num_max, secs, take, target};
 use crate::script::ScriptMsg;
@@ -53,7 +54,6 @@ fn worker(
     stop: Arc<AtomicBool>,
 ) -> Result<Vec<Samp>, String> {
     let mut p = Probe::connect(o)?;
-    p.idle_sleep = Duration::from_micros(100);
     let pid = p
         .osdmap()
         .pool_id_by_name(&c.pool)
@@ -163,7 +163,7 @@ fn render(wins: &[Win], del_rtt_ms: f64, top: &[Top], tl: &[Hist], fmt: outfmt::
 }
 
 /// Entry point of `oprobe rmstall ...` (`a` = remaining args, `pool` = the global -p).
-pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, false)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -186,15 +186,15 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     let ntop: usize = num(&mut a, "--top", 12)?;
     let keep = flag(&mut a, "--keep");
     if let Some(x) = a.first() {
-        return Err(format!("rmstall: unknown argument '{x}'"));
+        return Err(Failure::Usage(format!("rmstall: unknown argument '{x}'")));
     }
     if c.objs == 0 || c.qd == 0 || clients == 0 || c.write_pct > 100 || c.size == 0 {
-        return Err(
+        return Err(Failure::Usage(
             "rmstall: --objs, --qd, --clients, --size must be > 0, --write-pct <= 100".into(),
-        );
+        ));
     }
     let c = Arc::new(c);
-    let mut mon = Probe::connect(o.clone())?;
+    let mut mon = Probe::connect(o.clone()).map_err(Failure::Runtime)?;
     let t0 = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
     let hs: Vec<_> = (0..clients)

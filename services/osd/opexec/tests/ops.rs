@@ -7,13 +7,14 @@
 //! parking, watch/notify, pgnls.
 mod common;
 use common::*;
-use denc::types::{EntityAddr, Hobject, OsdReqId, SnapId};
+use denc::types::{EntityAddr, Hobject, OsdReqId, SnapId, UTime};
 use opexec::{ClientReq, Engine, Out};
 use opwire::{
     MOSDOpReply, NOSNAP, OsdOp, PgNlsResponse, SNAPDIR,
     consts::{notify as nop, watch_op},
     errno, flag as mflag,
 };
+use peering::snaps::iv_from_pairs;
 use replwire::{ObjectInfo, SnapSet};
 
 fn go(pg: &mut TPg, eng: &mut Engine, tid: u64, op: opwire::MOSDOp) -> MOSDOpReply {
@@ -23,18 +24,6 @@ fn go(pg: &mut TPg, eng: &mut Engine, tid: u64, op: opwire::MOSDOp) -> MOSDOpRep
 
 fn mk(oid: &str, ops: Vec<OsdOp>) -> opwire::MOSDOp {
     mkop(oid.as_bytes(), ops)
-}
-
-fn head(oid: &str) -> Hobject {
-    let mut h = Hobject::new(
-        oid.as_bytes(),
-        SnapId::NOSNAP,
-        0x1234_5678,
-        POOL as i64,
-        b"",
-    );
-    h.set_key(b"");
-    h
 }
 
 fn state(pg: &TPg, oid: &str) -> (ObjectInfo, SnapSet) {
@@ -235,7 +224,7 @@ fn failed_write_logs_error_entry_and_dup_repeats_error() {
 
 fn with_snapc(mut op: opwire::MOSDOp, seq: u64, snaps: &[u64]) -> opwire::MOSDOp {
     op.snap_seq = seq;
-    op.snaps = snaps.to_vec();
+    op.snaps = snaps.into();
     op
 }
 
@@ -319,6 +308,76 @@ fn clone_on_write_and_snap_reads() {
     let mut w = mk("s", vec![OsdOp::write(0, b"x".to_vec())]);
     w.snapid = 3;
     assert_eq!(go(&mut pg, &mut eng, 8, w).result, -errno::EINVAL);
+}
+
+#[test]
+fn write_deltas_are_the_logical_num_bytes_changes() {
+    // spec replication.md 5.4 "Stats of clones": the delta a write hands to the PG is the head's size change plus the
+    // clones' unique-byte change, so a clone made by a 2-byte overwrite adds 2, not the clone's full 8 bytes.
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    go(
+        &mut pg,
+        &mut eng,
+        1,
+        mk("s", vec![OsdOp::write(0, b"AAAAAAAA".to_vec())]),
+    );
+    let w = with_snapc(mk("s", vec![OsdOp::write(0, b"BB".to_vec())]), 3, &[3]);
+    go(&mut pg, &mut eng, 2, w);
+    // a second clone for snap 6: its overlap is the whole head minus this write, the older clone keeps its own
+    let w = with_snapc(mk("s", vec![OsdOp::write(0, b"CC".to_vec())]), 6, &[6]);
+    go(&mut pg, &mut eng, 3, w);
+    assert_eq!(pg.bytes, vec![8, 2, 2]);
+    // each clone creation counts once in `num_object_clones`
+    assert_eq!(pg.clones, vec![0, 1, 1]);
+    // the deltas add up to the state's logical bytes: head 8 + clone 3 unique 2 + clone 6 unique 2
+    let (oi, ss) = state(&pg, "s");
+    let unique: u64 = ss
+        .clones
+        .iter()
+        .map(|c| {
+            let shared: u64 = ss.clone_overlap[c].values().sum();
+            ss.clone_size[c] - shared
+        })
+        .sum();
+    assert_eq!(pg.bytes.iter().sum::<i64>(), (oi.size + unique) as i64);
+    assert_eq!(oi.size + unique, 12);
+}
+
+#[test]
+fn fast_path_growth_and_delete_keep_num_bytes_exact() {
+    // adr 0781 review: a growing plain overwrite takes the fast path; its delta is the growth, so a later delete
+    // brings the sum back to the start value (never negative)
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    go(
+        &mut pg,
+        &mut eng,
+        1,
+        mk("g", vec![OsdOp::write(0, vec![1; 4096])]),
+    );
+    go(
+        &mut pg,
+        &mut eng,
+        2,
+        mk("g", vec![OsdOp::write(4096, vec![2; 4096])]),
+    );
+    assert!(eng.c.fast_writes >= 1, "grow took the fast path");
+    assert_eq!(pg.bytes, vec![4096, 4096]);
+    assert_eq!(
+        go(&mut pg, &mut eng, 3, mk("g", vec![OsdOp::delete()])).result,
+        0
+    );
+    assert_eq!(pg.bytes.iter().sum::<i64>(), 0);
+    assert!(
+        pg.bytes
+            .iter()
+            .scan(0i64, |a, d| {
+                *a += d;
+                Some(*a)
+            })
+            .all(|v| v >= 0)
+    );
 }
 
 #[test]
@@ -409,6 +468,88 @@ fn delete_with_clones_whiteouts_and_rollback() {
     let resp: PgNlsResponse = denc::from_slice(&r.ops[0].outdata).unwrap();
     assert_eq!(resp.entries.len(), 1);
     assert_eq!(r.result, 1);
+}
+
+#[test]
+fn removed_snaps_view_feeds_the_snapc_filter_and_the_rollback_only() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    // a snapshot the mon still has: the next write clones
+    assert_eq!(
+        go(
+            &mut pg,
+            &mut eng,
+            1,
+            mk("o", vec![OsdOp::write(0, b"a".to_vec())])
+        )
+        .result,
+        0
+    );
+    let w = with_snapc(mk("o", vec![OsdOp::write(0, b"b".to_vec())]), 5, &[5]);
+    assert_eq!(go(&mut pg, &mut eng, 2, w).result, 0);
+    assert_eq!(state(&pg, "o").1.clones, vec![SnapId(5)]);
+    // the mon removes snaps 5 and 6: the map queues them, the trimmer has not run
+    pg.removed = iv_from_pairs(&[(5, 2)]);
+    pg.removed_calls.set(0);
+    // a write without a snapc filters nothing: it never asks for the view
+    assert_eq!(
+        go(
+            &mut pg,
+            &mut eng,
+            3,
+            mk("o", vec![OsdOp::write(0, b"c".to_vec())])
+        )
+        .result,
+        0
+    );
+    assert_eq!(
+        pg.removed_calls.get(),
+        0,
+        "a plain write asked for the removed snaps"
+    );
+    // a write whose snapc still names a removed snap asks once and drops it: no clone of the removed snap
+    let w = with_snapc(mk("o", vec![OsdOp::write(0, b"d".to_vec())]), 6, &[6]);
+    assert_eq!(go(&mut pg, &mut eng, 4, w).result, 0);
+    assert_eq!(pg.removed_calls.get(), 1);
+    let (_, ss) = state(&pg, "o");
+    assert_eq!(ss.seq, 6);
+    assert_eq!(ss.clones, vec![SnapId(5)], "the removed snap made a clone");
+    // a ROLLBACK carries no client snapc: the message's ROLLBACK is what lets the view reach the executor, which
+    // resolves the target through it (the clone of the removed snap is not restored: the head is deleted)
+    let r = go(&mut pg, &mut eng, 5, mk("o", vec![OsdOp::rollback(5)]));
+    assert_eq!(r.result, 0);
+    assert_eq!(pg.removed_calls.get(), 2);
+    let (oi, _) = state(&pg, "o");
+    assert!(
+        oi.is_whiteout() && oi.size == 0,
+        "rollback restored a removed snap"
+    );
+}
+
+/// OPEX-2: an exclusive CREATE of a present object answers EEXIST whatever its indata says; the malformed legacy
+/// category only rejects a create of an object that does not exist.
+#[test]
+fn create_excl_checks_existence_before_the_legacy_category() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    // shorter than the legacy category's 4-byte length prefix: does not decode
+    let malformed = || {
+        let mut o = OsdOp::create(true);
+        o.indata = bytes::Bytes::from_static(b"abc");
+        o
+    };
+    assert_eq!(
+        go(&mut pg, &mut eng, 1, mk("c", vec![OsdOp::create(false)])).result,
+        0
+    );
+    assert_eq!(
+        go(&mut pg, &mut eng, 2, mk("c", vec![malformed()])).result,
+        -errno::EEXIST
+    );
+    assert_eq!(
+        go(&mut pg, &mut eng, 3, mk("d", vec![malformed()])).result,
+        -errno::EINVAL
+    );
 }
 
 #[test]
@@ -568,7 +709,7 @@ fn parked_until_active_and_degraded_until_recovered() {
         features: 0,
     };
     eng.on_op(&mut pg, req);
-    eng.reset();
+    eng.reset(released(&pg), |_| {});
     assert!(eng.take_out().is_empty());
     pg.active = true;
     eng.retry(&mut pg);
@@ -603,7 +744,7 @@ fn interval_change_requeues_inflight_writes() {
     assert_eq!(eng.in_flight(), 2);
     assert!(eng.take_out().is_empty());
     pg.done.clear();
-    eng.reset();
+    eng.reset(released(&pg), |_| {});
     assert_eq!(eng.in_flight(), 0);
     assert!(eng.has_parked());
     eng.retry(&mut pg);
@@ -843,6 +984,8 @@ fn pg_listing_rejects_cursor_below_pg_start() {
                 op.indata = bytes::Bytes::from(e.into_vec());
             }
             op.op = opcode;
+            // like the engine: every store read of a PG op is non-blocking
+            opexec::ObjView::ov_nb_begin(&pg);
             let result = pg_ops(
                 &pg,
                 spg,
@@ -853,6 +996,7 @@ fn pg_listing_rejects_cursor_below_pg_start() {
                 std::slice::from_mut(&mut op),
                 &mut PgLsRun::default(),
             );
+            opexec::ObjView::ov_nb_end(&pg);
             let expected = if matches!(opcode, code::PGLS | code::PGLS_FILTER) {
                 1
             } else {
@@ -924,6 +1068,8 @@ fn legacy_pgls_keeps_exact_namespace_and_max_end() {
                 OsdOp::pgnls(10, &Hobject::MIN())
             };
             op.op = opcode;
+            // like the engine: every store read of a PG op is non-blocking
+            opexec::ObjView::ov_nb_begin(&pg);
             let result = pg_ops(
                 &pg,
                 pg.spg,
@@ -934,6 +1080,7 @@ fn legacy_pgls_keeps_exact_namespace_and_max_end() {
                 std::slice::from_mut(&mut op),
                 &mut PgLsRun::default(),
             );
+            opexec::ObjView::ov_nb_end(&pg);
             assert_eq!(result, Some(1));
             let page: PgLsResponse = denc::from_slice(&op.outdata).unwrap();
             assert_eq!(
@@ -1044,9 +1191,19 @@ fn reset_requeue_exceeds_cap_without_dropping() {
         // fill the gate directly through reset: park via on_op up to the cap, rest via a second engine round
         eng.on_op(&mut pg, req);
     }
-    eng.reset();
+    eng.reset(released(&pg), |_| {});
     pg.active = true;
     eng.retry(&mut pg);
+    for _ in 0..100 {
+        if !eng.runs_again() {
+            break;
+        }
+        eng.retry_woken(&mut pg, &peering::wake::WakeSet::NONE);
+    }
+    assert!(
+        !eng.runs_again(),
+        "reset requeue continuation did not finish"
+    );
     let mut outs = settle(&mut pg, &mut eng);
     let replies = outs
         .drain(..)
@@ -1540,40 +1697,10 @@ fn immutable_listing_view_reaches_executor_reply_without_mutation_or_copy() {
 }
 
 #[test]
-fn cold_omap_scan_falls_back_to_blocking_after_the_try_bound() {
-    // a working set the cache cannot hold must still finish: after MAX_SCAN_TRIES refused runs the op runs blocking
-    let mut pg = TPg::new();
-    let mut eng = engine(&pg);
-    let kv = std::collections::BTreeMap::from([(b"k".to_vec(), b"v".to_vec())]);
-    go(
-        &mut pg,
-        &mut eng,
-        1,
-        mk("a", vec![OsdOp::omap_set_vals(&kv)]),
-    );
-    pg.cold_scan.set(u32::MAX);
-    eng.on_op(&mut pg, scan_req(10, "a"));
-    let mut woken = 0;
-    let reply = loop {
-        let mut outs = settle(&mut pg, &mut eng);
-        if let Some(r) = reply_of(&mut outs, 1, 10) {
-            break r;
-        }
-        woken += 1;
-        assert!(woken < 1000, "never finished");
-        eng.retry_woken(&mut pg, &peering::wake::WakeSet::ALL);
-    };
-    assert_eq!(reply.result, 0);
-    assert!(!reply.ops[0].outdata.is_empty());
-    assert_eq!(eng.c.parked_scan, 64);
-    assert_eq!(woken, 64);
-}
-
-#[test]
 fn listing_refusals_with_progress_never_run_blocking_and_skip_the_load_batch_wait() {
-    // adr 0021 S8: a listing continues where its refused run stopped (scan memo): such a refusal is not charged against
-    // MAX_SCAN_TRIES (no blocking fallback even after hundreds of slices) and the op runs again on its next wake, even
-    // while other page loads are still in flight (its re-run repeats nothing)
+    // adr 0021 S8: a listing continues where its refused run stopped (scan memo): even after hundreds of slices it never
+    // runs blocking, and it runs again on its next wake, even while other page loads are still in flight (its re-run
+    // repeats nothing)
     let mut pg = TPg::new();
     let mut eng = engine(&pg);
     let kv = std::collections::BTreeMap::from([(b"k".to_vec(), b"v".to_vec())]);
@@ -1609,6 +1736,59 @@ fn listing_refusals_with_progress_never_run_blocking_and_skip_the_load_batch_wai
         "one wake per re-run, no wait for the pending loads"
     );
     assert_eq!(pg.scan_runs.get() - runs0, 301);
+}
+
+#[test]
+fn a_listing_parked_on_a_cold_leaf_sits_out_wakes_until_its_read_ahead_loaded() {
+    // adr 0818: a refused listing that made progress runs again on its next wake unless the store says it waits for its
+    // read-ahead (`ov_listing_ready`): it sits such wakes out, at most `MAX_SCAN_WAKES` (8) of them, and runs on a wake
+    // with no load pending without asking
+    let kv = std::collections::BTreeMap::from([(b"k".to_vec(), b"v".to_vec())]);
+    // (refusals, "not ready" answers, loads pending) -> (wakes, wake checks)
+    for (cold, unready, pending, wakes, asked) in [
+        (3u32, 2u32, true, 5u32, 5usize),
+        (1, 100, true, 9, 8),
+        (2, 100, false, 2, 0),
+    ] {
+        let mut pg = TPg::new();
+        let mut eng = engine(&pg);
+        go(
+            &mut pg,
+            &mut eng,
+            1,
+            mk("a", vec![OsdOp::omap_set_vals(&kv)]),
+        );
+        pg.cold_scan.set(cold);
+        pg.scan_progress.set(true);
+        pg.pending.set(pending);
+        pg.list_unready.set(unready);
+        let runs0 = pg.scan_runs.get();
+        eng.on_op(&mut pg, scan_req(10, "a"));
+        let mut woken = 0;
+        let reply = loop {
+            let mut outs = settle(&mut pg, &mut eng);
+            if let Some(r) = reply_of(&mut outs, 1, 10) {
+                break r;
+            }
+            woken += 1;
+            assert!(woken < 1000, "never finished");
+            eng.retry_woken(&mut pg, &peering::wake::WakeSet::ALL);
+        };
+        assert_eq!(reply.result, 0);
+        assert_eq!(
+            pg.scan_runs.get() - runs0,
+            cold + 1,
+            "case {cold}/{unready}/{pending}: runs"
+        );
+        assert_eq!(woken, wakes, "case {cold}/{unready}/{pending}: wakes");
+        let asked_keys = pg.list_ready_asked.borrow();
+        assert_eq!(
+            asked_keys.len(),
+            asked,
+            "case {cold}/{unready}/{pending}: wake checks"
+        );
+        assert!(asked_keys.iter().all(|k| *k == (1, 10)));
+    }
 }
 
 fn op_req(tid: u64, op: opwire::MOSDOp) -> ClientReq {
@@ -1686,6 +1866,44 @@ fn cold_scan_refused_while_draining_object_waiters_keeps_the_order() {
     );
     assert_eq!(reply_of(&mut outs, 1, 11).unwrap().result, 0);
     assert!(!eng.has_parked());
+}
+
+#[test]
+fn listing_cpu_yields_keep_priority_over_later_ordered_writer() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    go(
+        &mut pg,
+        &mut eng,
+        1,
+        mk("a", vec![OsdOp::omap_set_vals(&kv1(b"k1", b"old-value"))]),
+    );
+    pg.cold_scan.set(8);
+    pg.scan_progress.set(true);
+    eng.on_op(&mut pg, scan_req(10, "a"));
+    eng.on_op(
+        &mut pg,
+        op_req(
+            11,
+            mk("a", vec![OsdOp::omap_set_vals(&kv1(b"k1", b"new-value"))]),
+        ),
+    );
+    let entries = pg.entries.len();
+    for _ in 0..7 {
+        let mut outs = settle(&mut pg, &mut eng);
+        assert!(reply_of(&mut outs, 1, 10).is_none());
+        assert!(reply_of(&mut outs, 1, 11).is_none());
+        assert_eq!(
+            pg.entries.len(),
+            entries,
+            "writer overtook a yielded listing"
+        );
+        eng.retry_woken(&mut pg, &peering::wake::WakeSet::ALL);
+    }
+    eng.retry_woken(&mut pg, &peering::wake::WakeSet::ALL);
+    let mut outs = settle(&mut pg, &mut eng);
+    assert!(scan_saw(&mut outs, 10, b"old-value"));
+    assert_eq!(reply_of(&mut outs, 1, 11).unwrap().result, 0);
 }
 
 #[test]
@@ -2192,7 +2410,7 @@ fn interval_change_while_parked_on_cold_data_requeues_the_op_and_runs_it_once() 
     eng.on_op(&mut pg, opreq(1, "a", vec![OsdOp::write(100, vec![7; 50])]));
     eng.on_op(&mut pg, opreq(2, "b", vec![OsdOp::read(0, 10)]));
     assert!(settle(&mut pg, &mut eng).is_empty(), "parked");
-    eng.reset();
+    eng.reset(released(&pg), |_| {});
     assert!(eng.take_out().is_empty());
     assert!(eng.has_parked());
     // still cold after the new interval: parked again, nothing answered
@@ -2952,4 +3170,21 @@ fn notify_expiry_reports_its_timeout() {
         "missing notify timeout context: {stderr}"
     );
     assert_eq!(stderr.matches("WARNING TIMEOUT").count(), 1);
+}
+
+/// A clock past 2106 stays a 64-bit internal stamp (`Msg::now`): the write's local mtime keeps the true seconds and
+/// saturates at the u32 persisted boundary instead of wrapping into the past.
+#[test]
+fn msg_clock_past_2106_keeps_the_internal_time() {
+    let mut pg = TPg::new();
+    pg.wall = denc::types::Time::new(i64::from(u32::MAX) + 1, 500);
+    let mut eng = engine(&pg);
+    go(
+        &mut pg,
+        &mut eng,
+        1,
+        mk("clock", vec![OsdOp::writefull(vec![1; 4])]),
+    );
+    let (oi, _) = state(&pg, "clock");
+    assert_eq!(oi.local_mtime, UTime::new(u32::MAX, 500));
 }

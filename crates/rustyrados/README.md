@@ -1,5 +1,5 @@
 # rustyrados
-Experimental native Rust RADOS client, wire target pinned Ceph 21.1.2. Default features empty. License: MPL-2.0 (see COPYING-MPL-2.0 and adr/0164); Copyright croit GmbH and contributors. Release compatibility and performance are not yet qualified.
+Experimental native Rust RADOS client, wire target pinned Ceph 21.1.2. Default features empty. License: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only (see COPYING and adr/0164); Copyright croit GmbH and contributors. Release compatibility and performance are not yet qualified.
 
 The crate exports the single-owner, !Send/!Sync `ObjectQueue` (`ReadQueue` alias), owned immutable `Bytes` inputs/results, bounded admission/completion slots and stable request identity. Drivers authenticate frames, supply validated replicated acting-primary placement and transmit the exact dispatch TID. Queue credits exclude transport/codec storage and application-retained results.
 
@@ -19,4 +19,4 @@ Lab `oprobe/native-read` uses the native object engine and native OSD authorizer
 
 Remaining: automatic watch timers/reconnect, snapshot creation/control, enumeration/control API completion, map/full/pause/barrier recovery, bootstrap renewal/failover matrices, shared production object transport, mixed croit-flashstore-osd/target-platform/equal-resource performance gates. Dispatch/codec metadata still allocates; no allocation-free hot-path or speedup claim.
 
-Build01 affected checks: `cargo test -p rustyrados --locked`; `cargo test -p oprobe --features native-read --locked`. Specs/ADRs and evidence: (design doc: plan-rados-client.md - not included in this snapshot), (design doc: perf/rustyrados-osd-auth-2026-10-14.md - not included in this snapshot). C/C++ librados ABI, native RBD/KVM and RDMA remain separate scope.
+Build01 affected checks: `cargo test -p rustyrados --locked`; `cargo test -p oprobe --features native-read --locked`. Specs/ADRs and evidence: client plan, native OSD auth. C/C++ librados ABI, native RBD/KVM and RDMA remain separate scope.

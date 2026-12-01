@@ -16,13 +16,18 @@
 use crate::pg::{ASt, PSt, Pg, St};
 use crate::plog::{MissingSet, recompute_last_complete};
 use crate::scrub::SLICE_OBJECTS;
-use crate::scrubcmp::{EcGeom, ObjReport, compare_chunk, compare_chunk_ec};
-use crate::store::PgStoreOps;
+use crate::scrubcmp::{EcGeom, ObjReport, compare_chunk, compare_chunk_ec, same_group};
+use crate::store::{EcFpEvent, PgStoreOps, StoreReadError};
 use crate::types::*;
 use denc::types::{Hobject, PgShard, SpgT, UTime};
 use pgwire::state as pgs;
-use replwire::scrubmsgs::{MOSDRepScrub, MOSDRepScrubMap, MOSDScrubReserve, ScrubMap};
+use replwire::scrubmsgs::{
+    MOSDDedupEcFp, MOSDRepScrub, MOSDRepScrubMap, MOSDScrubReserve, ScrubMap,
+};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "scrubvfy.rs"]
+pub mod vfy;
 
 /// Scheduler inputs that only the OSD knows (load, windows, flags, recovery); set by `PgSet` before every tick.
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +44,10 @@ pub struct ScrubGate {
     pub noscrub: bool,
     /// Cluster / pool NODEEP_SCRUB.
     pub nodeep: bool,
+    /// Snap-trim queue length over all PGs of this OSD (`osd_scrub_queued_snaptrims_limit`, spec 12.1.3).
+    pub snaptrims: u64,
+    /// Local wall clock of the OSD host when the tick was built (the windows are evaluated with [`in_scrub_window`]).
+    pub time: LocalTime,
 }
 impl Default for ScrubGate {
     fn default() -> Self {
@@ -49,6 +58,8 @@ impl Default for ScrubGate {
             backoff: false,
             noscrub: false,
             nodeep: false,
+            snaptrims: 0,
+            time: LocalTime::default(),
         }
     }
 }
@@ -68,18 +79,34 @@ enum StartClass {
 /// May a scrub of `class` start now? `deep` selects the NOSCRUB / NODEEP_SCRUB flag that applies (spec scrub.md
 /// 12.1.7).
 fn start_allowed(c: &ScrubCfg, class: StartClass, deep: bool, g: ScrubGate) -> bool {
+    // osd_scrub_queued_snaptrims_limit: a long OSD-wide trim queue refuses the low urgencies (spec 12.1.3); the
+    // operator, repairing and must-repair paths keep bypassing it (12.1.7)
+    let snaptrim_ok = c.queued_snaptrims_limit == 0 || g.snaptrims <= c.queued_snaptrims_limit;
     match class {
         StartClass::Operator => true,
-        StartClass::AfterRepair => g.window && (c.during_recovery || !g.recovering),
+        StartClass::AfterRepair => g.window && snaptrim_ok && (c.during_recovery || !g.recovering),
         StartClass::Periodic => {
             g.window
                 && g.load
                 && !g.backoff
+                && snaptrim_ok
                 && (!deep || !g.nodeep)
                 && (deep || !g.noscrub)
                 && (c.during_recovery || !g.recovering)
         }
     }
+}
+
+/// Pause between two chunks of a running scrub (spec scrub.md 12.1.5): `osd_scrub_sleep` for every urgency; a
+/// `periodic_regular` scrub whose next chunk falls outside the allowed hour/weekday window waits
+/// `max(osd_scrub_sleep, osd_scrub_extended_sleep)` instead. Never applied before the first chunk (the caller arms it
+/// after one) and never aborts the scrub.
+fn chunk_sleep(c: &ScrubCfg, class: StartClass, must: bool, local: LocalTime) -> Mono {
+    let base = c.sleep;
+    if class != StartClass::Periodic || must || in_scrub_window(c, local) {
+        return base;
+    }
+    base.max(c.extended_sleep)
 }
 
 /// Deterministic 64-bit draw source (splitmix64): an explicit seed makes every scheduling draw reproducible.
@@ -131,14 +158,50 @@ struct Chunk {
     /// dropped, the range is scrubbed again with fewer objects.
     preempted: bool,
     built: bool,
+    /// A strict re-scrub of the range a client write interrupted: it blocks client writes for its whole life (own build
+    /// and replica wait, classic), so writes cannot re-enter and the re-scrub cannot loop (spec scrub.md 3.7).
+    strict: bool,
+    /// Objects client writes touched while this chunk waited for the replica maps: our map and the replicas' may hold
+    /// either version, so the chunk compares only the part before the first of them and the strict chunk that follows
+    /// re-scrubs the rest.
+    written: BTreeSet<Hobject>,
     cursor: Hobject,
+    /// The listing reached `end`: only the chunk's mapper check is left.
+    listed: bool,
     local: ScrubMap,
     /// Member keys ([`Pg::sp_members`]) whose map is outstanding / arrived.
     waiting: BTreeSet<i32>,
     maps: BTreeMap<i32, ScrubMap>,
+    /// The members' `up_from` when the requests went out: a drain entry matches only that replica incarnation (a
+    /// restarted replica dropped the request and never answers it).
+    up_from: BTreeMap<i32, u32>,
+    /// Source fingerprint messages of the data shards by shard (doc/spec/dedup-collection.md 12.4).
+    fps: BTreeMap<i8, MOSDDedupEcFp>,
+    mismatches: BTreeMap<i32, BTreeSet<Hobject>>,
+    local_mismatches: BTreeSet<Hobject>,
     t0: Mono,
     /// When our own map was complete (0 = not yet); the rest of the chunk waits for the peers' maps.
     t_built: Mono,
+    /// Last progress of the chunk (a map slice built, a peer map arrived): `osd_blocked_scrub_grace_period` measures
+    /// from here (spec scrub.md 3.8).
+    progress_at: Mono,
+    /// The blocked warning of the current stall was emitted (re-armed by the next progress).
+    warned: bool,
+}
+
+impl Chunk {
+    /// The chunk moved on (a map slice built, a requests round sent, a peer map arrived): a stall is measured from
+    /// here again and the blocked warning of the old stall is re-armed.
+    fn progress(&mut self, now: Mono) {
+        self.progress_at = now;
+        self.warned = false;
+    }
+
+    /// Own map complete, only replica maps outstanding: no local work is left, the chunk waits for the peers' replies
+    /// (structural, no duration; `dump_pgs` and tests).
+    fn stalled(&self) -> bool {
+        self.built && !self.preempted && !self.waiting.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -152,6 +215,9 @@ struct Session {
     req: Option<ScrubReq>,
     /// Which start gates this session observes (NOSCRUB / NODEEP_SCRUB abort a running periodic one).
     class: StartClass,
+    /// `must_scrub` urgency (invalid stats): a `periodic_regular` without it takes `osd_scrub_extended_sleep` when its
+    /// next chunk falls outside the window (spec scrub.md 12.1.5).
+    must: bool,
     /// Chunks preempted by client writes so far (each halves the chunk size).
     preemptions: u32,
     periodic: bool,
@@ -163,21 +229,35 @@ struct Session {
     cur: Option<(i32, u32, Mono)>,
     granted: Vec<i32>,
     next_start: Hobject,
+    /// End of the chunk a client write interrupted: `[next_start, strict_end)` is re-scrubbed strictly (writes blocked)
+    /// before the scrub moves past that chunk (spec scrub.md 3.7).
+    strict_end: Option<Hobject>,
     chunk: Option<Chunk>,
     sleep_until: Mono,
+    /// The core's op QoS admitted the next chunk ([`Pg::sp_qos_want`], adr 0752-op-qos-behaviour).
+    qos_ok: bool,
     chunks: u64,
     objects: u64,
     shallow: u64,
     deep_errs: u64,
+    parity_unverified: u64,
     fix_shallow: u64,
     fix_deep: u64,
     repaired: u64,
     omap_keys: u64,
     omap_bytes: u64,
+    /// Logical `(num_bytes, num_object_clones)` recount over the chunks walked so far (adr 0781); `None` = not exact (an
+    /// object without an authoritative copy, a headless clone group or an overflow).
+    stat: Option<(u64, u64)>,
+    /// Sum of the stat deltas of writes that landed on objects below `next_start` (already counted into `stat`) since
+    /// they were scanned; `stat` + `drift` is the exact count at completion (adr 0781 am. 2).
+    drift: (i64, i64),
     /// Some object lacks authoritative local key lengths; retain the last complete PG totals.
     omap_incomplete: bool,
     large_omap: u64,
     found: Vec<ObjReport>,
+    /// Reports this session found beyond `ScrubCfg::max_inconsistent_reports`: counted, not retained.
+    dropped: u64,
     start: Mono,
     /// Deep scrub with dedup listing on: wall start from the dedup record clock, captured before any reads, so a later
     /// re-anchor cannot move the latest-scrub cutoff past records this session already collected.
@@ -189,6 +269,8 @@ struct Session {
     build_ns: u64,
     wait_ns: u64,
     slices: u64,
+    /// Master verification of an EC tier PG (scrubvfy.rs).
+    vfy: vfy::Verify,
 }
 
 /// Listing after a shallow scrub: its reports merged with the last deep scrub's by object. Same user version:
@@ -217,12 +299,42 @@ fn merge_levels(shallow: Vec<ObjReport>, deep: &[ObjReport]) -> Vec<ObjReport> {
     merged.into_values().collect()
 }
 
+/// Append a chunk's reports to a listing, keeping at most `max` (spec scrub.md 6.2): reports beyond the bound are not
+/// retained and are counted in `dropped`, so the per-PG list is a bounded memory budget and the operator output shows
+/// the overflow instead of a silent truncation.
+fn push_reports(
+    dst: &mut Vec<ObjReport>,
+    reports: impl IntoIterator<Item = ObjReport>,
+    max: usize,
+    dropped: &mut u64,
+) {
+    for r in reports {
+        if dst.len() < max {
+            dst.push(r);
+        } else {
+            *dropped += 1;
+        }
+    }
+}
+
+/// A chunk map an aborted session still owes from a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainEntry {
+    /// Release the member's reservation once the map arrived (it held one).
+    release: bool,
+    /// The member's `up_from` when the request went out: a restarted replica (a higher `up_from`) dropped the request
+    /// and never answers it, so its entry must not hold every later scrub of the interval.
+    up_from: u32,
+}
+
 /// Primary scrub state of a PG instance.
 #[derive(Debug, Default)]
 pub(crate) struct ScrubPrim {
     pub req: Option<ScrubReq>,
     /// A repair queued pushes: verify with a deep scrub once clean again.
     pub verify: bool,
+    /// Deep scrub due after backfill of an existing incomplete copy (adr 0828).
+    pub after_backfill: bool,
     pub gate: ScrubGate,
     pub retry_at: Mono,
     /// Fresh-draw counters of the two periodic targets: bumped whenever a level reschedules (its scrub finished, or an
@@ -235,8 +347,14 @@ pub(crate) struct ScrubPrim {
     /// Inconsistencies of the last finished scrub (not yet repaired ones); after a shallow scrub merged with
     /// `deep_found` ([`merge_levels`]).
     pub found: Vec<ObjReport>,
+    /// Reports of the last finished scrub that were not retained because the list was full
+    /// (`ScrubCfg::max_inconsistent_reports`): the listing is truncated by this many, never silently.
+    pub found_dropped: u64,
     /// Reports of the last deep scrub: a shallow scrub cannot clear them (spec scrub.md, ScrubStore levels).
     deep_found: Vec<ObjReport>,
+    /// Reports the last deep scrub did not retain (its `deep_found` is truncated by this many); a later shallow
+    /// listing carries the count forward, so a merged listing never reports a truncation as complete.
+    deep_dropped: u64,
     /// A scrub finished on this PG instance: `found` is meaningful (`list-inconsistent-*` answers ENOENT before).
     pub ls_valid: bool,
     /// Scrubs finished on this PG instance (tests/diagnostics).
@@ -244,26 +362,33 @@ pub(crate) struct ScrubPrim {
     pub aborted: u64,
     /// Chunks preempted by client writes on this PG instance (tests/diagnostics).
     pub preempted: u64,
+    /// Chunks started on this PG instance (`scrub_preempted`'s sibling): a bounded count is the no-starvation check of
+    /// the replica-wait write rule (tests/diagnostics).
+    pub chunks: u64,
+    /// Member keys still owing the map of an aborted session's chunk -> release their reservation once it arrived.
+    /// MOSDRepScrubMap names no chunk, so a reply is identified only by having one request out per replica: no new
+    /// session starts before every owed map was drained (an interval change clears this; replicas reset then too). An
+    /// entry also names the replica incarnation it was asked from, so a replica that restarted in between (same
+    /// acting set, higher `up_from`, no interval reset) leaves the set instead of blocking it.
+    drain: BTreeMap<i32, DrainEntry>,
 }
 
 fn in_range(h: &Hobject, start: &Hobject, end: &Hobject) -> bool {
     h >= start && (end.max || h < end)
 }
 
-fn same_group(a: &Hobject, b: &Hobject) -> bool {
-    a.pool == b.pool && a.hash == b.hash && a.nspace == b.nspace && a.key == b.key && a.oid == b.oid
-}
-
 fn ns_of(t: UTime) -> u64 {
     t.sec as u64 * SEC + t.nsec as u64
 }
+/// Wall nanoseconds as the persisted `utime_t`: the seconds saturate at the u32 wire boundary (2106), never wrap.
 fn utime(ns: u64) -> UTime {
-    UTime::new((ns / SEC) as u32, (ns % SEC) as u32)
+    crate::primary::wall_time(ns).to_wire()
 }
 
 impl Pg {
     /// Diagnostics (`dump_pgs`): primary session (phase, member asked with nonce and age, members left / granted), the
-    /// pending operator request, aborts, and the replica reservation of this instance.
+    /// pending operator request, aborts, the members still owing an aborted chunk's map, and the replica reservation of
+    /// this instance.
     pub fn scrub_debug(&self) -> String {
         let sess = self.sp.sess.as_ref().map(|s| {
             let cur = s
@@ -275,11 +400,12 @@ impl Pg {
             )
         });
         format!(
-            "sess={sess:?} req={:?} aborted={} done={} retry_in={}ms replica={}",
+            "sess={sess:?} req={:?} aborted={} done={} retry_in={}ms drain={:?} replica={}",
             self.sp.req,
             self.sp.aborted,
             self.sp.done,
             self.sp.retry_at.saturating_sub(self.now) / 1_000_000,
+            self.scrub_drain_peers(),
             self.scrub_replica_debug()
         )
     }
@@ -353,6 +479,34 @@ impl Pg {
     pub fn scrub_preempted(&self) -> u64 {
         self.sp.preempted
     }
+    /// Chunks started on this PG instance (diagnostics): bounded under steady client writes into one chunk range.
+    pub fn scrub_chunks_started(&self) -> u64 {
+        self.sp.chunks
+    }
+    /// The chunk being scrubbed is built locally and only replica scrub maps are outstanding: no local work is left,
+    /// the chunk advances as soon as they arrive. A client write into its range passes meanwhile (the chunk compares
+    /// only the part before it and re-scrubs the rest strictly, spec scrub.md 3.7).
+    pub fn scrub_stalled(&self) -> bool {
+        self.sp
+            .sess
+            .as_ref()
+            .and_then(|s| s.chunk.as_ref())
+            .is_some_and(Chunk::stalled)
+    }
+    /// The chunk being scrubbed is the strict re-scrub of a range a client write interrupted: writes into it wait for
+    /// its whole life (spec scrub.md 3.7, tests/diagnostics).
+    pub fn scrub_strict(&self) -> bool {
+        self.sp
+            .sess
+            .as_ref()
+            .and_then(|s| s.chunk.as_ref())
+            .is_some_and(|c| c.strict)
+    }
+    /// Member keys whose chunk map of an aborted session is still owed — the scrub drain set, acting positions on EC
+    /// pools (`dump_pgs`, `scrubdebug status`, `pg query`).
+    pub fn scrub_drain_peers(&self) -> Vec<i32> {
+        self.sp.drain.keys().copied().collect()
+    }
     /// Waiting for a local scrub slot (`osd_max_scrubs`).
     pub fn scrub_waiting_slot(&self) -> bool {
         self.sp
@@ -363,6 +517,11 @@ impl Pg {
     /// Objects of the last scrub that stayed inconsistent (`rados list-inconsistent-obj` source).
     pub fn scrub_inconsistent(&self) -> &[ObjReport] {
         &self.sp.found
+    }
+    /// Reports of the last scrub that the per-PG report-list bound (`flashstore_scrub_max_inconsistent_reports`)
+    /// did not retain: the `list-inconsistent-obj|snapset` output is truncated by this many.
+    pub fn scrub_inconsistent_dropped(&self) -> u64 {
+        self.sp.found_dropped
     }
     /// `rados list-inconsistent-obj|snapset` (pg op SCRUBLS): `(interval, encoded findings)` or a positive errno
     /// (EAGAIN: the interval changed since the client listed, ENOENT: nothing scrubbed since this PG instance started).
@@ -379,21 +538,21 @@ impl Pg {
             self.sp_key(self.me),
             &|k| self.sp_who(k),
             arg,
-        )
-        .unwrap_or_default();
+        );
         Ok((interval, vals))
     }
     /// `scrub-abort`: drop the pending operator request and stop a running session (replica slots are released).
     /// Returns whether anything was aborted.
     pub fn scrub_abort(&mut self, now: Mono, store: &impl PgStoreOps) -> bool {
         self.now = now;
-        let had = self.sp.req.is_some() || self.sp.sess.is_some();
+        let had = self.sp.req.is_some() || self.sp.sess.is_some() || self.sp.after_backfill;
         if self.sp.sess.is_some() {
-            self.sp_abort("scrub aborted by operator");
+            self.sp_abort("scrub aborted by operator", ScrubRetry::Delay);
         }
         // nothing of it stays pending
         self.sp.req = None;
         self.sp.verify = false;
+        self.sp.after_backfill = false;
         self.after_event(store);
         had
     }
@@ -426,6 +585,11 @@ impl Pg {
         } else if let Some(r) = self.sp.req {
             s.scrub_sched_status = 4;
             s.scrub_is_deep = r.deep || r.repair;
+            s.scrub_scheduled_at = utime(self.wall_ns());
+        } else if self.sp.after_backfill {
+            s.scrub_sched_status = 3;
+            s.scrub_is_deep = true;
+            s.scrub_is_periodic = true;
             s.scrub_scheduled_at = utime(self.wall_ns());
         } else if self.sp.verify {
             s.scrub_sched_status = 4;
@@ -477,9 +641,13 @@ impl Pg {
     /// New interval / leaving the role: forget the session; replicas free their side by their own reset.
     pub(crate) fn sp_reset(&mut self) {
         self.sp_keep_target();
-        if self.sp.sess.take().is_some() {
+        self.sp.drain.clear();
+        if let Some(s) = self.sp.sess.take() {
+            self.sp_vfy_cancel(&s.vfy);
             self.slot_release(SlotPool::ScrubLocal);
             self.sp.aborted += 1;
+            // a new interval aborted the session: its target retries after osd_scrub_retry_new_interval (12.2 G11)
+            self.sp_retry(ScrubRetry::NewInterval);
         }
         self.state &= !(pgs::SCRUBBING | pgs::DEEP | pgs::REPAIR);
         self.sp.work = false;
@@ -527,13 +695,23 @@ impl Pg {
     pub(crate) fn sp_local_rejected(&mut self) {
         self.sp_keep_target();
         if self.sp.sess.take().is_some() {
-            self.sp.retry_at = self.now + self.cfg.scrub.retry;
+            self.sp_retry(ScrubRetry::Delay);
         }
+    }
+
+    /// Arm the retry delay of `cause` (`osd_scrub_retry_*`), read now so a runtime change applies (spec 12.2 G11).
+    fn sp_retry(&mut self, cause: ScrubRetry) {
+        self.sp.retry_at = self.now + self.cfg.scrub.retry_delay(cause);
     }
 
     /// A scrub is queued, requested or running: the snap trimmer waits.
     pub(crate) fn scrub_pending(&self) -> bool {
         self.sp.sess.is_some() || self.sp.req.is_some() || self.sp.verify
+    }
+
+    /// A scrub session runs on this instance (the primary's chunk machine).
+    pub(crate) fn sp_session_active(&self) -> bool {
+        self.sp.sess.is_some()
     }
 
     pub(crate) fn sp_busy(&self) -> bool {
@@ -572,7 +750,7 @@ impl Pg {
             return Some(self.sp.retry_at.max(self.now + SEC));
         }
         let (sh, dp) = self.sp_targets();
-        let at = if self.sp_must_scrub() {
+        let at = if self.sp.after_backfill || self.sp_must_scrub() {
             self.now
         } else {
             sh.min(dp).saturating_sub(self.cfg.wall_base_ns)
@@ -586,10 +764,11 @@ impl Pg {
     }
 
     /// The PG's statistics are invalid (`osd_scrub_invalid_stats`): its shallow target is due now and marked must
-    /// (spec scrub.md 12.1.4). An EC primary flags its published statistics invalid by design (adr 0049 am. 5, the
-    /// logical byte count is approximated), so that marker is no recount request.
+    /// (spec scrub.md 12.1.4). EC pools count too: the recount runs on the shard maps just like on a replicated PG and
+    /// EC's `num_bytes` is the same logical counter (adr 0781), so invalid stats are a recount request on every pool
+    /// type (the old exclusion covered the shard-bytes approximation of adr 0049 am. 5).
     fn sp_must_scrub(&self) -> bool {
-        self.cfg.scrub.invalid_stats && !self.pool.is_erasure && self.info.stats.stats_invalid
+        self.cfg.scrub.invalid_stats && self.info.stats.stats_invalid
     }
 
     /// Interval of the shallow target in seconds: the pool's `scrub_min_interval` (> 0) overrides the OSD option,
@@ -701,7 +880,7 @@ impl Pg {
                 self.sp.work = true;
             }
             MOSDScrubReserve::REJECT => {
-                self.sp_abort("replica rejected the reservation");
+                self.sp_abort("replica rejected the reservation", ScrubRetry::Delay);
             }
             _ => self.discard("scrub reserve request/release at primary"),
         }
@@ -729,12 +908,54 @@ impl Pg {
 
     fn sp_release_all(&mut self) {
         let Some(s) = self.sp.sess.take() else { return };
-        for o in s.granted.iter().copied().chain(s.cur.map(|c| c.0)) {
-            self.sp_send_reserve(o, MOSDScrubReserve::RELEASE, 0);
+        self.sp_vfy_cancel(&s.vfy);
+        let held: BTreeSet<i32> = s
+            .granted
+            .iter()
+            .copied()
+            .chain(s.cur.map(|c| c.0))
+            .collect();
+        // A replica asked for a map still answers (a classic one drops its chunk on RELEASE without a reply): those
+        // keep their reservation until the map is drained, so every owed reply is known to arrive.
+        if let Some(ch) = s.chunk.as_ref().filter(|c| c.sent) {
+            for k in &ch.waiting {
+                self.sp.drain.insert(
+                    *k,
+                    DrainEntry {
+                        release: held.contains(k),
+                        up_from: ch.up_from.get(k).copied().unwrap_or(0),
+                    },
+                );
+            }
+        }
+        for o in held {
+            if !self.sp.drain.contains_key(&o) {
+                self.sp_send_reserve(o, MOSDScrubReserve::RELEASE, 0);
+            }
         }
         self.slot_release(SlotPool::ScrubLocal);
         self.state &= !(pgs::SCRUBBING | pgs::DEEP | pgs::REPAIR);
         self.sp.work = false;
+    }
+
+    /// A peer left the map, the acting set, or restarted as another instance: its owed map of an aborted chunk never
+    /// arrives (the restarted instance dropped the chunk), so the entry must not block every later scrub for the rest
+    /// of the interval. An up member of the same incarnation keeps its entry until it answers ([`ScrubPrim::drain`]).
+    pub(crate) fn sp_prune_drain(&mut self) {
+        if self.sp.drain.is_empty() {
+            return;
+        }
+        let map = self.map.clone();
+        let mut kept = BTreeSet::new();
+        for (k, e) in &self.sp.drain {
+            if let Some(p) = self.sp_member(*k)
+                && map.is_up(p.osd)
+                && e.up_from == map.up_from(p.osd)
+            {
+                kept.insert(*k);
+            }
+        }
+        self.sp.drain.retain(|k, _| kept.contains(k));
     }
 
     /// A session ends unfinished: its operator request / repair verification stays pending (merged with one that came
@@ -757,12 +978,19 @@ impl Pg {
         self.sp.verify |= verify;
     }
 
-    fn sp_abort(&mut self, why: &'static str) {
+    fn sp_abort(&mut self, why: &'static str, cause: ScrubRetry) {
         self.error(why);
         self.sp_keep_target();
+        // A chunk compared before the abort may already have entered its bad copies into the missing sets: a repair
+        // that ends early hands them to recovery like one that runs to its end ([`Pg::sp_finish`]) instead of leaving
+        // them stranded in a PG that still looks clean.
+        let repaired = self.sp.sess.as_ref().is_some_and(|s| s.repaired > 0);
         self.sp_release_all();
         self.sp.aborted += 1;
-        self.sp.retry_at = self.now + self.cfg.scrub.retry;
+        self.sp_retry(cause);
+        if repaired {
+            self.sp_start_repair_recovery();
+        }
     }
 
     fn sp_finish(&mut self) {
@@ -770,14 +998,23 @@ impl Pg {
             return;
         };
         let (deep, repair, verify, periodic) = (s.deep, s.repair, s.verify, s.periodic);
+        let kind = if deep { "deep-scrub" } else { "scrub" };
         let (mut shallow, mut deep_errs) = (s.shallow, s.deep_errs);
+        let parity_unverified = s.parity_unverified;
         if repair {
             shallow = shallow.saturating_sub(s.fix_shallow);
             deep_errs = deep_errs.saturating_sub(s.fix_deep);
         }
         let (omap_keys, omap_bytes, large, omap_incomplete) =
             (s.omap_keys, s.omap_bytes, s.large_omap, s.omap_incomplete);
+        let drift = s.drift;
+        let recount = s.stat.and_then(|(b, k)| {
+            let n = i64::try_from(b).ok()?.checked_add(drift.0)?;
+            let k = i64::try_from(k).ok()?.checked_add(drift.1)?;
+            (n >= 0 && k >= 0).then_some((n, k))
+        });
         let repaired = s.repaired;
+        let mut dropped = s.dropped;
         let mut found: Vec<ObjReport> = if repair {
             s.found
                 .iter()
@@ -789,23 +1026,32 @@ impl Pg {
         };
         if deep {
             self.sp.deep_found = found.clone();
+            self.sp.deep_dropped = dropped;
         } else {
             found = merge_levels(found, &self.sp.deep_found);
+            dropped += self.sp.deep_dropped;
         }
+        // the merged listing is bounded too (a shallow pass adds to the retained deep reports)
+        let max_reports = self.cfg.scrub.max_inconsistent_reports;
+        if found.len() > max_reports {
+            dropped += (found.len() - max_reports) as u64;
+            found.truncate(max_reports);
+        }
+        let outcome = if shallow + deep_errs != 0 {
+            "errors"
+        } else {
+            "ok"
+        };
         if shallow + deep_errs == 0 {
-            self.notes.push(format!(
-                "INFO {} {} ok",
-                self.spg.pgid,
-                if deep { "deep-scrub" } else { "scrub" }
-            ));
+            self.notes
+                .push(format!("INFO {} {} ok", self.spg.pgid, kind));
         }
         if let Some(s) = self.sp.sess.as_ref() {
             let ms = |ns: u64| ns / 1_000_000;
             self.notes.push(format!(
-                "pg {}: {} {} in {} ms (slot {} reserve {} build {} peer-wait {} ms, {} chunks {} slices {} objects)",
+                "pg {}: {} {outcome} in {} ms (slot {} reserve {} build {} peer-wait {} ms, {} chunks {} slices {} objects, {parity_unverified} parity unverified)",
                 self.spg,
-                if deep { "deep-scrub" } else { "scrub" },
-                if shallow + deep_errs == 0 { "ok" } else { "errors" },
+                kind,
                 ms(self.now.saturating_sub(s.start)),
                 ms(s.t_slot.saturating_sub(s.start)),
                 ms(s.t_resv.saturating_sub(s.t_slot)),
@@ -830,9 +1076,34 @@ impl Pg {
             }
             sum.num_scrub_errors = sum.num_shallow_scrub_errors + sum.num_deep_scrub_errors;
         }
-        // the scrub result replaces the stats a split left invalid (adr 0029)
-        self.info.stats.stats_invalid = false;
-        self.info.stats.parent_split_bits = 0;
+        // The scrub walked every object, so it knows the PG's logical byte and clone counts (adr 0781, spec
+        // replication.md 5.4: head sizes + clone unique bytes, number of clones). A count marked invalid (an upgrade before the logical counter, a split
+        // share, lazy-write gaps) is replaced by it and the flag cleared; valid stats that disagree are corrected with a
+        // WARN and the PG stays consistent (the recount is the reference, not a scrub error). Without an exact recount
+        // the flag stays and the next scrub tries again.
+        let sum = &mut self.info.stats.stats.sum;
+        match recount {
+            Some((n, k)) if self.info.stats.stats_invalid => {
+                (sum.num_bytes, sum.num_object_clones) = (n, k);
+                self.info.stats.stats_invalid = false;
+                self.info.stats.parent_split_bits = 0;
+            }
+            Some((n, k)) if (sum.num_bytes, sum.num_object_clones) != (n, k) => {
+                self.notes.push(format!(
+                    "WARN {} {}: num_bytes {} != recount {n}, num_object_clones {} != recount {k}, corrected",
+                    self.spg,
+                    kind,
+                    sum.num_bytes,
+                    sum.num_object_clones,
+                ));
+                (sum.num_bytes, sum.num_object_clones) = (n, k);
+            }
+            Some(_) => {}
+            None => self.notes.push(format!(
+                "WARN {} {}: num_bytes recount incomplete, stats stay invalid",
+                self.spg, kind
+            )),
+        }
         if deep {
             self.info.stats.omap_stats_invalid = omap_incomplete;
             if omap_incomplete {
@@ -866,12 +1137,23 @@ impl Pg {
         }
         self.info_dirty = true;
         self.sp.found = found;
+        self.sp.found_dropped = dropped;
+        if dropped > 0 {
+            self.notes.push(format!(
+                "WARN {} {}: {} inconsistency reports beyond flashstore_scrub_max_inconsistent_reports={} were not retained (list-inconsistent-obj|snapset is truncated)",
+                self.spg,
+                kind,
+                dropped,
+                max_reports,
+            ));
+        }
         self.sp.ls_valid = true;
         self.sp.done += 1;
         // both targets reschedule: a deep scrub advances the shallow stamps too (spec scrub.md 12.1.4), and each
         // reschedule draws a new random delay
         self.sp.shallow_draw = self.sp.shallow_draw.wrapping_add(1);
         if deep {
+            self.sp.after_backfill = false;
             self.sp.deep_draw = self.sp.deep_draw.wrapping_add(1);
         }
         self.sp_release_all();
@@ -919,6 +1201,35 @@ impl Pg {
 
     // ---- main step ---------------------------------------------------------------------------------------------
 
+    /// The next chunk waits for the core's op QoS (a best-effort unit, spec op-qos.md 2.1): `(operator request, scrub
+    /// priority, objects it may cover)`; the objects count only for a deep scrub (shallow: the event cost alone).
+    pub(crate) fn sp_qos_want(&self) -> Option<(bool, u32, u64)> {
+        let s = self.sp.sess.as_ref()?;
+        if s.phase != Phase::Chunks || s.chunk.is_some() || s.qos_ok || self.now < s.sleep_until {
+            return None;
+        }
+        let operator = s.req.is_some_and(|r| !r.auto);
+        let prio = self
+            .pool
+            .scrub_priority
+            .unwrap_or(self.cfg.scrub.priority)
+            .max(0) as u32;
+        let objs = if s.deep {
+            self.cfg.scrub.chunk_max as u64
+        } else {
+            0
+        };
+        Some((operator, prio, objs))
+    }
+
+    /// The core's op QoS admitted the next chunk: it starts.
+    pub(crate) fn sp_qos_grant(&mut self, now: Mono, store: &impl PgStoreOps) {
+        if let Some(s) = self.sp.sess.as_mut() {
+            s.qos_ok = true;
+        }
+        self.rec_kick(now, store);
+    }
+
     /// Primary part of the scrub machine; runs at the end of every public entry point.
     pub(crate) fn sp_step(&mut self, store: &impl PgStoreOps) {
         self.sp.work = false;
@@ -932,7 +1243,7 @@ impl Pg {
             matches!(self.st, St::Primary(PSt::Active(_))) && self.state & pgs::PREMERGE == 0;
         if !active {
             if self.sp.sess.is_some() {
-                self.sp_abort("scrub: pg left active");
+                self.sp_abort("scrub: pg left active", ScrubRetry::Delay);
             }
             return;
         }
@@ -943,12 +1254,13 @@ impl Pg {
             && s.class == StartClass::Periodic
             && ((s.deep && self.sp.gate.nodeep) || (!s.deep && self.sp.gate.noscrub))
         {
-            self.sp_abort("scrub: noscrub/nodeep-scrub set");
+            self.sp_abort("scrub: noscrub/nodeep-scrub set", ScrubRetry::AfterNoscrub);
         }
         if self.sp.sess.is_none() {
             self.sp_maybe_start(|| store.dedup_wall_ns());
         }
         if self.sp.sess.is_some() {
+            self.sp_vfy_pump();
             self.sp_advance(store);
         }
     }
@@ -970,21 +1282,26 @@ impl Pg {
         let h = &mut self.info.history;
         if h.last_scrub_stamp == UTime::default() && h.last_deep_scrub_stamp == UTime::default() {
             let t = utime(self.cfg.wall_base_ns + self.now);
-            h.last_scrub_stamp = t;
-            h.last_deep_scrub_stamp = t;
-            h.last_clean_scrub_stamp = t;
-            self.info_dirty = true;
+            // At monotonic zero with no wall-clock anchor, `t` is still the unset stamp. Do not dirty info for
+            // that no-op: every commit runs housekeeping again and would otherwise queue another identical write.
+            // Once the clock has a representable stamp, the ordinary initialization below runs exactly once.
+            if t != UTime::default() {
+                h.last_scrub_stamp = t;
+                h.last_deep_scrub_stamp = t;
+                h.last_clean_scrub_stamp = t;
+                self.info_dirty = true;
+            }
         }
     }
 
     fn sp_maybe_start(&mut self, dedup_wall: impl FnOnce() -> Option<u64>) {
         // A scheduled scrub may start between snaps (SNAPTRIM_WAIT, no trim step in flight) so a long trim queue does
-        // not starve the periodic scrub (CS-5566, adr 0037); it never starts while a trim run is active (SNAPTRIM). An
+        // not starve the periodic scrub (CS-XXXX, adr 0037); it never starts while a trim run is active (SNAPTRIM). An
         // operator request keeps classic's deferral under both bits (spec scrub.md 12.1.7, "not bypassed"). The trimmer
         // re-kicks when the scrub ends (`trim_permit` waits on `scrub_pending`).
         let operator = matches!(self.sp.req, Some(r) if !r.auto);
         if self.state & pgs::SNAPTRIM != 0 || (operator && self.state & pgs::SNAPTRIM_WAIT != 0) {
-            self.sp.retry_at = self.now + self.cfg.scrub.retry_trimming;
+            self.sp_retry(ScrubRetry::Trimming);
             return;
         }
         if !matches!(self.st, St::Primary(PSt::Active(ASt::Clean)))
@@ -993,13 +1310,14 @@ impl Pg {
         {
             return;
         }
-        if self.now < self.sp.retry_at {
+        if self.now < self.sp.retry_at || !self.sp.drain.is_empty() {
             return;
         }
         let c = &self.cfg.scrub;
         let g = self.sp.gate;
         let (deep, repair, class, periodic, verify);
         let mut auto = false;
+        let mut must_scrub = false;
         let req = self.sp.req.take();
         if let Some(r) = req {
             auto = r.auto;
@@ -1018,14 +1336,21 @@ impl Pg {
             let (sh, dp) = self.sp_targets();
             let must = self.sp_must_scrub();
             // the deep scrub wins when both are due; nodeep / noscrub each block one level only
-            let deep_due = start_allowed(c, StartClass::Periodic, true, g) && wall >= dp;
-            let shallow_due =
-                start_allowed(c, StartClass::Periodic, false, g) && (must || wall >= sh);
+            let deep_raw = self.sp.after_backfill || wall >= dp;
+            let shallow_raw = must || wall >= sh;
+            let deep_due = start_allowed(c, StartClass::Periodic, true, g) && deep_raw;
+            let shallow_due = start_allowed(c, StartClass::Periodic, false, g) && shallow_raw;
             if !(deep_due || shallow_due) {
+                // NOSCRUB / NODEEP_SCRUB refused a target that is otherwise due: its own retry delay (12.2 G11)
+                if (deep_raw && g.nodeep) || (shallow_raw && g.noscrub) {
+                    self.sp_retry(ScrubRetry::AfterNoscrub);
+                }
                 return;
             }
             (deep, repair, class, periodic, verify) =
                 (deep_due, false, StartClass::Periodic, true, false);
+            // the shallow target's `must_scrub` urgency: a deep scrub that is due by interval is a regular one
+            must_scrub = !deep_due && must;
         }
         // periodic scrubs reserve and may be refused; operator ones queue for a slot (or bypass the limit, classic);
         // an operator repair never waits (classic force path: no slot limit, no reservations: a replica wait could stall it)
@@ -1039,6 +1364,7 @@ impl Pg {
             reserve,
             req,
             class,
+            must: must_scrub,
             preemptions: 0,
             periodic,
             verify,
@@ -1047,20 +1373,26 @@ impl Pg {
             cur: None,
             granted: vec![],
             next_start: Hobject::MIN(),
+            strict_end: None,
             chunk: None,
             sleep_until: 0,
+            qos_ok: false,
             chunks: 0,
             objects: 0,
             shallow: 0,
             deep_errs: 0,
+            parity_unverified: 0,
             fix_shallow: 0,
             fix_deep: 0,
             repaired: 0,
             omap_keys: 0,
             omap_bytes: 0,
+            stat: Some((0, 0)),
+            drift: (0, 0),
             omap_incomplete: false,
             large_omap: 0,
             found: vec![],
+            dropped: 0,
             start: self.now,
             start_wall,
             t_slot: 0,
@@ -1068,6 +1400,7 @@ impl Pg {
             build_ns: 0,
             wait_ns: 0,
             slices: 0,
+            vfy: Default::default(),
         });
         let op = if reserve {
             SlotOp::Request {
@@ -1109,7 +1442,9 @@ impl Pg {
             }
             Phase::Chunks => {
                 let Some(ch) = s.chunk.as_ref() else {
-                    if now < s.sleep_until {
+                    // every chunk is compared: only the master verifications are left (their answers wake us); the PG
+                    // set admits the chunk (`sp_qos_want`)
+                    if s.vfy.scan_done || now < s.sleep_until || !s.qos_ok {
                         return;
                     }
                     return self.sp_start_chunk(store);
@@ -1120,7 +1455,7 @@ impl Pg {
                         cfg.scrub.chunk_timeout / SEC,
                         self.spg
                     );
-                    self.sp_abort("scrub: chunk timed out");
+                    self.sp_abort("scrub: chunk timed out", ScrubRetry::Delay);
                     return;
                 }
                 if ch.preempted {
@@ -1131,9 +1466,26 @@ impl Pg {
                     }
                     return;
                 }
+                // no progress (own map slices, peers' maps) for the grace: one report per stall, never an abort
+                // (spec scrub.md 3.8). The next slice or map re-arms it for a following stall.
+                if !ch.warned && now >= ch.progress_at + cfg.scrub.blocked_grace {
+                    let (stall, waiting) = ((now - ch.progress_at) / SEC, ch.waiting.len());
+                    let pg = self.spg;
+                    eprintln!(
+                        "WARNING TIMEOUT scrub chunk blocked exceeded {}s (pg {:?}, no progress for {}s, {} replica \
+                         map(s) outstanding)",
+                        cfg.scrub.blocked_grace / SEC,
+                        pg,
+                        stall,
+                        waiting
+                    );
+                    if let Some(c) = s.chunk.as_mut() {
+                        c.warned = true;
+                    }
+                }
                 self.sp_send_chunk();
                 self.sp_build_local(store);
-                self.sp_try_finish_chunk();
+                self.sp_try_finish_chunk(store);
             }
         }
     }
@@ -1141,15 +1493,18 @@ impl Pg {
     // ---- chunks -----------------------------------------------------------------------------------------------
 
     /// End of the chunk starting at `start`: `min..max` objects, a head is never split from its clones.
-    /// `None` = the local listing failed (the scrub must abort; a partial chunk would skip objects silently).
+    /// `Ok(None)` = the local listing failed (the scrub must abort; a partial chunk would skip objects silently);
+    /// `Err(Later)` = the listing was refused for a store load (adr 0756 step 9; the selection runs again).
     fn sp_select_end(
-        &self,
+        &mut self,
         store: &impl PgStoreOps,
         start: &Hobject,
         deep: bool,
         preemptions: u32,
-    ) -> Option<Hobject> {
-        let c = &self.cfg.scrub;
+    ) -> Result<Option<Hobject>, StoreReadError> {
+        let cfg = self.cfg.clone();
+        let spg = self.spg;
+        let c = &cfg.scrub;
         let (min, max) = if deep {
             (c.chunk_min, c.chunk_max)
         } else {
@@ -1159,42 +1514,67 @@ impl Pg {
         let div = 1usize << preemptions.min(16);
         let min = (min / div).max(min.min(3)).max(1);
         let max = (max / div).max(min);
-        let l = store.list_objects(self.spg, start, min, max.max(1)).ok()?;
-        let Some(last) = l.last() else {
-            return Some(Hobject::MAX());
-        };
-        let mut last = last.clone();
-        let mut next = l.next;
-        while !next.max && same_group(&next, &last) {
-            let more = store.list_objects(self.spg, &next, 1, 1).ok()?;
-            match more.last() {
-                Some(h) => last = h.clone(),
-                None => break,
+        let what = format!("chunk listing at {}", crate::scrubcmp::hobj_str(start));
+        self.scrub_read(store, &what, || {
+            let l = match store.list_objects(spg, start, min, max.max(1)) {
+                Ok(l) => l,
+                Err(StoreReadError::Later) => return Err(StoreReadError::Later),
+                Err(_) => return Ok(None),
+            };
+            let Some(last) = l.last() else {
+                return Ok(Some(Hobject::MAX()));
+            };
+            let mut last = last.clone();
+            let mut next = l.next;
+            while !next.max && same_group(&next, &last) {
+                let more = match store.list_objects(spg, &next, 1, 1) {
+                    Ok(m) => m,
+                    Err(StoreReadError::Later) => return Err(StoreReadError::Later),
+                    Err(_) => return Ok(None),
+                };
+                match more.last() {
+                    Some(h) => last = h.clone(),
+                    None => break,
+                }
+                next = more.next;
             }
-            next = more.next;
-        }
-        if !next.max {
-            // A peer may hold clones missing from our listing. Start the next range before its whole group,
-            // including clones created while that group's head is still outside this chunk's write block.
-            next.snap = denc::types::SnapId(0);
-        }
-        Some(next)
+            if !next.max {
+                // A peer may hold clones missing from our listing. Start the next range before its whole group,
+                // including clones created while that group's head is still outside this chunk's write block.
+                next.snap = denc::types::SnapId(0);
+            }
+            Ok(Some(next))
+        })
     }
 
     /// Select the next chunk and block client writes to it; the requests go out once the range is quiet
-    /// ([`Self::sp_send_chunk`]).
+    /// ([`Self::sp_send_chunk`]). The listing is a form R read (adr 0756 step 9): refused, no chunk starts and the
+    /// selection runs again after the store wake.
     fn sp_start_chunk(&mut self, store: &impl PgStoreOps) {
         let Some(s) = self.sp.sess.as_ref() else {
             return;
         };
         let (start, deep, pre) = (s.next_start.clone(), s.deep, s.preemptions);
-        let Some(end) = self.sp_select_end(store, &start, deep, pre) else {
-            self.sp_abort("scrub: local object listing failed");
-            return;
+        // A strict re-scrub repeats exactly the rest of the chunk a client write interrupted: it is not halved again (one
+        // chunk covers the remainder) and never ends past the interrupted chunk's end.
+        let strict = s.strict_end.clone();
+        let pre = if strict.is_some() { 0 } else { pre };
+        let end = match self.sp_select_end(store, &start, deep, pre) {
+            Ok(Some(end)) => match &strict {
+                Some(e) => end.min(e.clone()),
+                None => end,
+            },
+            Ok(None) => {
+                self.sp_abort("scrub: local object listing failed", ScrubRetry::Delay);
+                return;
+            }
+            // refused for store loads: the chunk selection runs again after the store wake
+            Err(_) => return,
         };
         let peers: Vec<i32> = self.sp_members().into_iter().map(|(k, _)| k).collect();
         let now = self.now;
         store.reset_scrub(self.spg);
+        self.sp.chunks += 1;
         if let Some(s) = self.sp.sess.as_mut() {
             if s.chunks == 0 {
                 self.notes.push(format!(
@@ -1204,6 +1584,7 @@ impl Pg {
                 ));
             }
             s.chunks += 1;
+            s.qos_ok = false;
             s.chunk = Some(Chunk {
                 cursor: start.clone(),
                 start,
@@ -1212,11 +1593,20 @@ impl Pg {
                 sent: false,
                 preempted: false,
                 built: false,
+                strict: strict.is_some(),
+                written: BTreeSet::new(),
+                listed: false,
                 local: ScrubMap::default(),
                 waiting: peers.into_iter().collect(),
                 maps: BTreeMap::new(),
+                up_from: BTreeMap::new(),
+                fps: BTreeMap::new(),
+                mismatches: BTreeMap::new(),
+                local_mismatches: BTreeSet::new(),
                 t0: now,
                 t_built: 0,
+                progress_at: now,
+                warned: false,
             });
         }
         self.sp_send_chunk();
@@ -1245,8 +1635,23 @@ impl Pg {
             .collect();
         let barrier = self.pending.keys().next_back().copied().unwrap_or(0);
         let epoch = self.map.epoch();
-        // priority of the PG's scrub operations: a pool `scrub_priority` (> 0) overrides `osd_scrub_priority`
-        let priority = self.pool.scrub_priority.unwrap_or(self.cfg.scrub.priority);
+        // the replica instances the requests reach: a drain entry of an aborted chunk matches only these
+        let up_from: BTreeMap<i32, u32> = ch
+            .waiting
+            .iter()
+            .filter_map(|k| self.sp_member(*k).map(|p| (*k, self.map.up_from(p.osd))))
+            .collect();
+        // priority of the PG's scrub operations: an operator request its own option, everything else a pool
+        // `scrub_priority` (> 0) over `osd_scrub_priority` (spec scrub.md 12.1.6, 12.1.7)
+        let operator = self
+            .sp
+            .sess
+            .as_ref()
+            .is_some_and(|s| s.class == StartClass::Operator);
+        let priority = self
+            .cfg
+            .scrub
+            .message_priority(operator, self.pool.scrub_priority);
         for p in peers {
             let m = MOSDRepScrub {
                 pgid: SpgT {
@@ -1268,9 +1673,14 @@ impl Pg {
         if let Some(ch) = self.sp.sess.as_mut().and_then(|s| s.chunk.as_mut()) {
             ch.barrier = barrier;
             ch.sent = true;
+            ch.progress(self.now);
+            ch.up_from = up_from;
         }
     }
 
+    /// Build our own slice of the blocked chunk, then (listing complete) its mapper check. Both are form R reads
+    /// (adr 0756 step 9): a refusal keeps the chunk cursor (and the map built so far) and the build goes on after the
+    /// store wake.
     fn sp_build_local(&mut self, store: &impl PgStoreOps) {
         let last_update = self.info.last_update;
         let pending_blocks = |pg: &Pg, b: u64| pg.pending.range(..=b).next().is_some();
@@ -1281,71 +1691,117 @@ impl Pg {
             return;
         }
         let deep = self.sp.sess.as_ref().is_some_and(|s| s.deep);
+        let (cursor, start, end, listed) = (
+            ch.cursor.clone(),
+            ch.start.clone(),
+            ch.end.clone(),
+            ch.listed,
+        );
         let spg = self.spg;
-        let ecp = self
-            .pool
-            .ec
-            .as_ref()
-            .filter(|e| e.supported)
-            .map(|e| (crate::ecopt::scrub_mode(e), e.chunk_size));
-        if let Some(s) = self.sp.sess.as_mut() {
-            s.slices += 1;
+        if !listed {
+            if let Some(s) = self.sp.sess.as_mut() {
+                s.slices += 1;
+                if let Some(ch) = s.chunk.as_mut()
+                    && ch.local.valid_through == Default::default()
+                {
+                    // our own map is built against every write committed before the barrier (`sp_send_chunk`)
+                    ch.local.valid_through = last_update;
+                }
+            }
+            let (max_obj, max_bytes) = (
+                SLICE_OBJECTS,
+                if deep {
+                    self.cfg.scrub.slice_bytes
+                } else {
+                    u64::MAX
+                },
+            );
+            let ecp = self
+                .pool
+                .ec
+                .as_ref()
+                .filter(|e| e.supported)
+                .map(|e| (crate::ecopt::scrub_mode(e), e.chunk_size));
+            let role = if deep {
+                self.ecfp_role(store, true)
+            } else {
+                None
+            };
+            store.scrub_role(spg, true);
+            store.scrub_ec_fp(spg, role);
+            let what = format!("scrub chunk at {}", crate::scrubcmp::hobj_str(&cursor));
+            let part = self.scrub_read(store, &what, || match ecp {
+                Some((mode, chunk)) => store
+                    .build_scrub_map_ec(spg, &cursor, &end, deep, max_obj, max_bytes, mode, chunk),
+                None => store.build_scrub_map(spg, &cursor, &end, deep, max_obj, max_bytes),
+            });
+            // refused for store loads: the same slice runs again after the store wake
+            let Ok(part) = part else {
+                return;
+            };
+            for n in &part.notes {
+                self.notes.push(format!("ERROR {} {n}", self.spg));
+            }
+            if let Some(error) = part.error {
+                self.notes.push(format!("pg {}: {error}", self.spg));
+                self.sp_abort("local scrub enumeration failed", ScrubRetry::Delay);
+                return;
+            }
+            let (kt, bt) = (
+                self.cfg.scrub.large_omap_keys,
+                self.cfg.scrub.large_omap_bytes,
+            );
+            let Some(ch) = self.sp.sess.as_mut().and_then(|s| s.chunk.as_mut()) else {
+                return;
+            };
+            ch.local_mismatches.extend(part.dedup_mismatches);
+            ch.local
+                .objects
+                .extend(part.objects.into_iter().map(|(h, mut o)| {
+                    o.apply_large_omap(kt, bt);
+                    (h, o)
+                }));
+            match part.next {
+                Some(n) => {
+                    ch.cursor = n;
+                    ch.progress(self.now);
+                    self.sp.work = true;
+                    return;
+                }
+                None => {
+                    ch.listed = true;
+                    ch.progress(self.now);
+                }
+            }
         }
+        // the chunk's objects are listed: the mapper check of the range, then our map is complete
+        if self.snapmap_scrub(store, &start, &end, deep).is_err() {
+            return;
+        }
+        let now = self.now;
         let Some(ch) = self.sp.sess.as_mut().and_then(|s| s.chunk.as_mut()) else {
             return;
         };
-        if ch.local.valid_through == Default::default() {
-            ch.local.valid_through = last_update;
-        }
-        let (max_obj, max_bytes) = (
-            SLICE_OBJECTS,
-            if deep {
-                self.cfg.scrub.slice_bytes
-            } else {
-                u64::MAX
-            },
-        );
-        store.scrub_role(spg, true);
-        let part = match ecp {
-            Some((mode, chunk)) => store.build_scrub_map_ec(
-                spg, &ch.cursor, &ch.end, deep, max_obj, max_bytes, mode, chunk,
-            ),
-            None => store.build_scrub_map(spg, &ch.cursor, &ch.end, deep, max_obj, max_bytes),
-        };
-        if let Some(error) = part.error {
-            self.notes.push(format!("pg {}: {error}", self.spg));
-            self.sp_abort("local scrub enumeration failed");
-            return;
-        }
-        let (kt, bt) = (
-            self.cfg.scrub.large_omap_keys,
-            self.cfg.scrub.large_omap_bytes,
-        );
-        ch.local
-            .objects
-            .extend(part.objects.into_iter().map(|(h, mut o)| {
-                o.apply_large_omap(kt, bt);
-                (h, o)
-            }));
-        match part.next {
-            Some(n) => {
-                ch.cursor = n;
-                self.sp.work = true;
-            }
-            None => {
-                ch.built = true;
-                ch.t_built = self.now;
-                self.sp.work = true;
-                let (s, e) = (ch.start.clone(), ch.end.clone());
-                self.snapmap_scrub(store, &s, &e, deep);
-            }
-        }
+        ch.built = true;
+        ch.t_built = now;
+        self.sp.work = true;
     }
 
     pub(crate) fn sp_on_map(&mut self, from: i32, m: MOSDRepScrubMap) {
         let lpr = self.last_peering_reset;
         let key = self.sp_key(m.from);
         let member = self.sp_member(key);
+        if m.map_epoch == lpr && m.from.osd == from && member == Some(m.from) {
+            // the map of an aborted session's chunk: no session runs until it is drained ([`ScrubPrim::drain`])
+            if let Some(e) = self.sp.drain.remove(&key) {
+                if e.release {
+                    self.sp_send_reserve(key, MOSDScrubReserve::RELEASE, 0);
+                }
+                self.discard("scrub map of an aborted chunk");
+                self.sp.work = true;
+                return;
+            }
+        }
         let Some(ch) = self.sp.sess.as_mut().and_then(|s| s.chunk.as_mut()) else {
             self.discard("scrub map without chunk");
             return;
@@ -1364,14 +1820,70 @@ impl Pg {
             return;
         }
         if m.preempted {
-            self.sp_abort("replica scrub enumeration failed or was preempted");
+            self.sp_abort(
+                "replica scrub enumeration failed or was preempted",
+                ScrubRetry::Delay,
+            );
             return;
         }
         ch.maps.insert(key, m.map);
+        ch.progress(self.now);
         self.sp.work = true;
     }
 
-    fn sp_try_finish_chunk(&mut self) {
+    /// A data shard's fingerprint message (12.4): kept for the combination of the chunk it belongs to, replacing an earlier
+    /// one of the same shard; anything else is dropped and counted, never answered.
+    pub(crate) fn sp_on_ecfp(&mut self, from: i32, m: MOSDDedupEcFp, store: &impl PgStoreOps) {
+        let open = self
+            .sp
+            .sess
+            .as_ref()
+            .filter(|s| s.deep)
+            .and_then(|s| s.chunk.as_ref())
+            .is_some_and(|c| !c.preempted && c.start == m.start && c.end == m.end);
+        if !open || !self.ecfp_valid(store, from, &m) {
+            store.dedup_ec_event(EcFpEvent::Dropped);
+            return;
+        }
+        if let Some(ch) = self.sp.sess.as_mut().and_then(|s| s.chunk.as_mut()) {
+            ch.fps.insert(m.from_shard.0, m);
+        }
+    }
+
+    /// Same-session evidence must precede the sender's map for this exact open deep chunk.
+    pub(crate) fn sp_on_dedup_mismatch(&mut self, from: i32, m: replwire::MOSDDedupMismatch) {
+        let valid = self.dedup_mismatch_enabled()
+            && m.pgid == self.spg
+            && m.from.osd == from
+            && m.from.shard == denc::types::ShardId::NO_SHARD
+            && self.acting.contains(&from)
+            && from != self.me.osd
+            && m.map_epoch >= self.info.history.same_interval_since
+            && m.map_epoch <= self.map.epoch();
+        let Some(ch) = self
+            .sp
+            .sess
+            .as_mut()
+            .filter(|s| s.deep)
+            .and_then(|s| s.chunk.as_mut())
+        else {
+            self.discard("dedup mismatch without deep chunk");
+            return;
+        };
+        if !valid
+            || ch.preempted
+            || !ch.waiting.contains(&from)
+            || m.start != ch.start
+            || m.end != ch.end
+            || m.objects.iter().any(|h| h < &ch.start || h >= &ch.end)
+        {
+            self.discard("unexpected dedup mismatch");
+            return;
+        }
+        ch.mismatches.insert(from, m.objects.into_iter().collect());
+    }
+
+    fn sp_try_finish_chunk(&mut self, store: &impl PgStoreOps) {
         let Some(s) = self.sp.sess.as_ref() else {
             return;
         };
@@ -1382,12 +1894,44 @@ impl Pg {
         let deep = s.deep;
         let repair = s.repair;
         let me = self.sp_key(self.me);
+        let mismatch_enabled = self.dedup_mismatch_enabled();
+        let acting = self.acting.clone();
+        // Classic peers return a zero digest sentinel for optimized profiles without the CRC flag.
+        let crc_matrix = self
+            .pool
+            .ec
+            .as_ref()
+            .filter(|e| {
+                deep && e.optimized
+                    && e.plugin == "isa"
+                    && (e.technique == "reed_sol_van" || (e.technique == "cauchy" && e.m == 1))
+            })
+            .and_then(|_| self.ecb()?.coding_matrix())
+            .map(<[u8]>::to_vec);
         let s = self.sp.sess.as_mut().expect("session");
         let ch = s.chunk.take().expect("chunk");
         s.build_ns += ch.t_built.saturating_sub(ch.t0);
         s.wait_ns += self.now.saturating_sub(ch.t_built);
-        let mut maps = ch.maps;
+        let (mut maps, fps) = (ch.maps, ch.fps);
+        let written = ch.written;
         maps.insert(me, ch.local);
+        // A client write into the range while this chunk waited for the replica maps: our own map and the replicas' may
+        // hold the old or the new version, so the chunk compares only the part before the first written object (no
+        // mismatch, no digest fix, no report, no recount of it). The tail from there is re-scrubbed as one strict chunk
+        // below, which compares and recounts it exactly: no object is compared or counted twice (spec scrub.md 3.7).
+        let defer = written.first().cloned();
+        let mut mismatches = ch.mismatches;
+        let mut local_mismatches = ch.local_mismatches;
+        if let Some(from) = &defer {
+            for m in maps.values_mut() {
+                m.objects.retain(|h, _| h < from);
+            }
+            for m in mismatches.values_mut() {
+                m.retain(|h| h < from);
+            }
+            local_mismatches.retain(|h| h < from);
+        }
+        mismatches.insert(me, local_mismatches);
         let rep = match self.pool.ec.as_ref().filter(|e| e.supported) {
             Some(e) => compare_chunk_ec(
                 &maps,
@@ -1408,16 +1952,23 @@ impl Pg {
                             })
                             .collect()
                     }),
-                    crc_check: e.optimized
-                        && e.plugin == "isa"
-                        && (e.technique == "reed_sol_van" || (e.technique == "cauchy" && e.m == 1)),
+                    crc_matrix,
                 },
             ),
             None => compare_chunk(&maps, me, deep, self.cfg.scrub.max_object_size),
         };
+        if deep && store.is_dedup_tier(self.spg.pgid.pool) {
+            if self.pool.is_erasure {
+                s.vfy.select(&maps[&me], &rep.objects);
+            } else if mismatch_enabled {
+                s.vfy
+                    .select_replicated(&maps, &rep.objects, &acting, &mismatches);
+            }
+        }
         s.objects += rep.num_objects;
         s.shallow += rep.shallow_errors;
         s.deep_errs += rep.deep_errors;
+        s.parity_unverified += rep.parity_unverified;
         s.omap_incomplete |= rep.omap_incomplete;
         match s
             .omap_keys
@@ -1430,6 +1981,10 @@ impl Pg {
             }
             _ => s.omap_incomplete = true,
         }
+        s.stat = s.stat.and_then(|(b, k)| {
+            let (rb, rk) = rep.stat?;
+            Some((b.checked_add(rb)?, k.checked_add(rk)?))
+        });
         s.large_omap += rep.large_omap;
         if let Some((o, k, b)) = &rep.large_omap_first {
             // the text the mon's LARGE_OMAP_OBJECTS detail tells operators to search for
@@ -1449,8 +2004,16 @@ impl Pg {
                 crate::scrubcmp::hobj_str(&o.soid)
             ));
         }
-        s.next_start = ch.end.clone();
-        let done = ch.end.max;
+        // The chunk is not past the objects a client wrote: the deferred tail was not compared or recounted here, so
+        // `[first written, chunk end)` is re-scrubbed as one strict chunk (writes blocked, classic) before the scrub
+        // moves on. A strict chunk has no written objects (it blocks writes), so it advances past the chunk normally.
+        let (next, strict_end, done) = match defer {
+            Some(first) => (first, Some(ch.end.clone()), false),
+            None => (ch.end.clone(), None, ch.end.max),
+        };
+        s.next_start = next;
+        s.strict_end = strict_end;
+        s.vfy.scan_done = done;
         let mut repairs: Vec<(Hobject, i32, denc::types::Eversion)> = Vec::new();
         if repair {
             s.fix_shallow += rep.fixable_shallow;
@@ -1462,12 +2025,22 @@ impl Pg {
             }
             s.repaired += repairs.len() as u64;
         }
-        s.found.extend(rep.objects);
-        s.sleep_until = if self.cfg.scrub.sleep > 0 {
-            self.now + self.cfg.scrub.sleep
-        } else {
-            0
+        let bad: BTreeSet<Hobject> = rep.objects.iter().map(|o| o.soid.clone()).collect();
+        push_reports(
+            &mut s.found,
+            rep.objects,
+            self.cfg.scrub.max_inconsistent_reports,
+            &mut s.dropped,
+        );
+        s.sleep_until = {
+            let d = chunk_sleep(&self.cfg.scrub, s.class, s.must, self.sp.gate.time);
+            if d > 0 { self.now + d } else { 0 }
         };
+        // The chunk has left the session; comparison, fingerprint combination and record staging run synchronously
+        // in this call, with no event dispatch between them, preserving the compared state.
+        if deep && let Some(own) = maps.get(&me) {
+            self.sp_combine_ecfp(store, &own.objects, &bad, &fps);
+        }
         // repair: the bad copies become "missing at the authoritative version"; writes to them park
         // (WriteErr::Degraded) until the recovery fixed them
         for (soid, key, v) in repairs {
@@ -1482,9 +2055,8 @@ impl Pg {
                     .add(soid, v, denc::types::Eversion::default(), false);
             }
         }
-        if done {
-            self.sp_finish();
-        } else {
+        self.sp_vfy_pump();
+        if !done {
             self.sp.work = true;
         }
     }
@@ -1508,26 +2080,52 @@ impl Pg {
             .any(|e| in_range(&e.soid, start, end))
     }
 
-    /// Hook of `submit_write`: is `soid` inside the chunk being scrubbed?
+    /// A write's stat delta `d` on object `soid` (adr 0781 am. 2): when the running scrub already walked the object's
+    /// chunk, its recount does not contain the write, so the delta joins the session's drift (O(1)).
+    pub(crate) fn sp_note_stat(&mut self, soid: &Hobject, d: replwire::snap::StatDelta) {
+        if let Some(s) = self.sp.sess.as_mut()
+            && (s.next_start.max || *soid < s.next_start)
+        {
+            s.drift = (
+                s.drift.0.saturating_add(d.bytes),
+                s.drift.1.saturating_add(d.clones),
+            );
+        }
+    }
+
+    /// Hook of `submit_write`: must `soid` wait for the chunk being scrubbed?
+    ///
+    /// Blocked while the chunk's own map is built (local work), for the whole life of a strict re-scrub, and with
+    /// `osd_scrub_max_preemptions` 0 (classic: writes always wait). Once our own map is built the chunk only waits for
+    /// the replicas' maps: the write passes and the chunk excludes its object instead (spec scrub.md 3.7).
     pub(crate) fn scrub_blocks_write(&self, soid: &Hobject) -> bool {
-        self.sp
-            .sess
-            .as_ref()
-            .and_then(|s| s.chunk.as_ref())
-            .is_some_and(|c| !c.preempted && in_range(soid, &c.start, &c.end))
+        let Some(ch) = self.sp.sess.as_ref().and_then(|s| s.chunk.as_ref()) else {
+            return false;
+        };
+        !ch.preempted
+            && in_range(soid, &ch.start, &ch.end)
+            && (ch.strict || !ch.built || self.cfg.scrub.max_preemptions == 0)
     }
 
     /// Hook of `submit_write`, before the checks: a write into the chunk preempts it while the scrub has preemptions
     /// left (`osd_scrub_max_preemptions`, classic): the write passes, the chunk is dropped (maps already asked for are
-    /// drained first) and the range is scrubbed again with half the objects. Nothing on the wire changes: the replicas
-    /// answer the old request as usual. Afterwards writes wait for the chunk (classic).
+    /// drained first) and the range is scrubbed again with half the objects. Only the chunk's own build phase is
+    /// preemptable: once our map is built the chunk only waits for the replicas, so the write passes without abandoning
+    /// it (see [`Self::scrub_blocks_write`], `Chunk.written`), and a strict re-scrub blocks writes for its whole life.
+    /// `osd_scrub_max_preemptions` 0 = writes always wait. Nothing on the wire changes: the replicas answer the old
+    /// request as usual.
     pub(crate) fn sp_preempt<'a>(&mut self, mut soids: impl Iterator<Item = &'a Hobject>) {
         let max = self.cfg.scrub.max_preemptions;
         let Some(s) = self.sp.sess.as_mut() else {
             return;
         };
         let Some(ch) = s.chunk.as_mut() else { return };
-        if ch.preempted || s.preemptions >= max || !soids.any(|h| in_range(h, &ch.start, &ch.end)) {
+        if ch.preempted
+            || ch.strict
+            || ch.built
+            || s.preemptions >= max
+            || !soids.any(|h| in_range(h, &ch.start, &ch.end))
+        {
             return;
         }
         s.preemptions += 1;
@@ -1538,6 +2136,24 @@ impl Pg {
             s.chunk = None;
         }
         self.sp.work = true;
+    }
+
+    /// A client write accepted into the chunk's range: its object is excluded from this chunk's comparison and the
+    /// range is re-scrubbed strictly afterwards (`Chunk.written`, spec scrub.md 3.7). Nothing is recorded for a
+    /// preempted chunk (drained, its range re-selected) or a strict one (it blocks writes).
+    pub(crate) fn sp_note_written<'a>(&mut self, soids: impl Iterator<Item = &'a Hobject>) {
+        let Some(ch) = self.sp.sess.as_mut().and_then(|s| s.chunk.as_mut()) else {
+            return;
+        };
+        if ch.strict || ch.preempted {
+            return;
+        }
+        let (start, end) = (ch.start.clone(), ch.end.clone());
+        for h in soids {
+            if in_range(h, &start, &end) {
+                ch.written.insert(h.clone());
+            }
+        }
     }
 }
 
@@ -1570,7 +2186,8 @@ pub fn in_scrub_window(c: &ScrubCfg, t: LocalTime) -> bool {
 }
 
 impl Pg {
-    /// Range `[start, end)` of the chunk being scrubbed (writes to it are parked).
+    /// Range `[start, end)` of the chunk being scrubbed (writes into it are parked while its own map is built and for
+    /// the whole life of a strict re-scrub).
     pub fn scrub_range(&self) -> Option<(Hobject, Hobject)> {
         self.sp
             .sess
@@ -1630,6 +2247,16 @@ mod sched_tests {
             backoff: true,
             noscrub: true,
             nodeep: true,
+            snaptrims: 0,
+            time: LocalTime::default(),
+        }
+    }
+
+    /// A drain entry of a member asked in the map's first incarnation (`primary()`'s fixture, up_from 1).
+    fn owed(release: bool) -> DrainEntry {
+        DrainEntry {
+            release,
+            up_from: 1,
         }
     }
 
@@ -1673,6 +2300,291 @@ mod sched_tests {
             assert!(ch.waiting.is_empty());
             assert_eq!(ch.maps.len(), 2);
         }
+    }
+
+    /// PEER-7: an operator scrub (no reservations) aborts with both replica maps of its chunk outstanding. The maps
+    /// carry no chunk identity, so the next session must not ask the replicas again before the old maps arrived: they
+    /// are drained and never accepted for the new session's chunk, whose own maps are.
+    #[test]
+    fn late_map_of_an_aborted_chunk_is_never_taken_for_the_next_session() {
+        let store = crate::store::MemStore::new();
+        let mut c = cfg();
+        c.scrub.operator_limits = false;
+        let mut pg = primary(c);
+        pg.acting = vec![0, 1, 2];
+        pg.up = vec![0, 1, 2];
+        let req = ScrubReq {
+            deep: true,
+            repair: false,
+            auto: false,
+        };
+        let map = |pg: &Pg, osd: i32, stale: bool| {
+            let mut m = MOSDRepScrubMap {
+                pgid: pg.spg,
+                map_epoch: pg.last_peering_reset,
+                from: PgShard {
+                    osd,
+                    shard: ShardId::NO_SHARD,
+                },
+                preempted: false,
+                map: Default::default(),
+            };
+            if stale {
+                m.map.objects.insert(Hobject::MIN(), Default::default());
+            }
+            m
+        };
+        let chunk = |pg: &Pg| {
+            pg.sp
+                .sess
+                .as_ref()
+                .and_then(|s| s.chunk.as_ref())
+                .map(|c| (c.waiting.clone(), c.maps.clone()))
+        };
+        pg.sp.req = Some(req);
+        pg.sp_maybe_start(|| None);
+        assert!(
+            !pg.sp.sess.as_ref().unwrap().reserve,
+            "operator scrub reserves nothing"
+        );
+        pg.sp_start_chunk(&store);
+        assert!(pg.sp.sess.as_ref().unwrap().chunk.as_ref().unwrap().sent);
+        pg.sp_abort("scrub-abort", ScrubRetry::Delay);
+        // the operator request is retried: no session (and no request to a replica) while maps are owed
+        pg.sp.retry_at = 0;
+        pg.sp_maybe_start(|| None);
+        pg.sp_start_chunk(&store);
+        // the replicas finish the aborted chunk; their maps arrive late
+        for osd in [1, 2] {
+            let m = map(&pg, osd, true);
+            pg.sp_on_map(osd, m);
+            if let Some((_, maps)) = chunk(&pg) {
+                assert!(
+                    maps.is_empty(),
+                    "stale map of osd {osd} taken for the new chunk"
+                );
+            }
+        }
+        assert!(pg.sp.drain.is_empty());
+        // now the next session runs and takes the fresh maps
+        pg.sp_maybe_start(|| None);
+        pg.sp_start_chunk(&store);
+        let (waiting, maps) = chunk(&pg).expect("new chunk");
+        assert_eq!(waiting, BTreeSet::from([1, 2]));
+        assert!(maps.is_empty());
+        for osd in [1, 2] {
+            let m = map(&pg, osd, false);
+            pg.sp_on_map(osd, m);
+        }
+        let (waiting, maps) = chunk(&pg).unwrap();
+        assert!(waiting.is_empty());
+        assert!(maps.values().all(|m| m.objects.is_empty()));
+        assert_eq!(maps.len(), 2);
+        // an interval change forgets owed maps (the replicas reset as well)
+        pg.sp_abort("scrub-abort", ScrubRetry::Delay);
+        assert_eq!(pg.sp.drain.len(), 0, "no map was outstanding");
+        pg.sp.req = Some(req);
+        pg.sp.retry_at = 0;
+        pg.sp_maybe_start(|| None);
+        pg.sp_start_chunk(&store);
+        pg.sp_abort("scrub-abort", ScrubRetry::Delay);
+        assert_eq!(pg.sp.drain.len(), 2);
+        pg.sp_reset();
+        assert!(pg.sp.drain.is_empty());
+    }
+
+    /// A reserved session aborted with a map outstanding keeps that replica's reservation until the map is drained
+    /// (a classic replica drops its chunk on RELEASE without answering, so a release first could leave nothing to
+    /// drain); a replica with no outstanding map is released at once.
+    #[test]
+    fn aborted_reserved_chunk_releases_after_the_drained_map() {
+        let store = crate::store::MemStore::new();
+        let mut pg = primary(cfg());
+        pg.acting = vec![0, 1, 2];
+        pg.up = vec![0, 1, 2];
+        // both replicas are in the map (their `up_from` is recorded with the request)
+        pg.map = Rc::new(
+            SynthMap::new(3)
+                .with_osd(0, 1)
+                .with_osd(1, 1)
+                .with_osd(2, 1)
+                .with_pool(1, 3, 2, 1),
+        );
+        pg.sp.req = Some(ScrubReq {
+            deep: false,
+            repair: false,
+            auto: false,
+        });
+        pg.sp_maybe_start(|| None);
+        pg.sp.sess.as_mut().unwrap().granted = vec![1, 2];
+        pg.sp_start_chunk(&store);
+        // osd 1 answered before the abort, osd 2 still owes its map
+        let m = MOSDRepScrubMap {
+            pgid: pg.spg,
+            map_epoch: pg.last_peering_reset,
+            from: PgShard {
+                osd: 1,
+                shard: ShardId::NO_SHARD,
+            },
+            preempted: false,
+            map: Default::default(),
+        };
+        pg.sp_on_map(1, m.clone());
+        pg.sp_abort("scrub-abort", ScrubRetry::Delay);
+        assert_eq!(pg.sp.drain, BTreeMap::from([(2, owed(true))]));
+        let late = MOSDRepScrubMap {
+            from: PgShard {
+                osd: 2,
+                shard: ShardId::NO_SHARD,
+            },
+            ..m
+        };
+        pg.sp_on_map(2, late);
+        assert!(pg.sp.drain.is_empty());
+    }
+
+    /// PEER-8: the drain set holds owed maps, not a permanent block. A peer the map marks down (it restarted without
+    /// the chunk) or that left the acting set never answers, so its entry goes on the next map; an up member keeps its
+    /// entry until it answers.
+    #[test]
+    fn a_down_or_removed_peer_leaves_the_drain_and_an_up_member_keeps_it() {
+        let mut pg = primary(cfg());
+        pg.acting = vec![0, 1, 2];
+        pg.up = vec![0, 1, 2];
+        pg.sp.drain = BTreeMap::from([(1, owed(true)), (2, owed(false))]);
+        // osd.1 is down but still in the acting set (CRUSH keeps a down member there when nothing replaces it)
+        let mut map = SynthMap::new(2)
+            .with_osd(0, 1)
+            .with_osd(1, 1)
+            .with_osd(2, 1)
+            .with_pool(1, 3, 2, 1);
+        map.osds.get_mut(&1).unwrap().up = false;
+        pg.map = Rc::new(map);
+        pg.on_active_advmap();
+        assert_eq!(
+            pg.sp.drain,
+            BTreeMap::from([(2, owed(false))]),
+            "the down peer never answers; the up member is still owed"
+        );
+        // osd.1 is back up but no longer acts for this PG: its reply would not be matched either
+        pg.sp.drain = BTreeMap::from([(1, owed(true)), (2, owed(false))]);
+        pg.acting = vec![0, 2];
+        let map = SynthMap::new(3)
+            .with_osd(0, 1)
+            .with_osd(1, 1)
+            .with_osd(2, 1)
+            .with_pool(1, 3, 2, 1);
+        pg.map = Rc::new(map);
+        pg.on_active_advmap();
+        assert_eq!(pg.sp.drain, BTreeMap::from([(2, owed(false))]));
+    }
+
+    /// PEER-9: a replica that restarts with an aborted chunk's map outstanding never answers it (the request died with
+    /// the old instance), and the primary may catch up through a full map without an interval reset. The drain entry
+    /// names the replica incarnation the request went to, so the map's higher `up_from` drops it instead of blocking
+    /// every later scrub for the rest of the interval.
+    #[test]
+    fn a_replica_restart_before_the_abort_leaves_the_drain() {
+        let store = crate::store::MemStore::new();
+        let mut pg = primary(cfg());
+        pg.acting = vec![0, 1];
+        pg.up = vec![0, 1];
+        pg.map = Rc::new(
+            SynthMap::new(3)
+                .with_osd(0, 1)
+                .with_osd(1, 1)
+                .with_pool(1, 2, 1, 1),
+        );
+        pg.sp.req = Some(ScrubReq {
+            deep: false,
+            repair: false,
+            auto: false,
+        });
+        pg.sp_maybe_start(|| None);
+        pg.sp_start_chunk(&store);
+        assert!(pg.sp.sess.as_ref().unwrap().chunk.as_ref().unwrap().sent);
+        // osd.1 restarts while its map is outstanding: the next map carries its new incarnation
+        pg.map = Rc::new(
+            SynthMap::new(4)
+                .with_osd(0, 1)
+                .with_osd(1, 2)
+                .with_pool(1, 2, 1, 1),
+        );
+        pg.sp_abort("scrub-abort", ScrubRetry::Delay);
+        assert_eq!(
+            pg.sp.drain.keys().copied().collect::<Vec<_>>(),
+            vec![1],
+            "the aborted chunk's map is owed"
+        );
+        // the advmap drops the entry of the instance the request never reached
+        pg.on_active_advmap();
+        assert!(
+            pg.sp.drain.is_empty(),
+            "the restarted replica left the drain: {:?}",
+            pg.sp.drain
+        );
+        // a later scrub is not blocked by it and asks the new instance
+        pg.sp.retry_at = 0;
+        pg.sp_maybe_start(|| None);
+        pg.sp_start_chunk(&store);
+        let ch = pg.sp.sess.as_ref().unwrap().chunk.as_ref().unwrap();
+        assert!(ch.sent && ch.waiting.contains(&1), "the next scrub asked");
+    }
+
+    /// PEER-9: the same when the replica restarts after the abort, the entry already in the drain.
+    #[test]
+    fn a_replica_restart_after_the_abort_leaves_the_drain() {
+        let store = crate::store::MemStore::new();
+        let mut pg = primary(cfg());
+        pg.acting = vec![0, 1];
+        pg.up = vec![0, 1];
+        pg.map = Rc::new(
+            SynthMap::new(3)
+                .with_osd(0, 1)
+                .with_osd(1, 1)
+                .with_pool(1, 2, 1, 1),
+        );
+        pg.sp.req = Some(ScrubReq {
+            deep: false,
+            repair: false,
+            auto: false,
+        });
+        pg.sp_maybe_start(|| None);
+        pg.sp_start_chunk(&store);
+        pg.sp_abort("scrub-abort", ScrubRetry::Delay);
+        assert_eq!(
+            pg.sp.drain,
+            BTreeMap::from([(1, owed(false))]),
+            "osd.1 owes the aborted chunk's map"
+        );
+        // the same instance's next map keeps the entry
+        pg.map = Rc::new(
+            SynthMap::new(4)
+                .with_osd(0, 1)
+                .with_osd(1, 1)
+                .with_pool(1, 2, 1, 1),
+        );
+        pg.on_active_advmap();
+        assert_eq!(pg.sp.drain.len(), 1, "the same instance still owes it");
+        // osd.1 restarts: a higher up_from means another instance, which never had the request
+        pg.map = Rc::new(
+            SynthMap::new(5)
+                .with_osd(0, 1)
+                .with_osd(1, 2)
+                .with_pool(1, 2, 1, 1),
+        );
+        pg.on_active_advmap();
+        assert!(
+            pg.sp.drain.is_empty(),
+            "the restarted replica left the drain: {:?}",
+            pg.sp.drain
+        );
+        // a later scrub is not blocked by it and asks the new instance
+        pg.sp.retry_at = 0;
+        pg.sp_maybe_start(|| None);
+        pg.sp_start_chunk(&store);
+        let ch = pg.sp.sess.as_ref().unwrap().chunk.as_ref().unwrap();
+        assert!(ch.sent && ch.waiting.contains(&1), "the next scrub asked");
     }
 
     #[test]
@@ -1766,6 +2678,199 @@ mod sched_tests {
         c.begin_hour = 42;
         assert!(in_scrub_window(&c, at(12, 1)));
         assert!(!in_scrub_window(&c, at(12, 3)));
+    }
+
+    /// Every retry cause arms its own `osd_scrub_retry_*` delay where the retry is scheduled (spec scrub.md 6.2,
+    /// 12.2 G11): NOSCRUB refusal, PG state, trimming, new interval and the generic delay are one code path
+    /// ([`ScrubCfg::retry_delay`]).
+    #[test]
+    fn retries_arm_the_delay_of_their_cause() {
+        let mut c = cfg();
+        c.scrub.retry = 11 * SEC;
+        c.scrub.retry_after_noscrub = 22 * SEC;
+        c.scrub.retry_new_interval = 44 * SEC;
+        c.scrub.retry_trimming = 55 * SEC;
+        c.scrub.invalid_stats = false;
+        let overdue = |pg: &mut Pg| {
+            let t = utime(pg.wall_ns().saturating_sub(100 * SEC));
+            pg.info.history.last_scrub_stamp = t;
+            pg.info.history.last_deep_scrub_stamp = t;
+        };
+        // NOSCRUB refuses a due periodic target
+        let mut pg = primary(c.clone());
+        overdue(&mut pg);
+        pg.set_scrub_gate(ScrubGate {
+            noscrub: true,
+            nodeep: true,
+            ..ScrubGate::default()
+        });
+        pg.sp_maybe_start(|| None);
+        assert!(pg.sp.sess.is_none(), "the flags refused the start");
+        assert_eq!(pg.sp.retry_at, pg.now + 22 * SEC, "after noscrub");
+        // the PG is trimming
+        let mut pg = primary(c.clone());
+        overdue(&mut pg);
+        pg.state |= pgs::SNAPTRIM;
+        pg.sp_maybe_start(|| None);
+        assert!(pg.sp.sess.is_none());
+        assert_eq!(pg.sp.retry_at, pg.now + 55 * SEC, "trimming");
+        // a new interval aborted a running session
+        let mut pg = primary(c.clone());
+        pg.sp.req = Some(ScrubReq {
+            deep: false,
+            repair: false,
+            auto: false,
+        });
+        pg.sp_maybe_start(|| None);
+        assert!(pg.sp.sess.is_some(), "the operator request starts");
+        pg.sp_reset();
+        assert_eq!(pg.sp.retry_at, pg.now + 44 * SEC, "new interval");
+        // the generic delay: a refused local slot
+        let mut pg = primary(c.clone());
+        pg.sp.req = Some(ScrubReq {
+            deep: false,
+            repair: false,
+            auto: false,
+        });
+        pg.sp_maybe_start(|| None);
+        pg.sp_local_rejected();
+        assert_eq!(pg.sp.retry_at, pg.now + 11 * SEC, "generic");
+    }
+
+    /// Between-chunk pause (spec scrub.md 12.1.5): `osd_scrub_sleep` for every urgency; a `periodic_regular` scrub    /// takes `max(osd_scrub_sleep, osd_scrub_extended_sleep)` once its next chunk falls outside the window. The other
+    /// urgencies (must_scrub, after_repair, operator) never take the extended pause.
+    #[test]
+    fn extended_sleep_applies_to_a_periodic_scrub_outside_the_window() {
+        let at = |hour, weekday| LocalTime { hour, weekday };
+        let mut c = ScrubCfg {
+            begin_hour: 20, // 20:00-05:59
+            end_hour: 6,
+            sleep: 2 * SEC,
+            extended_sleep: 9 * SEC,
+            ..ScrubCfg::default()
+        };
+        // inside the window: the plain pause
+        assert_eq!(
+            chunk_sleep(&c, StartClass::Periodic, false, at(22, 3)),
+            2 * SEC
+        );
+        // outside: the larger of the two
+        assert_eq!(
+            chunk_sleep(&c, StartClass::Periodic, false, at(12, 3)),
+            9 * SEC
+        );
+        // the plain pause wins when it is the larger one
+        c.sleep = 12 * SEC;
+        assert_eq!(
+            chunk_sleep(&c, StartClass::Periodic, false, at(12, 3)),
+            12 * SEC
+        );
+        // must_scrub and the higher urgencies never take the extended pause
+        for class in [StartClass::AfterRepair, StartClass::Operator] {
+            assert_eq!(chunk_sleep(&c, class, false, at(12, 3)), 12 * SEC);
+        }
+        assert_eq!(
+            chunk_sleep(&c, StartClass::Periodic, true, at(12, 3)),
+            12 * SEC
+        );
+        // both zero: no pause at all
+        c.sleep = 0;
+        c.extended_sleep = 0;
+        assert_eq!(chunk_sleep(&c, StartClass::Periodic, false, at(12, 3)), 0);
+    }
+
+    /// `osd_blocked_scrub_grace_period` (spec scrub.md 3.8): a chunk that makes no progress for the grace reports once
+    /// as blocked, without aborting the scrub; the next slice or peer map re-arms it, and a shorter grace warns sooner.
+    #[test]
+    fn a_stalled_chunk_warns_once_after_the_blocked_grace() {
+        let store = crate::store::MemStore::new();
+        let mut c = cfg();
+        c.scrub.operator_limits = false; // an operator scrub starts at once, no reservations
+        c.scrub.blocked_grace = 120 * SEC;
+        let mut pg = primary(c);
+        pg.acting = vec![0, 1, 2];
+        pg.up = vec![0, 1, 2];
+        pg.sp.req = Some(ScrubReq {
+            deep: true,
+            repair: false,
+            auto: false,
+        });
+        pg.sp_maybe_start(|| None);
+        // the fixture has no PgSet: the limiter's grant and the QoS admission arrive here
+        pg.sp_local_granted();
+        let now = pg.now;
+        pg.sp_qos_grant(now, &store);
+        pg.sp_advance(&store);
+        let warned = |pg: &Pg| {
+            pg.sp
+                .sess
+                .as_ref()
+                .and_then(|s| s.chunk.as_ref())
+                .is_some_and(|c| c.warned)
+        };
+        assert!(pg.sp.sess.as_ref().and_then(|s| s.chunk.as_ref()).is_some());
+        // inside the grace: nothing (the peer maps are outstanding, our own map is built)
+        pg.now += 100 * SEC;
+        pg.sp_advance(&store);
+        assert!(!warned(&pg), "inside the grace");
+        assert!(pg.sp.sess.is_some(), "the scrub keeps waiting");
+        // no progress for the whole grace: one warning, the chunk is still open
+        pg.now += 130 * SEC;
+        pg.sp_advance(&store);
+        assert!(warned(&pg), "past the grace");
+        assert!(pg.sp.sess.is_some(), "a blocked chunk never aborts");
+        // a peer map is progress: the warning re-arms
+        let m = MOSDRepScrubMap {
+            pgid: pg.spg,
+            map_epoch: pg.last_peering_reset,
+            from: PgShard {
+                osd: 1,
+                shard: ShardId::NO_SHARD,
+            },
+            preempted: false,
+            map: Default::default(),
+        };
+        pg.sp_on_map(1, m);
+        assert!(!warned(&pg), "progress re-arms the warning");
+        // and a new stall warns again once its grace passed
+        pg.now += 130 * SEC;
+        pg.sp_advance(&store);
+        assert!(warned(&pg), "second stall");
+    }
+
+    /// `osd_scrub_queued_snaptrims_limit` (spec scrub.md 12.1.3): a snap-trim queue above the limit refuses the
+    /// periodic, must and after-repair starts; exactly at the limit still starts, 0 disables the gate, and the
+    /// operator / must-repair path bypasses it (12.1.7).
+    #[test]
+    fn snaptrim_queue_limit_gates_the_low_urgencies() {
+        let at = LocalTime::default();
+        let g = |snaptrims| ScrubGate {
+            snaptrims,
+            time: at,
+            ..ScrubGate::default()
+        };
+        let c = ScrubCfg {
+            queued_snaptrims_limit: 500,
+            ..ScrubCfg::default()
+        };
+        for deep in [true, false] {
+            assert!(start_allowed(&c, StartClass::Periodic, deep, g(500)));
+            assert!(!start_allowed(&c, StartClass::Periodic, deep, g(501)));
+            assert!(start_allowed(&c, StartClass::AfterRepair, deep, g(500)));
+            assert!(!start_allowed(&c, StartClass::AfterRepair, deep, g(501)));
+            assert!(
+                start_allowed(&c, StartClass::Operator, deep, g(50_000)),
+                "an operator request bypasses the gate"
+            );
+            let off = ScrubCfg {
+                queued_snaptrims_limit: 0,
+                ..ScrubCfg::default()
+            };
+            assert!(
+                start_allowed(&off, StartClass::Periodic, deep, g(50_000)),
+                "0 = off"
+            );
+        }
     }
 
     /// The urgency matrix (spec scrub.md 12.1.7): what each start class observes.
@@ -1885,6 +2990,36 @@ mod sched_tests {
         assert!(h.last_deep_scrub_start_stamp <= record_stamp);
         assert_eq!(h.last_deep_scrub_stamp, completed);
         assert_eq!(pg.info.stats.last_scrub_duration, 2);
+    }
+
+    /// adr 0781 am. 2: a write that grows an object in an already scanned chunk is in the recount at completion; a write
+    /// to a range the scrub has not reached yet is not added twice (the later chunk sees it).
+    #[test]
+    fn recount_includes_writes_to_scanned_chunks() {
+        use replwire::snap::StatDelta;
+        let obj = |h| Hobject::new(b"o", denc::types::SnapId::NOSNAP, h, 1, b"");
+        let mut pg = primary(cfg());
+        pg.info.stats.stats_invalid = true;
+        pg.info.stats.stats.sum.num_bytes = 4096;
+        pg.sp.req = Some(ScrubReq {
+            deep: false,
+            repair: false,
+            auto: false,
+        });
+        pg.sp_maybe_start(|| None);
+        let s = pg.sp.sess.as_mut().unwrap();
+        // chunk A (hash < 10) scanned: one 4 KiB object
+        s.stat = Some((4096, 0));
+        s.next_start = obj(10);
+        let d = StatDelta {
+            bytes: 4096,
+            clones: 0,
+        };
+        pg.sp_note_stat(&obj(5), d); // in A: joins the drift
+        pg.sp_note_stat(&obj(20), d); // not scanned yet: the next chunk counts it
+        pg.sp_finish();
+        assert_eq!(pg.info.stats.stats.sum.num_bytes, 8192);
+        assert!(!pg.info.stats.stats_invalid);
     }
 
     #[test]
@@ -2090,7 +3225,7 @@ mod sched_tests {
         assert!(pg.sp.sess.is_some());
     }
 
-    /// CS-5566 (adr 0037): a scrub never starts while a trim run is active (SNAPTRIM), whatever its class.
+    /// CS-XXXX (adr 0037): a scrub never starts while a trim run is active (SNAPTRIM), whatever its class.
     #[test]
     fn no_scrub_starts_while_a_trim_run_is_active() {
         for operator in [false, true] {
@@ -2112,7 +3247,7 @@ mod sched_tests {
         }
     }
 
-    /// CS-5566 (adr 0037): between snaps (SNAPTRIM_WAIT) a scheduled scrub interleaves, but an operator request keeps
+    /// CS-XXXX (adr 0037): between snaps (SNAPTRIM_WAIT) a scheduled scrub interleaves, but an operator request keeps
     /// the classic deferral (spec scrub.md 12.1.7, "not bypassed").
     #[test]
     fn operator_scrub_waits_while_a_scheduled_scrub_interleaves() {
@@ -2138,5 +3273,131 @@ mod sched_tests {
             "an operator scrub waits for the queue to drain"
         );
         assert!(pg.sp.req.is_some(), "the operator request stays pending");
+    }
+}
+
+#[cfg(test)]
+mod mismatch_tests {
+    use super::*;
+    use crate::{Config, MemStore};
+    use denc::types::{PgT, ShardId, SnapId};
+    use std::sync::Arc;
+
+    #[test]
+    fn replicated_quarantine_side_evidence_requires_all_members_and_features() {
+        // All bad, one missing message, classic member, primary not proven, absent acting copy.
+        for case in 0..5 {
+            let spg = SpgT {
+                pgid: PgT::new(1, 0),
+                shard: ShardId::NO_SHARD,
+            };
+            let mut map = crate::synth::SynthMap::new(5).with_pool(1, 3, 2, 1);
+            for osd in 0..3 {
+                map = map.with_osd(osd, 1);
+                map.features.insert(
+                    osd,
+                    if case == 2 && osd == 2 {
+                        0
+                    } else {
+                        messages::FEATUREMASK_OSD_DEDUP_LINK
+                    },
+                );
+            }
+            map.up_override.insert(spg.pgid, vec![0, 1, 2]);
+            let mut pg = Pg::blank(
+                Arc::new(Config::new(0)),
+                spg,
+                map.into_handle(),
+                pgwire::PgInfo::new(spg),
+            );
+            pg.acting = vec![0, 1, 2];
+            pg.acting_primary = 0;
+            pg.st = St::Primary(PSt::Active(ASt::Clean));
+            pg.state = pgs::ACTIVE | pgs::CLEAN;
+            pg.info.history.same_interval_since = 4;
+            pg.sp.req = Some(ScrubReq {
+                deep: true,
+                repair: false,
+                auto: false,
+            });
+            let store = MemStore::new();
+            store.set_dedup_tiers([1].into());
+            pg.sp_maybe_start(|| None);
+            pg.sp_start_chunk(&store);
+            let h = Hobject::new(b"master", SnapId::NOSNAP, 0, 1, b"");
+            let mut o = replwire::ScrubObject {
+                read_error: true,
+                ..Default::default()
+            };
+            o.attrs
+                .insert(denc::dedup::ATTR_INC.to_vec(), 9u64.to_le_bytes().to_vec());
+            let m = ScrubMap {
+                objects: [(h.clone(), o)].into(),
+                ..Default::default()
+            };
+            {
+                let ch = pg.sp.sess.as_mut().unwrap().chunk.as_mut().unwrap();
+                ch.local = m.clone();
+                ch.built = true;
+                if case != 3 {
+                    ch.local_mismatches.insert(h.clone());
+                }
+            }
+            for from in [1, 2] {
+                let msg = replwire::MOSDDedupMismatch {
+                    map_epoch: 5,
+                    pgid: spg,
+                    from: PgShard {
+                        osd: from,
+                        shard: ShardId::NO_SHARD,
+                    },
+                    start: Hobject::MIN(),
+                    end: Hobject::MAX(),
+                    objects: vec![h.clone()],
+                };
+                if !(case == 1 && from == 2) {
+                    // Sender spoof, stale/future epoch and wrong chunk must not supply evidence.
+                    pg.sp_on_dedup_mismatch(7, msg.clone());
+                    for epoch in [3, 6] {
+                        pg.sp_on_dedup_mismatch(
+                            from,
+                            replwire::MOSDDedupMismatch {
+                                map_epoch: epoch,
+                                ..msg.clone()
+                            },
+                        );
+                    }
+                    pg.sp_on_dedup_mismatch(
+                        from,
+                        replwire::MOSDDedupMismatch {
+                            end: h.clone(),
+                            ..msg.clone()
+                        },
+                    );
+                    assert!(
+                        !pg.sp
+                            .sess
+                            .as_ref()
+                            .unwrap()
+                            .chunk
+                            .as_ref()
+                            .unwrap()
+                            .mismatches
+                            .contains_key(&from)
+                    );
+                    pg.sp_on_dedup_mismatch(from, msg);
+                }
+                let ch = pg.sp.sess.as_mut().unwrap().chunk.as_mut().unwrap();
+                ch.waiting.remove(&from);
+                if !(case == 4 && from == 2) {
+                    ch.maps.insert(from, m.clone());
+                }
+            }
+            pg.out.clear();
+            pg.sp_try_finish_chunk(&store);
+            pg.sp_vfy_pump();
+            let quarantine = pg.out.iter().any(|a| matches!(a, Action::DedupVerify { quarantine_inc: Some(9), soid, .. } if **soid == h));
+            assert_eq!(quarantine, case == 0, "case {case}");
+        }
     }
 }

@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
-//! `kernel:` device probe (adr 0169, lab/baremetal/kvnme-func.sh): geometry, a destructive write/read/zero/deallocate verify over an LBA
+//! `kernel:` device probe (adr 0169, internal/baremetal/kvnme-func.sh): geometry, a destructive write/read/zero/deallocate verify over an LBA
 //! window, and a QD1 4 KiB read latency + CPU comparison of polling the device ring vs sleeping on it.
 //!
 //! usage: kdev_probe kernel:/dev/NODE [--verify START_LBA COUNT] [--lat N] [--format plain|json]
@@ -62,7 +62,7 @@ mod imp {
 
     fn pct(v: &mut [u64], p: f64) -> u64 {
         v.sort_unstable();
-        v[((v.len() as f64 - 1.0) * p) as usize]
+        outfmt::percentile(v, p).unwrap_or(0)
     }
 
     pub fn main() {

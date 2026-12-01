@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -6,7 +6,8 @@
 //! MOSDOp (42), MOSDOpReply (43), MWatchNotify (44), MOSDBackoff (61) and the [`ClientMsg`] enum.
 //! Spec client-ops.md s1, s2, s6, s10.2.
 
-use crate::consts::{self, feat, flag, op, ty};
+use crate::consts::{self, errno, feat, flag, op, ty};
+use crate::oob::{DeliveryDescriptor, OobResult, TOKEN_MAX_LEN};
 use crate::osdop::{OsdOp, data_parts, data_segment, get_ops, put_ops};
 use crate::payload::RequestRedirect;
 use bytes::Bytes;
@@ -16,6 +17,7 @@ use denc::types::{
 };
 use denc::{Decode, Decoder, Encode, Encoder, Error, Result};
 use messages::{Message, Segments};
+use std::sync::Arc;
 
 /// blkin trace info (3 x i64), ignored; carried raw for byte-exact round trips.
 pub type Blkin = [u8; 24];
@@ -49,6 +51,21 @@ fn single_part_hint(ops: &[OsdOp], reply: bool) -> crc::CrcHint {
         (Some((_, h)), None) => h.clone(),
         _ => Default::default(),
     }
+}
+
+/// Wire size of the trailing descriptor vector: u32 count + one `ENV(1,1)` per descriptor (spec 2.1, 2.2).
+fn delivery_encoded_len(delivery: &[DeliveryDescriptor]) -> Result<usize> {
+    u32::try_from(delivery.len()).map_err(|_| Error::TooLong)?;
+    let mut total = 4usize;
+    for d in delivery {
+        if d.token.len() > TOKEN_MAX_LEN {
+            return Err(Error::BadValue("delivery token"));
+        }
+        total = total
+            .checked_add(6 + 4 + d.token.len() + 8 + 4)
+            .ok_or(Error::TooLong)?;
+    }
+    Ok(total)
 }
 
 /// otel trace field of MOSDOp v9: `ENV(1,1){ u8 valid; if valid: trace_id[16], span_id[8], flags u8 }`.
@@ -101,9 +118,15 @@ pub struct MOSDOpStorage<B> {
     pub ops: Vec<OsdOp>,
     pub snapid: u64,
     pub snap_seq: u64,
-    pub snaps: Vec<u64>,
+    /// Shared snapshot list: a client's realm context is cloned by reference
+    /// count per attempt, never copied (`doc/spec/mds/mds-snapshots.md` s2.1).
+    pub snaps: Arc<[u64]>,
     pub retry_attempt: i32,
     pub features: u64,
+    /// OOB delivery descriptors, aligned with `ops` (spec ceph-oob-rdma-delivery.md 2.2). Encoded only as the trailing
+    /// `vector<delivery_t>` of a v9 front, and only when non-empty; a request without descriptors stays byte-identical
+    /// to a stock v9 request.
+    pub delivery: Vec<DeliveryDescriptor>,
     /// Declared bytes of a data segment the receiver refused before admission (`msgr2` data probe, spec client-ops
     /// 5.4.1): the ops carry no payload and the message is answered from its front. Never encoded; 0 = all payloads
     /// are present.
@@ -111,6 +134,10 @@ pub struct MOSDOpStorage<B> {
     /// Local receive metadata, never encoded: data-segment bytes after the last
     /// op payload. Classic includes these bytes in its whole-message size gate.
     pub trailing_data_len: usize,
+    /// Local receive metadata, never encoded: the message header priority the
+    /// op arrived with (0 = none; the messenger default 127 applies). The OSD
+    /// classifies the op by it (strict above the op queue cut-off).
+    pub priority: u16,
 }
 
 impl<B: Default> Default for MOSDOpStorage<B> {
@@ -135,11 +162,173 @@ impl<B: Default> Default for MOSDOpStorage<B> {
             ops: Vec::new(),
             snapid: consts::NOSNAP,
             snap_seq: 0,
-            snaps: Vec::new(),
+            snaps: Arc::default(),
             retry_attempt: 0,
             features: 0,
+            delivery: Vec::new(),
             refused_data: 0,
             trailing_data_len: 0,
+            priority: 0,
+        }
+    }
+}
+
+/// The wire fields of a MOSDOp, borrowed: the one encoder behind the owned [`MOSDOpStorage`] and a caller that keeps
+/// the op vector and the snapshots where it owns them (the client's first attempt). `ops` and `snaps` are the pieces
+/// the message would own.
+struct MOSDOpFields<'a, B> {
+    pgid: SpgT,
+    hash: u32,
+    osdmap_epoch: u32,
+    flags: u32,
+    reqid: OsdReqId,
+    reassert_version: Eversion,
+    trace: Blkin,
+    otel: OtelTrace,
+    client_inc: u32,
+    mtime: UTime,
+    oloc: &'a ObjectLocatorStorage<B>,
+    oid: &'a B,
+    ops: &'a [OsdOp],
+    snapid: u64,
+    snap_seq: u64,
+    snaps: &'a [u64],
+    retry_attempt: i32,
+    features: u64,
+    /// Empty here or in the encode call: only a v9 front carries it.
+    delivery: &'a [DeliveryDescriptor],
+}
+
+impl<'a, B> MOSDOpFields<'a, B> {
+    /// The wire fields of `message`, with the op vector and the snapshots borrowed from their real owner.
+    fn of(message: &'a MOSDOpStorage<B>, ops: &'a [OsdOp], snaps: &'a [u64]) -> Self {
+        Self {
+            pgid: message.pgid,
+            hash: message.hash,
+            osdmap_epoch: message.osdmap_epoch,
+            flags: message.flags,
+            reqid: message.reqid,
+            reassert_version: message.reassert_version,
+            trace: message.trace,
+            otel: message.otel,
+            client_inc: message.client_inc,
+            mtime: message.mtime,
+            oloc: &message.oloc,
+            oid: &message.oid,
+            ops,
+            snapid: message.snapid,
+            snap_seq: message.snap_seq,
+            snaps,
+            retry_attempt: message.retry_attempt,
+            features: message.features,
+            delivery: &message.delivery,
+        }
+    }
+}
+
+impl<B: AsRef<[u8]>> MOSDOpFields<'_, B> {
+    fn front(&self, v: u16, features: u64) -> Result<Vec<u8>> {
+        let oid: &[u8] = self.oid.as_ref();
+        // The exact front length sizes the buffer once (growing it was a realloc chain per op on the client).
+        let mut len = MOSDOp::front_len(
+            v,
+            oid.len(),
+            self.oloc.nspace.as_ref().len(),
+            self.oloc.key.as_ref().len(),
+            self.ops.len(),
+            self.snaps.len(),
+            self.otel.valid.is_some(),
+        )?;
+        // spec 2.2: the descriptor vector trails the v9 fields, present only when non-empty.
+        let delivery = if v == 9 { self.delivery } else { &[][..] };
+        if !delivery.is_empty() {
+            len = len
+                .checked_add(delivery_encoded_len(delivery)?)
+                .ok_or(Error::TooLong)?;
+            u32::try_from(len).map_err(|_| Error::TooLong)?;
+        }
+        let mut e = Encoder::with_capacity(len).with_features(features);
+        if v >= 8 {
+            self.pgid.encode(&mut e)?;
+            e.u32(self.hash)?;
+            e.u32(self.osdmap_epoch)?;
+            e.u32(self.flags)?;
+            self.reqid.encode(&mut e)?;
+            e.raw(&self.trace)?;
+            if v >= 9 {
+                e.versioned(1, 1, |e| match &self.otel.valid {
+                    None => e.u8(0),
+                    Some((t, s, f)) => {
+                        e.u8(1)?;
+                        e.raw(t)?;
+                        e.raw(s)?;
+                        e.u8(*f)
+                    }
+                })?;
+            }
+            e.u32(self.client_inc)?;
+        } else {
+            PgT::new(self.pgid.pgid.pool, self.hash).encode(&mut e)?;
+            e.u32(self.osdmap_epoch)?;
+            e.u32(self.flags)?;
+            self.reassert_version.encode(&mut e)?;
+            self.reqid.encode(&mut e)?;
+            e.u32(self.client_inc)?;
+        }
+        self.mtime.encode(&mut e)?;
+        self.oloc.encode(&mut e)?;
+        e.bytes(oid)?;
+        e.u16(u16::try_from(self.ops.len()).map_err(|_| Error::TooLong)?)?;
+        put_ops(&mut e, self.ops, false)?;
+        e.u64(self.snapid)?;
+        e.u64(self.snap_seq)?;
+        self.snaps.as_ref().encode(&mut e)?;
+        e.i32(self.retry_attempt)?;
+        e.u64(self.features)?;
+        if !delivery.is_empty() {
+            delivery.encode(&mut e)?;
+        }
+        Ok(e.into_vec())
+    }
+
+    fn parts(&self, v: u16, features: u64) -> Result<(Segments, crc::CrcHint, crate::Pieces)> {
+        let front = self.front(v, features)?;
+        let (data, hint, more) = split_data_parts(self.ops, false);
+        Ok((
+            Segments {
+                front_zc: Vec::new(),
+                front_hints: Default::default(),
+                front,
+                middle: Vec::new(),
+                data,
+            },
+            hint,
+            more,
+        ))
+    }
+}
+
+impl MOSDOp {
+    /// A message of the OSD itself on one object (`oid` in `oloc`, raw hash `hash`, PG `pgid`) at map `epoch`: head
+    /// (`NOSNAP`), placed by name (`oloc.hash = -1`); reqid, mtime and the rest default.
+    pub fn single(
+        pgid: SpgT,
+        hash: u32,
+        epoch: u32,
+        flags: u32,
+        oid: Vec<u8>,
+        oloc: ObjectLocator,
+        ops: Vec<OsdOp>,
+    ) -> MOSDOp {
+        MOSDOp {
+            pgid,
+            hash,
+            osdmap_epoch: epoch,
+            flags,
+            oloc: ObjectLocator { hash: -1, ..oloc },
+            oid,
+            ops,
+            ..Default::default()
         }
     }
 }
@@ -219,8 +408,10 @@ impl<B: AsRef<[u8]>> MOSDOpStorage<B> {
             snaps: self.snaps,
             retry_attempt: self.retry_attempt,
             features: self.features,
+            delivery: self.delivery,
             refused_data: self.refused_data,
             trailing_data_len: self.trailing_data_len,
+            priority: self.priority,
             source_pull: self.source_pull,
             source_pull_error: self.source_pull_error,
         }
@@ -276,56 +467,71 @@ impl<B: AsRef<[u8]>> MOSDOpStorage<B> {
         self.pgid.pgid
     }
 
-    fn encode_front_version(&self, v: u16, features: u64) -> Result<Vec<u8>> {
-        // The exact front length sizes the buffer once (growing it was a realloc chain per op on the client).
-        let len = MOSDOp::front_len(
-            v,
-            self.oid.as_ref().len(),
-            self.oloc.nspace.as_ref().len(),
-            self.oloc.key.as_ref().len(),
-            self.ops.len(),
-            self.snaps.len(),
-            self.otel.valid.is_some(),
-        )?;
-        let mut e = Encoder::with_capacity(len).with_features(features);
-        if v >= 8 {
-            self.pgid.encode(&mut e)?;
-            e.u32(self.hash)?;
-            e.u32(self.osdmap_epoch)?;
-            e.u32(self.flags)?;
-            self.reqid.encode(&mut e)?;
-            e.raw(&self.trace)?;
-            if v >= 9 {
-                e.versioned(1, 1, |e| match &self.otel.valid {
-                    None => e.u8(0),
-                    Some((t, s, f)) => {
-                        e.u8(1)?;
-                        e.raw(t)?;
-                        e.raw(s)?;
-                        e.u8(*f)
-                    }
-                })?;
-            }
-            e.u32(self.client_inc)?;
-        } else {
-            PgT::new(self.pgid.pgid.pool, self.hash).encode(&mut e)?;
-            e.u32(self.osdmap_epoch)?;
-            e.u32(self.flags)?;
-            self.reassert_version.encode(&mut e)?;
-            self.reqid.encode(&mut e)?;
-            e.u32(self.client_inc)?;
+    /// The request carries a well-formed descriptor vector: non-empty and aligned with `ops`. A mismatched count is
+    /// malformed (spec 2.2): reads stay inline with no results and pulls are not executed.
+    pub fn delivery_aligned(&self) -> bool {
+        !self.delivery.is_empty() && self.delivery.len() == self.ops.len()
+    }
+
+    /// At least one descriptor requests delivery (a non-empty token, spec 2.1).
+    pub fn delivery_requested(&self) -> bool {
+        self.delivery_aligned() && self.delivery.iter().any(DeliveryDescriptor::requested)
+    }
+
+    /// The positive errno a request that carries pulls ends with when no executor can pull (spec 3.5, the checks that
+    /// decide before any transfer: a pull without `CEPH_OSD_FLAG_WRITE`, a pull on an op that is not WRITE/WRITEFULL,
+    /// a foreign flag bit, inline data on a pull, and finally the missing executor). `None` = no pull, or a malformed
+    /// descriptor count (then the pulled write fails its inline length check with -EINVAL, spec 2.2).
+    pub fn pull_refusal(&self) -> Option<i32> {
+        if !self.delivery_aligned() || !self.delivery.iter().any(DeliveryDescriptor::pulls) {
+            return None;
         }
-        self.mtime.encode(&mut e)?;
-        self.oloc.encode(&mut e)?;
-        e.bytes(self.oid.as_ref())?;
-        e.u16(u16::try_from(self.ops.len()).map_err(|_| Error::TooLong)?)?;
-        put_ops(&mut e, &self.ops, false)?;
-        e.u64(self.snapid)?;
-        e.u64(self.snap_seq)?;
-        self.snaps.encode(&mut e)?;
-        e.i32(self.retry_attempt)?;
-        e.u64(self.features)?;
-        Ok(e.into_vec())
+        if self.flags & flag::WRITE == 0 {
+            return Some(errno::EINVAL);
+        }
+        for (op, d) in self.ops.iter().zip(&self.delivery) {
+            if !d.pulls() {
+                continue;
+            }
+            if !matches!(op.op, op::WRITE | op::WRITEFULL) {
+                return Some(errno::EINVAL);
+            }
+            if d.flags & !crate::req_flag::PULL_KNOWN != 0 {
+                return Some(errno::EOPNOTSUPP);
+            }
+            if !op.indata.is_empty() {
+                return Some(errno::EINVAL);
+            }
+            // no executor serves the token in this build (spec 3.5 step 5, step 9 "build without transport")
+            return Some(errno::EOPNOTSUPP);
+        }
+        None
+    }
+
+    /// Per-op results for the reply to a request that carried descriptors (spec 2.4): count aligned with `ops`, every
+    /// requested op DECLINED (served inline, spec 3.3 rule 5). `None` = no results tail (no non-empty descriptor, or
+    /// a malformed count, spec 2.2).
+    pub fn declined_results(&self) -> Option<Vec<OobResult>> {
+        if !self.delivery_aligned() || !self.delivery.iter().any(DeliveryDescriptor::requested) {
+            return None;
+        }
+        Some(
+            self.delivery
+                .iter()
+                .map(|d| OobResult {
+                    flags: if d.requested() {
+                        crate::res_flag::DECLINED
+                    } else {
+                        0
+                    },
+                    ..OobResult::default()
+                })
+                .collect(),
+        )
+    }
+
+    fn encode_front_version(&self, v: u16, features: u64) -> Result<Vec<u8>> {
+        MOSDOpFields::of(self, &self.ops, &self.snaps).front(v, features)
     }
 
     /// Encode as header version `v` (7, 8 or 9).
@@ -348,19 +554,20 @@ impl<B: AsRef<[u8]>> MOSDOpStorage<B> {
         v: u16,
         features: u64,
     ) -> Result<(Segments, crc::CrcHint, crate::Pieces)> {
-        let front = self.encode_front_version(v, features)?;
-        let (data, hint, more) = split_data_parts(&self.ops, false);
-        Ok((
-            Segments {
-                front_zc: Vec::new(),
-                front_hints: Default::default(),
-                front,
-                middle: Vec::new(),
-                data,
-            },
-            hint,
-            more,
-        ))
+        MOSDOpFields::of(self, &self.ops, &self.snaps).parts(v, features)
+    }
+
+    /// Encode as [`encode_parts_version`](Self::encode_parts_version), but with the op vector and the snapshots borrowed
+    /// from `ops` and `snaps` instead of this message's: the bytes a message owning them encodes, with no clone of
+    /// either. The client encodes the first attempt of a retained request this way.
+    pub fn encode_parts_version_borrowed(
+        &self,
+        ops: &[OsdOp],
+        snaps: &[u64],
+        v: u16,
+        features: u64,
+    ) -> Result<(Segments, crc::CrcHint, crate::Pieces)> {
+        MOSDOpFields::of(self, ops, snaps).parts(v, features)
     }
 }
 
@@ -389,7 +596,7 @@ impl MOSDOp {
         let (ops, consumed) = get_ops(&mut d, n, data, false)?;
         m.ops = ops;
         m.trailing_data_len = data.len() - consumed;
-        m.decode_tail(&mut d)?;
+        m.decode_tail(version, &mut d)?;
         Ok(m)
     }
 
@@ -419,17 +626,22 @@ impl MOSDOp {
             });
         }
         m.ops = ops;
-        m.decode_tail(&mut d)?;
+        m.decode_tail(version, &mut d)?;
         m.refused_data = refused;
         Ok(m)
     }
 
-    fn decode_tail(&mut self, d: &mut Decoder<'_>) -> Result<()> {
+    fn decode_tail(&mut self, version: u16, d: &mut Decoder<'_>) -> Result<()> {
         self.snapid = d.u64()?;
         self.snap_seq = d.u64()?;
-        self.snaps = Vec::<u64>::decode(d)?;
+        self.snaps = Vec::<u64>::decode(d)?.into();
         self.retry_attempt = d.i32()?;
         self.features = d.u64()?;
+        // spec 2.2: the descriptor vector trails the last v9 field; a request without descriptors ends here. Only the
+        // current (v9) encoding ever carries it, so a legacy front keeps its exact shape.
+        if version == 9 && !d.is_empty() {
+            self.delivery = Vec::<DeliveryDescriptor>::decode(d)?;
+        }
         Ok(())
     }
 
@@ -572,6 +784,10 @@ pub struct MOSDOpReply {
     pub user_version: u64,
     pub redirect: Option<RequestRedirect>,
     pub trace: Blkin,
+    /// Per-op OOB results, aligned with `ops` (spec ceph-oob-rdma-delivery.md 2.4). Encoded only as the trailing
+    /// `vector<oob_result_t>` of a v8 front, and only when non-empty; a reply without results stays byte-identical to
+    /// a stock v8 reply.
+    pub results: Vec<OobResult>,
 }
 
 /// Owned READ source pieces for one placement attempt. Moving this value does
@@ -628,6 +844,16 @@ impl PlacedReadPayload {
 }
 
 impl MOSDOpReply {
+    /// The result of a one-op request: the message result when it failed, else the first op's rval.
+    pub fn first_result(&self) -> i32 {
+        match self.ops.first() {
+            Some(o) if self.result >= 0 => o.rval,
+            _ => self.result,
+        }
+    }
+}
+
+impl MOSDOpReply {
     /// Exact normal (no redirect) v8 front size, excluding data and msgr2 header.
     pub fn normal_front_len(oid_bytes: usize, ops: usize) -> Option<usize> {
         u32::try_from(oid_bytes).ok()?;
@@ -667,6 +893,15 @@ impl MOSDOpReply {
         self.replay_version = replay;
         self.user_version = user_version;
         self.bad_replay_version = Eversion::new(replay.epoch, user_version);
+    }
+
+    /// Attach the results a reply to `req` carries when no OOB executor exists (spec 2.4, 3.3 rule 5): a full vector
+    /// with DECLINED for every requested op, nothing at all when `req` carried no non-empty descriptor. Results another
+    /// layer already set are kept.
+    pub fn attach_declined_results<B: AsRef<[u8]>>(&mut self, req: &MOSDOpStorage<B>) {
+        if self.results.is_empty() {
+            self.results = req.declined_results().unwrap_or_default();
+        }
     }
 }
 
@@ -715,7 +950,11 @@ impl MOSDOpReply {
                     r.encode(e)?;
                 }
             }
-            e.raw(&self.trace)
+            e.raw(&self.trace)?;
+            if !self.results.is_empty() {
+                self.results.encode(e)?;
+            }
+            Ok(())
         })
     }
 
@@ -744,6 +983,11 @@ impl MOSDOpReply {
             m.redirect = Some(RequestRedirect::decode(&mut d)?);
         }
         m.trace = d.array()?;
+        // spec 2.4: the result vector trails the v8 trace; a reply without results ends here. Old decoders stop before
+        // the tail (spec 2.4).
+        if !d.is_empty() {
+            m.results = Vec::<OobResult>::decode(&mut d)?;
+        }
         Ok(m)
     }
 }
@@ -1226,7 +1470,7 @@ mod mosdop_front_tests {
                                         }
                                     })
                                     .collect(),
-                                snaps: (0..snaps).map(|i| 19 - i as u64).collect(),
+                                snaps: (0..snaps).map(|i| 19 - i as u64).collect::<Vec<_>>().into(),
                                 otel: OtelTrace { valid },
                                 ..Default::default()
                             };
@@ -1308,7 +1552,7 @@ mod own_identity_tests {
             ops: vec![OsdOp::write_bytes(0, payload.clone())],
             snapid: 5,
             snap_seq: 6,
-            snaps: vec![7],
+            snaps: vec![7].into(),
             retry_attempt: 2,
             features: 9,
             ..Default::default()
@@ -1323,7 +1567,7 @@ mod own_identity_tests {
             (
                 owned.snapid,
                 owned.snap_seq,
-                owned.snaps.as_slice(),
+                owned.snaps.as_ref(),
                 owned.retry_attempt,
                 owned.features
             ),

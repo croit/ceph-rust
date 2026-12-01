@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -119,15 +119,23 @@ impl RawPoolStatistics {
         let legacy = (s[0] as u64)
             .wrapping_add(s[22] as u64)
             .wrapping_add(s[37] as u64);
+        // `allocated`, `data_stored` and `omap_allocated` are signed wire counters: a transient negative
+        // accounting skew (a delete racing a stat sample) must report 0 bytes, never a wrapped ~1.8e19.
         let bytes = if per_pool {
-            (self.store.allocated as u64).wrapping_add(self.store.omap_allocated as u64)
+            self.store
+                .allocated
+                .saturating_add(self.store.omap_allocated)
+                .max(0) as u64
         } else {
             legacy
         };
         let user = if per_pool {
             // exact integer sum: librados divides by a float raw_used_rate (1.0) and loses the low bits at
             // >= 16 MiB; adr 0256 allows the exact value (application-compatible, no reference-bug parity)
-            (self.store.data_stored as u64).wrapping_add(self.store.omap_allocated as u64)
+            self.store
+                .data_stored
+                .saturating_add(self.store.omap_allocated)
+                .max(0) as u64
         } else {
             legacy
         };
@@ -650,5 +658,20 @@ mod tests {
         raw.counters[22] = 0;
         raw.counters[37] = 0;
         assert_eq!(raw.public(false).num_kb, (u64::MAX >> 10) + 1);
+        // A transient negative store skew is 0 bytes, not a wrapped 1.8e19.
+        raw.store = StoreStatfs {
+            allocated: -4096,
+            data_stored: -4096,
+            omap_allocated: -1,
+            ..Default::default()
+        };
+        let skew = raw.public(true);
+        assert_eq!((skew.num_bytes, skew.num_kb), (0, 0));
+        assert_eq!(skew.num_user_bytes, 0);
+        // The sum is taken before the clamp: a negative stored count is not
+        // cancelled by a positive omap count.
+        raw.store.data_stored = -4096;
+        raw.store.omap_allocated = 7;
+        assert_eq!(raw.public(true).num_user_bytes, 0);
     }
 }

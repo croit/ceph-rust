@@ -174,7 +174,8 @@ fn import_refuses_undecodable_snapset() {
     let mut t = OTxn::new();
     t.sys = true;
     t.setattr(CollT::Pg(s), &g, b"snapset", &[0xff; 3]);
-    a.ad.with_store(|st| st.commit(&t)).unwrap();
+    a.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     export_to(&mut a, "1.2", &f);
     let mut b = rig(6);
     let o = run(
@@ -275,7 +276,10 @@ fn import_overlapping_zero_data_clears_previous_bytes_after_replay() {
     t.write(cid, &g, 0, &original);
     let oi = oi_bytes(&g.hobj, Eversion::new(3, 2), original.len() as u64);
     t.setattr(cid, &g, b"_", &oi);
-    source.ad.with_store(|s| s.commit(&t)).unwrap();
+    source
+        .ad
+        .with_store(|s| s.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let bytes = export_to(&mut source, "1.2", &f);
     let mut rd = SectionReader::open(&bytes[..]).unwrap();
     let mut wr = SectionWriter::new(Vec::new());
@@ -345,11 +349,16 @@ fn import_preserves_ec_log_head_above_last_entry() {
         let sb = source.meta.load_superblock().unwrap().unwrap();
         source
             .meta
-            .commit_maps(&[(6, MapKind::Full, raw_map.clone())], &sb)
+            .commit_maps(
+                &store::Mounting::for_tests(),
+                &[(6, MapKind::Full, raw_map.clone())],
+                &sb,
+            )
             .unwrap();
         source
             .ad
             .try_submit(
+                &store::Mounting::for_tests(),
                 s,
                 &StoreTxn {
                     ops: vec![StoreOp::CreatePg],
@@ -370,6 +379,7 @@ fn import_preserves_ec_log_head_above_last_entry() {
         source
             .ad
             .try_submit(
+                &store::Mounting::for_tests(),
                 s,
                 &StoreTxn {
                     ops: vec![
@@ -385,7 +395,11 @@ fn import_preserves_ec_log_head_above_last_entry() {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         let mut dest = rig(6);
         dest.meta
-            .commit_maps(&[(6, MapKind::Full, raw_map)], &sb)
+            .commit_maps(
+                &store::Mounting::for_tests(),
+                &[(6, MapKind::Full, raw_map)],
+                &sb,
+            )
             .unwrap();
         let o = run(&mut dest, &["--op", "import"], &archive);
         assert_eq!(o.code, 0, "{}", o.err);

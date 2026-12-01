@@ -137,6 +137,7 @@ fn cluster_trim_gap_retires_obsolete_prior_participants() {
                 }],
             },
             epoch: 5,
+            bytes_counted: true,
         };
         // Neither an unrelated retained map, a PG clean at the floor nor a PG whose persisted map is the floor
         // itself (no interval change seen: classic keeps the intervals) takes the gap rule.

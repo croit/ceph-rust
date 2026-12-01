@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Per-op client send-path placement cost (profiling round, doc/perf/profile-rdma-20261021.md): ns per call of the pieces
 //! `NativeSessions::route` + `PgWatch::track/untrack` run for EVERY op, on the real fixture map. Run:
-//! `cargo run --release -p osdmap --example route_cost` (lab/rdma-spike/route-cost.sh). Output: one `name ns_per_call` line each.
+//! `cargo run --release -p osdmap --example route_cost` (internal/rdma-spike/route-cost.sh). Output: one `name ns_per_call` line each.
 
 use denc::types::PgT;
 use osdmap::*;

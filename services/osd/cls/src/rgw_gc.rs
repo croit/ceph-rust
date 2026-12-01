@@ -12,7 +12,7 @@ use crate::env_struct;
 use crate::errno::*;
 use crate::queue::{self, Head};
 use crate::rgw::types::ObjKey;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 use denc::{BufMut, Decode, Decoder, Encode, Encoder};
 use std::collections::BTreeMap;
 
@@ -164,9 +164,9 @@ fn read_xattr_map<C: ClsCtx>(c: &mut C) -> Result<Option<BTreeMap<Vec<u8>, UTime
         Ok(b) => Ok(Some(dec_op(&b)?)),
     }
 }
-fn plus_secs(t: UTime, secs: u32) -> UTime {
-    UTime {
-        sec: t.sec.wrapping_add(secs),
+fn plus_secs(t: Time, secs: u32) -> Time {
+    Time {
+        sec: t.sec.saturating_add(i64::from(secs)),
         nsec: t.nsec,
     }
 }
@@ -192,7 +192,7 @@ pub fn queue_init<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
 /// `rgw_gc_queue_enqueue`: the entry time is OSD now + expiration_secs (client time ignored).
 pub fn queue_enqueue<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
     let mut op: SetEntryOp = dec_op(input)?;
-    op.info.time = plus_secs(c.now(), op.expiration_secs);
+    op.info.time = plus_secs(c.now(), op.expiration_secs).to_wire();
     let mut h = queue::read_head(c)?;
     queue::enqueue(c, &mut h, &[enc(&op.info)?])?;
     queue::write_head(c, &h)?;
@@ -242,7 +242,7 @@ pub fn queue_list_entries<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
                     continue;
                 }
             }
-            if !op.expired_only || info.time <= now {
+            if !op.expired_only || Time::from_wire(info.time) <= now {
                 ret.entries.push(info);
             }
             num += 1;
@@ -338,7 +338,7 @@ pub fn queue_remove_entries<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Er
 /// unless the tag is already known; kept for parity.
 pub fn queue_update_entry<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
     let mut op: DeferEntryOp = dec_op(input)?;
-    op.info.time = plus_secs(c.now(), op.expiration_secs);
+    op.info.time = plus_secs(c.now(), op.expiration_secs).to_wire();
     let mut h = queue::read_head(c)?;
     let mut urgent: UrgentData = dec_op(&h.bl_urgent_data)?;
     // a tag already in the spill map is updated there; the head's urgent blob stays as stored

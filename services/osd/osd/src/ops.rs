@@ -8,9 +8,12 @@
 //! pipelined writes see each other), its outputs (op replies, MWatchNotify) go out over the client links, and
 //! `Action::WriteDone` / state changes are fed back after every PG event (`pg_post`).
 use crate::backend::Backend;
-use crate::osd::{IoCmd, Osd};
+use crate::clientop::{CallMsg, Origin};
+use crate::osd::{IoCmd, Osd, State};
 use crate::xcore::link_core;
-use denc::types::{EntityAddr, Eversion, Hobject, OsdReqId, SpgT, UTime};
+#[cfg(test)]
+use denc::types::UTime;
+use denc::types::{EntityAddr, Eversion, Hobject, OsdReqId, SpgT, Time};
 
 use messages::Message;
 use opexec::{ClientReq, Engine, Env, ObjView, Out};
@@ -38,7 +41,7 @@ pub(crate) struct PgEnv<'a, P: PgStoreOps + ObjView> {
     pub spg: SpgT,
     /// Monotonic ns (PG clock).
     pub now: u64,
-    pub wall: UTime,
+    pub wall: Time,
     pub map: Option<&'a OsdMap>,
     /// This OSD's id (identity of engine-internal source reads).
     pub whoami: i32,
@@ -71,6 +74,8 @@ pub(crate) struct PgEnv<'a, P: PgStoreOps + ObjView> {
     pub obj_cache: usize,
     /// Core share of listing continuations (adr 0522); `None` = no share (tests).
     pub share: Option<&'a mut crate::pgs::ListShare>,
+    /// Dedup linking master side settings (`Env::dedup_master`).
+    pub dedup: &'a crate::dedupmaster::DedupConf,
     /// Facts of the PG `spg` for this run ([`PgFacts`]); `None` = not read since the last change (fill with `Default`).
     pub facts: std::cell::Cell<Option<Option<PgFacts>>>,
     /// Test knob: the next own PG txn is answered `Rejected` with this reason (`PgHost::refuse_next`); tests set it, production leaves it `None`.
@@ -98,6 +103,8 @@ pub(crate) struct PgFacts {
     op_floor: u32,
     obj_gen: u64,
     stripe_width: Option<u64>,
+    /// `(k, m)` of an EC PG's code.
+    ec_km: Option<(u32, u32)>,
     /// Primary of a down / incomplete / peered-not-active PG ([`Env::pg_blocked`]).
     blocked: bool,
 }
@@ -127,6 +134,7 @@ impl<P: PgStoreOps + ObjView> PgEnv<'_, P> {
                 op_floor: p.client_op_floor(),
                 obj_gen: p.obj_gen(),
                 stripe_width: p.ec_stripe_width(),
+                ec_km: p.ec_km(),
                 blocked: primary
                     && (b & (s::DOWN | s::INCOMPLETE) != 0
                         || (b & s::PEERED != 0 && b & s::ACTIVE == 0)),
@@ -206,6 +214,16 @@ impl<P: PgStoreOps + ObjView> PgEnv<'_, P> {
         Some(r)
     }
 
+    /// [`PgEnv::pg_call`] for a PG pass that reads the store itself (the trimmer's mapper read, adr 0756 step 9).
+    fn pg_call_store<R>(&mut self, f: impl FnOnce(&mut peering::Pg, &P) -> R) -> Option<R> {
+        self.changed();
+        let (r, acts) = self
+            .set
+            .with_pg_store(self.now, self.spg, &*self.store, f)?;
+        self.run_actions(acts);
+        Some(r)
+    }
+
     /// `submit_write`'s actions. Inside the send-first window the batch of a replicated write (its repop sends + its
     /// one local `Persist`) holds the `Persist` back in `late`: `pg_run` sends first and leaves the apply to the
     /// driver (`Osd::settle_late`), or applies it before anything else runs (`settle_late`, [`Env::settle`]).
@@ -250,8 +268,9 @@ impl<P: PgStoreOps + ObjView> PgEnv<'_, P> {
         let mut it = acts.into_iter();
         let mut more_q: VecDeque<Action> = VecDeque::new();
         // Sends are staged: the PG logs a write and queues its repops before the local txn is applied (the Persist
-        // comes last), so a Rejected local txn must be able to withdraw them.
-        let mut staged: Vec<Action> = Vec::new();
+        // comes last), so a Rejected local txn must be able to withdraw them. They are staged in `rest` itself, whose
+        // tail up to `mark` is exactly this batch's sends (no second vector per call).
+        let mark = self.rest.len();
         while let Some(a) = it.next().or_else(|| more_q.pop_front()) {
             match a {
                 Action::Persist { spg, token, txn } => {
@@ -268,17 +287,37 @@ impl<P: PgStoreOps + ObjView> PgEnv<'_, P> {
                     ) {
                         self.failed = Some(why);
                         // the entry is in no store and no replica saw it: its repops are withdrawn, never sent
+                        self.rest.truncate(mark);
                         return;
                     }
                 }
-                other => staged.push(other),
+                other => self.rest.push(other),
             }
         }
-        self.rest.append(&mut staged);
     }
 }
 
 impl<P: PgStoreOps + ObjView> ObjView for PgEnv<'_, P> {
+    fn ov_dedup_record(
+        &self,
+        spg: SpgT,
+        key: &[u8],
+    ) -> Result<Option<opexec::view::DedupRecord>, i32> {
+        self.store.ov_dedup_record(spg, key)
+    }
+    fn ov_data_state(
+        &self,
+        spg: SpgT,
+        soid: &Hobject,
+    ) -> Result<Option<opexec::view::DataState>, i32> {
+        self.store.ov_data_state(spg, soid)
+    }
+    fn ov_dedup_write_cfg(&self, spg: SpgT) -> Option<opexec::view::DedupWriteCfg> {
+        self.store.ov_dedup_write_cfg(spg)
+    }
+    fn ov_dedup_admit(&self, bytes: &[u8]) -> Option<opexec::view::DedupTicket> {
+        self.store.ov_dedup_admit(bytes)
+    }
     fn ov_name_fits(&self, spg: SpgT, soid: &Hobject) -> bool {
         self.store.ov_name_fits(spg, soid)
     }
@@ -300,6 +339,9 @@ impl<P: PgStoreOps + ObjView> ObjView for PgEnv<'_, P> {
         b: &[u8],
     ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), i32> {
         self.seen(soid, self.store.ov_getattr_pair(spg, soid, a, b))
+    }
+    fn ov_state_attrs(&self, spg: SpgT, soid: &Hobject) -> Result<opexec::view::StateAttrs, i32> {
+        self.seen(soid, self.store.ov_state_attrs(spg, soid))
     }
     fn ov_list(
         &self,
@@ -568,11 +610,26 @@ impl<P: PgStoreOps + ObjView> ObjView for PgEnv<'_, P> {
     fn ov_max_item_key(&self) -> usize {
         self.store.ov_max_item_key()
     }
-    fn ov_nonblock(&self, on: bool) {
-        self.store.ov_nonblock(on)
+    fn ov_max_omap_key(&self) -> usize {
+        self.store.ov_max_omap_key()
+    }
+    fn ov_nb_begin(&self) {
+        self.store.ov_nb_begin()
+    }
+    fn ov_nb_end(&self) {
+        self.store.ov_nb_end()
     }
     fn ov_read_session(&self, session: Option<(u64, u64)>, keep: bool) {
         self.store.ov_read_session(session, keep)
+    }
+    fn ov_read_session_owner(
+        &self,
+        key: (u64, u64),
+    ) -> Option<std::rc::Rc<opexec::view::ReadSessionOwner>> {
+        self.store.ov_read_session_owner(key)
+    }
+    fn ov_read_session_release(&self, key: (u64, u64)) {
+        self.store.ov_read_session_release(key)
     }
     fn ov_list_whole(&self) {
         self.store.ov_list_whole()
@@ -580,11 +637,11 @@ impl<P: PgStoreOps + ObjView> ObjView for PgEnv<'_, P> {
     fn ov_take_blocked(&self) -> bool {
         self.store.ov_take_blocked()
     }
-    fn ov_take_local_wait(&self) -> bool {
-        self.store.ov_take_local_wait()
-    }
     fn ov_loads_pending(&self) -> bool {
         self.store.ov_loads_pending()
+    }
+    fn ov_listing_ready(&self, key: (u64, u64)) -> bool {
+        self.store.ov_listing_ready(key)
     }
     fn ov_cause_begin(&self) {
         self.store.ov_cause_begin()
@@ -601,7 +658,8 @@ impl<P: PgStoreOps + ObjView> ObjView for PgEnv<'_, P> {
 }
 
 /// Pool name and application metadata a client cap check of `pool` matches against (`""` / none for an
-/// unknown pool or no map): the one source for the op engine, the EC direct read and the dedup list.
+/// unknown pool or no map): the one source for the op engine, the copy-from source read, the EC direct read and the
+/// dedup list.
 pub(crate) fn pool_caps_info(
     m: Option<&OsdMap>,
     pool: i64,
@@ -635,13 +693,18 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
             s.ran();
         }
     }
+    fn list_alone(&self) -> bool {
+        self.share
+            .as_deref()
+            .is_some_and(crate::pgs::ListShare::alone)
+    }
     fn epoch(&self) -> u32 {
         self.set.epoch()
     }
     fn require_osd_release(&self) -> u8 {
         self.map.map_or(0, |m| m.require_osd_release)
     }
-    fn wall(&self) -> UTime {
+    fn wall(&self) -> Time {
         self.wall
     }
     fn mono(&self) -> u64 {
@@ -686,6 +749,10 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
     }
     fn kick_recovery(&mut self, head: &Hobject) {
         self.pg_call(|pg| pg.kick_recovery(head));
+    }
+    fn start_object_recovery(&mut self, oid: &Hobject) {
+        // the direct start reads the store (a pull's clone SnapSet, a push's object) like a recovery pass: form R
+        self.pg_call_store(|pg, store| pg.start_object_recovery(store, oid));
     }
     fn missing_range(&self, from: &Hobject, to: &Hobject, max: usize) -> Vec<(Hobject, bool)> {
         let Some(m) = self.set.pg(self.spg).map(|p| &p.missing().wire().missing) else {
@@ -777,6 +844,15 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
     fn warm_data(&self, head: &Hobject, off: u64, len: u64) -> bool {
         self.store.warm_data(self.spg, head, off, len)
     }
+    fn lease_open(&self) -> u64 {
+        self.store.lease_open_client(self.spg)
+    }
+    fn lease_use(&self, lease: u64, first: bool) {
+        self.store.lease_use_client(lease, first);
+    }
+    fn lease_release(&self, lease: u64) {
+        self.store.lease_release(lease);
+    }
     fn ec_pool(&self) -> bool {
         self.is_ec(self.spg)
     }
@@ -788,11 +864,29 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
         else {
             return opexec::EcCaps::default();
         };
+        let (k, m) = self.facts().and_then(|f| f.ec_km).unwrap_or_default();
         opexec::EcCaps {
             allows_optimizations: p.has_flag(osdmap::pool::flags::EC_OPTIMIZATIONS),
             requires_aligned_append: !p.has_flag(osdmap::pool::flags::EC_OVERWRITES),
             required_alignment: p.stripe_width as u64,
+            k,
+            m,
         }
+    }
+    fn ec_read_on(&self, head: &Hobject) -> Option<u64> {
+        self.set.pg(self.spg)?.ec_read_on(head)
+    }
+    fn ec_link_peers(&self) -> bool {
+        let (Some(m), Some(p)) = (self.map, self.set.pg(self.spg)) else {
+            return false;
+        };
+        let mask = messages::FEATUREMASK_OSD_DEDUP_ECLINK;
+        p.is_ec_pool()
+            && p.up()
+                .iter()
+                .chain(p.acting())
+                .filter(|o| **o >= 0 && **o != pgwire::NONE_OSD)
+                .all(|o| m.osd_features(*o) & mask == mask)
     }
     fn obj_cache(&self) -> Option<(u64, usize)> {
         // EC: reads see projected (in-flight) state, every EC txn changes the generation anyway: no cache
@@ -803,15 +897,23 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
     fn copy_stripe_width(&self) -> u64 {
         self.facts().and_then(|f| f.stripe_width).unwrap_or(1)
     }
-    fn ec_wait(&mut self, head: &Hobject, snapid: u64, off: u64, len: u64) -> Option<u64> {
+    fn ec_wait(
+        &mut self,
+        head: &Hobject,
+        snapid: u64,
+        off: u64,
+        len: u64,
+    ) -> Result<Option<u64>, peering::StoreReadError> {
         if !self.is_ec(self.spg) {
-            return None;
+            return Ok(None);
         }
         self.changed();
         let store = &*self.store;
-        let (tok, acts) = self.set.with_pg(self.now, self.spg, store, |pg| {
+        let Some((tok, acts)) = self.set.with_pg(self.now, self.spg, store, |pg| {
             pg.ec_wait_snap(head, snapid, off, len, store)
-        })?;
+        }) else {
+            return Ok(None);
+        };
         self.run_actions(acts);
         tok
     }
@@ -827,30 +929,40 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
     fn conn_open(&self, conn: u64) -> bool {
         (self.conn_open)(conn)
     }
+    fn interval_since(&self) -> u32 {
+        self.set
+            .pg(self.spg)
+            .map_or(u32::MAX, |p| p.info().history.same_interval_since)
+    }
+    fn dedup_record_del(&self, key: &[u8], incarnation: u64) -> bool {
+        self.store.dedup_record_del(self.spg, key, incarnation)
+    }
     fn blocklisted(&self, addr: &EntityAddr) -> bool {
         self.map.is_some_and(|m| m.is_blocklisted(addr))
     }
-    fn removed_snaps(&self) -> Vec<(u64, u64)> {
-        // pre-octopus pool field + the map's queue of removed snaps not yet pruned (the only source on octopus+)
-        let mut s = peering::snaps::Ivs::new();
-        if let Some(m) = self.map {
-            let pool = self.spg.pgid.pool as i64;
-            if let Some(p) = m.pool(pool) {
-                for (a, l) in &p.removed_snaps.0 {
-                    peering::snaps::iv_insert(&mut s, *a, *l);
-                }
-            }
-            if let Some(q) = m.removed_snaps_queue.get(&pool) {
-                for (a, l) in &q.0 {
-                    peering::snaps::iv_insert(&mut s, *a, *l);
-                }
-            }
-        }
-        s.into_iter().collect()
+    fn removed_snaps(&self) -> opexec::snap::RemovedSnaps<'_> {
+        // pre-octopus pool field + the map's queue of removed snaps not yet pruned (the only source on octopus+),
+        // borrowed: the op path reads them, it never builds a set
+        let Some(m) = self.map else {
+            return opexec::snap::RemovedSnaps::empty();
+        };
+        let pool = self.spg.pgid.pool as i64;
+        opexec::snap::RemovedSnaps::of(
+            m.pool(pool).map(|p| &p.removed_snaps.0),
+            m.removed_snaps_queue.get(&pool).map(|q| &q.0),
+        )
     }
-    fn trim_poll(&mut self) -> peering::TrimPoll {
-        self.pg_call(|pg| pg.trim_poll())
+    fn trim_poll(&mut self, in_flight: bool) -> peering::TrimPoll {
+        self.pg_call(|pg| pg.trim_poll(in_flight))
             .unwrap_or(peering::TrimPoll::No)
+    }
+    fn trim_seek(&mut self) -> peering::TrimSeek {
+        // a form R read like `snap_mapper_next`: a refusal keeps the run's wait, the store wake resumes it
+        self.pg_call_store(|pg, store| pg.trim_seek_batch(store))
+            .unwrap_or(peering::TrimSeek::Go { purged: 0 })
+    }
+    fn trim_admit(&mut self, cost: u64) -> peering::qos::Admit {
+        self.set.qos_admit_trim(cost, self.now)
     }
     fn trim_cfg(&self) -> opexec::trim::TrimCfg {
         let c = self.set.cfg_ref();
@@ -860,11 +972,13 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
         }
     }
     fn snap_mapper_next(
-        &self,
+        &mut self,
         snap: u64,
         max: usize,
     ) -> Result<Vec<Hobject>, peering::StoreReadError> {
-        self.store.snapmap_next(self.spg, snap, max)
+        // a form R read (adr 0756 step 9): the PG's wait keeps the round's work item, the store wake resumes it
+        self.pg_call_store(|pg, store| pg.snapmap_next_read(store, snap, max))
+            .unwrap_or(Err(peering::StoreReadError::NoObject))
     }
     fn trim_snap_done(&mut self, snap: u64) {
         self.pg_call(|pg| pg.trim_snap_done(snap));
@@ -882,6 +996,9 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
     fn trim_note(&mut self, msg: String) {
         self.notes.push(msg);
     }
+    fn link_warn(&mut self, msg: String) {
+        self.notes.push(msg);
+    }
     fn op_stale(&self, op_epoch: u32) -> bool {
         self.facts().is_some_and(|f| op_epoch < f.op_floor)
     }
@@ -896,6 +1013,34 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
     fn pool_caps_info(&self) -> (&[u8], Option<&opexec::caps::AppMeta>) {
         pool_caps_info(self.map, self.spg.pgid.pool as i64)
     }
+    fn pool_caps_info_of(&self, pool: i64) -> (&[u8], Option<&opexec::caps::AppMeta>) {
+        pool_caps_info(self.map, pool)
+    }
+    fn dedup_master(&self, user_pool: i64) -> Result<opexec::engine::DedupMaster<'_>, i32> {
+        if !self.dedup.link {
+            return Err(errno::EOPNOTSUPP);
+        }
+        let m = self.map.ok_or(errno::ENOENT)?;
+        let up = m.pool(user_pool).ok_or(errno::ENOENT)?;
+        let tier = self.spg.pgid.pool as i64;
+        Ok(opexec::engine::DedupMaster {
+            user_name: m
+                .pool_name
+                .get(&user_pool)
+                .map_or(b"".as_slice(), |s| s.as_bytes()),
+            user_apps: Some(&up.application_metadata),
+            topology: crate::dedupmaster::topology(m, self.dedup, user_pool, tier),
+            // classic guard: the acting set and the placement of both pools (doc/spec/dedup-linking.md 10)
+            features: self
+                .set
+                .pg(self.spg)
+                .is_some_and(|p| crate::dedupmaster::acting_has_feature(m, p.acting()))
+                && crate::dedupguard::placement_ok(m, user_pool),
+            link_max: self.dedup.link_max,
+            min_refs: crate::dedupmaster::min_refs(m, user_pool, tier),
+            ec_src: crate::dedupmaster::ec_src(m, user_pool),
+        })
+    }
     fn locate(&self, name: &[u8], oloc: &denc::types::ObjectLocator) -> Option<(SpgT, u32)> {
         let m = self.map?;
         let raw = m
@@ -904,13 +1049,7 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
         let pool = m.pool(oloc.pool)?;
         let pg = pool.raw_pg_to_pg(raw);
         // EC pool: the op goes to the acting primary's SHARD (a NO_SHARD pgid names no EC PG: the primary parks it forever)
-        let mut shard = denc::types::ShardId::NO_SHARD;
-        if pool.is_erasure() {
-            let mp = crate::pgs::cur_mapping(self.set, m, pg);
-            if let Some(i) = mp.acting.iter().position(|&o| o == mp.acting_primary) {
-                shard = denc::types::ShardId(i as i8);
-            }
-        }
+        let shard = crate::pgs::primary_shard(self.set, m, pg);
         Some((SpgT { pgid: pg, shard }, raw.seed))
     }
     fn whoami(&self) -> i64 {
@@ -959,7 +1098,7 @@ impl<P: PgStoreOps + ObjView> Env for PgEnv<'_, P> {
 
 impl<B: Backend> Osd<B> {
     /// A client op at a primary PG (checks of client-ops 5.2 done here, the rest in the engine).
-    pub(crate) fn pg_client_primary(&mut self, id: u64, tid: u64, mut op: MOSDOp) {
+    pub(crate) fn pg_client_primary(&mut self, id: u64, tid: u64, mut op: Box<MOSDOp>) {
         let _s = wprof::span(wprof::S::Gate);
         // the pool entry is read once for the whole gate (the map cannot change inside this call)
         let pool = self
@@ -978,27 +1117,27 @@ impl<B: Backend> Osd<B> {
             // the map makes us its primary (checked by the caller) but the PG is not here yet (creation pending, store
             // load / move not done): wait for it like classic `waiting_for_pg`, the client sends nothing again; judged
             // again on every map (dropped there if it no longer maps to us). Passive pools never get the PG.
-            if self.pg.set.is_passive(spg.pgid.pool) {
-                return self.pg_drop_op("passive pg", id, tid, &op);
+            if self.pg.set.is_passive(spg.pgid.pool) || self.pg.set.guard_holds(spg.pgid) {
+                return self.pg_drop_op(opexec::DropReason::PassivePg, id, tid, &op);
             }
             return self.pg_park_op(id, tid, op, true);
         };
         if pg.refusal().is_some() {
             // passive PG (EC / unsupported): never answer (counted, local log only)
-            self.pg_drop_op("passive pg", id, tid, &op);
+            self.pg_drop_op(opexec::DropReason::PassivePg, id, tid, &op);
             return;
         }
         if pg.past_bounds_stopped() {
             // stopped PG (peering.md 3.8): nothing served or applied, the client retries
-            self.pg_drop_op("past interval bounds stop", id, tid, &op);
+            self.pg_drop_op(opexec::DropReason::PastIntervalBoundsStop, id, tid, &op);
             return;
         }
         if self.pg.dead {
-            self.pg_drop_op("pg host dead", id, tid, &op);
+            self.pg_drop_op(opexec::DropReason::PgHostDead, id, tid, &op);
             return;
         }
         if pg.client_op_stale(op.osdmap_epoch) || op.osdmap_epoch < force_resend {
-            self.pg_drop_op("stale epoch", id, tid, &op);
+            self.pg_drop_op(opexec::DropReason::StaleEpoch, id, tid, &op);
             return; // dropped; the client resends after it sees the new map
         }
         // an op for an object this PG does not contain (stale client mapping around a split / merge): misdirected,
@@ -1007,11 +1146,20 @@ impl<B: Backend> Osd<B> {
             && pgwire::pgmath::object_pg(op.hash, n) != spg.pgid.seed
         {
             self.pg.c.misdirected_dropped += 1;
-            self.pg_drop_op("object not in this pg", id, tid, &op);
+            self.pg_drop_op(opexec::DropReason::ObjectNotInPg, id, tid, &op);
             return;
         }
+        // message priority (0 = the messenger default; spec op-qos.md 1.2, 2.1)
+        let prio = u32::from(match op.priority {
+            0 => pgwire::msgs::PRIO_DEFAULT,
+            p => p,
+        });
+        // client limit (custom profile only, spec op-qos.md 3.6): the op may wait in the core's FIFO
+        if self.pg_qos_must_hold(prio) {
+            return self.pg_qos_hold(id, tid, op);
+        }
         let Some(info) = self.conn_info(id) else {
-            self.pg_drop_op("no connection info", id, tid, &op);
+            self.pg_drop_op(opexec::DropReason::NoConnectionInfo, id, tid, &op);
             return;
         };
         let trace_key = if self.pg.tr.on() {
@@ -1037,7 +1185,7 @@ impl<B: Backend> Osd<B> {
             conn: id,
             tid,
             caps: info.caps.clone(),
-            op: Box::new(op),
+            op,
             who: info.who,
             addr: info.addr,
             peer_addr: info.peer_addr,
@@ -1045,6 +1193,9 @@ impl<B: Backend> Osd<B> {
         };
         let in_bytes = req.op.ops.iter().map(|o| o.indata.len() as u64).sum();
         self.note_pg_work(spg, 1, in_bytes);
+        // charged to the client class at its message priority
+        let now = self.pg_mono();
+        self.pg.set.qos_client(in_bytes, prio, now);
         self.pg_run(spg, move |e, env| e.on_op(env, req));
         self.pg_post();
     }
@@ -1110,6 +1261,7 @@ impl<B: Backend> Osd<B> {
                 facts: Default::default(),
                 refuse_own: &mut host.refuse_next,
                 bad_txns: &mut host.c.bad_txns,
+                dedup: &host.dedup,
             };
             let c = &eng.c;
             let c0 = [
@@ -1119,6 +1271,22 @@ impl<B: Backend> Osd<B> {
                 c.wake_skips,
                 c.wake_direct,
                 c.list_deferred,
+                c.wake_all,
+                c.gate_scan_steps,
+                c.dedup_promotes,
+                c.dedup_promote_bytes,
+                c.dedup_promote_ns,
+                c.dedup_master_reads,
+                c.dedup_master_read_bytes,
+                c.dedup_sources_linked,
+                c.gate_visit_steps,
+                c.scan_wake_steps,
+                c.parked_retry_steps,
+                c.parked_transfer_holds,
+                c.gate_refused_notoken,
+                c.gate_refused_overflow,
+                c.gate_arrival_passes,
+                c.gate_arrival_probes,
             ];
             f(eng, &mut env);
             let (c, p) = (&eng.c, &mut self.perf.op);
@@ -1128,6 +1296,22 @@ impl<B: Backend> Osd<B> {
             p.gate_skip += c.wake_skips - c0[3];
             p.gate_direct += c.wake_direct - c0[4];
             p.list_deferred += c.list_deferred - c0[5];
+            p.gate_wake_all += c.wake_all - c0[6];
+            p.gate_scan_steps += c.gate_scan_steps - c0[7];
+            p.gate_visit_steps += c.gate_visit_steps - c0[14];
+            p.scan_wake_steps += c.scan_wake_steps - c0[15];
+            p.parked_retry_steps += c.parked_retry_steps - c0[16];
+            p.parked_transfer_holds += c.parked_transfer_holds - c0[17];
+            p.gate_refused_notoken += c.gate_refused_notoken - c0[18];
+            p.gate_refused_overflow += c.gate_refused_overflow - c0[19];
+            p.gate_arrival_passes += c.gate_arrival_passes - c0[20];
+            p.gate_arrival_probes += c.gate_arrival_probes - c0[21];
+            p.dedup_promotes += c.dedup_promotes - c0[8];
+            p.dedup_promote_bytes += c.dedup_promote_bytes - c0[9];
+            p.dedup_promote_ns += c.dedup_promote_ns - c0[10];
+            p.dedup_master_reads += c.dedup_master_reads - c0[11];
+            p.dedup_master_read_bytes += c.dedup_master_read_bytes - c0[12];
+            p.dedup_sources_linked += c.dedup_sources_linked - c0[13];
             if eng.runs_again()
                 && let Some(s) = env.share.as_deref_mut()
             {
@@ -1153,6 +1337,12 @@ impl<B: Backend> Osd<B> {
         self.note_pg_work(spg, 0, out_bytes);
         self.perf.op.read_repair += repairs;
         self.pg.eng_note(spg);
+        if failed.is_none() {
+            // pg_dropped and pg_exec can reenter the engines. Queue their client
+            // backoff controls first: a nested post pass must not send UNBLOCK
+            // before this batch's BLOCK. Replies still follow the actions below.
+            self.pg_send_client_backoffs(&mut outs);
+        }
         self.pg_dropped(dropped);
         for n in notes {
             self.log(format!("pg: {n}"));
@@ -1173,13 +1363,14 @@ impl<B: Backend> Osd<B> {
     }
 
     /// Ops an engine dropped without a reply: their tracker records end (the reply never comes, the client resends or
-    /// supersedes the tid), their clients learn our map; a source read of a copy goes back to its origin (re-sent
-    /// there).
+    /// supersedes the tid), their clients learn our map; an OSD client op goes back to its origin (re-sent there).
     fn pg_dropped(&mut self, dropped: Vec<opexec::Dropped>) {
         for d in dropped {
             self.tracker.forget(d.conn, d.tid);
-            if crate::copy::is_copy_conn(d.conn) {
-                self.copy_answer(d.conn, Err(errno::EAGAIN));
+            if opexec::link::is_link_call(d.conn) {
+                self.dedup_call_dropped(d.conn, true);
+            } else if crate::clientop::is_call_conn(d.conn) {
+                self.call_answer(d.conn, Err(errno::EAGAIN));
             } else {
                 self.pg_share_map(d.conn, d.epoch);
             }
@@ -1241,6 +1432,8 @@ impl<B: Backend> Osd<B> {
                     }
                 }
             }
+            extra.sort_unstable();
+            extra.dedup();
             let now = self.pg_mono();
             for &spg in &parked {
                 // the EC wake of this PG joins the store wake (a copy only for the rare PG that has one)
@@ -1262,6 +1455,9 @@ impl<B: Backend> Osd<B> {
                     .is_some_and(|p| p.is_primary() && p.is_active() && p.is_readable(now));
                 let store = &host.store;
                 if host.eng.get_mut(&spg).is_some_and(|e| {
+                    if touched_all || extra.binary_search(&spg).is_ok() {
+                        e.parked_changed();
+                    }
                     let s0 = e.c.wake_skips;
                     let skip = e.skip_wake(w, live, || store.admission_ready_for(spg));
                     self.perf.op.gate_skip += e.c.wake_skips - s0;
@@ -1316,22 +1512,46 @@ impl<B: Backend> Osd<B> {
                 .set
                 .pg(s)
                 .map(|p| (p.is_primary(), p.last_peering_reset()));
+            // Stopping: a primary PG whose interval changed peers again, which a stopping OSD never finishes; its ops
+            // would wait in the engine (and the tracker) until the drain times out. Ceph discards the ops of an
+            // interval change and the client resends on the new map: drop them like a PG that went away (no reply).
+            let stop_reset = matches!(st, Some((true, r)) if self.state == State::Stopping
+                && self.pg.eng_reset.get(&s) != Some(&r));
             match st {
-                Some((true, r)) => {
+                Some((true, r)) if !stop_reset => {
                     if self.pg.eng_reset.get(&s) != Some(&r) {
                         self.pg.eng_reset.insert(s, r);
                         if let Some(e) = self.pg.eng.get_mut(&s) {
-                            e.reset();
+                            // the interval's refused ops are gone: so are their residency leases (adr 0756 step 6)
+                            let store = &self.pg.store;
+                            e.reset(
+                                |l| store.lease_release(l),
+                                |k| store.ov_read_session_release(k),
+                            );
                             outs.extend(e.take_out());
                         }
+                        // the runs of the old interval start over: their calls are not wanted any more
+                        self.call_cancel(Origin::Pg(s), None);
                     }
                 }
                 _ => {
                     self.tracker.forget_pg(s);
                     if let Some(mut e) = self.pg.eng.remove(&s) {
-                        outs.extend(e.teardown());
+                        let store = &self.pg.store;
+                        outs.extend(e.teardown(
+                            |l| store.lease_release(l),
+                            |k| store.ov_read_session_release(k),
+                        ));
+                        let before = dropped.len();
                         dropped.extend(e.take_dropped());
+                        if stop_reset {
+                            self.drain_released += dropped.len() - before;
+                        }
+                        // its counters since the last perf sample, the teardown's UNBLOCKs and drops included: the engine
+                        // is gone right after this, a later sample would lose them
+                        self.perf_retire_engine(s, &e.c);
                     }
+                    self.call_cancel(Origin::Pg(s), None);
                     self.pg.eng_reset.remove(&s);
                 }
             }
@@ -1348,7 +1568,44 @@ impl<B: Backend> Osd<B> {
         all
     }
 
+    /// Client backoff controls have no persistence dependency. Queue them before
+    /// any callback that can reenter a PG. Internal link-call backoffs are kept
+    /// for the normal output pass: their failure callbacks can themselves reenter.
+    fn pg_send_client_backoffs(&mut self, outs: &mut Vec<Out>) {
+        for o in outs.extract_if(
+            ..,
+            |o| matches!(o, Out::Backoff { conn, .. } if !opexec::link::is_link_call(*conn)),
+        ) {
+            if let Out::Backoff { conn, msg } = o {
+                self.pg_send_backoff(conn, msg);
+            }
+        }
+    }
+
+    fn pg_send_backoff(&mut self, conn: u64, msg: opwire::MOSDBackoff) {
+        if opexec::link::is_link_call(conn) {
+            // the PG cannot serve now (down / blocked): the op did not run
+            if msg.op == opwire::consts::backoff::BLOCK {
+                self.engines_conn_closed(conn);
+                self.dedup_call_dropped(conn, false);
+            }
+            return;
+        }
+        // An OSD client op has no session: the engine never backs one off.
+        debug_assert!(!crate::clientop::is_call_conn(conn));
+        let feats = self.link_features(conn);
+        match ClientMsg::Backoff(msg).encode(feats) {
+            Ok((ty, v, c, segs)) => {
+                self.send_raw(conn, 0, 0, (ty, v, c), segs);
+            }
+            Err(e) => self.log(format!("encode MOSDBackoff: {e}")),
+        }
+    }
+
     fn pg_send_outs(&mut self, outs: &mut Vec<Out>) {
+        // Also used for reset/teardown outputs. A reply to an internal call can
+        // reenter PG processing just as pg_exec can.
+        self.pg_send_client_backoffs(outs);
         for o in outs.drain(..) {
             match o {
                 Out::Reply {
@@ -1361,8 +1618,12 @@ impl<B: Backend> Osd<B> {
                     if conn == opexec::engine::INTERNAL_CONN {
                         continue;
                     }
-                    if crate::copy::is_copy_conn(conn) {
-                        self.copy_answer(conn, Ok(*reply));
+                    if crate::clientop::is_call_conn(conn) {
+                        self.call_answer(conn, Ok(crate::clientop::CallRep::Op(reply)));
+                        continue;
+                    }
+                    if opexec::link::is_link_call(conn) {
+                        self.dedup_call_reply(conn, *reply);
                         continue;
                     }
                     self.op_done(conn, tid, class, &reply);
@@ -1372,6 +1633,9 @@ impl<B: Backend> Osd<B> {
                         None
                     };
                     let _s = wprof::span(wprof::S::Reply);
+                    if placement_read.is_some() {
+                        self.mark_client_activity();
+                    }
                     let queued = match placement_read {
                         Some(retry) if !self.link_is_local(conn) => {
                             self.xsend(
@@ -1392,28 +1656,18 @@ impl<B: Backend> Osd<B> {
                         self.trace_tx_queue(k, crate::trace::TX, link_core(conn));
                     }
                 }
-                Out::Backoff { conn, msg } => {
-                    if crate::copy::is_copy_conn(conn) {
-                        // the source PG cannot serve now: forget the backoff, the read is sent again later (the op
-                        // that triggered the BLOCK is a reported drop: `pg_dropped` answers it EAGAIN)
-                        if msg.op == opwire::consts::backoff::BLOCK {
-                            self.engines_conn_closed(conn);
-                        }
-                        continue;
-                    }
-                    let feats = self.link_features(conn);
-                    match ClientMsg::Backoff(msg).encode(feats) {
-                        Ok((ty, v, c, segs)) => {
-                            self.send_raw(conn, 0, 0, (ty, v, c), segs);
-                        }
-                        Err(e) => self.log(format!("encode MOSDBackoff: {e}")),
-                    }
-                }
-                Out::CopyRead {
+                Out::Backoff { conn, msg } => self.pg_send_backoff(conn, msg),
+                Out::ClientOp {
                     origin, step, op, ..
-                } => self.copy_start(origin, step, *op),
+                } => self.call_start(Origin::Pg(origin), step, CallMsg::Op(op)),
+                Out::SrcCall { origin, step, call } => {
+                    self.call_start(Origin::Pg(origin), step, CallMsg::Src(*call))
+                }
+                Out::CallCancel { origin, step } => {
+                    self.call_cancel(Origin::Pg(origin), Some(step))
+                }
                 Out::Notify { conn, msg } => {
-                    if crate::copy::is_copy_conn(conn) {
+                    if crate::clientop::is_call_conn(conn) {
                         continue;
                     }
                     let feats = self.link_features(conn);
@@ -1513,10 +1767,15 @@ impl<B: Backend> Osd<B> {
             self.pg.eng_due.first().map(|(d, _)| d),
             self.pg.eng.values().filter_map(|e| e.next_deadline()).min()
         );
-        match (eng, self.pg.cp.next_due()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            eng,
+            self.pg.calls.next_due(),
+            self.pg.unref.next_due(),
+            self.pg.pend.w.next_due(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub(crate) fn engines_tick(&mut self) {
@@ -1525,18 +1784,27 @@ impl<B: Backend> Osd<B> {
         for spg in due {
             self.pg_run(spg, move |e, env| e.tick(env, now));
         }
-        self.copy_tick();
+        self.call_tick();
         self.pg_post();
     }
 
     pub(crate) fn engines_conn_closed(&mut self, conn: u64) {
         self.tracker.forget_conn(conn);
         let now = self.pg_mono();
+        let store = &self.pg.store;
         let changed: Vec<SpgT> = self
             .pg
             .eng
             .iter_mut()
-            .filter_map(|(s, e)| e.conn_closed(conn, now).then_some(*s))
+            .filter_map(|(s, e)| {
+                e.conn_closed(
+                    conn,
+                    now,
+                    |l| store.lease_release(l),
+                    |k| store.ov_read_session_release(k),
+                )
+                .then_some(*s)
+            })
             .collect();
         for s in changed {
             self.pg.eng_note(s);
@@ -1549,7 +1817,9 @@ impl<B: Backend> Osd<B> {
         for spg in spgs {
             self.pg_run(spg, |e, env| e.check_blocklist(env));
         }
-        self.copy_after_map();
+        self.call_after_map();
+        self.pg.unref.after_map(self.now);
+        self.pend_after_map();
         self.pg_post();
     }
 }

@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
-//! Offline store maintenance (src/ops.rs) against a real `file:` device: fsck/repair, sizes, expand after the
+//! Offline store maintenance (upstream) against a real `file:` device: fsck/repair, sizes, expand after the
 //! file grew, free space. The tool binary is run as a black box.
 #![cfg(feature = "lab")]
 
@@ -99,6 +99,24 @@ impl Lab {
         }
         .write(&d)
         .unwrap();
+        // the store was formatted by this build: the dir records it, as `prepare` does (adr 0788)
+        osddir::write_build(&d, store::layout::BUILD_ID).unwrap();
+        d
+    }
+    /// An OSD dir of another OSD (`id`, `uuid`) that records the same device: a selector conflict fixture.
+    fn other_dir(&self, id: i64, uuid: Uuid) -> PathBuf {
+        let d = self.root.join(format!("ceph-{id}"));
+        osddir::OsdDir {
+            whoami: id,
+            osd_uuid: uuid.to_string(),
+            cluster_fsid: Uuid([9; 16]).to_string(),
+            dev: self.spec(),
+            crush_device_class: "nvme".into(),
+            keyring: osddir::keyring_text(id, ""),
+        }
+        .write(&d)
+        .unwrap();
+        osddir::write_build(&d, store::layout::BUILD_ID).unwrap();
         d
     }
     /// objects `[from, to)` of `kib` KiB into 8 PGs
@@ -122,9 +140,9 @@ impl Lab {
             }
             let data = vec![i as u8; kib << 10];
             t.write(c, &o, 0, &data);
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
         }
-        st.checkpoint().unwrap();
+        st.checkpoint(&store::Mounting::for_tests()).unwrap();
     }
     fn run(&self, args: &[&str]) -> (i32, String, String) {
         let child = {
@@ -188,6 +206,73 @@ fn data_path_and_no_bluestore_spellings() {
     }
 }
 
+/// `--dev` never wins silently over `--id`/`--data-path`: both selectors must name the same store, so the directory's
+/// identity checks the device and a mismatch is a usage error (exit 2, both selectors named) that writes nothing.
+#[test]
+fn competing_selectors_must_name_the_same_store() {
+    let l = Lab::new("selectors", 64);
+    l.mkfs();
+    l.grow(128); // expand would write the grown shard directory
+    let dir = l.dir();
+    let dir = dir.to_str().unwrap();
+    let spec = l.spec();
+    // both selectors, the store's own OSD dir: expand runs (the identity agrees)
+    l.ok(&["expand", "--dev", &spec, "--data-path", dir]);
+    let before = std::fs::read(&l.dev).unwrap();
+    // an OSD dir of another OSD with this device: usage error naming both selectors, and no write
+    let other = l.other_dir(6, Uuid([6; 16]));
+    let other = other.to_str().unwrap();
+    for cmd in ["expand", "repair", "fsck"] {
+        let (code, out, err) = l.run(&[cmd, "--dev", &spec, "--data-path", other]);
+        assert_eq!(code, 2, "{cmd}: stdout {out}\nstderr {err}");
+        assert!(
+            err.contains("--dev") && err.contains("--data-path"),
+            "{cmd}: {err}"
+        );
+        assert!(
+            err.contains("osd.5") && err.contains("osd.6"),
+            "{cmd}: {err}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&l.dev).unwrap(),
+        before,
+        "a refused command wrote the device"
+    );
+}
+
+/// A device selected together with `--id`/`--data-path` still runs the live-store check: the OSD's own admin socket
+/// (conf `admin_socket`) answers -> refused (exit 3) before the device is opened, never a write on a running store.
+#[test]
+fn device_selector_runs_the_live_store_check() {
+    let l = Lab::new("selectors-live", 64);
+    l.mkfs();
+    l.grow(128);
+    let dir = l.dir();
+    let asok = l.root.join("osd.5.asok");
+    let conf = l.root.join("ceph.conf");
+    std::fs::write(&conf, format!("[osd]\nadmin_socket = {}\n", asok.display())).unwrap();
+    let _live = std::os::unix::net::UnixListener::bind(&asok).unwrap();
+    let before = std::fs::read(&l.dev).unwrap();
+    let spec = l.spec();
+    let (code, out, err) = l.run(&[
+        "expand",
+        "--dev",
+        &spec,
+        "--data-path",
+        dir.to_str().unwrap(),
+        "--conf",
+        conf.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 3, "stdout {out}\nstderr {err}");
+    assert!(err.contains("osd.5 is running"), "{err}");
+    assert_eq!(
+        std::fs::read(&l.dev).unwrap(),
+        before,
+        "a refused op wrote the device"
+    );
+}
+
 #[test]
 fn fsck_and_repair() {
     let l = Lab::new("fsck", 96);
@@ -222,6 +307,141 @@ fn fsck_and_repair() {
     );
 }
 
+#[test]
+fn json_failure_is_one_document_on_stdout() {
+    let l = Lab::new("jsonfail", 8);
+    // a device that does not exist: the prologue fails before anything is opened
+    let missing = format!("file:{}", l.root.join("absent.img").display());
+    for cmd in ["fsck", "sizes", "expand", "free"] {
+        let (code, out, err) = l.run(&[cmd, "--dev", &missing, "--format", "json"]);
+        assert_eq!(code, 1, "{cmd}: stdout {out}\nstderr {err}");
+        let v = json(&out);
+        assert_eq!(v["command"], cmd, "{cmd}: {out}");
+        assert_eq!(v["ok"], false, "{cmd}: {out}");
+        assert!(err.contains("absent.img"), "{cmd}: {err}");
+    }
+}
+
+/// Failures after argument parsing answer `--format json` too: `upgrade` and `wal-inspect` print one failure document in
+/// their own layout (exit codes unchanged), never an empty stdout.
+#[test]
+fn post_parse_failures_are_machine_readable() {
+    let l = Lab::new("jsonfail-ops", 8);
+    // upgrade: the prologue cannot open the device (exit 1, unchanged)
+    let missing = format!("file:{}", l.root.join("absent.img").display());
+    let (code, out, err) = l.run(&["upgrade", "--dev", &missing, "--format", "json"]);
+    assert_eq!(code, 1, "stdout {out}\nstderr {err}");
+    let v = json(&out);
+    assert_eq!(v["dev"], missing.as_str(), "{out}");
+    assert_eq!(v["ok"], false, "{out}");
+    assert!(v["events"].as_array().unwrap().is_empty(), "{out}");
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("absent.img")),
+        "{out}"
+    );
+    assert!(err.contains("absent.img"), "{err}");
+    // wal-inspect: the device opens, the superblock does not (exit 1, unchanged)
+    let spec = l.spec();
+    let (code, out, err) = l.run(&["wal-inspect", "--dev", &spec, "--format", "json"]);
+    assert_eq!(code, 1, "stdout {out}\nstderr {err}");
+    let v = json(&out);
+    assert_eq!(v["dev"], spec.as_str(), "{out}");
+    assert_eq!(v["ok"], false, "{out}");
+    assert!(v["shards"].as_array().unwrap().is_empty(), "{out}");
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("superblock")),
+        "{out}"
+    );
+    assert!(err.contains("superblock"), "{err}");
+}
+
+/// `upgrade --format jsonl` ends a refused run with the `event: result` record (never an empty stream), also when the
+/// failure is the SplinterDB read-only gate (the case with no progress event before it).
+#[test]
+fn upgrade_jsonl_failure_ends_with_the_result_record() {
+    let l = Lab::new("upgrade-jsonl", 64);
+    l.mkfs();
+    {
+        // the gate reads the superblock features only: set the SplinterDB bit on a store this run never mounts
+        let ctrl = AnyCtrl::open(&DevSpec::parse(&l.spec()).unwrap(), false).unwrap();
+        let mut q = ctrl.open_queue().unwrap();
+        let mut clk = MonoClock::default();
+        let (mut sb, _) = store::layout::read_super(&mut q, &mut clk).unwrap();
+        sb.features |= store::layout::FEAT_OMAP_SPLINTERDB;
+        store::layout::heal_super(&mut q, &mut clk, &sb).unwrap();
+    }
+    let spec = l.spec();
+    let (code, out, err) = l.run(&["upgrade", "--dev", &spec, "--format", "jsonl"]);
+    assert_eq!(code, 1, "stdout {out}\nstderr {err}");
+    let last = out
+        .lines()
+        .last()
+        .unwrap_or_else(|| panic!("no jsonl record: stderr {err}"));
+    let v = json(last);
+    assert_eq!(v["event"], "result", "{out}");
+    assert_eq!(v["ok"], false, "{out}");
+    assert_eq!(v["dev"], spec.as_str(), "{out}");
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("splinterdb")),
+        "{out}"
+    );
+}
+
+/// `mkfs` and `dump` answer `--format json` (they were text only): `mkfs` names the created OSD (the `prepare`
+/// document), `dump` lists the files it wrote; a failure is one document as well, never exit 2.
+#[test]
+fn mkfs_and_dump_answer_format_json() {
+    let l = Lab::new("mkfs-json", 64);
+    // mkfs without a device: the format is accepted, the missing --dev is a document, not "text output only" (exit 2)
+    let (code, out, err) = l.run(&["mkfs", "--format", "json"]);
+    assert_eq!(code, 1, "stdout {out}\nstderr {err}");
+    let v = json(&out);
+    assert_eq!(v["command"], "mkfs", "{out}");
+    assert_eq!(v["ok"], false, "{out}");
+    assert!(
+        v["error"].as_str().is_some_and(|e| e.contains("--dev")),
+        "{out}"
+    );
+    l.mkfs();
+    let out_dir = l.root.join("dump").display().to_string();
+    let v = json(&l.ok(&[
+        "dump",
+        "--dev",
+        &l.spec(),
+        "--out",
+        &out_dir,
+        "--format",
+        "json",
+    ]));
+    assert_eq!(v["command"], "dump", "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["out"], out_dir.as_str(), "{v}");
+    let files: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert!(files.iter().any(|f| f.ends_with("super.txt")), "{v}");
+    assert!(files.iter().any(|f| f.ends_with("shard0.img")), "{v}");
+    // a dump failure is the same document with ok:false (exit 1, unchanged)
+    let missing = format!("file:{}", l.root.join("absent.img").display());
+    let (code, out, _) = l.run(&[
+        "dump", "--dev", &missing, "--out", &out_dir, "--format", "json",
+    ]);
+    assert_eq!(code, 1, "{out}");
+    let v = json(&out);
+    assert_eq!(v["command"], "dump", "{out}");
+    assert_eq!(v["ok"], false, "{out}");
+    assert!(v["error"].as_str().unwrap().contains("absent.img"), "{out}");
+}
+
 /// Offset (in blocks) of a data block of some object: scan the file for the pattern of object 3 (`3` repeated).
 fn first_data_block(l: &Lab) -> u64 {
     use std::io::Read;
@@ -251,15 +471,18 @@ fn sizes_expand_and_free() {
     l.write(0, 100, 64);
     let spec = l.spec();
     let s = json(&l.ok(&["sizes", "--dev", &spec, "--format", "json"]));
+    assert_eq!(s["ok"], true);
     assert_eq!(s["device_size"], 64 * MIB);
     assert_eq!(s["expandable"], 0);
     assert_eq!(s["expansions"], 0);
     // nothing to expand yet
     let v = json(&l.ok(&["expand", "--dev", &spec, "--format", "json"]));
+    assert_eq!(v["ok"], true);
     assert_eq!(v["expanded"], false);
     // free space before
     let before = free_bytes(&l);
     let f = json(&l.ok(&["free", "--dev", &spec, "--extents", "--format", "json"]));
+    assert_eq!(f["ok"], true);
     let list = f["extent_list"].as_array().unwrap();
     assert_eq!(f["extents"].as_u64(), Some(list.len() as u64));
     assert_eq!(
@@ -717,10 +940,10 @@ fn repair_json_lists_counter_correction_and_both_checks() {
         let si = st.shard_of(&c);
         let key = store::obj::keys::coll_key(&c);
         let mut value = Vec::new();
-        st.shards[si].tget(&mut st.clk, &key, &mut value).unwrap();
+        let (s, mut clk) = st.shard_io(si);
+        s.tget(&mut clk, &key, &mut value).unwrap();
         let mut info = store::obj::onode::CollInfo::decode(&value).unwrap();
         info.nobj += 10;
-        let s = &mut st.shards[si];
         let mut t = store::shard::Txn::new(0);
         t.sys = true;
         t.put(&key, &info.encode());
@@ -732,13 +955,16 @@ fn repair_json_lists_counter_correction_and_both_checks() {
                     back,
                 )) => {
                     t = back;
-                    s.miss_wait(&mut st.clk).unwrap();
+                    s.miss_wait(&mut clk).unwrap();
                 }
                 Err((e, _)) => panic!("fixture: {e}"),
             }
         };
-        s.wait(&mut st.clk, |s| s.sh.durable_lsn() >= lsn).unwrap();
-        st.checkpoint().unwrap();
+        s.wait(&mut clk, store::sio::Wait::Durable, |s| {
+            s.sh.durable_lsn() >= lsn
+        })
+        .unwrap();
+        st.checkpoint(&store::Mounting::for_tests()).unwrap();
     }
     let spec = l.spec();
     let v = json(&l.ok(&["repair", "--dev", &spec, "--deep", "--format", "json"]));

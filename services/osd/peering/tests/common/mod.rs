@@ -25,7 +25,7 @@ use peering::PgStoreOps;
 use peering::synth::SynthMap;
 use peering::*;
 use pgwire::{MOSDPGCreate2, PastIntervals, PgHistory, PgStat};
-use replwire::{ObjectInfo, Transaction, TxnOp};
+use replwire::{ObjectInfo, ReplMsg, Transaction, TxnOp};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::rc::Rc;
@@ -187,6 +187,9 @@ pub struct Sim {
     pub blocked: BTreeSet<(i32, i32)>,
     held: Vec<(i32, i32, Ev)>,
     pub block_all_from: BTreeSet<i32>,
+    /// OSDs whose replica scrub map replies (`MOSDRepScrubMap`) are held back like the messages of a partitioned link
+    /// (`held`, never dropped): a scrub chunk whose only outstanding piece is such a map stalls.
+    pub withheld_scrub_maps: BTreeSet<i32>,
     pub acked: Vec<(SpgT, u64, Eversion)>,
     pub failed: Vec<(SpgT, u64, Eversion)>,
     /// `(osd, incarnation, pg, tid)` of every finished write (tids restart with a PG instance).
@@ -207,6 +210,8 @@ pub struct Sim {
     /// re-created PG whose old copy's deletion waits for space, OQ 127).
     pub pg_commit_hold: Option<(i32, SpgT, Mono)>,
     held_last: Mono,
+    /// Every `StoreOp::RemovePg` persisted: `(osd, pg, pool_gone)`.
+    pub remove_ops: Vec<(i32, SpgT, bool)>,
     pub pgstats: BTreeMap<SpgT, (i32, PgStat)>,
     pub stats: Stats,
     pub max_latency: Mono,
@@ -237,6 +242,9 @@ pub struct Sim {
     pub mon_merges: bool,
     /// Snap trimmer kicks the driver (a test engine) has not served yet.
     pub trim_kicks: BTreeSet<(i32, SpgT)>,
+    /// Master verifications the PGs asked for (`Action::DedupVerify`) and the PGs that cancelled theirs.
+    pub verify: Vec<(i32, SpgT, denc::types::Hobject)>,
+    pub verify_cancels: Vec<(i32, SpgT)>,
     /// Executable model of classic ceph-osd peers (checks every delivery), see `classic.rs`.
     pub classic: Option<classic::Classic>,
     /// Lost-message injection (adr 0071): the next message `(from, to, type)` is dropped; with `drop_faults` both ends
@@ -279,6 +287,7 @@ pub enum EcOp {
     Trunc(u64),
     Remove,
     Attr(&'static str, Vec<u8>),
+    RmAttr(&'static str),
     OmapSet(Vec<(Vec<u8>, Vec<u8>)>),
     OmapRmRange(Vec<u8>, Vec<u8>),
 }
@@ -288,6 +297,12 @@ pub fn spg(pool: u64, seed: u32) -> SpgT {
         pgid: PgT::new(pool, seed),
         shard: ShardId::NO_SHARD,
     }
+}
+
+/// Logical size of `h` from the object_info of `pg`'s shard ([`peering::Pg::ec_obj_size`]) for a test check: one
+/// refusable run, as the daemon reads it (the Sim stores refuse EC shard reads outside one: `MemStore::nb_strict`).
+pub fn shard_obj_size(pg: &Pg, h: &Hobject, store: &MemStore) -> Result<Option<u64>, i32> {
+    peering::PgStoreOps::reads_refusable(store, || pg.ec_obj_size(h, store)).expect("resident")
 }
 
 pub fn hobj(pool: u64, name: &str) -> Hobject {
@@ -317,6 +332,7 @@ impl Sim {
             blocked: BTreeSet::new(),
             held: vec![],
             block_all_from: BTreeSet::new(),
+            withheld_scrub_maps: BTreeSet::new(),
             acked: vec![],
             failed: vec![],
             acked_full: vec![],
@@ -328,6 +344,7 @@ impl Sim {
             remove_commit_delay: 0,
             pg_commit_hold: None,
             held_last: 0,
+            remove_ops: vec![],
             pgstats: BTreeMap::new(),
             stats: Stats::default(),
             max_latency: 2 * MS,
@@ -352,6 +369,8 @@ impl Sim {
             merge_report_log: vec![],
             mon_merges: true,
             trim_kicks: BTreeSet::new(),
+            verify: Vec::new(),
+            verify_cancels: Vec::new(),
             classic: Some(classic::Classic::new()),
             drop_next: vec![],
             drop_faults: false,
@@ -404,6 +423,8 @@ impl Sim {
             cfg,
             boot: 0,
         };
+        // an EC shard read outside a refusable run would wait for the device in the daemon (adr 0756 step 8)
+        node.store.set_nb_strict(true);
         self.nodes.insert(osd, node);
         self.classic_tell_peers();
         // the OSD learns the whole map history, then boots
@@ -936,6 +957,30 @@ impl Sim {
         self.held = keep;
         self.release_held(go);
     }
+    /// Hold back the replica scrub map replies of `osd` (never dropped): a scrub chunk whose only outstanding piece is
+    /// that map stalls. Released by [`Sim::release_scrub_maps`].
+    pub fn withhold_scrub_maps(&mut self, osd: i32) {
+        self.withheld_scrub_maps.insert(osd);
+    }
+    /// Stop holding `osd`'s scrub maps and let the held ones arrive (now + the usual latency, in order): a late map of a
+    /// chunk the scrub abandoned.
+    pub fn release_scrub_maps(&mut self, osd: i32) {
+        self.withheld_scrub_maps.remove(&osd);
+        let (go, keep) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(f, _, ev)| {
+                *f == osd
+                    && matches!(
+                        ev,
+                        Ev::Deliver {
+                            orig: Body::Repl(ReplMsg::RepScrubMap(_)),
+                            ..
+                        }
+                    )
+            });
+        self.held = keep;
+        self.release_held(go);
+    }
     fn release_held(&mut self, held: Vec<(i32, i32, Ev)>) {
         for (from, to, ev) in held {
             let lat = self.rng.range(100_000, self.max_latency);
@@ -1054,6 +1099,19 @@ impl Sim {
                         seg,
                         orig: s.body,
                     };
+                    if self.withheld_scrub_maps.contains(&osd)
+                        && matches!(
+                            &ev,
+                            Ev::Deliver {
+                                orig: Body::Repl(ReplMsg::RepScrubMap(_)),
+                                ..
+                            }
+                        )
+                    {
+                        // held, never dropped: the scrub chunk waits for this map until the test releases it
+                        self.held.push((osd, s.to, ev));
+                        continue;
+                    }
                     if self.blocked.contains(&(osd, s.to)) {
                         // lossless connection: the bytes arrive after the partition heals
                         self.held.push((osd, s.to, ev));
@@ -1080,9 +1138,17 @@ impl Sim {
                     }
                 }
                 Action::Persist { spg, token, txn } => {
+                    for op in &txn.ops {
+                        if let StoreOp::RemovePg { pool_gone } = op {
+                            self.remove_ops.push((osd, spg, *pool_gone));
+                        }
+                    }
                     let lat = self.rng.range(50_000, 800_000);
                     let remove = self.remove_commit_delay > 0
-                        && txn.ops.iter().any(|o| matches!(o, StoreOp::RemovePg));
+                        && txn
+                            .ops
+                            .iter()
+                            .any(|o| matches!(o, StoreOp::RemovePg { .. }));
                     let held = match self.pg_commit_hold {
                         Some((o, p, until)) if o == osd && p == spg => {
                             let at = (until.max(self.now) + lat).max(self.held_last + 1);
@@ -1164,6 +1230,7 @@ impl Sim {
                 Action::ReadableChanged { .. } => self.stats.readable_changes += 1,
                 Action::Placement { .. } => {}
                 Action::SubWritesAborted { keys, .. } => self.subwrites_aborted.extend(keys),
+                Action::IntervalChanged { .. } => {}
                 Action::PgRemoved { spg } => self.removed.push((osd, spg)),
                 Action::ReadyToMerge(r) => {
                     self.merge_reports.push((osd, r));
@@ -1172,6 +1239,8 @@ impl Sim {
                 Action::SnapTrimKick { spg } => {
                     self.trim_kicks.insert((osd, spg));
                 }
+                Action::DedupVerify { spg, soid, .. } => self.verify.push((osd, spg, *soid)),
+                Action::DedupVerifyCancel { spg } => self.verify_cancels.push((osd, spg)),
                 Action::LostMarked(d) => {
                     self.trace(format!("LOST_MARKED osd.{osd} {}: {:?}", d.spg, d.result));
                     self.lost_done.push((osd, *d));
@@ -1391,8 +1460,9 @@ impl Sim {
                     Ok(Some(b)) => b,
                     other => panic!("decode failed for type {ty}: {other:?}"),
                 };
+                // 117 (RepScrubMap): ScrubObject::object_omap_key_bytes is local-only, compared by its wire bytes
                 if body != orig
-                    && !(matches!(ty, 118 | 119 | 136)
+                    && !(matches!(ty, 117 | 118 | 119 | 136)
                         && body.encode(ALL_FEATURES).map(|x| x.3)
                             == orig.encode(ALL_FEATURES).map(|x| x.3))
                 {
@@ -1718,6 +1788,13 @@ impl Sim {
         let mut t = Transaction::new();
         let cx = t.coll(&CollT::Pg(s));
         let ox = t.obj(&gh);
+        // The op layer's logical byte delta (spec replication.md 5.4): this helper writes no SnapSet, so the clones keep
+        // their bytes and the delta is the head's size change alone.
+        let old = peering::PgStoreOps::reads_later(&n.store, 0, || {
+            peering::PgStoreOps::recovery_info(&n.store, s, &soid)
+        })
+        .map_or(0, |i| i.size);
+        let bytes = data.map_or(0, |d| d.len() as i64) - old as i64;
         let oi;
         let op;
         if let Some(d) = data {
@@ -1763,6 +1840,7 @@ impl Sim {
                 txn_middle: Default::default(),
                 txn_data: t.encode_v9().unwrap().into(),
                 txn_refs: Vec::new(),
+                stat: replwire::snap::StatDelta { bytes, clones: 0 },
                 ..Default::default()
             };
 
@@ -1785,6 +1863,7 @@ impl Sim {
             txn_middle: Default::default(),
             txn_data: t.encode_v9().unwrap().into(),
             txn_refs: Vec::new(),
+            stat: replwire::snap::StatDelta { bytes, clones: 0 },
             ..Default::default()
         };
 
@@ -1818,6 +1897,12 @@ impl Sim {
         let mut t = Transaction::new();
         let cx = t.coll(&CollT::Pg(s));
         let ox = t.obj(&gh);
+        // The op layer's logical byte delta (spec replication.md 5.4): this helper writes no SnapSet, so the clones keep
+        // their bytes and the delta is the head's size change alone.
+        let old = peering::PgStoreOps::reads_later(&n.store, 0, || {
+            peering::PgStoreOps::recovery_info(&n.store, s, &soid)
+        })
+        .map_or(0, |i| i.size);
         let oi_bytes;
         for op in ops {
             match op {
@@ -1866,6 +1951,13 @@ impl Sim {
                         value: v,
                     },
                 ),
+                EcOp::RmAttr(k) => t.push(
+                    cx,
+                    TxnOp::RmAttr {
+                        oid: ox,
+                        name: k.as_bytes(),
+                    },
+                ),
             }
         }
         let prior = peering::PgStoreOps::object_version(&n.store, s, &soid).unwrap_or_default();
@@ -1907,6 +1999,10 @@ impl Sim {
             txn_middle: Default::default(),
             txn_data: t.encode_v9().unwrap().into(),
             txn_refs: Vec::new(),
+            stat: replwire::snap::StatDelta {
+                bytes: new_size.map_or(0, |sz| sz as i64) - old as i64,
+                clones: 0,
+            },
             ..Default::default()
         };
 

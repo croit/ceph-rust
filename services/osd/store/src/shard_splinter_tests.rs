@@ -3,6 +3,7 @@
 use super::*;
 use crate::dev::{CrashPolicy, SimClock, SimConfig, SimDev, SimDisk};
 use crate::layout::{MkfsParams, mkfs};
+use crate::obj::keys::OmapId;
 use crate::olsm::wire::OOp;
 use std::time::{Duration, Instant};
 struct Temp(std::path::PathBuf);
@@ -12,7 +13,7 @@ fn unselected_splinter_does_not_retain_a_replay_copy() {
     let replay = Some(vec![(
         7,
         OOp::Put {
-            id: 19,
+            id: OmapId::test(19),
             n: 1,
             blob: Bytes::from(vec![1u8, 2, 3, 4]),
         },
@@ -354,7 +355,7 @@ fn put(k: &[u8], v: &[u8]) -> Op {
     b.extend_from_slice(&(v.len() as u32).to_le_bytes());
     b.extend_from_slice(v);
     Op::Omap(OOp::Put {
-        id: 19,
+        id: OmapId::test(19),
         n: 1,
         blob: Bytes::from(b),
     })
@@ -383,7 +384,7 @@ fn pump(sh: &mut Shard<SimDev>, mut done: impl FnMut(&Shard<SimDev>, &[Event<Vec
 }
 fn get(sh: &mut Shard<SimDev>, k: &[u8]) -> Option<Bytes> {
     loop {
-        match sh.olsm_get(None, 19, k) {
+        match sh.olsm_get(None, OmapId::test(19), k) {
             Err(StoreError::Miss) => pump(sh, |_, es| es.iter().any(|e| matches!(e, Event::Wake))),
             r => return r.unwrap(),
         }
@@ -442,7 +443,7 @@ fn splinter_native_ack_and_redo_without_foreign_materialization() {
     pump(&mut sh, |s, _| s.olsm_flushed());
     let mut tx = Txn::new(42);
     tx.ops.push(Op::Omap(OOp::Range {
-        id: 19,
+        id: OmapId::test(19),
         first: Bytes::new(),
         end: None,
     }));
@@ -670,7 +671,7 @@ fn splinter_capacity_accounts_replay_debt_and_allows_zero_growth_progress() {
     logical_headroom(&sh, 0);
     let mut t = Txn::new(100);
     t.ops.push(Op::Omap(OOp::Range {
-        id: 19,
+        id: OmapId::test(19),
         first: Bytes::new(),
         end: None,
     }));
@@ -728,7 +729,10 @@ fn splinter_checkpoint_after_checkpoint_covered_recovery_publishes_the_foreign_f
         &disk.crash_image(CrashPolicy::DROP_ALL),
         SimConfig::new(64 << 20),
     );
-    let store_cfg = crate::obj::StoreCfg { shard: cfg };
+    let store_cfg = crate::obj::StoreCfg {
+        shard: cfg,
+        ..Default::default()
+    };
     let (mut st, _) =
         crate::obj::Store::mount(|| recovered.queue(), SimClock::default(), store_cfg).unwrap();
     assert!(
@@ -740,7 +744,7 @@ fn splinter_checkpoint_after_checkpoint_covered_recovery_publishes_the_foreign_f
         Some(lsn),
         "publication is still pending at mount"
     );
-    st.checkpoint().unwrap();
+    st.checkpoint(&crate::Mounting::for_tests()).unwrap();
     let sh = &st.shards[0].sh;
     assert!(sh.splinter_drained());
     assert!(sh.state.olsm.as_ref().unwrap().man.flushed_lsn >= lsn);
@@ -931,4 +935,47 @@ fn splinter_no_log_pipelined_publication_survives_crash_through_native_replay() 
             );
         }
     }
+}
+
+/// A pipelined flush drops its frozen table when applied, before its durability
+/// barrier. Until then the published marker, not the (newer) active table, must
+/// bound the native WAL floor; otherwise a checkpoint in that window releases the
+/// records of an applied, not yet durable batch.
+#[test]
+fn splinter_applied_not_durable_flush_holds_the_native_wal_floor() {
+    let (_t, disk, sb, dir, mut cfg) = fixture_with_io(512, crate::splinter_omap::IoMode::Buffered);
+    cfg.splinterdb.as_mut().unwrap().pipelined_barrier = true;
+    let mut sh = Shard::mount(
+        disk.queue(),
+        &mut SimClock::default(),
+        &sb,
+        &dir,
+        cfg,
+        false,
+    )
+    .unwrap()
+    .0;
+    sh.set_splinter_age_for_test(0);
+    let mut t = Txn::new(1);
+    t.ops.push(put(b"k", b"v"));
+    sh.submit(t).unwrap();
+    pump(&mut sh, |s, _| {
+        s.olsm_flushed() && !s.splinter.as_ref().unwrap().client.busy()
+    });
+    assert_eq!(sh.olsm_floor(), None, "published: nothing held");
+    let marker = sh.state.olsm.as_ref().unwrap().man.flushed_lsn;
+    assert!(marker > 0);
+    // The state between Applied and Flushed of the next pipelined flush.
+    sh.splinter
+        .as_mut()
+        .unwrap()
+        .client
+        .test_durable_pending(true);
+    assert_eq!(sh.olsm_floor(), Some(marker + 1));
+    sh.splinter
+        .as_mut()
+        .unwrap()
+        .client
+        .test_durable_pending(false);
+    assert_eq!(sh.olsm_floor(), None);
 }

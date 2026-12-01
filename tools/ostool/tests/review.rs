@@ -38,7 +38,11 @@ fn target_with_pg_num(pg_num: u32) -> Rig {
     sb.current_epoch = 7;
     sb.mapc.insert(1, 7);
     r.meta
-        .commit_maps(&[(7, MapKind::Full, m.encode_full().unwrap())], &sb)
+        .commit_maps(
+            &store::Mounting::for_tests(),
+            &[(7, MapKind::Full, m.encode_full().unwrap())],
+            &sb,
+        )
         .unwrap();
     r
 }
@@ -140,13 +144,15 @@ fn filter_case(mut a: Rig, tag: &str) {
     t.write(cid, &g, 0, b"stray data");
     let oi = oi_bytes(&h, Eversion::new(3, 50), 10);
     t.setattr(cid, &g, b"_", &oi);
-    a.ad.with_store(|st| st.commit(&t)).unwrap();
+    a.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let mut p = storeadapt::meta::load(&a.ad, s).unwrap().unwrap();
     let v = Eversion::new(3, p.info.last_update.version + 1);
     p.info.last_update = v;
     p.info.last_complete = v;
     let item = pgwire::MissingItem::new(v, Eversion::default(), false);
     a.ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &peering::StoreTxn {
             ops: vec![
@@ -398,7 +404,8 @@ fn set_bytes_replacement_is_atomic_and_preserves_metadata() {
     make_pg(&r, spg(1, 0), 1);
     let cid = CollT::Pg(spg(1, 0));
     let g = gh(spg(1, 0), &hobj(spg(1, 0), "omapobj", SnapId::NOSNAP));
-    r.ad.with_store(|s| s.checkpoint()).unwrap();
+    r.ad.with_store(|s| s.checkpoint(&store::Mounting::for_tests()))
+        .unwrap();
     let image = r.disk.image();
     let config = r.disk.config();
     let original_attrs = r.ad.with_store(|s| s.getattrs(&cid, &g)).unwrap();

@@ -52,7 +52,7 @@ pub struct PreClaim {
     pub id: PreId,
     pub blk: u64,
     pub nblk: u32,
-    pub crcs: Vec<u32>,
+    pub crcs: crate::state::Crcs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +129,10 @@ pub(crate) struct PreTab {
 }
 
 impl PreTab {
+    pub(crate) fn bytes(&self, id: PreId) -> Option<&[u8]> {
+        self.get(id)?.piece.as_deref()
+    }
+
     /// Record a piece whose write `[blk, blk + nblk)` is being submitted; returns the handle and the slot index for
     /// the completion tag.
     pub(crate) fn insert(&mut self, piece: &Bytes, blk: u64, nblk: u32) -> (PreId, u32) {

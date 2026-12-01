@@ -367,6 +367,8 @@ fn remove_deletes_pg_and_data() {
     assert!(s.pg(rep, pg).is_none());
     assert!(s.nodes[&rep].store.list_pgs().is_empty());
     assert!(s.removed.contains(&(rep, pg)));
+    // a removed stray copy: the objects live on elsewhere, its removal releases no dedup link
+    assert_eq!(s.remove_ops, vec![(rep, pg, false)]);
     // queries now answer DNE
     s.inject(
         prim,
@@ -453,6 +455,9 @@ fn pool_deletion_removes_all_pgs() {
             .all(|n| n.set.pgs().count() == 0 && n.store.list_pgs().is_empty())
     });
     assert_eq!(s.removed.len(), 12);
+    // the pool is gone: every removal releases the dedup links of its objects
+    assert_eq!(s.remove_ops.len(), 12);
+    assert!(s.remove_ops.iter().all(|(_, _, gone)| *gone));
 }
 
 #[test]

@@ -9,7 +9,7 @@ single pinned-version rule remains unchanged.
 ## Decision
 Target both releases for rustyrados cluster communication and current public
 C/C++ ABI. Keep immutable source identities, separate reference ELF manifests,
-and explicit per-version qualification. Do not change the reference submodule.
+and explicit per-version qualification.
 Do not equate matching C declarations with binary or wire compatibility.
 
 ## Alternatives and consequences

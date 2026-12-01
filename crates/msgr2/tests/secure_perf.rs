@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -15,7 +15,7 @@ fn secret() -> ConnSecret {
 fn shared_secure_subviews_preserve_exact_wire_and_existing_output_for_both_revisions() {
     for revision in [Revision::V20, Revision::V21] {
         for header_len in [0, 48, 49, 65] {
-            for data_len in [8192, 8193, 8207, 8208] {
+            for data_len in [4096, 4097, 4111, 4112, 8192, 8193, 8207, 8208] {
                 let header = vec![1; header_len];
                 let front = vec![2; 17];
                 let middle = vec![3; 7];
@@ -288,7 +288,7 @@ fn released_receive_storage_is_reclaimed_without_zeroing_its_initialized_payload
 }
 
 #[test]
-#[ignore = "local secure frame copy benchmark"]
+#[ignore = "T4: local secure frame copy benchmark"]
 fn perf_secure_payload() {
     for len in [1 << 20, 4 << 20] {
         let mut tx_ns = 0;

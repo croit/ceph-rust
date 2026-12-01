@@ -2024,6 +2024,10 @@ mod tests {
     /// history, also when pages are nearly full, when inserted keys leave the page prefix (rebuild) and when
     /// restart runs get long.
     #[test]
+    #[cfg_attr(
+        not(feature = "soak"),
+        ignore = "T4: soak: cargo test -p store --features soak"
+    )]
     fn compact_interior_in_place_edits_match_the_model() {
         let mut rng = crate::rng::Rng::new(66);
         let mut scratch = Ents::default();

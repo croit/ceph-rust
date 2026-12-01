@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Pinned image-header notifications; journal notifications use another protocol.
@@ -177,8 +177,8 @@ impl std::fmt::Display for QuiesceReplyError {
 impl std::error::Error for QuiesceReplyError {}
 
 // Pinned Ceph Linux error numbers on this protocol, independent of host libc.
-const NOTIFY_TIMED_OUT: i32 = -110;
-const QUIESCE_NOT_SUPPORTED: i32 = -95;
+const NOTIFY_TIMED_OUT: i32 = -denc::errno::ETIMEDOUT;
+const QUIESCE_NOT_SUPPORTED: i32 = -denc::errno::EOPNOTSUPP;
 
 /// Borrowed, validated notification aggregate. Decoding replaces duplicate ACK
 /// identities and orders by instance/cookie, skipping compatible outer tails.

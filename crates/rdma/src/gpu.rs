@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Device memory for GPUDirect RDMA (adr 0665, phase P1).
@@ -48,7 +48,7 @@ pub enum GpuAccess {
     Read,
     /// A peer RDMA-WRITEs this region (GET destination). Local and remote write.
     Write,
-    /// The segment serves both directions, as one NIXL VRAM_SEG does: a peer writes it (GET) and reads it
+    /// The segment serves both directions: a peer writes it (GET) and reads it
     /// (source-pull PUT). Both directions use attempt-bound type-2 windows.
     Both,
 }

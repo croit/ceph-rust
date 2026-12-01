@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -6,13 +6,21 @@
 use crate::gcm::{ConnSecret, Gcm, Role};
 use crate::{
     ALIGN_CTRL, ALIGN_MESSAGE, Error, INLINE_LEN, LATE_ABORTED, LATE_COMPLETE, Limits,
-    MAX_SEGMENTS, PREAMBLE_LEN, Preamble, Revision, TAG_LEN, pad16,
+    MAX_SEGMENTS, PREAMBLE_LEN, Preamble, Revision, TAG_LEN, compress, pad16,
 };
 use bytes::Bytes;
 use crc::{crc32c, crc32c_extend};
 
-/// Data segments at least this long are sent by reference ([`Encoder::encode_message_zc`]).
-pub const ZC_MIN: usize = 8192;
+/// Payload runs at least this long are kept as their own runs instead of being copied into the frame: data segments
+/// and front runs go by reference ([`Encoder::encode_message_zc`], [`Encoder::encode_message_rope`]), data parts go by
+/// reference ([`Encoder::encode_message_parts`]), and a disposable body is encrypted in place instead of into a copy
+/// ([`Encoder::encode_message_owned`]).
+///
+/// One 4 KiB block is the smallest run whose copy costs about as much as its extra descriptor (one chunk, one iovec),
+/// so a block-sized write, read reply or replication body stays shared all the way from the receive buffer / store
+/// output to the transport. Trade-off: a shared run is one chunk boundary per frame, so a frame of several such runs
+/// carries more descriptors than a flat copy of the same bytes.
+pub const ZC_MIN: usize = crc::blocks::BLK;
 
 /// Append `piece` to `out` and extend the running crc; with segment crcs off (`ms_crc_data=false`) only append (the
 /// slot is written as 0, so the crc is never needed).
@@ -54,6 +62,14 @@ pub struct Encoder {
     tx: Tx,
     limits: Limits,
     crc_data: bool,
+    /// Negotiated compression (spec 3.4), `None` = frames go raw (also the default before/without the phase).
+    compress: Option<compress::Compress>,
+    /// Reusable per-segment compression output: the compressed segment is written straight from here into the frame.
+    scratch: [Vec<u8>; 4],
+    /// Reusable gather buffer for a multi-piece segment (front rope): a segment is one container, so its pieces are
+    /// joined before the one compression pass. Single-piece segments never touch it.
+    plain: Vec<u8>,
+    codec: compress::Codec,
 }
 
 impl Encoder {
@@ -64,12 +80,22 @@ impl Encoder {
             tx: Tx::Crc,
             limits: Limits::default(),
             crc_data: true,
+            compress: None,
+            scratch: Default::default(),
+            plain: Vec::new(),
+            codec: compress::Codec::default(),
         }
     }
 
     /// Override size limits.
     pub fn set_limits(&mut self, l: Limits) {
         self.limits = l;
+    }
+
+    /// Negotiated compression (spec 3.4): `Some` compresses every frame whose non-empty segments sum at least
+    /// `min_size` (spec 4.2), `None` sends raw frames and is the state before the COMPRESSION phase.
+    pub fn set_compression(&mut self, c: Option<compress::Compress>) {
+        self.compress = c;
     }
 
     /// `ms_crc_data` (spec 4.3): compute the segment crcs (default). False writes 0 into every segment crc slot of a
@@ -165,9 +191,18 @@ impl Encoder {
     }
 
     /// Frames of this encoder can carry shared runs by reference (CRC mode, rev 2.1); otherwise
-    /// [`encode_message_rope`](Self::encode_message_rope) copies them into the frame.
+    /// [`encode_message_rope`](Self::encode_message_rope) copies them into the frame. Whether one frame does is decided
+    /// per frame by the by-reference entry points: a compressed frame is always built from owned segment bytes (the
+    /// compressed stream is new data), while a frame below `ms_osd_compress_min_size` goes raw and keeps its shared
+    /// runs, exactly like on a connection without compression (spec 4.2, 7).
     pub fn zero_copy(&self) -> bool {
         matches!(self.tx, Tx::Crc) && self.rev == Revision::V21
+    }
+
+    /// Whether a frame whose non-empty segments sum to `plain` bytes is compressed (spec 4.2: the threshold is one
+    /// decision per frame).
+    fn compresses(&self, plain: usize) -> bool {
+        self.compress.is_some_and(|c| plain >= c.min_size)
     }
 
     /// [`encode_message_zc`](Self::encode_message_zc) with shared runs spliced into the front (`front_zc`, their known
@@ -207,7 +242,10 @@ impl Encoder {
         )?;
         // the frame is validated against the limits before any fallback flattens the shared runs
         let shared = front_zc.iter().any(|(_, r)| r.len() >= ZC_MIN);
-        if !self.zero_copy() || (data.len() < ZC_MIN && !shared) {
+        if !self.zero_copy()
+            || (data.len() < ZC_MIN && !shared)
+            || self.compresses(header.len() + front_len + middle.len() + data.len())
+        {
             if front_zc.is_empty() {
                 return self.encode_message(header, front, middle, data, out);
             }
@@ -317,7 +355,10 @@ impl Encoder {
             .iter()
             .try_fold(data.len(), |n, (b, _)| n.checked_add(b.len()))
             .ok_or(Error::FrameTooLarge(u64::MAX))?;
-        if total < ZC_MIN || !self.zero_copy() {
+        if total < ZC_MIN
+            || !self.zero_copy()
+            || self.compresses(header.len() + front.len() + middle.len() + total)
+        {
             // copied into the frame piece by piece (the one copy every such frame makes; no flattened blob first)
             let pieces: Vec<&[u8]> = std::iter::once(&data[..])
                 .chain(more.iter().map(|(b, _)| &b[..]))
@@ -439,7 +480,10 @@ impl Encoder {
             .checked_add(middle.len())
             .and_then(|n| n.checked_add(data.len()))
             .ok_or(Error::FrameTooLarge(u64::MAX))?;
-        if body_len < ZC_MIN || !matches!(self.tx, Tx::Secure(_)) {
+        if body_len < ZC_MIN
+            || !matches!(self.tx, Tx::Secure(_))
+            || self.compresses(header.len() + body_len)
+        {
             return self.encode_message_zc(
                 header,
                 &front,
@@ -685,84 +729,165 @@ impl Encoder {
         aborted: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let n = p.n;
-        let l = p.len.map(|x| x as usize);
-        let crc = self.crc_data;
-        let crc_extend = |s: &[&[u8]], out: &mut Vec<u8>| {
-            s.iter().fold(!0, |c, piece| extend_crc(crc, c, piece, out))
+        let Some(c) = self.compress else {
+            return write_frame(&mut self.tx, self.rev, self.crc_data, p, d, aborted, out);
         };
-        debug_assert!(d[0].len() <= 1, "header in one piece");
-        let head = d[0].first().copied().unwrap_or(&[]);
-        // Validate destination growth before any offset arithmetic or body copy.
-        reserve_output(out, p.wire_len(self.rev, matches!(self.tx, Tx::Secure(_)))?)?;
-        match (&mut self.tx, self.rev) {
-            (Tx::Crc, Revision::V21) => {
-                p.write(out);
-                // copy + crc fused per 16 KiB block (cache-blocked), crc of segments 1.. goes to the epilogue
-                if l[0] > 0 {
-                    let c = extend_crc(crc, !0, head, out);
-                    out.extend_from_slice(&wire_crc(crc, c).to_le_bytes());
-                }
-                let mut crcs = [0u32; 4];
-                for i in 1..n {
-                    crcs[i] = crc_extend(d[i], out);
-                }
-                if n > 1 {
-                    out.push(if aborted { LATE_ABORTED } else { LATE_COMPLETE });
-                    for c in &crcs[1..] {
-                        out.extend_from_slice(&wire_crc(crc, *c).to_le_bytes());
-                    }
-                }
+        let n = p.n;
+        // spec 4.2: the flag is per frame, so the threshold is evaluated once over the whole frame; a frame below it
+        // goes raw with the flag clear
+        let plain: usize = (0..n)
+            .map(|i| d[i].iter().map(|s| s.len()).sum::<usize>())
+            .sum();
+        if plain < c.min_size {
+            return write_frame(&mut self.tx, self.rev, self.crc_data, p, d, aborted, out);
+        }
+        let mut p = p;
+        p.flags |= crate::FLAG_COMPRESSED;
+        for s in &mut self.scratch {
+            s.clear();
+        }
+        for (i, pieces) in d.iter().enumerate().take(n) {
+            if p.len[i] == 0 {
+                continue; // an empty segment stays empty (spec 4.2)
             }
-            (Tx::Crc, Revision::V20) => {
-                p.write(out);
-                let mut crcs = [0u32; 4];
-                for i in 0..n {
-                    crcs[i] = crc_extend(d[i], out);
+            let out_i = &mut self.scratch[i];
+            let src: &[u8] = match pieces {
+                [one] => one,
+                pieces => {
+                    self.plain.clear();
+                    for s in pieces.iter() {
+                        self.plain.extend_from_slice(s);
+                    }
+                    &self.plain
                 }
-                out.push(aborted as u8);
-                for c in &crcs {
+            };
+            self.codec.compress(c.method, src, out_i)?;
+            p.len[i] = u32::try_from(out_i.len()).map_err(|_| Error::FrameTooLarge(u64::MAX))?;
+        }
+        // a compressed segment may be longer than its plaintext: the wire sizes are checked again
+        let mut sum = 0u64;
+        for i in 0..MAX_SEGMENTS {
+            let len = p.len[i] as usize;
+            if len > self.limits.max_segment as usize {
+                return Err(Error::SegmentTooLarge(len.min(u32::MAX as usize) as u32));
+            }
+            sum = sum
+                .checked_add(len as u64)
+                .ok_or(Error::FrameTooLarge(u64::MAX))?;
+        }
+        if sum > self.limits.max_frame {
+            return Err(Error::FrameTooLarge(sum));
+        }
+        if p.tag != crate::Tag::Message as u8 && self.limits.max_control.is_some_and(|c| sum > c) {
+            return Err(Error::FrameTooLarge(sum));
+        }
+        p.wire_len(self.rev, matches!(self.tx, Tx::Secure(_)))?;
+        let one = [
+            [&self.scratch[0][..]],
+            [&self.scratch[1][..]],
+            [&self.scratch[2][..]],
+            [&self.scratch[3][..]],
+        ];
+        write_frame(
+            &mut self.tx,
+            self.rev,
+            self.crc_data,
+            p,
+            [&one[0], &one[1], &one[2], &one[3]],
+            aborted,
+            out,
+        )
+    }
+}
+
+/// Write one frame: preamble, segments (each the concatenation of its pieces), CRCs / GCM regions and epilogue.
+/// `p` carries the on-wire lengths, which for a compressed frame are the compressed ones (spec 4.2).
+fn write_frame(
+    tx: &mut Tx,
+    rev: Revision,
+    crc_data: bool,
+    p: Preamble,
+    d: [&[&[u8]]; 4],
+    aborted: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let n = p.n;
+    let l = p.len.map(|x| x as usize);
+    let crc = crc_data;
+    let crc_extend = |s: &[&[u8]], out: &mut Vec<u8>| {
+        s.iter().fold(!0, |c, piece| extend_crc(crc, c, piece, out))
+    };
+    debug_assert!(d[0].len() <= 1, "header in one piece");
+    let head = d[0].first().copied().unwrap_or(&[]);
+    // Validate destination growth before any offset arithmetic or body copy.
+    reserve_output(out, p.wire_len(rev, matches!(tx, Tx::Secure(_)))?)?;
+    match (tx, rev) {
+        (Tx::Crc, Revision::V21) => {
+            p.write(out);
+            // copy + crc fused per 16 KiB block (cache-blocked), crc of segments 1.. goes to the epilogue
+            if l[0] > 0 {
+                let c = extend_crc(crc, !0, head, out);
+                out.extend_from_slice(&wire_crc(crc, c).to_le_bytes());
+            }
+            let mut crcs = [0u32; 4];
+            for i in 1..n {
+                crcs[i] = crc_extend(d[i], out);
+            }
+            if n > 1 {
+                out.push(if aborted { LATE_ABORTED } else { LATE_COMPLETE });
+                for c in &crcs[1..] {
                     out.extend_from_slice(&wire_crc(crc, *c).to_le_bytes());
                 }
             }
-            (Tx::Secure(g), Revision::V21) => {
-                let s0 = out.len();
-                let p0 = pad16(l[0]);
-                p.write(out);
-                let k = l[0].min(INLINE_LEN);
-                out.extend_from_slice(&head[..k]);
-                out.resize(s0 + PREAMBLE_LEN + INLINE_LEN, 0);
-                let t = g.seal(&mut out[s0..])?;
-                out.extend_from_slice(&t);
-                if p0 > INLINE_LEN {
-                    let s = out.len();
-                    out.extend_from_slice(&head[INLINE_LEN..]);
-                    out.resize(s + p0 - INLINE_LEN, 0);
-                    let t = g.seal(&mut out[s..])?;
-                    out.extend_from_slice(&t);
-                }
-                if n > 1 {
-                    // segments 1.., their padding and the epilogue: one region, encrypted from the sources into the
-                    // frame (no plaintext copy that is then read and rewritten in place)
-                    let mut epilogue = [0u8; 16];
-                    epilogue[0] = if aborted { LATE_ABORTED } else { LATE_COMPLETE };
-                    let s = out.len();
-                    let t = g.seal_append(out, s, padded(&d[1..n], &l[1..n], &epilogue))?;
-                    out.extend_from_slice(&t);
-                }
+        }
+        (Tx::Crc, Revision::V20) => {
+            p.write(out);
+            let mut crcs = [0u32; 4];
+            for i in 0..n {
+                crcs[i] = crc_extend(d[i], out);
             }
-            (Tx::Secure(g), Revision::V20) => {
-                // one region from the preamble on: the preamble is sealed in place, the segments from their sources
-                let s0 = out.len();
-                p.write(out);
+            out.push(aborted as u8);
+            for c in &crcs {
+                out.extend_from_slice(&wire_crc(crc, *c).to_le_bytes());
+            }
+        }
+        (Tx::Secure(g), Revision::V21) => {
+            let s0 = out.len();
+            let p0 = pad16(l[0]);
+            p.write(out);
+            let k = l[0].min(INLINE_LEN);
+            out.extend_from_slice(&head[..k]);
+            out.resize(s0 + PREAMBLE_LEN + INLINE_LEN, 0);
+            let t = g.seal(&mut out[s0..])?;
+            out.extend_from_slice(&t);
+            if p0 > INLINE_LEN {
+                let s = out.len();
+                out.extend_from_slice(&head[INLINE_LEN..]);
+                out.resize(s + p0 - INLINE_LEN, 0);
+                let t = g.seal(&mut out[s..])?;
+                out.extend_from_slice(&t);
+            }
+            if n > 1 {
+                // segments 1.., their padding and the epilogue: one region, encrypted from the sources into the
+                // frame (no plaintext copy that is then read and rewritten in place)
                 let mut epilogue = [0u8; 16];
-                epilogue[0] = aborted as u8;
-                let t = g.seal_append(out, s0, padded(&d[..n], &l[..n], &epilogue))?;
+                epilogue[0] = if aborted { LATE_ABORTED } else { LATE_COMPLETE };
+                let s = out.len();
+                let t = g.seal_append(out, s, padded(&d[1..n], &l[1..n], &epilogue))?;
                 out.extend_from_slice(&t);
             }
         }
-        Ok(())
+        (Tx::Secure(g), Revision::V20) => {
+            // one region from the preamble on: the preamble is sealed in place, the segments from their sources
+            let s0 = out.len();
+            p.write(out);
+            let mut epilogue = [0u8; 16];
+            epilogue[0] = aborted as u8;
+            let t = g.seal_append(out, s0, padded(&d[..n], &l[..n], &epilogue))?;
+            out.extend_from_slice(&t);
+        }
     }
+    Ok(())
 }
 
 /// The plaintext of a secure region in wire order: each segment's pieces, its zero padding to 16 bytes, then `tail`

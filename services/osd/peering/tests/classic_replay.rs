@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
-//! Ground truth for the classic-peer model: real classic ceph-osd logs (lab/docker/mixed/capture-classic.sh, converted by
+//! Ground truth for the classic-peer model: real classic ceph-osd logs (internal/docker/mixed/capture-classic.sh, converted by
 //! classic-log-to-fixture.sh, slimmed by slim-fixtures.sh into tests/fixtures/classic/*.jsonl.gz) are replayed through the state x event table. Every
 //! peering event a REAL classic OSD processed must be accepted (H or I, never A) in the state its own log says the PG was in;
 //! a rejection is a gap of the table / spec, not of croit-flashstore-osd. A `Crashed` state in a fixture is a failure of the capture.
@@ -70,7 +70,7 @@ fn event_of(name: &str) -> Option<CEv> {
 fn real_classic_sequences_are_accepted_by_the_table() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classic");
     let Ok(rd) = std::fs::read_dir(&dir) else {
-        eprintln!("no fixtures in {dir:?} (run lab/docker/mixed/capture-classic.sh): skipped");
+        eprintln!("no fixtures in {dir:?} (run internal/docker/mixed/capture-classic.sh): skipped");
         return;
     };
     let (mut files, mut events, mut rejected) = (0, 0u64, vec![]);

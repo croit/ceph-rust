@@ -14,7 +14,9 @@
 //! completion is one event): later submits fail with `Dead`, `poll` yields nothing. `crash_image` then gives the
 //! post-power-loss media to remount. Several queue handles (`SimDisk::queue`) share one disk.
 
-use super::{BlockDev, Completion, Geometry, IoError, Nanos, Op, Rejected, Submit, SubmitError};
+use super::{
+    BlockDev, Completion, Geometry, IoError, Nanos, OldestIo, Op, Rejected, Submit, SubmitError,
+};
 use crate::rng::Rng;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -51,9 +53,19 @@ fn flip(media: &mut HashMap<u64, Blk>, ls: usize, lba: u64, byte: usize, mask: u
 pub struct SimConfig {
     pub lba_size: u32,
     pub lba_count: u64,
+    /// Indirection unit of the modelled namespace ([`Geometry::iu_bytes`]), 0 = none. A test sets 16 KiB to model a QLC
+    /// drive: the store then places its data runs on unit boundaries, and [`SimStats::unaligned_writes`] counts what a
+    /// drive would read-modify-write.
+    pub iu_bytes: u32,
+    /// Unit [`SimStats::unaligned_writes`] counts against, in bytes: 0 = the namespace's own [`SimConfig::iu_bytes`]. A
+    /// test that compares two namespace geometries (a 4 KiB and a 16 KiB unit) counts both against the same unit.
+    pub unaligned_ref_bytes: u32,
     pub awupf_lbas: u32,
     pub awun_lbas: u32,
     pub vwc: bool,
+    /// The cache state is attested by the device (Identify); false models the kernel sysfs fallback, where
+    /// `queue/write_cache` "write through" is no proof of a non-volatile cache (adr 0008).
+    pub cache_attested: bool,
     pub max_xfer_lbas: u32,
     pub queue_depth: usize,
     pub write_ns: u64,
@@ -74,6 +86,10 @@ pub struct SimConfig {
     /// `BlockDev::ram_reads` of the queues: reads may go to ordinary memory (the kernel tier); false models a device
     /// that reads only into a bounded DMA pool (SPDK).
     pub ram_reads: bool,
+    /// Commands all queues of this disk may hold in flight together (0 = no shared limit): models the kernel tier's
+    /// thread ring, whose SQE headroom caps every queue on the thread (`BlockDev::queue_space`), so a sibling queue's
+    /// completion can make room for this one.
+    pub ring_sqes: usize,
 }
 
 impl SimConfig {
@@ -82,9 +98,12 @@ impl SimConfig {
         SimConfig {
             lba_size: 4096,
             lba_count: capacity_bytes / 4096,
+            iu_bytes: 0,
+            unaligned_ref_bytes: 0,
             awupf_lbas: 1,
             awun_lbas: 1,
             vwc: false,
+            cache_attested: true,
             max_xfer_lbas: 64,
             queue_depth: 128,
             write_ns: 10_000,
@@ -100,6 +119,7 @@ impl SimConfig {
             dedup: false,
             submit_at_flush: false,
             ram_reads: true,
+            ring_sqes: 0,
         }
     }
 }
@@ -149,6 +169,14 @@ impl SimImage {
     pub fn used_lbas(&self) -> usize {
         self.media.len()
     }
+
+    /// The blocks the media holds, ascending, with their content: a scan of what the device wrote (a forensic check of
+    /// the raw image) walks these instead of the whole address space, whose unwritten blocks read back as zeroes.
+    pub fn written_lbas(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        let mut blks: Vec<(u64, &Blk)> = self.media.iter().map(|(lba, blk)| (*lba, blk)).collect();
+        blks.sort_unstable_by_key(|&(lba, _)| lba);
+        blks.into_iter().map(|(lba, blk)| (lba, blk.as_ref()))
+    }
 }
 
 #[derive(Debug)]
@@ -162,6 +190,9 @@ struct Inflight {
     buf: Option<Vec<u8>>,
     /// Deallocate: its ranges (`lba`/`nlba` = first LBA / total).
     ranges: Vec<(u64, u32)>,
+    /// Issue stamp (the simulator's polled clock at submit) and the simulated completion time:
+    /// the completion reports observed and previous-CQ-check lower-bound latencies, like the real backends.
+    issue_ns: u64,
     done_ns: u64,
     seq: u64,
 }
@@ -203,6 +234,9 @@ pub struct SimStats {
     pub deallocs: u64,
     pub write_lbas: u64,
     pub read_lbas: u64,
+    /// Writes whose device offset or length is no multiple of the namespace's indirection unit (`SimConfig::iu_bytes`):
+    /// what a drive with such a unit rewrites around (0 = none reported, every write counts as aligned).
+    pub unaligned_writes: u64,
     /// Deferrable store buffers refused ([`SimDisk::refuse_bufs`]).
     pub refused_bufs: u64,
     /// In-flight IO buffers refused ([`SimDisk::refuse_io_bufs`]).
@@ -234,7 +268,17 @@ struct Inner {
     stats: SimStats,
     /// `SimConfig::dedup`: stored contents by crc32c (bounded).
     dd: HashMap<u32, Blk>,
+    /// `(consumer, budget)` the shards' trims told this device, in order, bounded to the last [`TRIMS_KEPT`]
+    /// entries (tests, [`SimDev::recorded_trims`]): what the kernel tier would fold into its cache region's
+    /// budgets (adr 0633 am. 7).
+    #[cfg(test)]
+    trims: Vec<(u32, u64)>,
 }
+
+/// Trims a `SimDev` keeps for the tests to read back ([`SimDev::recorded_trims`]): every driver pass calls one, so
+/// a long-running unit test would otherwise accumulate thousands of entries no assertion looks at.
+#[cfg(test)]
+const TRIMS_KEPT: usize = 64;
 
 impl Inner {
     fn geometry(&self) -> Geometry {
@@ -242,9 +286,12 @@ impl Inner {
         Geometry {
             lba_size: c.lba_size,
             lba_count: c.lba_count,
+            iu_bytes: c.iu_bytes,
+            nows_bytes: 0,
             awupf_lbas: c.awupf_lbas,
             awun_lbas: c.awun_lbas,
             vwc: c.vwc,
+            cache_attested: c.cache_attested,
             max_xfer_lbas: c.max_xfer_lbas,
             dealloc: true,
             write_zeroes: true,
@@ -303,6 +350,16 @@ impl Inner {
             Op::Write => {
                 self.stats.writes += 1;
                 self.stats.write_lbas += n;
+                // the unit the drive rewrites around a shorter or offset write (0 = none reported: aligned)
+                let unit = if self.cfg.unaligned_ref_bytes != 0 {
+                    self.cfg.unaligned_ref_bytes
+                } else {
+                    self.cfg.iu_bytes
+                };
+                let iu = u64::from(unit / self.cfg.lba_size).max(1);
+                if !f.lba.is_multiple_of(iu) || !n.is_multiple_of(iu) {
+                    self.stats.unaligned_writes += 1;
+                }
                 if Self::overlaps(&self.write_err, f.lba, n) {
                     result = Err(IoError::Media);
                 } else if !(self.lose_write_pct > 0 && self.rng.pct(self.lose_write_pct)) {
@@ -339,8 +396,12 @@ impl Inner {
         Completion {
             tag: f.tag,
             op: f.op,
+            lba: f.lba,
             result,
             buf,
+            // the pass clock of the poll that delivers it (a stale issue stamp would show an idle wait as latency)
+            latency_ns: self.now.saturating_sub(f.issue_ns),
+            device_latency_ns: 0,
         }
     }
 }
@@ -394,6 +455,8 @@ impl SimDisk {
                 next_qid: 0,
                 stats: SimStats::default(),
                 dd: HashMap::new(),
+                #[cfg(test)]
+                trims: Vec::new(),
             })),
         }
     }
@@ -408,6 +471,9 @@ impl SimDisk {
         SimDev {
             inner: self.inner.clone(),
             qid,
+            previous_poll: 0,
+            #[cfg(test)]
+            pass: std::cell::Cell::new(0),
             depth,
         }
     }
@@ -512,6 +578,16 @@ impl SimDisk {
     }
 
     /// Durable media as of now, ignoring in-flight IO (= `crash_image(DROP_ALL)`).
+    /// Heap bytes the simulated media holds (measurement harnesses subtract it from the process heap): every stored
+    /// block with its shared-allocation header, plus the block map's table. Without `SimConfig::dedup` every block is
+    /// its own allocation.
+    pub fn media_heap(&self) -> usize {
+        let i = self.inner.borrow();
+        let blocks = i.media.len() * (i.cfg.lba_size as usize + 2 * size_of::<usize>());
+        let buckets = (i.media.capacity() * 8 / 7).next_power_of_two();
+        blocks + buckets * (size_of::<(u64, Blk)>() + 1)
+    }
+
     pub fn image(&self) -> SimImage {
         let i = self.inner.borrow();
         SimImage {
@@ -615,11 +691,40 @@ pub struct SimDev {
     inner: Rc<RefCell<Inner>>,
     qid: u32,
     depth: usize,
+    /// The clock of this queue's previous poll: a completion reaped now was not visible then, so its device latency is
+    /// at least `previous_poll - issue` (the lower bound the real backends report). An idle wait before a submit adds
+    /// nothing to it: the issue stamp is the disk's polled clock, never ahead of `previous_poll`.
+    previous_poll: u64,
+    /// The last [`BlockDev::note_pass`] value (tests check that decorators forward it); it never moves the disk clock.
+    #[cfg(test)]
+    pass: std::cell::Cell<u64>,
 }
 
 impl SimDev {
+    /// The last pass this queue was told about ([`BlockDev::note_pass`], tests).
+    #[cfg(test)]
+    pub(crate) fn last_pass(&self) -> u64 {
+        self.pass.get()
+    }
+
+    /// The `(consumer, budget)` pairs the shards' trims told this device, in order (tests): what the kernel tier
+    /// would fold into its cache region's budgets (adr 0633 am. 7).
+    #[cfg(test)]
+    pub(crate) fn recorded_trims(&self) -> Vec<(u32, u64)> {
+        self.inner.borrow().trims.clone()
+    }
+
     fn mine(&self, i: &Inner) -> usize {
         i.inflight.iter().filter(|f| f.qid == self.qid).count()
+    }
+
+    /// Free slots of this queue, capped by the shared ring's headroom ([`SimConfig::ring_sqes`]).
+    fn space(&self, i: &Inner) -> usize {
+        let own = self.depth.saturating_sub(self.mine(i));
+        match i.cfg.ring_sqes {
+            0 => own,
+            r => own.min(r.saturating_sub(i.inflight.len())),
+        }
     }
 
     fn submit(
@@ -652,7 +757,7 @@ impl SimDev {
         if (ranges.is_empty() && end(lba, nlba)) || ranges.iter().any(|&(l, n)| end(l, n)) {
             return rej(SubmitError::OutOfRange, buf);
         }
-        if self.mine(&i) >= self.depth {
+        if self.space(&i) == 0 {
             return rej(SubmitError::QueueFull, buf);
         }
         if !i.event() {
@@ -672,6 +777,8 @@ impl SimDev {
         let done_ns = i.bus_free + base + jit;
         let seq = i.seq;
         i.seq += 1;
+        // issue stamp: the simulator's polled clock (the simulated disk clock is never moved by the caller's pass)
+        let issue_ns = i.now;
         i.inflight.push(Inflight {
             qid: self.qid,
             tag,
@@ -680,6 +787,7 @@ impl SimDev {
             nlba,
             buf,
             ranges,
+            issue_ns,
             done_ns,
             seq,
         });
@@ -689,6 +797,31 @@ impl SimDev {
 
 impl BlockDev for SimDev {
     type Buf = Vec<u8>;
+
+    fn name(&self) -> &str {
+        "sim"
+    }
+
+    /// One domain per simulated disk (all its queues): tests run many disks in one process.
+    fn rmw_domain(&self) -> u64 {
+        Rc::as_ptr(&self.inner) as usize as u64
+    }
+
+    #[cfg(test)]
+    fn note_pass(&mut self, now: Nanos) {
+        self.pass.set(now);
+    }
+
+    /// Tests record what a shard told the device ([`SimDev::recorded_trims`]): the kernel tier folds it into its
+    /// cache region's budgets instead (adr 0633 am. 7); the simulator has no registered cache memory. Only the
+    /// last [`TRIMS_KEPT`] trims are kept.
+    #[cfg(test)]
+    fn trim_ram(&mut self, consumer: u32, budget: u64) {
+        let mut i = self.inner.borrow_mut();
+        i.trims.push((consumer, budget));
+        let kept = i.trims.len().saturating_sub(TRIMS_KEPT);
+        i.trims.drain(..kept);
+    }
 
     /// The simulated device "views" a payload by copying it at staging time (same bytes; exercises the zero-copy
     /// write path of the store, adr 0061 am. 4).
@@ -740,10 +873,14 @@ impl BlockDev for SimDev {
         self.inner.borrow().cfg.ram_reads
     }
     fn queue_space(&self) -> usize {
-        self.depth.saturating_sub(self.mine(&self.inner.borrow()))
+        self.space(&self.inner.borrow())
     }
     fn queue_depth(&self) -> usize {
         self.depth
+    }
+    /// Own commands only: [`SimDev::queue_space`] may be capped by the commands a sibling queue holds on the ring.
+    fn in_flight(&self) -> usize {
+        self.mine(&self.inner.borrow())
     }
     fn submit_write(&mut self, lba: u64, buf: Vec<u8>, tag: u64) -> Submit<Vec<u8>> {
         let n = buf.len() / self.inner.borrow().cfg.lba_size as usize;
@@ -777,6 +914,7 @@ impl BlockDev for SimDev {
         let mut i = self.inner.borrow_mut();
         i.now = i.now.max(now);
         let now = i.now;
+        let previous = std::mem::replace(&mut self.previous_poll, now);
         let mut due: Vec<(u64, u64)> = i
             .inflight
             .iter()
@@ -791,11 +929,29 @@ impl BlockDev for SimDev {
             }
             let k = i.inflight.iter().position(|f| f.seq == seq).unwrap();
             let f = i.inflight.swap_remove(k);
-            let c = i.finish(f);
+            let (device_latency_ns, latency_ns) =
+                nvme::completion_latencies(f.issue_ns, previous, now);
+            let mut c = i.finish(f);
+            c.latency_ns = latency_ns;
+            c.device_latency_ns = device_latency_ns;
             out.push(c);
             n += 1;
         }
         n
+    }
+
+    /// Oldest command of this queue on the simulator's clock: what the store's device-stall check and its slow-command
+    /// detection read without completing anything.
+    fn oldest_in_flight(&self) -> Option<OldestIo> {
+        let i = self.inner.borrow();
+        nvme::oldest_in_flight(
+            self.qid,
+            i.now,
+            i.inflight
+                .iter()
+                .filter(|f| f.qid == self.qid)
+                .map(|f| (f.issue_ns, f.op, f.lba)),
+        )
     }
 
     fn next_deadline(&self) -> Option<Nanos> {
@@ -824,6 +980,40 @@ mod tests {
             d.poll(*t, &mut out);
         }
         out
+    }
+
+    /// Both real tiers use the previous-CQ-check rule: a late reap alone proves nothing, while a check that
+    /// still found no completion at exactly the threshold proves that lower bound. Previously both values were
+    /// conflated into full reap latency, so the first assertion would falsely suggest a slow device.
+    #[test]
+    fn completion_separates_device_evidence_from_observed_reactor_delay() {
+        let mut cfg = SimConfig::new(1 << 20);
+        cfg.read_ns = 1_500_000_000;
+        cfg.xfer_ns_per_lba = 0;
+        cfg.jitter_ns = 0;
+        let disk = SimDisk::new(cfg);
+        let mut d = disk.queue();
+        let mut out = Vec::new();
+        let t = 10_000_000_000;
+        d.poll(t, &mut out);
+        let buf = d.alloc_buf(4096);
+        d.submit_read(12, buf, 1).unwrap();
+        d.poll(t + 10, &mut out);
+        assert!(out.is_empty());
+        d.poll(t + 5_000_000_000, &mut out);
+        let c = out.pop().unwrap();
+        assert_eq!((c.device_latency_ns, c.latency_ns), (10, 5_000_000_000));
+        let t = t + 5_000_000_000;
+        let buf = d.alloc_buf(4096);
+        d.submit_read(12, buf, 2).unwrap();
+        d.poll(t + 1_000_000_000, &mut out);
+        assert!(out.is_empty());
+        d.poll(t + 5_000_000_000, &mut out);
+        let c = out.pop().unwrap();
+        assert_eq!(
+            (c.device_latency_ns, c.latency_ns),
+            (1_000_000_000, 5_000_000_000)
+        );
     }
 
     #[test]

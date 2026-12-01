@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! One host MR with bounded prepared MWs and independent range ownership.
@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_shared_parent_reuses_one_mr_and_prepared_ranges_without_allocating() {
         let dev = device();
         let (mut root, dropped, retired) = registered(&dev, 2);
@@ -520,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_shared_parent_busy_and_drop_keep_all_live_children() {
         let dev = device();
         let (mut root, dropped, retired) = registered(&dev, 2);
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_shared_parent_only_prepares_missing_retired_slots_and_rejects_wrong_reclaim() {
         let dev = device();
         let (mut root, dropped, retired) = registered(&dev, 1);
@@ -568,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_shared_parent_release_preserves_controller_while_reclaimed_range_is_live() {
         let dev = device();
         let (mut root, dropped, retired) = registered(&dev, 1);
@@ -590,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_reclaimed_range_keeps_its_claim_until_the_lease_drops_on_another_thread() {
         let dev = device();
         let (mut root, dropped, retired) = registered(&dev, 1);
@@ -617,7 +617,7 @@ mod tests {
     /// The range of an abandoned READ stays claimed while its QP lives, returns once the QP was
     /// destroyed, and stays claimed for good (counted) after an uncertain destroy.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_retained_read_range_returns_after_its_qp_is_destroyed() {
         use crate::verbs::{CoreCfg, Qp, quarantined_read_targets};
         let dev = device();
@@ -647,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_shared_parent_uncertain_child_idle_or_mr_teardown_retains_both_owners() {
         let dev = device();
         for failure in 0..3 {
@@ -678,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_shared_parent_two_qps_write_disjoint_grants_with_a_third_cpu_view() {
         let dev = device();
         let (mut root, dropped, retired) = registered(&dev, 3);

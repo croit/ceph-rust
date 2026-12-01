@@ -237,9 +237,21 @@ pub fn trim<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
     } else {
         op.from_marker.clone()
     };
-    // exclusive end: to_time + 1000 us (upstream comment says 1 us; reproduced), or marker + NUL
+    // exclusive end: to_time + 1000 us (upstream comment says 1 us; reproduced), or marker + NUL. The nanosecond
+    // carry is computed in u64: a near-u32::MAX nsec must neither wrap nor panic in a debug build.
     let to = if op.to_marker.is_empty() {
-        let t = UTime::new(op.to_time.sec, op.to_time.nsec + 1_000_000).normalized();
+        let add = u64::from(op.to_time.nsec) + 1_000_000;
+        let t = if add > 1_000_000_000 {
+            // classic `normalized()`: the seconds saturate, exactly 1e9 nsec stays uncarried
+            UTime::new(
+                op.to_time
+                    .sec
+                    .saturating_add(u32::try_from(add / 1_000_000_000).unwrap_or(u32::MAX)),
+                u32::try_from(add % 1_000_000_000).unwrap_or(0),
+            )
+        } else {
+            UTime::new(op.to_time.sec, u32::try_from(add).unwrap_or(1_000_000_000))
+        };
         time_prefix(t)
     } else {
         let mut k = op.to_marker.clone();

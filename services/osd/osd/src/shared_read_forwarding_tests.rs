@@ -39,8 +39,10 @@ fn replicated_pgenv_preserves_segment_owners_after_adapter_destruction() {
     let mut tx = OTxn::new();
     tx.mkcoll(pg_coll(spg));
     tx.write(pg_coll(spg), &gh(spg, &h), 0, &data);
-    adapter.with_store(|s| s.commit(&tx)).unwrap();
-    adapter.ov_nonblock(true);
+    adapter
+        .with_store(|s| s.commit(&store::Mounting::for_tests(), &tx))
+        .unwrap();
+    adapter.ov_nb_begin();
     let mut set = PgSet::new(peering::Config::new(0));
     let mut times = crate::perf::PersistTimes::default();
     let mut trace = crate::trace::Tracer::default();
@@ -55,7 +57,7 @@ fn replicated_pgenv_preserves_segment_owners_after_adapter_destruction() {
         store: &mut adapter,
         spg,
         now: 0,
-        wall: UTime::default(),
+        wall: Time::default(),
         map: None,
         whoami: 0,
         rest: Vec::new(),
@@ -70,6 +72,7 @@ fn replicated_pgenv_preserves_segment_owners_after_adapter_destruction() {
         send_first: false,
         late: None,
         obj_cache: 0,
+        dedup: &Default::default(),
         share: None,
     };
     let mut output = None;

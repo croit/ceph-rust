@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -94,7 +94,13 @@ impl<'a> Reader<'a> {
             let k = self.i32()?;
             let mut l = self.u32()?;
             if l == 0 {
+                // The zero was the key's high half; the real length follows. The quirk assumes
+                // non-empty names (spec crush.md sec 3), so a zero real length is malformed: it
+                // would decode into a map whose re-encode writes a 32-bit key.
                 l = self.u32()?;
+                if l == 0 {
+                    return Err(DecodeError::Malformed("empty name in name map"));
+                }
             }
             m.insert(k, self.string_len(l as usize)?);
         }

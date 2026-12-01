@@ -39,6 +39,7 @@
 mod backfill;
 mod damage;
 pub mod ecdirect;
+pub mod ecfp;
 pub mod ecomap;
 pub mod ecopt;
 mod ecpg;
@@ -52,19 +53,29 @@ mod pgmap;
 pub mod pgset;
 pub mod place;
 pub use pgmap::Touched;
+#[cfg(test)]
+mod client_recovery_tests;
 pub mod latch;
+mod linkp;
 mod lost;
 pub mod plog;
 mod primary;
+pub mod qos;
 mod recops;
 mod recovery;
 #[cfg(test)]
 mod recovery_delete_tests;
 #[cfg(test)]
 mod recovery_durability_tests;
+#[cfg(test)]
+mod recovery_source_tests;
 pub mod recstats;
+#[cfg(test)]
+mod replica_reads_tests;
+pub mod rsperf;
 pub mod scrub;
 pub mod scrubcmp;
+mod scrubfp;
 pub mod scrubls;
 pub mod scrubp;
 mod slots;
@@ -83,7 +94,8 @@ pub use lost::{LostDone, LostMode, LostReply, LostResult, UnfoundList, UnfoundOb
 pub use map::{MapHandle, PgMapView, RbFlags, RealMap, synth};
 pub use pg::{ASt, PSt, Pg, PgCounters, REPOP_HELD_COMPLAINT_NS, RepRes, St, WriteErr, gating_of};
 pub use pgset::{
-    PEER_BACKOFF_MAX, PEER_BACKOFF_MIN, PeerStats, PgSet, ResumeCreates, Spgs, body_spg, body_spgs,
+    MapWait, PEER_BACKOFF_MAX, PEER_BACKOFF_MIN, PeerStats, PgSet, ResumeCreates, Spgs,
+    UnloadedPushAcks, body_spg, body_spgs,
 };
 pub use plog::{IndexedLog, MissingSet};
 pub use primary::{WriteEntry, WriteReq};
@@ -91,10 +103,10 @@ pub use recops::{OpsMsg, OpsReply, OpsReq};
 pub use scrub::ScrubPart;
 pub use scrubp::{ScrubFlags, ScrubGate, ScrubReq};
 pub use slots::{Reservations, ResvDump};
-pub use snaptrim::{PurgedScrub, TrimPoll};
+pub use snaptrim::{PurgedScrub, TrimPoll, TrimSeek};
 pub use split::MergeStatus;
 pub use store::{
-    EncLogEntry, MemObj, MemStore, ObjListing, PersistedPg, PgStoreOps, PoolMsg, Queued, Space,
-    SplitChild, StoreOp, StoreReadError, StoreTxn,
+    DedupCand, DedupTicket, EncLogEntry, MemObj, MemStore, ObjListing, PersistedPg, PgStoreOps,
+    PoolMsg, Queued, Space, SplitChild, StoreOp, StoreReadError, StoreTxn, WriteRecCounters,
 };
 pub use types::*;

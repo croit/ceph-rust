@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -515,9 +515,11 @@ impl OsdMap {
                 self.osd_uuid[i] = Fsid::default();
                 self.osd_info[i] = Default::default();
                 self.osd_xinfo[i] = OsdXInfo::default();
-                if !self.osd_primary_affinity.is_empty() {
-                    self.osd_primary_affinity[i] = WEIGHT_IN;
+                // the reset allocates the vector like any set does: the full map then encodes it (full_crc parity)
+                if self.osd_primary_affinity.is_empty() {
+                    self.osd_primary_affinity = vec![WEIGHT_IN; self.max_osd as usize];
                 }
+                self.osd_primary_affinity[i] = WEIGHT_IN;
                 self.client_addrs[i] = EntityAddrVec::default();
                 self.hb_back_addrs[i] = EntityAddrVec::default();
                 self.hb_front_addrs[i] = EntityAddrVec::default();

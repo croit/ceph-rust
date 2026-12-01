@@ -28,8 +28,8 @@ use super::keys::{
     name_end, name_prefix,
 };
 use super::onode::{CollInfo, ExtRaw};
-use super::shardio::{RC_SESSION, ShardStore};
-use super::stage::{RcOut, Stage};
+use super::shardio::{CoreClk, RC_SESSION, ShardStore};
+use super::stage::{Built, RcOut, Stage};
 use super::{ObjError, Store};
 use crate::compress::CompSpec;
 use crate::dev::{BlockDev, Clock};
@@ -218,10 +218,8 @@ impl<D: BlockDev> ShardStore<D> {
             if self.rc.held {
                 // client work: give the read slot and the reader pin of a refused staging back, it reads again later
                 self.rc.held = false;
-                let old = self.session_context();
                 self.read_session(Some((RC_SESSION, self.idx as u64)), true);
                 self.read_session(None, false);
-                self.restore_session(old);
             }
             return false;
         }
@@ -288,34 +286,34 @@ impl<D: BlockDev> ShardStore<D> {
                 .sh
                 .scan(&mut w.cur, SCAN_BATCH, usize::MAX, &mut |k, v| {
                     if k.len() == 14 {
-                        found.push((
-                            u32::from_be_bytes(k[10..14].try_into().unwrap()) as u64,
-                            v.to_vec(),
-                        ));
+                        let l = u32::from_be_bytes(k[10..14].try_into().unwrap());
+                        found.push((l as u64, v.to_vec()));
                     }
                 });
             for (lblk, v) in found {
                 let Some(e) = ExtRaw::new(&v) else { continue };
                 w.recs += 1;
-                match e.comp() {
-                    None => {
-                        w.plain += e.len() as u64;
-                        w.plains.push((lblk, e.len()));
+                let Some(m) = e.comp() else {
+                    w.plain += e.len() as u64;
+                    w.plains.push((lblk, e.len()));
+                    continue;
+                };
+                let Some(cs) = lblk.checked_sub(m.skip as u64) else {
+                    continue;
+                };
+                match w.chunks.iter_mut().find(|c| c.pba == e.pba()) {
+                    Some(c) => {
+                        c.views += u32::from(m.is_view());
+                        c.live += m.win as u64;
                     }
-                    Some(m) => match w.chunks.iter_mut().find(|c| c.pba == e.pba()) {
-                        Some(c) => {
-                            c.views += u32::from(m.is_view());
-                            c.live += m.win as u64;
-                        }
-                        None => w.chunks.push(Chunk {
-                            pba: e.pba(),
-                            len: e.len(),
-                            cs: lblk - m.skip as u64,
-                            raw: m.raw_blks as u32,
-                            views: u32::from(m.is_view()),
-                            live: m.win as u64,
-                        }),
-                    },
+                    None => w.chunks.push(Chunk {
+                        pba: e.pba(),
+                        len: e.len(),
+                        cs,
+                        raw: m.raw_blks as u32,
+                        views: u32::from(m.is_view()),
+                        live: m.win as u64,
+                    }),
                 }
             }
             return match r {
@@ -555,14 +553,14 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// Stage and submit the recompaction of one candidate. `Io` = it waits for a read, a page or device room (staged again
     /// later, from the start); `Done` = submitted or dropped.
     fn rc_chunk(&mut self, si: usize, c: &CollT, oid: &Ghobject, (cs, raw, spec): Cand) -> Unit {
-        let s = &mut self.shards[si];
+        let (s, mut clk) =
+            CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, si);
         s.rc.seq += 1;
         let token = RC_ACK | s.rc.seq;
         s.nonblock = true;
-        let old = s.session_context();
         s.read_session(Some((RC_SESSION, s.idx as u64)), true);
         let ok0 = s.stats.comp_ok;
-        let mut st = Stage::new(s, &mut self.clk);
+        let mut st = Stage::new(s, &mut clk);
         let r = match st.recompact(c, oid, cs, raw, spec) {
             Ok(RcOut::Staged { freed, phys }) => st.finish(token).map(|b| Some((b, freed, phys))),
             Ok(o) => {
@@ -584,7 +582,6 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         let blocked = matches!(r, Err(ObjError::WouldBlock));
         // a refused run keeps its completed reads for the next try (same session); anything else releases them
         s.read_session(None, blocked);
-        s.restore_session(old);
         s.rc.held = blocked;
         let (b, freed, phys) = match r {
             Ok(Some(x)) => x,
@@ -595,7 +592,12 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 return Unit::Done;
             }
         };
-        let txn = b.txn;
+        let Built {
+            txn,
+            colls,
+            .. // a recompaction rewrites compressed extents: the object's compression counters and with them the
+                // collection's (the txn's tree puts carry them, `colls` installs them on the submit)
+        } = b;
         if s.stats.comp_ok != ok0 + 1 {
             // the chunk found no contiguous room and was staged raw: that would cost more than it saves
             s.sh.unreserve_txn(&txn);
@@ -605,6 +607,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         s.forget_freed(&txn.frees);
         match s.sh.submit(txn) {
             Ok(lsn) => {
+                s.coll_recs_put(colls);
                 for i in 0..s.scratch.ids.len() {
                     let id = s.scratch.ids[i];
                     s.note_write(id, lsn);
@@ -789,8 +792,8 @@ mod tests {
         t.mkcoll(c);
         let data = vec![7u8; 16 * BLK];
         t.write(c, &o, 0, &data);
-        st.commit(&t).unwrap();
-        st.checkpoint().unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        st.checkpoint(&crate::Mounting::for_tests()).unwrap();
         st.request_census();
         // every tree page read fails: the sweep cannot see the collection
         assert!(st.shards[0].sh.drop_tree_clean().0 > 0);
@@ -849,7 +852,7 @@ mod tests {
         t.mkcoll(c);
         let data = vec![3u8; 16 * BLK];
         t.write(c, &o, 0, &data);
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         st.set_pool_comp(
             1,
             Some(CompSpec {
@@ -879,7 +882,7 @@ mod tests {
             chunk_blks: 0,
         });
         t.write(c, &o2, 0, &data2);
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         assert_eq!(st.read(&c, &o2, 0, data2.len() as u64).unwrap(), data2);
     }
 
@@ -923,7 +926,7 @@ mod tests {
         });
         let mut t = OTxn::new();
         t.mkcoll(c);
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         // two chunks of half random, half zero blocks; one block of each overwritten with the same kind of block
         let mut d = vec![0u8; 128 << 10];
         for (i, b) in d.chunks_mut(4096).enumerate() {
@@ -932,13 +935,13 @@ mod tests {
         let mut t = OTxn::new();
         t.comp = comp;
         t.write(c, &o, 0, &d);
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         for blk in [2usize, 20] {
             crate::rng::Rng::new(blk as u64 + 99).fill(&mut d[blk * 4096..blk * 4096 + 2048]);
             let x = d[blk * 4096..(blk + 1) * 4096].to_vec();
             let mut t = OTxn::new();
             t.write(c, &o, (blk * 4096) as u64, &x);
-            st.commit(&t).unwrap();
+            st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         }
         dev.edge(1, true);
         idle_for(&mut st, 3_000_000_000);
@@ -986,7 +989,7 @@ mod tests {
         for c in [c0, c1] {
             let mut t = OTxn::new();
             t.mkcoll(c);
-            st.commit(&t).unwrap();
+            st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         }
         // shard 0: small plain records of a compressing pool (candidates); shard 1: the object the client reads
         let mut d = vec![0u8; 64 << 10];
@@ -1001,11 +1004,11 @@ mod tests {
                 (b * 4096) as u64,
                 &d[b * 4096..(b + 1) * 4096],
             );
-            st.commit(&t).unwrap();
+            st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         }
         let mut t = OTxn::new();
         t.write(c1, &g(b"hot"), 0, &d);
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         st.set_pool_comp(
             1,
             Some(CompSpec {
@@ -1081,7 +1084,7 @@ mod tests {
         for (st, c) in [(&mut walker, c0), (&mut reader, c1)] {
             let mut t = OTxn::new();
             t.mkcoll(c);
-            st.commit(&t).unwrap();
+            st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         }
         let mut d = vec![0u8; 64 << 10];
         for (i, b) in d.chunks_mut(4096).enumerate() {
@@ -1095,11 +1098,11 @@ mod tests {
                 (b * 4096) as u64,
                 &d[b * 4096..(b + 1) * 4096],
             );
-            walker.commit(&t).unwrap();
+            walker.commit(&crate::Mounting::for_tests(), &t).unwrap();
         }
         let mut t = OTxn::new();
         t.write(c1, &g(b"hot"), 0, &d);
-        reader.commit(&t).unwrap();
+        reader.commit(&crate::Mounting::for_tests(), &t).unwrap();
         walker.set_pool_comp(
             1,
             Some(CompSpec {

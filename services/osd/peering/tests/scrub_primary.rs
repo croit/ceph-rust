@@ -10,7 +10,7 @@
 mod common;
 use common::*;
 use denc::types::{Eversion, Hobject, PgShard, ShardId, SnapId, SpgT};
-use peering::store::MemObj;
+use peering::store::{MemObj, MemPg};
 use peering::{Body, WriteErr};
 use pgwire::state as pgs;
 use replwire::{MOSDRepScrub, MOSDScrub2, ObjectInfo, ReplMsg, SnapSet};
@@ -168,6 +168,145 @@ fn clean_deep_scrub_advances_stamps() {
     assert!(p.counters().errors.is_empty(), "{:?}", p.counters().errors);
 }
 
+/// `(objects, shallow errors, deep errors, inconsistent objects)` of the PG as its last scrub left them.
+fn scrub_result(s: &Sim, prim: i32, pg: SpgT) -> (i64, i64, i64, usize) {
+    let p = s.pg(prim, pg).unwrap();
+    let sum = &p.info().stats.stats.sum;
+    (
+        sum.num_objects,
+        sum.num_shallow_scrub_errors,
+        sum.num_deep_scrub_errors,
+        p.scrub_inconsistent().len(),
+    )
+}
+
+/// adr 0756 step 9: the store reads of a scrub (the chunk listing, the slices, the chunk's mapper check) never wait on
+/// the PG core. Cold, the chunk waits under ONE residency lease and the PG joins the store-wait set (the daemon's
+/// strict test store, on in every simulation, would panic on a blocking read); after the loads the scrub completes
+/// with the warm path's result and the lease goes.
+#[test]
+fn a_cold_scrub_chunk_waits_under_one_lease_and_completes() {
+    let names = ["a", "b", "c", "d", "e", "f", "g"];
+    let (mut s, pg, prim, reps) = setup(120, &names);
+    // the warm reference: the same deep scrub with every store page resident
+    request(&mut s, prim, pg, true, false);
+    wait_done(&mut s, prim, pg, 1);
+    let warm = scrub_result(&s, prim, pg);
+    assert_eq!(warm.0, names.len() as i64, "every object was compared");
+    assert_eq!((warm.1, warm.2), (0, 0));
+    // cold: every store read the scrub needs is refused on every shard
+    let all: Vec<i32> = std::iter::once(prim).chain(reps.iter().copied()).collect();
+    for o in &all {
+        s.nodes[o].store.read_waits.set(u32::MAX);
+    }
+    request(&mut s, prim, pg, true, false);
+    s.run_until(60_000 * MS, "the scrub waits for its store loads", |s| {
+        s.nodes[&prim].set.repops_waiting()
+    });
+    s.run_for(2_000 * MS);
+    assert!(
+        s.pg(prim, pg).unwrap().scrub_running(),
+        "the session waits, it does not abort"
+    );
+    assert_eq!(
+        done(&s, prim, pg),
+        1,
+        "no scrub finished while the reads wait"
+    );
+    assert!(
+        s.pg(prim, pg).unwrap().scrub_inconsistent().is_empty(),
+        "a refused read is a wait, never damage"
+    );
+    assert_eq!(
+        s.nodes[&prim].store.leases.borrow().len(),
+        1,
+        "one residency lease for the waiting chunk"
+    );
+    // the core keeps serving: an object outside the blocked chunk range is written and acked
+    let t = s
+        .write_obj(1, 0, "zz", b"served-while-scrubbing")
+        .expect("write outside the chunk while the scrub waits");
+    s.wait_writes(&[t], pg);
+    assert_eq!(
+        s.contents(prim, 1, 0).get("zz".as_bytes()),
+        Some(&b"served-while-scrubbing".to_vec()),
+        "the write went through while the scrub chunk waited"
+    );
+    // heads carry a snapset like the writes of `setup` do (the simulator's raw write does not add one)
+    for o in &all {
+        put_snapset(&mut s, *o, pg, &hobj(1, "zz"), &SnapSet::default());
+    }
+    // the loads complete: the chunk is built from there and the result is the warm one
+    for o in &all {
+        s.nodes[o].store.read_waits.set(0);
+    }
+    wait_done(&mut s, prim, pg, 2);
+    let cold = scrub_result(&s, prim, pg);
+    assert_eq!(
+        cold.0,
+        warm.0 + 1,
+        "the object written during the wait belongs to the PG now"
+    );
+    assert_eq!(
+        (cold.1, cold.2, cold.3),
+        (warm.1, warm.2, warm.3),
+        "cold and warm scrub agree"
+    );
+    assert_eq!(errors(&s, prim, pg), 0);
+    assert!(
+        s.nodes[&prim].store.leases.borrow().is_empty(),
+        "the lease ends with the wait"
+    );
+    assert!(!s.nodes[&prim].set.repops_waiting());
+    for r in &reps {
+        assert!(!s.nodes[r].set.repops_waiting(), "osd.{r} still waits");
+        assert!(
+            s.nodes[r].store.leases.borrow().is_empty(),
+            "osd.{r} keeps a lease"
+        );
+    }
+    assert!(s.classic_violations().is_empty());
+}
+
+/// adr 0756 step 9: an interval change ends a scrub whose reads wait (the chunk and its wait are gone) and releases its
+/// residency lease instead of leaving it pinned to a pass that will never run again.
+#[test]
+fn an_interval_change_ends_a_waiting_scrub_and_its_lease() {
+    let (mut s, pg, prim, reps) = setup(121, &["a", "b", "c", "d"]);
+    let all: Vec<i32> = std::iter::once(prim).chain(reps.iter().copied()).collect();
+    for o in &all {
+        s.nodes[o].store.read_waits.set(u32::MAX);
+    }
+    request(&mut s, prim, pg, true, false);
+    s.run_until(60_000 * MS, "the scrub waits for its store loads", |s| {
+        s.nodes[&prim].set.repops_waiting()
+    });
+    s.run_for(1_000 * MS);
+    assert!(s.pg(prim, pg).unwrap().scrub_running());
+    assert_eq!(s.nodes[&prim].store.leases.borrow().len(), 1);
+    // a new interval: the waiting chunk, its wait and its lease are dropped
+    s.mark_down(reps[0]);
+    s.run_until(30_000 * MS, "the wait and its lease end", |s| {
+        let p = s.pg(prim, pg).unwrap();
+        !p.scrub_running()
+            && p.scrub_range().is_none()
+            && s.nodes[&prim].store.leases.borrow().is_empty()
+    });
+    for (o, n) in &s.nodes {
+        assert!(
+            n.store.leases.borrow().is_empty(),
+            "osd.{o}: a lease outlived the interval"
+        );
+    }
+    // the store serves the PG again: no scrub session comes back on its own
+    for o in &all {
+        s.nodes[o].store.read_waits.set(0);
+    }
+    s.run_for(2_000 * MS);
+    assert!(!s.pg(prim, pg).unwrap().scrub_running());
+    assert!(s.classic_violations().is_empty());
+}
+
 #[test]
 fn shallow_scrub_leaves_deep_stamp() {
     let (mut s, pg, prim, _) = setup(101, &["a", "b"]);
@@ -250,6 +389,45 @@ fn replica_corruption_is_found_and_repaired() {
             .map(|n| (n.to_string(), format!("data-of-{n}").into_bytes()))
             .collect()),
     );
+}
+
+/// SR-6: the reports kept for `list-inconsistent-obj|snapset` are a per-PG memory budget
+/// (`flashstore_scrub_max_inconsistent_reports`); the overflow is counted and visible, never a silent truncation.
+#[test]
+fn inconsistent_report_list_is_bounded_and_counts_the_overflow() {
+    let (mut s, pg, prim, reps) = setup_cfg(103, &["a", "b", "c", "d", "e", "f"], |c| {
+        cfg(c);
+        c.scrub.max_inconsistent_reports = 2;
+    });
+    for n in ["a", "b", "c", "d"] {
+        flip(&mut s, reps[0], pg, n);
+    }
+    request(&mut s, prim, pg, true, false);
+    wait_done(&mut s, prim, pg, 1);
+    let p = s.pg(prim, pg).unwrap();
+    assert_eq!(errors(&s, prim, pg), 4);
+    assert_eq!(p.scrub_inconsistent().len(), 2, "the listing stays bounded");
+    assert_eq!(
+        p.scrub_inconsistent_dropped(),
+        2,
+        "the overflow is counted, not silent"
+    );
+    // the listing still answers, with the retained reports
+    let (_, vals) = p
+        .scrub_ls(&peering::scrubls::LsArg {
+            interval: 0,
+            get_snapsets: false,
+            start_after: (vec![], vec![], 0),
+            max_return: 0,
+        })
+        .unwrap();
+    assert_eq!(vals.len(), 2);
+    // a shallow pass cannot clear the deep findings: the merged listing stays bounded and keeps the count
+    request(&mut s, prim, pg, false, false);
+    wait_done(&mut s, prim, pg, 2);
+    let p = s.pg(prim, pg).unwrap();
+    assert_eq!(p.scrub_inconsistent().len(), 2);
+    assert_eq!(p.scrub_inconsistent_dropped(), 2);
 }
 
 /// A shallow pass cannot verify data and must not erase the evidence behind a PG's retained deep-error count.
@@ -371,6 +549,54 @@ fn primary_corruption_pulled_from_replica() {
         assert_eq!(data_of(&s, o, pg, "a"), b"data-of-a", "osd.{o}");
     }
     assert_eq!(errors(&s, prim, pg), 0);
+}
+
+/// SR-5: a repair enters the bad copies into the missing sets right after each chunk's compare. A repair that ends
+/// before its last chunk (here: operator `scrub-abort`) must hand those entries to recovery at once, like a repair
+/// that runs to its end does: they would otherwise stay stranded in a PG that still looks clean until a later scrub.
+#[test]
+fn aborted_repair_recovers_the_entries_it_entered() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let (mut s, pg, prim, _) = setup_cfg(112, &names, |c| {
+        cfg(c);
+        // a pause between chunks: the abort lands after the first repaired chunk, before the next one is sent
+        c.scrub.sleep = 100 * MS;
+    });
+    // every primary copy is bad: whichever chunk the first is, its compare enters objects into the missing set
+    for n in names {
+        flip(&mut s, prim, pg, n);
+    }
+    request(&mut s, prim, pg, true, true);
+    s.run_until(
+        60_000 * MS,
+        "the first repaired chunk entered the missing set",
+        |s| !s.pg(prim, pg).unwrap().missing().is_empty(),
+    );
+    let stranded: Vec<Hobject> = s
+        .pg(prim, pg)
+        .unwrap()
+        .missing()
+        .iter()
+        .map(|(h, _)| h.clone())
+        .collect();
+    let scrubs = done(&s, prim, pg);
+    s.call(prim, |set, now, st| set.scrub_abort(now, pg, st).1);
+    assert!(!s.pg(prim, pg).unwrap().scrub_running());
+    // the entries the aborted repair entered are recovered at once, without another scrub
+    s.run_for(5_000 * MS);
+    let p = s.pg(prim, pg).unwrap();
+    assert!(
+        p.missing().is_empty(),
+        "the aborted repair's entries are stranded in a clean-looking PG: {}",
+        p.scrub_debug()
+    );
+    assert!(p.is_clean());
+    assert_eq!(done(&s, prim, pg), scrubs, "no later scrub");
+    for n in names {
+        if stranded.contains(&hobj(1, n)) {
+            assert_eq!(data_of(&s, prim, pg, n), format!("data-of-{n}").as_bytes());
+        }
+    }
 }
 
 #[test]
@@ -943,6 +1169,11 @@ fn writes_preempt_the_chunk_until_the_budget_is_spent() {
         }) else {
             continue;
         };
+        // only the chunk's own build phase is preemptable: a write into the replica-wait phase passes without
+        // preempting (a_stalled_chunk_releases_writes), so it is not part of the budget
+        if s.pg(prim, pg).unwrap().scrub_stalled() {
+            continue;
+        }
         match s.write_obj(1, 0, n, format!("newer-{n}-{passed}").as_bytes()) {
             Ok(t) => {
                 passed += 1;
@@ -959,6 +1190,162 @@ fn writes_preempt_the_chunk_until_the_budget_is_spent() {
     wait_done(&mut s, prim, pg, 1);
     assert_eq!(errors(&s, prim, pg), 0);
     assert_eq!(s.pg(prim, pg).unwrap().scrub_counts().1, 0, "no abort");
+}
+
+/// The first of `names` whose head lies in `[start, end)`.
+fn obj_in<'a>(names: &[&'a str], start: &Hobject, end: &Hobject) -> &'a str {
+    names
+        .iter()
+        .copied()
+        .find(|n| {
+            let h = hobj(1, n);
+            h >= *start && (end.max || h < *end)
+        })
+        .expect("an object in the chunk range")
+}
+
+/// A chunk whose own map is built and that only waits for a replica's scrub map: a client write into its range must
+/// pass at once instead of waiting for the map (and the 600 s chunk timeout). The chunk does not compare the written
+/// object, the strict re-scrub that follows blocks writes and covers it, and the scrub ends clean.
+fn stalled_chunk_releases_writes(seed: u64, deep: bool) {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let (mut s, pg, prim, reps) = setup_cfg(seed, &names, |c| {
+        cfg(c);
+        c.scrub.max_preemptions = 1;
+        c.scrub.slice_bytes = 1;
+    });
+    let r = reps[0];
+    request(&mut s, prim, pg, deep, false);
+    // the first write into the selected chunk spends the budget: the chunk's own map is not built, so it preempts
+    let mut spent = None;
+    for _ in 0..8000 {
+        s.run_for(MS / 4);
+        let Some((start, end)) = s.pg(prim, pg).unwrap().scrub_range() else {
+            continue;
+        };
+        let n = obj_in(&names, &start, &end);
+        match s.write_obj(1, 0, n, b"spent-the-budget") {
+            Ok(t) => spent = Some(t),
+            Err(e) => panic!("a write into the selected chunk must pass: {e:?}"),
+        }
+        break;
+    }
+    let spent = spent.expect("the scrub selected a chunk");
+    assert_eq!(
+        s.pg(prim, pg).unwrap().scrub_preempted(),
+        1,
+        "the budget is spent"
+    );
+    // the retried chunk's map from `r` is withheld: our own map is built, only `r`'s is left
+    s.run_until(60_000 * MS, "the preempted range is scrubbed again", |s| {
+        s.pg(prim, pg).unwrap().scrub_range().is_some()
+    });
+    s.withhold_scrub_maps(r);
+    s.run_until(
+        60_000 * MS,
+        "the chunk waits only for the withheld replica map",
+        |s| s.pg(prim, pg).unwrap().scrub_stalled(),
+    );
+    let (start, end) = s
+        .pg(prim, pg)
+        .unwrap()
+        .scrub_range()
+        .expect("a chunk waiting for a replica map");
+    let n = obj_in(&names, &start, &end);
+    // the write passes at once: no sim time passes between the call and its return
+    let before = s.now;
+    let tid = match s.write_obj(1, 0, n, b"newer-in-the-replica-wait") {
+        Ok(t) => t,
+        Err(e) => panic!(
+            "write into a stalled chunk waited for the chunk timeout: our own map is built and only a replica's scrub \
+             map is left; the write must pass instead of returning {e:?} after {}ms",
+            (s.now - before) / MS
+        ),
+    };
+    assert_eq!(s.now, before, "the write advanced sim time");
+    s.wait_writes(&[tid, spent], pg);
+    assert_eq!(
+        s.pg(prim, pg).unwrap().scrub_counts().1,
+        0,
+        "the chunk timeout aborted the scrub"
+    );
+    // the late map arrives: the interrupted chunk completes and the strict re-scrub of the written object starts in
+    // the same step (the PG set admits the next chunk inside that event, so no gap is observable): it is observed by
+    // its strict flag, not by a missing chunk
+    s.release_scrub_maps(r);
+    s.run_until(
+        60_000 * MS,
+        "the strict re-scrub of the written object",
+        |s| {
+            let p = s.pg(prim, pg).unwrap();
+            p.scrub_strict()
+                && p.scrub_range()
+                    .is_some_and(|(start, _)| start == hobj(1, n))
+        },
+    );
+    assert!(
+        matches!(
+            s.write_obj(1, 0, n, b"during-the-strict-rescrub"),
+            Err(WriteErr::Degraded(_))
+        ),
+        "a strict re-scrub blocks writes (classic)"
+    );
+    wait_done(&mut s, prim, pg, 1);
+    assert_eq!(errors(&s, prim, pg), 0);
+    assert!(s.pg(prim, pg).unwrap().scrub_inconsistent().is_empty());
+    assert_eq!(s.pg(prim, pg).unwrap().scrub_counts().1, 0, "no abort");
+    // only the first write preempted: a write into the replica-wait phase does not abandon the chunk
+    assert_eq!(s.pg(prim, pg).unwrap().scrub_preempted(), 1);
+    for o in [prim, r] {
+        assert_eq!(
+            data_of(&s, o, pg, n),
+            b"newer-in-the-replica-wait",
+            "osd.{o}"
+        );
+    }
+}
+
+#[test]
+fn a_stalled_chunk_releases_writes() {
+    stalled_chunk_releases_writes(121, true);
+}
+
+#[test]
+fn a_stalled_shallow_chunk_releases_writes() {
+    stalled_chunk_releases_writes(122, false);
+}
+
+/// Steady client writes into the range of one chunk: a write into the replica-wait phase passes (its object is excluded
+/// from the comparison and re-scrubbed strictly) instead of abandoning the chunk, so the scrub finishes and its chunk
+/// count stays bounded.
+#[test]
+fn scrub_finishes_under_steady_writes_to_one_chunk_range() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let (mut s, pg, prim, _) = setup(124, &names);
+    request(&mut s, prim, pg, true, false);
+    s.run_until(60_000 * MS, "the scrub starts", |s| {
+        s.pg(prim, pg).unwrap().scrub_range().is_some()
+    });
+    let mut tids = Vec::new();
+    for i in 0..100 {
+        s.run_for(2 * MS);
+        match s.write_obj(1, 0, "a", format!("steady-{i}").as_bytes()) {
+            Ok(t) => tids.push(t),
+            // the chunk's own map is still being built: the write waits (classic) or preempts within the budget
+            Err(WriteErr::Degraded(_)) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    s.run_until(
+        120_000 * MS,
+        "the scrub finishes under steady writes",
+        |s| done(s, prim, pg) >= 1,
+    );
+    s.wait_writes(&tids, pg);
+    assert_eq!(errors(&s, prim, pg), 0);
+    assert_eq!(s.pg(prim, pg).unwrap().scrub_counts().1, 0, "no abort");
+    let chunks = s.pg(prim, pg).unwrap().scrub_chunks_started();
+    assert!(chunks <= 20, "chunk count {chunks} under steady writes");
 }
 
 /// Two PGs led by the same OSD, a pool-wide operator scrub, `osd_max_scrubs` 1: with `flashstore_scrub_operator_limits`
@@ -1361,6 +1748,48 @@ fn periodic_scrub_observes_the_load_threshold_strictly() {
     );
 }
 
+/// `osd_scrub_extended_sleep` (spec scrub.md 12.1.5, G12): a `periodic_regular` scrub that no longer fits its hour
+/// window takes `max(osd_scrub_sleep, osd_scrub_extended_sleep)` between its remaining chunks instead of aborting;
+/// the other urgencies keep the plain pause.
+#[test]
+fn periodic_scrub_outside_the_window_takes_the_extended_sleep() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let finished_within = |extended: u64, within: u64| -> bool {
+        let (mut s, pg, prim, _) = setup_cfg(140, &names, |c| {
+            sched_cfg(c);
+            c.scrub.min_interval = 1.0;
+            // a regular periodic scrub: invalid stats would make it `must_scrub`, whose pause stays the plain one
+            c.scrub.invalid_stats = false;
+            c.scrub.begin_hour = 6; // 06:00-19:59
+            c.scrub.end_hour = 20;
+            // a plain pause between chunks keeps the session alive across ticks (and across the window close)
+            c.scrub.sleep = 3 * SEC_N;
+            c.scrub.extended_sleep = extended;
+        });
+        local_time(&mut s, prim, 12, 3);
+        s.run_until(30_000 * MS, "periodic scrub running", |s| {
+            s.pg(prim, pg).unwrap().scrub_running()
+        });
+        // the session overruns its window: the chunks after the close would start outside of it
+        local_time(&mut s, prim, 22, 3);
+        s.run_for(within * MS);
+        let finished = done(&s, prim, pg) == 1;
+        s.run_until(180_000 * MS, "scrub finishes after the window", |s| {
+            done(s, prim, pg) == 1
+        });
+        assert_eq!(errors(&s, prim, pg), 0, "extended {extended}");
+        finished
+    };
+    assert!(
+        finished_within(0, 12_000),
+        "without the extended sleep the chunks pause 3 s each: done inside 12 s"
+    );
+    assert!(
+        !finished_within(10 * SEC_N, 12_000),
+        "extended sleep 10 s: the remaining chunks wait 10 s each, so the scrub is still running at 12 s"
+    );
+}
+
 /// `osd_scrub_backoff_ratio` skips the low urgencies about that often (spec scrub.md 12.1.3, G5): 1.0 never starts a
 /// periodic scrub, 0.0 always may; the runtime change takes effect (G5 + runtime config).
 #[test]
@@ -1525,4 +1954,219 @@ fn pool_scrub_options_override_the_globals() {
         prios.iter().all(|p| *p == 9),
         "pool scrub_priority sent: {prios:?}"
     );
+}
+
+/// Reload the current primary's copy of `pg` through the production load path: `PgSet::detach` keeps the store state,
+/// `edit` rewrites it as the state under test describes, `adopt` loads it again (`Pg::load` -> `PersistedPg::normalize`,
+/// which re-derives the stats flags from the counted marker of sub-step 1).
+fn reload_primary(s: &mut Sim, pg: SpgT, edit: impl FnOnce(&mut MemPg)) -> i32 {
+    // the OSD that LEADS the pg now: peering may have chosen another member than the map's `acting_primary` (a map the
+    // simulator rebuilds from the test builder), and the scrub that repairs the count has to be requested there
+    let osd = s
+        .nodes
+        .iter()
+        .find(|(_, n)| n.set.pg(pg).is_some_and(|p| p.is_primary()))
+        .map(|(o, _)| *o)
+        .expect("a primary hosts the pg");
+    s.call(osd, |set, now, st| set.detach(now, pg, st));
+    edit(
+        s.nodes
+            .get_mut(&osd)
+            .unwrap()
+            .store
+            .pgs
+            .get_mut(&pg)
+            .unwrap(),
+    );
+    s.call(osd, |set, now, st| set.adopt(now, pg, st));
+    s.run_until(120_000 * MS, "pg reloaded", |s| {
+        s.pool_state_strings(1)
+            .iter()
+            .all(|st| st == "active+clean")
+    });
+    s.run_for(500 * MS);
+    osd
+}
+
+/// The scrub counts the PG's logical bytes (adr 0781, spec replication.md 5.4): a `pg_info` an older build left with a
+/// value of its own and no counted marker loads with invalid stats, and the scrub replaces the value with its recount.
+#[test]
+fn scrub_recounts_an_upgraded_pg() {
+    // no automatic recount: the loaded flag has to stay observable until the scrub is asked for
+    let (mut s, pg, _prim, _) = setup_cfg(140, &["a", "b", "c", "d", "e", "f", "g"], |c| {
+        c.scrub.invalid_stats = false;
+    });
+    let exact: i64 = ["a", "b", "c", "d", "e", "f", "g"]
+        .iter()
+        .map(|n| format!("data-of-{n}").len() as i64)
+        .sum();
+    let prim = reload_primary(&mut s, pg, |p| {
+        p.p.info.stats.stats.sum.num_bytes = exact * 3;
+        p.p.bytes_counted = false;
+    });
+    {
+        let p = s.pg(prim, pg).unwrap();
+        assert!(
+            p.info().stats.stats_invalid,
+            "an uncounted pg_info loads invalid"
+        );
+        assert_eq!(
+            p.info().stats.stats.sum.num_bytes,
+            exact * 3,
+            "the old value is kept until a recount"
+        );
+    }
+    request(&mut s, prim, pg, false, false);
+    wait_done(&mut s, prim, pg, 1);
+    let p = s.pg(prim, pg).unwrap();
+    assert_eq!(p.info().stats.stats.sum.num_bytes, exact, "recounted");
+    assert!(!p.info().stats.stats_invalid, "the recount clears the flag");
+    assert_eq!(errors(&s, prim, pg), 0, "no inconsistency from a recount");
+}
+
+/// A split child carries a proportional share of the parent's counter and is marked invalid (spec split-merge.md 6.4), so
+/// its invalid stats force a scrub: that scrub replaces the share with the child's own bytes.
+#[test]
+fn scrub_recounts_a_split_child() {
+    // no automatic recount, so the split share is observable until the scrub is asked for
+    let mut s = cluster_cfg(141, &[0, 1, 2], 1, 3, 2, 1, |c| {
+        c.scrub.invalid_stats = false;
+    });
+    // an odd object count: the split share (total / 2) cannot equal a child's own byte count
+    for i in 0..7 {
+        s.write_obj(1, 0, &format!("o{i}"), &[7u8; 100]).unwrap();
+    }
+    s.run_for(2_000 * MS);
+    s.set_pg_num(1, 2);
+    s.run_until(120_000 * MS, "split settled", |s| {
+        s.pool_state_strings(1)
+            .iter()
+            .all(|st| st == "active+clean")
+    });
+    s.run_for(500 * MS);
+    for seed in 0..2u32 {
+        let child = spg(1, seed);
+        let prim = s.primary_of(child.pgid);
+        let exact = 100 * s.contents(prim, 1, seed).len() as i64;
+        assert!(exact > 0, "child {seed} is empty");
+        let p = s.pg(prim, child).unwrap();
+        assert!(
+            p.info().stats.stats_invalid,
+            "a split child's stats are invalid"
+        );
+        let share = p.info().stats.stats.sum.num_bytes;
+        assert_ne!(share, exact, "the split share is not the child's own count");
+        request(&mut s, prim, child, false, false);
+        wait_done(&mut s, prim, child, 1);
+        let p = s.pg(prim, child).unwrap();
+        assert_eq!(p.info().stats.stats.sum.num_bytes, exact, "child {seed}");
+        assert!(!p.info().stats.stats_invalid, "child {seed}");
+    }
+}
+
+/// Valid stats that disagree with the recount: corrected with a WARN, never a PG inconsistency (adr 0781).
+#[test]
+fn scrub_corrects_valid_stats_that_disagree() {
+    let (mut s, pg, _prim, _) = setup(142, &["a", "b", "c"]);
+    let exact: i64 = ["a", "b", "c"]
+        .iter()
+        .map(|n| format!("data-of-{n}").len() as i64)
+        .sum();
+    let prim = reload_primary(&mut s, pg, |p| {
+        p.p.info.stats.stats.sum.num_bytes = exact + 4096;
+        p.p.bytes_counted = true;
+    });
+    {
+        let p = s.pg(prim, pg).unwrap();
+        assert!(
+            !p.info().stats.stats_invalid,
+            "a counted state loads with valid stats"
+        );
+        assert_eq!(p.info().stats.stats.sum.num_bytes, exact + 4096);
+    }
+    request(&mut s, prim, pg, false, false);
+    wait_done(&mut s, prim, pg, 1);
+    let p = s.pg(prim, pg).unwrap();
+    assert_eq!(
+        p.info().stats.stats.sum.num_bytes,
+        exact,
+        "corrected to the recount"
+    );
+    assert_eq!(
+        errors(&s, prim, pg),
+        0,
+        "a stats mismatch is not a scrub error"
+    );
+    assert_eq!(
+        p.state_bits() & pgs::INCONSISTENT,
+        0,
+        "PG stays consistent: {}",
+        p.state_string()
+    );
+    let notes = s.nodes.get_mut(&prim).unwrap().set.take_notices();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("WARN") && n.contains("num_bytes") && n.contains("recount")),
+        "WARN line with both values: {notes:?}"
+    );
+}
+
+/// `num_object_clones` is recounted like `num_bytes` (adr 0781, spec replication.md 5.4): the clones the chunk holds.
+/// Valid stats with a wrong clone count are corrected with a WARN, invalid stats take the recount and lose the flag.
+#[test]
+fn scrub_recounts_the_clone_count() {
+    for counted in [true, false] {
+        let (mut s, pg, _prim, _) = setup(143, &["a", "b", "c"]);
+        let head = hobj(1, "b");
+        let mut ss = SnapSet::default();
+        ss.seq = 3;
+        ss.clones = vec![SnapId(2), SnapId(3)];
+        for sn in [2u64, 3] {
+            ss.clone_size.insert(SnapId(sn), 4);
+            ss.clone_overlap.insert(SnapId(sn), Default::default());
+        }
+        for o in [0, 1, 2] {
+            put_snapset(&mut s, o, pg, &head, &ss);
+            for sn in [2u64, 3] {
+                let mut c = head.clone();
+                c.snap = SnapId(sn);
+                let mut oi = ObjectInfo::new(c.clone());
+                oi.version = Eversion::new(1, 1);
+                oi.size = 4;
+                let mut obj = MemObj::default();
+                obj.data = b"clon".to_vec();
+                obj.xattrs.insert(b"_".to_vec(), denc::to_vec(&oi).unwrap());
+                let store = &mut s.nodes.get_mut(&o).unwrap().store;
+                store.pgs.get_mut(&pg).unwrap().objects.insert(c, obj);
+            }
+        }
+        // heads 9 + 9 + 9 bytes ("data-of-x") plus two clones of 4 unique bytes each
+        let exact: i64 = 27 + 8;
+        let prim = reload_primary(&mut s, pg, |p| {
+            p.p.info.stats.stats.sum.num_bytes = exact;
+            p.p.info.stats.stats.sum.num_object_clones = 0;
+            p.p.bytes_counted = counted;
+        });
+        request(&mut s, prim, pg, false, false);
+        wait_done(&mut s, prim, pg, 1);
+        let p = s.pg(prim, pg).unwrap();
+        let sum = &p.info().stats.stats.sum;
+        assert_eq!(
+            (sum.num_bytes, sum.num_object_clones),
+            (exact, 2),
+            "counted={counted}"
+        );
+        assert!(!p.info().stats.stats_invalid, "counted={counted}");
+        assert_eq!(errors(&s, prim, pg), 0, "counted={counted}");
+        if counted {
+            let notes = s.nodes.get_mut(&prim).unwrap().set.take_notices();
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with("WARN") && n.contains("num_object_clones")),
+                "WARN line: {notes:?}"
+            );
+        }
+    }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -7,7 +7,7 @@ use crate::gcm::{ConnSecret, Gcm, Role};
 use crate::segbuf::{SegBuf, SegWatch};
 use crate::{
     Error, INLINE_LEN, LATE_ABORTED, LATE_COMPLETE, Limits, PREAMBLE_LEN, Preamble, Revision,
-    TAG_LEN, pad16,
+    TAG_LEN, compress, pad16,
 };
 use core::ops::Range;
 use crc::crc32c;
@@ -57,7 +57,9 @@ impl RxDispatch {
             self.granted = true;
             return Ok(true);
         }
-        if p.len[0] as usize != crate::payload::HEADER2_LEN {
+        if p.flags & crate::FLAG_COMPRESSED == 0 && p.len[0] as usize != crate::payload::HEADER2_LEN
+        {
+            // a compressed frame's seg0 carries the compressed length: its plaintext is checked after decompression
             return Err(Error::BadMessageHeaderLength(p.len[0]));
         }
         let charge = p.len[1..p.n].iter().try_fold(room as u64, |n, &len| {
@@ -100,6 +102,8 @@ pub(crate) fn place_align(hint: u16) -> Option<usize> {
 /// hint below 2).
 fn data_place(place: bool, p: &Preamble, header: &[u8]) -> Option<(usize, usize)> {
     if !place
+        // a compressed frame's plaintext is a fresh buffer: the sender's placement hints describe nothing (spec 4.4)
+        || p.flags & crate::FLAG_COMPRESSED != 0
         || p.tag != crate::Tag::Message as u8
         || p.n != 4
         || p.len[3] == 0
@@ -244,7 +248,7 @@ pub struct OwnedFrame {
     /// Alignment hints from the preamble.
     pub align: [u16; 4],
     /// The present segments (1..=4).
-    pub segs: Vec<bytes::Bytes>,
+    pub segs: FrameSegs,
     /// Verified `crc32c(!0, segs[3])` of the data segment when the assembler computed it (CRC mode rev 2.1).
     pub data_crc: Option<u32>,
     /// `crc32c(0, block)` of every whole 4 KiB block of `segs[3]` (data segments >= [`BLOCKS_MIN`], CRC mode rev 2.1).
@@ -258,6 +262,72 @@ pub struct OwnedFrame {
     /// The frame's header-time reservation in the ingress pool (empty without a gate): keeps the frame's bytes
     /// counted until the message is done.
     pub credit: ingress::InputGuard,
+}
+
+/// The up to four segments of a received frame, stored inline: completing a frame allocates no vector (`Bytes::new` is
+/// const and free). Derefs to the present segments.
+#[derive(Debug, Default)]
+pub struct FrameSegs {
+    b: [bytes::Bytes; 4],
+    n: usize,
+}
+
+impl FrameSegs {
+    /// Append a segment. A frame has at most four (the preamble parser rejects more).
+    pub fn push(&mut self, s: bytes::Bytes) {
+        assert!(self.n < 4, "a frame has at most four segments");
+        self.b[self.n] = s;
+        self.n += 1;
+    }
+
+    /// Remove and return the last segment.
+    pub fn pop(&mut self) -> Option<bytes::Bytes> {
+        self.n = self.n.checked_sub(1)?;
+        Some(core::mem::take(&mut self.b[self.n]))
+    }
+}
+
+impl core::ops::Deref for FrameSegs {
+    type Target = [bytes::Bytes];
+    fn deref(&self) -> &[bytes::Bytes] {
+        &self.b[..self.n]
+    }
+}
+
+impl core::ops::DerefMut for FrameSegs {
+    fn deref_mut(&mut self) -> &mut [bytes::Bytes] {
+        &mut self.b[..self.n]
+    }
+}
+
+impl FromIterator<bytes::Bytes> for FrameSegs {
+    fn from_iter<I: IntoIterator<Item = bytes::Bytes>>(it: I) -> Self {
+        let mut s = Self::default();
+        it.into_iter().for_each(|b| s.push(b));
+        s
+    }
+}
+
+impl Extend<bytes::Bytes> for FrameSegs {
+    fn extend<I: IntoIterator<Item = bytes::Bytes>>(&mut self, it: I) {
+        it.into_iter().for_each(|b| self.push(b));
+    }
+}
+
+impl IntoIterator for FrameSegs {
+    type Item = bytes::Bytes;
+    type IntoIter = core::iter::Take<core::array::IntoIter<bytes::Bytes, 4>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.b.into_iter().take(self.n)
+    }
+}
+
+impl<'a> IntoIterator for &'a FrameSegs {
+    type Item = &'a bytes::Bytes;
+    type IntoIter = core::slice::Iter<'a, bytes::Bytes>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.b[..self.n].iter()
+    }
 }
 
 /// The data segment of the frame being assembled is shared while it arrives ([`Decoder::early`], adr 0477).
@@ -278,8 +348,8 @@ pub struct RxEarly<'a> {
 }
 
 /// A known secure frame's receive allocation, temporarily owned by a transport.
-/// Keep this value alive and unchanged while the kernel holds a pointer from [`Self::recv_buf`].
-/// Commit only bytes actually received; return a complete loan before decoding/authentication.
+/// Keep this value alive and unchanged while the kernel holds a pointer from [`Self::spare_capacity_mut`].
+/// Commit only bytes actually received ([`Self::commit_initialized`]); return a complete loan before decoding/authentication.
 #[derive(Debug)]
 pub struct SecureRxBuffer {
     buf: bytes::BytesMut,
@@ -292,20 +362,8 @@ impl SecureRxBuffer {
         self.end - self.filled
     }
 
-    pub fn recv_buf(&mut self) -> &mut [u8] {
-        // Capacity is reserved before lending, so this cannot relocate a server's live I/O pointer.
-        self.buf.resize(self.end, 0);
-        &mut self.buf[self.filled..self.end]
-    }
-
-    pub fn commit(&mut self, n: usize) {
-        assert!(n <= self.remaining());
-        assert!(n <= self.buf.len() - self.filled);
-        self.filled += n;
-    }
-
     /// Uninitialized receive space, bounded by the parsed frame end.
-    /// Complete writes with [`Self::commit_initialized`], never with safe `commit`.
+    /// Complete writes with [`Self::commit_initialized`].
     pub fn spare_capacity_mut(&mut self) -> &mut [core::mem::MaybeUninit<u8>] {
         self.buf.truncate(self.filled);
         let remaining = self.remaining();
@@ -356,6 +414,9 @@ struct Gate {
     gated: bool,
     /// ... and is admitted.
     admitted: bool,
+    /// The owner core's clock at the last input ([`Decoder::set_now_ns`]): the wait start of a frame that parks at its
+    /// header ([`ingress::HeadWait::since_ns`]).
+    now_ns: u64,
 }
 
 impl Gate {
@@ -417,7 +478,7 @@ impl Gate {
         let Some(fg) = &self.fg else {
             return true;
         };
-        match fg.admit(self.bytes, self.alone, &mut self.wait) {
+        match fg.admit(self.bytes, self.alone, &mut self.wait, self.now_ns) {
             Some(l) => {
                 self.credit = Some(l);
                 self.admitted = true;
@@ -879,6 +940,8 @@ impl Asm {
         (self.st == AsmSt::Seg
             && self.seg == 3
             && self.lent.is_some()
+            // a compressed segment's wire bytes are not the payload: the transport must not receive into it (spec 4.4)
+            && self.p.flags & crate::FLAG_COMPRESSED == 0
             && self.p.tag == crate::Tag::Message as u8
             && self.p.n == 4)
             .then(|| (&self.segs[0][..], self.pad, self.p.len[3] as usize))
@@ -886,7 +949,11 @@ impl Asm {
 
     /// Bytes still missing of the segment being received (0 unless a segment body is being assembled).
     fn direct_want(&self) -> usize {
-        if self.st != AsmSt::Seg || self.lent.is_some() || (self.refused && self.seg == 3) {
+        if self.st != AsmSt::Seg
+            || self.lent.is_some()
+            || (self.refused && self.seg == 3)
+            || self.p.flags & crate::FLAG_COMPRESSED != 0
+        {
             return 0;
         }
         let i = self.seg;
@@ -970,7 +1037,7 @@ impl Asm {
     fn finish(&mut self) -> OwnedFrame {
         let n = self.p.n;
         let refused = if self.refused { self.p.len[3] } else { 0 };
-        let mut segs = Vec::with_capacity(n);
+        let mut segs = FrameSegs::default();
         let shelf = self.shelf.clone();
         for (i, s) in self.segs[..n].iter_mut().enumerate() {
             // the data segment of a block-mode frame starts after its leading pad (`begin_data`)
@@ -1064,6 +1131,43 @@ pub struct Decoder {
     probe: Option<crate::DataProbe>,
     /// Preambles parsed since construction: identifies the frame in progress ([`Decoder::frame_in_progress`]).
     frames: u64,
+    /// Negotiated compression (spec 3.4): `None` = no compressed frame is legal on this connection.
+    compression: Option<compress::Method>,
+    codec: compress::Codec,
+}
+
+/// Why a receive loan is refused: the decoder state both loan modes ([`Decoder::direct_want`],
+/// [`Decoder::secure_want`]) share. Each variant means the transport must not hand out or fill more receive
+/// storage until it is resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loan {
+    /// No shared blocker; the mode decides the remaining preconditions.
+    Open,
+    /// The stream is poisoned (`failed` / a latched `err`); no further input is accepted.
+    Failed,
+    /// A completed frame waits to be polled.
+    Ready,
+    /// The previous direct frame is still held by [`Decoder::poll`].
+    Held,
+    /// Local admission (dispatch credit) refused the frame in progress.
+    Dispatch,
+    /// The ingress frame gate waits for credit at a frame header.
+    Gate,
+    /// Bytes of a delivered buffered frame are still unreleased.
+    Yielded,
+    /// A receive buffer is already lent out (secure buffer or direct segment).
+    Lent,
+}
+
+impl Loan {
+    /// The blockers that concern the frame storage itself (poisoned stream, a frame not yet taken, a buffer already
+    /// lent); the admission blockers (`Dispatch`, `Gate`, `Yielded`) read as [`Loan::Open`].
+    fn owns_frame(self) -> Loan {
+        match self {
+            Loan::Dispatch | Loan::Gate | Loan::Yielded => Loan::Open,
+            l => l,
+        }
+    }
 }
 
 fn late_ok(rev: Revision, b: u8) -> Result<bool, Error> {
@@ -1144,6 +1248,8 @@ impl Decoder {
             gate: Gate::default(),
             probe: None,
             frames: 0,
+            compression: None,
+            codec: compress::Codec::default(),
         };
         d.set_rx_block_crcs(cfg.rx_block_crcs);
         d.set_crc_data(cfg.crc_data);
@@ -1250,6 +1356,12 @@ impl Decoder {
         self.asm.crc_data = enabled;
     }
 
+    /// Negotiated compression (spec 3.4): `Some(method)` decompresses frames that carry the preamble's compressed flag
+    /// with that method, `None` (the state before the COMPRESSION phase and without the phase) faults such a frame.
+    pub fn set_compression(&mut self, method: Option<compress::Method>) {
+        self.compression = method;
+    }
+
     /// Place the data segment of every MESSAGE frame (CRC mode rev 2.1, and secure mode through
     /// [`Decoder::poll_owned`]) in memory by the sender's hints: segment byte 0 lies at in-page offset `data_off mod A`,
     /// `A` = the preamble's data segment alignment hint as a power of two, at most 4 KiB (Ceph senders: 4096; Ceph
@@ -1276,6 +1388,10 @@ impl Decoder {
     /// front (complete, verified only with the epilogue: a reader treats it as a hint), the watch and its layout.
     /// `None` otherwise.
     pub fn early(&self) -> Option<RxEarly<'_>> {
+        // a compressed data segment is not readable while it arrives (spec 4.4): the watch stays unshared
+        if self.asm.p.flags & crate::FLAG_COMPRESSED != 0 {
+            return None;
+        }
         let w = self.asm.watch.as_ref()?;
         Some(RxEarly {
             header: &self.asm.segs[0],
@@ -1534,13 +1650,18 @@ impl Decoder {
     /// available or not applicable. Does not consume anything.
     pub fn peek_seg0(&self) -> Result<Option<&[u8]>, Error> {
         if self.direct() {
-            return Ok(
-                (self.asm.seg0_ok && self.asm.st != AsmSt::Pre).then(|| &self.asm.segs[0][..])
-            );
+            return Ok((self.asm.seg0_ok
+                && self.asm.st != AsmSt::Pre
+                // seg0 of a compressed frame is readable only after decompression (spec 4.4)
+                && self.asm.p.flags & crate::FLAG_COMPRESSED == 0)
+                .then(|| &self.asm.segs[0][..]));
         }
         let (Some(pr), Rx::Crc, Revision::V21) = (&self.pre, &self.rx, self.rev) else {
             return Ok(None);
         };
+        if pr.p.flags & crate::FLAG_COMPRESSED != 0 {
+            return Ok(None);
+        }
         let l0 = pr.p.len[0] as usize;
         let b = self.start + self.yielded.unwrap_or(0);
         if l0 == 0 || self.filled < b + PREAMBLE_LEN + l0 + 4 {
@@ -1554,7 +1675,8 @@ impl Decoder {
     }
 
     /// Next complete frame with owned segments; a gated MESSAGE frame carries its reservation ([`OwnedFrame::credit`]).
-    /// Same release / abort / error semantics as [`poll`](Self::poll).
+    /// Same release / abort / error semantics as [`poll`](Self::poll). A frame with the compressed flag (spec 4) is
+    /// delivered decompressed, with the flag cleared and without crc/block hints (they covered the wire bytes).
     pub fn poll_owned(&mut self) -> Result<Option<OwnedFrame>, Error> {
         let mut result = self.poll_owned_inner();
         if self.asm.dispatch.is_some()
@@ -1565,7 +1687,39 @@ impl Decoder {
         if let Ok(Some(f)) = &mut result {
             f.credit = self.gate.take();
         }
-        result
+        match result {
+            Ok(Some(f)) => match self.decompress_frame(f) {
+                Ok(f) => Ok(Some(f)),
+                Err(e) => {
+                    self.poison(e);
+                    Err(e)
+                }
+            },
+            other => other,
+        }
+    }
+
+    /// Decompress a frame that carries the compressed flag (spec 4.2): every non-empty segment is one algorithm stream
+    /// whose plaintext replaces it; the flag is cleared, and the crc/block hints of the wire bytes are dropped. A gated
+    /// frame's ingress reservation (its header-time charge covered the wire segments) grows to the plaintext size, so
+    /// the pool counts the bytes the frame really holds until it is dropped (which releases the charged total).
+    fn decompress_frame(&mut self, mut f: OwnedFrame) -> Result<OwnedFrame, Error> {
+        if f.flags & crate::FLAG_COMPRESSED == 0 {
+            return Ok(f);
+        }
+        // the wire segment bytes the header-time reservation already covers
+        let wire = f.segs.iter().map(bytes::Bytes::len).sum::<usize>();
+        let (segs, plaintext) = {
+            let src: Vec<&[u8]> = f.segs.iter().map(|s| &s[..]).collect();
+            decompress_segments(&mut self.codec, self.compression, &self.limits, f.tag, &src)?
+        };
+        f.segs = segs;
+        f.flags &= !crate::FLAG_COMPRESSED;
+        f.data_crc = None;
+        f.data_blocks = None;
+        f.data_head = 0;
+        charge_plaintext(&f.credit, plaintext, wire)?;
+        Ok(f)
     }
 
     /// Admission of message frames (`None` = off, the default): see [`ingress::FrameGate`].
@@ -1593,6 +1747,12 @@ impl Decoder {
     /// [`retry_gate`](Self::retry_gate) succeeds (the transport leaves the socket unread).
     pub fn awaiting_credit(&self) -> bool {
         self.gate.wait.is_some()
+    }
+
+    /// The owner core's clock, nanoseconds: stamped by the connection with the `now` of its input, so a frame that
+    /// parks at its header records its wait start ([`ingress::HeadWait::since_ns`]).
+    pub fn set_now_ns(&mut self, now_ns: u64) {
+        self.gate.now_ns = now_ns;
     }
 
     /// The frame whose preamble is parsed and that is not complete yet: its identity (preambles parsed since
@@ -1649,7 +1809,7 @@ impl Decoder {
             self.yielded = Some(done.total);
             let out = placed.into_bytes(self.asm.shelf.as_ref(), 0);
             let n = done.p.n;
-            let mut segs = Vec::with_capacity(n);
+            let mut segs = FrameSegs::default();
             segs.push(bytes::Bytes::copy_from_slice(&self.buf[done.r[0].clone()]));
             segs.extend(done.r[1..n].iter().map(|r| out.slice(r.clone())));
             let data_head = grid_head(segs[3].as_ptr() as usize);
@@ -1686,7 +1846,7 @@ impl Decoder {
         } else {
             data_place(self.asm.place, &done.p, &self.buf[done.r[0].clone()])
         };
-        let mut segs = Vec::with_capacity(done.p.n);
+        let mut segs = FrameSegs::default();
         for (i, r) in done.r[..done.p.n].iter().enumerate() {
             let src = &self.buf[r.clone()];
             segs.push(match place {
@@ -1715,7 +1875,7 @@ impl Decoder {
     fn buffered_frame(
         &mut self,
         p: Preamble,
-        segs: Vec<bytes::Bytes>,
+        segs: FrameSegs,
         data_head: usize,
         data_refused: u32,
     ) -> OwnedFrame {
@@ -1804,13 +1964,7 @@ impl Decoder {
     /// Remaining bytes of an already parsed secure frame that can be received into its allocation.
     /// The preamble is authenticated once in v2.1; body authentication still precedes any delivery.
     pub fn secure_want(&self) -> usize {
-        if self.failed
-            || self.dispatch_blocked().is_some()
-            || self.secure_lent.is_some()
-            || self.yielded.is_some()
-            || self.gate.pending()
-            || !matches!(self.rx, Rx::Secure(_))
-        {
+        if !matches!(self.rx, Rx::Secure(_)) || self.loan() != Loan::Open {
             return 0;
         }
         self.pre
@@ -1908,12 +2062,34 @@ impl Decoder {
     /// A transport may own the rest of the frame being assembled: direct (CRC, rev 2.1) mode, nothing buffered,
     /// pending or failed.
     fn loan_ok(&self) -> bool {
-        self.direct()
-            && self.err.is_none()
-            && !self.failed
-            && self.ready.is_none()
-            && self.held.is_none()
-            && self.start >= self.filled
+        // only the poisoning / frame-ownership half: dispatch credit and the ingress gate act at frame boundaries
+        // (the assembler is not in a segment then, `asm.direct_want` is 0), and unreleased bytes of an earlier
+        // buffered frame do not touch the segment buffer, so refusing on them would only push a large segment onto
+        // the copying buffered path
+        self.direct() && self.start >= self.filled && self.loan().owns_frame() == Loan::Open
+    }
+
+    /// Decoder state shared by both receive-loan modes. A state that is only reachable in one mode is still
+    /// checked here: it is absent in the other, and a mode switch must never lend across it.
+    fn loan(&self) -> Loan {
+        if self.failed || self.err.is_some() {
+            Loan::Failed
+        } else if self.ready.is_some() {
+            Loan::Ready
+        } else if self.held.is_some() {
+            Loan::Held
+        } else if self.secure_lent.is_some() || self.asm.lent.is_some() {
+            // frame-storage blockers first: `owns_frame` keeps them, the admission ones below it drops
+            Loan::Lent
+        } else if self.dispatch_blocked().is_some() {
+            Loan::Dispatch
+        } else if self.gate.pending() {
+            Loan::Gate
+        } else if self.yielded.is_some() {
+            Loan::Yielded
+        } else {
+            Loan::Open
+        }
     }
 
     /// Lend the segment buffer (partially filled, capacity for the rest, block crcs of what it holds; the transport
@@ -2061,6 +2237,24 @@ impl Decoder {
         }
     }
 
+    /// The borrowed view over a frame the decoder holds: a decompressed frame's plaintext segments or an assembled
+    /// direct frame's segments. The next poll releases the hold.
+    fn held_frame(&mut self, f: OwnedFrame) -> Frame<'_> {
+        let h = self.held.insert(f);
+        let mut segs: [&[u8]; 4] = [&[]; 4];
+        for (s, v) in segs.iter_mut().zip(&h.segs) {
+            *s = v;
+        }
+        Frame {
+            tag: h.tag,
+            flags: h.flags,
+            num_segments: h.segs.len(),
+            align: h.align,
+            data_refused: h.data_refused,
+            segs,
+        }
+    }
+
     /// Next complete frame, `Ok(None)` if more bytes are needed. The previous frame is released.
     /// Aborted frames are skipped (counted in [`aborted_frames`](Self::aborted_frames)).
     pub fn poll(&mut self) -> Result<Option<Frame<'_>>, Error> {
@@ -2076,29 +2270,56 @@ impl Decoder {
         }
         if self.direct() {
             self.held = None;
-            return Ok(match self.poll_direct()? {
-                None => None,
-                Some(f) => {
-                    let h = self.held.insert(f);
-                    let mut segs: [&[u8]; 4] = [&[]; 4];
-                    for (s, v) in segs.iter_mut().zip(&h.segs) {
-                        *s = v;
-                    }
-                    Some(Frame {
-                        tag: h.tag,
-                        flags: h.flags,
-                        num_segments: h.segs.len(),
-                        align: h.align,
-                        data_refused: h.data_refused,
-                        segs,
-                    })
+            let Some(f) = self.poll_direct()? else {
+                return Ok(None);
+            };
+            let f = match self.decompress_frame(f) {
+                Ok(f) => f,
+                Err(e) => {
+                    // spec 6.2: the frame was consumed, so a later frame must never be delivered on a faulted decoder
+                    self.poison(e);
+                    return Err(e);
                 }
-            });
+            };
+            return Ok(Some(self.held_frame(f)));
         }
         let Some(done) = self.next_buffered(false)? else {
             return Ok(None);
         };
         self.yielded = Some(done.total);
+        if done.p.flags & crate::FLAG_COMPRESSED != 0 {
+            // a compressed frame's plaintext is new storage: the borrowed view comes from the held owned frame. The
+            // wire bytes are decompressed straight from their ranges in the rx buffer, never copied into a segment
+            // first.
+            let segs = {
+                let src: Vec<&[u8]> = done.r[..done.p.n]
+                    .iter()
+                    .map(|r| &self.buf[r.clone()])
+                    .collect();
+                decompress_segments(
+                    &mut self.codec,
+                    self.compression,
+                    &self.limits,
+                    done.p.tag,
+                    &src,
+                )
+            };
+            let segs = match segs {
+                Ok((segs, _)) => segs,
+                Err(e) => {
+                    self.poison(e);
+                    return Err(e);
+                }
+            };
+            let f = OwnedFrame {
+                tag: done.p.tag,
+                flags: done.p.flags & !crate::FLAG_COMPRESSED,
+                align: done.p.align,
+                segs,
+                ..Default::default()
+            };
+            return Ok(Some(self.held_frame(f)));
+        }
         let b: &[u8] = &self.buf;
         let mut segs: [&[u8]; 4] = [&[]; 4];
         for i in 0..done.p.n {
@@ -2355,6 +2576,71 @@ impl Decoder {
     }
 }
 
+/// Decompress the wire segments `src` of a frame of `tag` straight from their bytes (spec 4.2): every non-empty segment
+/// is one algorithm stream whose plaintext replaces it, and an empty segment stays empty at its position. Returns the
+/// plaintext segments and their total size.
+fn decompress_segments(
+    codec: &mut compress::Codec,
+    method: Option<compress::Method>,
+    limits: &Limits,
+    tag: u8,
+    src: &[&[u8]],
+) -> Result<(FrameSegs, usize), Error> {
+    let method = method.ok_or(Error::CompressionNotNegotiated)?;
+    let (max_segment, max_frame) = (limits.max_segment as usize, limits.max_frame);
+    // spec 4.4: a control frame's plaintext is bounded by min(max_frame, max_control), like its wire lengths; only a
+    // MESSAGE frame is exempt from the control ceiling
+    let frame_bound = if tag == crate::Tag::Message as u8 {
+        max_frame
+    } else {
+        limits.max_control.map_or(max_frame, |c| c.min(max_frame))
+    };
+    let mut total = 0u64;
+    let mut segs = FrameSegs::default();
+    for &seg in src {
+        if seg.is_empty() {
+            segs.push(bytes::Bytes::new());
+            continue;
+        }
+        // spec 4.4: the plaintext of one segment stays below the segment bound, the frame's below the frame bound
+        let max = (frame_bound.saturating_sub(total)).min(max_segment as u64);
+        let mut plain = Vec::new();
+        codec.decompress(method, seg, max as usize, &mut plain)?;
+        // spec 4.4: a non-empty segment that yields no plaintext is malformed, never an empty segment (every method,
+        // so the check stays here and not in the codecs)
+        if plain.is_empty() {
+            return Err(Error::CompressionFailed);
+        }
+        total = total.saturating_add(plain.len() as u64);
+        segs.push(bytes::Bytes::from(plain));
+    }
+    // spec 4.4/6.5: the header2 of a compressed MESSAGE is the plaintext of seg0 and must be exactly 41 bytes
+    let l0 = segs.first().map_or(0, bytes::Bytes::len);
+    if tag == crate::Tag::Message as u8 && l0 != crate::payload::HEADER2_LEN {
+        return Err(Error::BadMessageHeaderLength(
+            l0.min(u32::MAX as usize) as u32
+        ));
+    }
+    Ok((segs, total.min(usize::MAX as u64) as usize))
+}
+
+/// Charge the plaintext a decompressed gated frame holds beyond the wire segments its header-time reservation covered:
+/// the reservation grows by `plaintext - wire` and its drop releases the charged total (the lease releases its aggregate
+/// charge). A refused extension faults the frame with [`Error::FrameTooLarge`] like an over-budget frame and charges
+/// nothing, so no frame is delivered with bytes the ingress pool does not account for.
+fn charge_plaintext(
+    credit: &ingress::InputGuard,
+    plaintext: usize,
+    wire: usize,
+) -> Result<(), Error> {
+    match &credit.0 {
+        None => Ok(()),
+        Some(lease) => lease
+            .retain_frame(plaintext.saturating_sub(wire))
+            .map_err(Error::FrameTooLarge),
+    }
+}
+
 /// Wire length of a CRC-mode rev 2.1 frame (a refused data segment counts its declared bytes).
 fn frame_wire_len(f: &OwnedFrame) -> usize {
     let l0 = f.segs[0].len();
@@ -2363,6 +2649,36 @@ fn frame_wire_len(f: &OwnedFrame) -> usize {
         + f.segs[1..].iter().map(bytes::Bytes::len).sum::<usize>()
         + f.data_refused as usize
         + if f.segs.len() > 1 { 13 } else { 0 }
+}
+
+#[cfg(test)]
+mod plaintext_charge_tests {
+    use super::*;
+
+    /// A decompressed gated frame grows the reservation it was admitted with by the plaintext beyond its wire
+    /// segments, and the lease releases exactly the charged total. An extension above what the lease may take is
+    /// refused with the allowance, charges nothing and reaches the caller as a frame fault.
+    #[test]
+    fn a_plaintext_charge_grows_the_lease_and_a_refused_one_charges_nothing() {
+        let credits = ingress::IngressCredits::with_limits(1, 4, 1000);
+        let lease = credits.reserve(0, 100).unwrap();
+        let credit = ingress::InputGuard(Some(lease));
+        assert_eq!(credits.pool_stats()[0].used, 100);
+        // wire 40 bytes, 80 bytes of plaintext: the reservation covers the plaintext
+        charge_plaintext(&credit, 80, 40).unwrap();
+        assert_eq!(credits.pool_stats()[0].used, 140);
+        // a plaintext above what the lease may take is refused and leaves the reservation as it was
+        assert_eq!(
+            charge_plaintext(&credit, 4000, 140),
+            Err(Error::FrameTooLarge(1000))
+        );
+        assert_eq!(credits.pool_stats()[0].used, 140);
+        // a frame without an admission (ungated) owns no reservation to grow
+        charge_plaintext(&ingress::InputGuard(None), 4096, 0).unwrap();
+        drop(credit);
+        assert_eq!(credits.pool_stats()[0].used, 0);
+        assert!(credits.idle());
+    }
 }
 
 #[cfg(test)]
@@ -2465,8 +2781,11 @@ mod empty_reply_release_tests {
             assert!(decoder.poll_owned().unwrap().is_none());
             let mut loan = decoder.secure_take().unwrap();
             assert!(!decoder.release_empty_secure_reply(&data));
-            loan.recv_buf().copy_from_slice(&next[211..]);
-            loan.commit(next.len() - 211);
+            for (slot, byte) in loan.spare_capacity_mut().iter_mut().zip(&next[211..]) {
+                slot.write(*byte);
+            }
+            // SAFETY: the whole rest of the frame was initialized above.
+            unsafe { loan.commit_initialized(next.len() - 211) };
             decoder.secure_put(loan).unwrap();
             let result = decoder.poll_owned().unwrap().unwrap();
             assert!(result.segs[3].iter().all(|byte| *byte == 9));
@@ -2573,3 +2892,57 @@ mod dispatch_tests;
 #[cfg(test)]
 #[path = "decode_capacity_tests.rs"]
 mod capacity_tests;
+
+#[cfg(test)]
+mod frame_segs_tests {
+    use super::*;
+
+    #[test]
+    fn inline_segments_keep_order_and_count() {
+        let mut s = FrameSegs::default();
+        assert!(s.is_empty());
+        for i in 0..4u8 {
+            s.push(bytes::Bytes::from(vec![i; 3]));
+        }
+        assert_eq!(s.len(), 4);
+        assert_eq!(&s[2][..], &[2; 3]);
+        assert_eq!(&s.pop().unwrap()[..], &[3; 3]);
+        let v: Vec<_> = s.into_iter().map(|b| b[0]).collect();
+        assert_eq!(v, [0, 1, 2]);
+        let c: FrameSegs = (0..2).map(|_| bytes::Bytes::new()).collect();
+        assert_eq!(c.len(), 2);
+        assert!(FrameSegs::default().pop().is_none());
+    }
+
+    /// Borrowed iteration (the decoder zips the segments of a held frame into borrowed views) sees the present
+    /// segments in order.
+    #[test]
+    fn borrowed_iteration_yields_the_present_segments() {
+        let mut s = FrameSegs::default();
+        for i in 0..3u8 {
+            s.push(bytes::Bytes::from(vec![i; 2]));
+        }
+        let it = core::iter::IntoIterator::into_iter(&s);
+        let borrowed: Vec<u8> = it.map(|b| b[0]).collect();
+        assert_eq!(borrowed, vec![0, 1, 2]);
+    }
+
+    /// A segment the preamble declares but that is empty stays in the frame's segments at its position: completing a
+    /// frame delivers exactly the declared segments (the encoder drops a *trailing* empty segment from the count, here
+    /// the middle of a header+front+data frame stays).
+    #[test]
+    fn declared_empty_segments_keep_their_position() {
+        let mut encoder = crate::Encoder::new(Revision::V21);
+        let mut wire = Vec::new();
+        encoder
+            .encode_message(&[1; 41], b"front", b"", b"data", &mut wire)
+            .unwrap();
+        let mut d = Decoder::new(Revision::V21);
+        d.feed(&wire);
+        let f = d.poll_owned().unwrap().unwrap();
+        assert_eq!(f.segs.len(), 4);
+        assert_eq!(&f.segs[1][..], b"front");
+        assert!(f.segs[2].is_empty());
+        assert_eq!(&f.segs[3][..], b"data");
+    }
+}

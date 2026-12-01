@@ -425,6 +425,87 @@ impl Message for MOSDRepScrubMap {
     }
 }
 
+/// One data shard stream fingerprint of [`MOSDDedupEcFp`] (doc/spec/dedup-collection.md 12.3, 12.4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EcFpEntry {
+    pub oid: Hobject,
+    /// Raw data chunk index of the stream (0..k).
+    pub j: u8,
+    /// Canonical stream length `len_j`.
+    pub len: u64,
+    /// SHA-256 of the stream.
+    pub hash: [u8; 32],
+    /// Every byte of the stream is zero.
+    pub zero: bool,
+    /// `oi.version` the shard saw.
+    pub version: Eversion,
+}
+
+/// MOSDDedupEcFp (0x4e06, hv1 hc1; croit-flashstore-osd private block, dedup-linking.md 2): the data shards' source fingerprints of
+/// one deep scrub chunk, sent to the acting primary immediately before the shard's [`MOSDRepScrubMap`]
+/// (doc/spec/dedup-collection.md 12.4). `start` / `end` are the bounds of the MOSDRepScrub it answers. The payload is a
+/// versioned struct: decoders skip unknown trailing fields, a newer compat is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MOSDDedupEcFp {
+    pub map_epoch: u32,
+    /// The primary's PG shard.
+    pub pgid: SpgT,
+    pub from_shard: ShardId,
+    pub start: Hobject,
+    pub end: Hobject,
+    pub entries: Vec<EcFpEntry>,
+}
+
+impl Message for MOSDDedupEcFp {
+    meta!(0x4e06, 1, 1);
+    fn encode(&self, f: u64) -> Result<Segments> {
+        Ok(Segments::front(front(f, |e| {
+            e.versioned(1, 1, |e| {
+                e.u32(self.map_epoch)?;
+                self.pgid.encode(e)?;
+                self.from_shard.encode(e)?;
+                self.start.encode(e)?;
+                self.end.encode(e)?;
+                e.count(self.entries.len())?;
+                for x in &self.entries {
+                    x.oid.encode(e)?;
+                    e.u8(x.j)?;
+                    e.u64(x.len)?;
+                    e.raw(&x.hash)?;
+                    e.bool(x.zero)?;
+                    x.version.encode(e)?;
+                }
+                Ok(())
+            })
+        })?))
+    }
+    fn decode(_v: u16, front: &[u8], _m: &[u8], _d: &[u8]) -> Result<Self> {
+        let mut d = Decoder::new(front);
+        d.versioned(1, |d, _| {
+            let mut m = MOSDDedupEcFp {
+                map_epoch: d.u32()?,
+                pgid: SpgT::decode(d)?,
+                from_shard: ShardId::decode(d)?,
+                start: Hobject::decode(d)?,
+                end: Hobject::decode(d)?,
+                entries: Vec::new(),
+            };
+            let n = d.count()?;
+            for _ in 0..n {
+                m.entries.push(EcFpEntry {
+                    oid: Hobject::decode(d)?,
+                    j: d.u8()?,
+                    len: d.u64()?,
+                    hash: d.array::<32>()?,
+                    zero: d.bool()?,
+                    version: Eversion::decode(d)?,
+                });
+            }
+            Ok(m)
+        })
+    }
+}
+
 /// MOSDScrub2 (121, hv1 hc1): mgr -> primary scrub command.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MOSDScrub2 {
@@ -457,10 +538,15 @@ impl Message for MOSDScrub2 {
     }
 }
 
-/// Is a stored xattr name visible to scrub (`_`, `snapset`, `_<user>`)? Internal bookkeeping
-/// attrs of a store must never leak into the map (spec 3.2, U2).
+/// Replicated dedup linking system attrs (doc/spec/dedup-linking.md 5, 9): the link attr of a linked object and the
+/// master attrs. Written only by replicated PG txns, so every member holds the same values: scrub compares them across
+/// replicas like user xattrs (classic primaries compare `_` attrs only and ignore these; linked pools are flashstore-only).
+pub use denc::dedup::ATTRS as DEDUP_ATTRS;
+
+/// Is a stored xattr name visible to scrub (`_`, `snapset`, `_<user>`, the dedup linking attrs [`DEDUP_ATTRS`])?
+/// Internal bookkeeping attrs of a store must never leak into the map (spec 3.2, U2).
 pub fn attr_visible(name: &[u8]) -> bool {
-    name == b"snapset" || name.first() == Some(&b'_')
+    name == b"snapset" || name.first() == Some(&b'_') || DEDUP_ATTRS.contains(&name)
 }
 
 impl ScrubObject {
@@ -499,5 +585,53 @@ impl ScrubObject {
         self.digest_present = false;
         self.omap_digest_present = false;
         self.object_omap_key_bytes = None;
+    }
+}
+
+/// MOSDDedupMismatch (0x4e07, hv1 hc1): replicated member's complete master data/name mismatches.
+/// Sent before its scrub map only when every existing acting member advertises the dedup link feature.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MOSDDedupMismatch {
+    pub map_epoch: u32,
+    pub pgid: SpgT,
+    pub from: PgShard,
+    pub start: Hobject,
+    pub end: Hobject,
+    pub objects: Vec<Hobject>,
+}
+
+impl Message for MOSDDedupMismatch {
+    meta!(0x4e07, 1, 1);
+    fn encode(&self, _features: u64) -> Result<Segments> {
+        Ok(Segments::front(front(_features, |e| {
+            e.versioned(1, 1, |e| {
+                e.u32(self.map_epoch)?;
+                self.pgid.encode(e)?;
+                self.from.encode(e)?;
+                self.start.encode(e)?;
+                self.end.encode(e)?;
+                e.count(self.objects.len())?;
+                for h in &self.objects {
+                    h.encode(e)?;
+                }
+                Ok(())
+            })
+        })?))
+    }
+    fn decode(_v: u16, front: &[u8], _m: &[u8], _d: &[u8]) -> Result<Self> {
+        Decoder::new(front).versioned(1, |d, _| {
+            let mut m = Self {
+                map_epoch: d.u32()?,
+                pgid: SpgT::decode(d)?,
+                from: PgShard::decode(d)?,
+                start: Hobject::decode(d)?,
+                end: Hobject::decode(d)?,
+                objects: Vec::new(),
+            };
+            for _ in 0..d.count()? {
+                m.objects.push(Hobject::decode(d)?);
+            }
+            Ok(m)
+        })
     }
 }

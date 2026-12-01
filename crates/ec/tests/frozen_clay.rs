@@ -333,7 +333,7 @@ fn frozen_chunks() {
 }
 
 #[test]
-#[ignore = "needs EC_CLAY_ORACLE: run via crates/ec/tests/oracle/clay-oracle.sh"]
+#[ignore = "T2: needs EC_CLAY_ORACLE: run via crates/ec/tests/oracle/clay-oracle.sh"]
 fn oracle() {
     let root = std::env::var("EC_CLAY_ORACLE").expect("EC_CLAY_ORACLE=<dir from clay-oracle.sh>");
     let mut dirs: Vec<_> = std::fs::read_dir(&root)
@@ -355,7 +355,7 @@ fn oracle() {
         let m: usize = m.parse().unwrap();
         let chunk = sw / k;
         let cp = ClayProfile::parse(&p).unwrap();
-        assert_eq!(cp.chunk_size(sw), chunk, "{name}: get_chunk_size");
+        assert_eq!(cp.chunk_size(sw), Some(chunk), "{name}: get_chunk_size");
         let mut code = Code::from_profile(&p).unwrap();
         code.set_chunk(chunk);
         let mut data = std::fs::read(dir.join("obj")).unwrap();

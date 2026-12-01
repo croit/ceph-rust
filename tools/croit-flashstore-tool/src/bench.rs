@@ -18,8 +18,14 @@
 //!     Cold tree cache (ADR 0021 am. 8): small objects, tiny page cache, random (or `--new` fresh-name) 4 KiB OSD-like
 //!     txns; `--park` = probe with `Store::warm` and park per PG instead of spinning on a miss. `--loop-us N` (any mode)
 //!     spins N us per iteration between queue and poll to emulate the OSD core loop.
-//!   croit-flashstore-tool crash write  --dev SPEC --ledger FILE [--mkfs [--format-lba4k]] [--qd 32]   (runs until killed)
-//!   croit-flashstore-tool crash verify --dev SPEC --ledger FILE            (mount, fsck, every acked txn intact, atomicity)
+//!   croit-flashstore-tool crash write  --dev SPEC --ledger FILE [--mkfs [--format-lba4k] [--omap-pile]] [--qd 32]
+//!                                      [--omap-object]
+//!                                      [--pile-budget BYTES] [--run-soft-bytes BYTES]   (runs until killed)
+//!   croit-flashstore-tool crash verify --dev SPEC --ledger FILE [--pile-budget BYTES] [--run-soft-bytes BYTES] [--omap-object]
+//!                                      (mount, fsck, every acked txn intact, atomicity)
+//!   (`--omap-pile`: mkfs with the omap pile tier, adr 0815; `--pile-budget`: its pile budget per shard, small = the
+//!   pile files objects into the tree while the writer runs; `--omap-object`: the omap key of a txn goes to a pool object
+//!   of its PG, as pg-meta omap takes no runs and so no pile)
 use denc::types::{CollT, Ghobject, Hobject, PgT, ShardId, SnapId, SpgT};
 use nvme::any::{AnyBuf, AnyCtrl, AnyDev, DevSpec};
 use nvme::{BlockDev, Completion, Geometry, Nanos, Submit};
@@ -28,11 +34,14 @@ use std::cell::Cell;
 use std::io::Write;
 use std::rc::Rc;
 use std::time::Instant;
-use store::dev::MonoClock;
+use store::dev::{MonoClock, SimClock, SimDisk};
+use store::layout::{MkfsParams, mkfs};
 use store::obj::{OTxn, Store, StoreCfg, TOp};
 use store::rng::Rng;
 
 pub(crate) type St = Store<CountDev, MonoClock>;
+/// The store of a `bench-*` command on a simulated device.
+pub(crate) type SimSt = Store<store::dev::SimDev, MonoClock>;
 /// The other lab benches take their argument helpers from this module.
 pub(crate) use crate::{arg, flag, fnum, mib, num, num_opt};
 
@@ -56,6 +65,15 @@ pub(crate) struct CountDev {
 
 impl BlockDev for CountDev {
     type Buf = AnyBuf;
+    fn name(&self) -> &str {
+        self.d.name()
+    }
+    fn note_pass(&mut self, now: u64) {
+        self.d.note_pass(now);
+    }
+    fn oldest_in_flight(&self) -> Option<nvme::OldestIo> {
+        self.d.oldest_in_flight()
+    }
     fn submits_at_flush(&self) -> bool {
         self.d.submits_at_flush()
     }
@@ -64,6 +82,9 @@ impl BlockDev for CountDev {
     }
     fn wait_hint(&mut self) -> Option<std::time::Duration> {
         self.d.wait_hint()
+    }
+    fn wait_completion(&mut self, max: std::time::Duration) {
+        self.d.wait_completion(max)
     }
     fn geometry(&self) -> Geometry {
         self.d.geometry()
@@ -94,6 +115,9 @@ impl BlockDev for CountDev {
     }
     fn queue_depth(&self) -> usize {
         self.d.queue_depth()
+    }
+    fn in_flight(&self) -> usize {
+        self.d.in_flight()
     }
     fn submit_write(&mut self, lba: u64, buf: AnyBuf, tag: u64) -> Submit<AnyBuf> {
         use nvme::IoBuf;
@@ -145,7 +169,7 @@ impl BlockDev for CountDev {
 
 pub(crate) fn open_ctrl(a: &[String], create: bool) -> Result<AnyCtrl, String> {
     let spec = DevSpec::parse(&arg(a, "--dev").ok_or("--dev required")?)?;
-    crate::devopen::open(&spec, create, 0)
+    crate::devopen::open(&spec, create, 0).map_err(|e| e.to_string())
 }
 
 pub(crate) fn make_store(
@@ -169,17 +193,19 @@ pub(crate) fn make_store(
         eprintln!("bench: Format NVM {} ms", t.elapsed().as_millis());
     }
     let g = ctrl.geometry();
-    // `--shards auto|N` (default auto = `--cores`, adr 0160)
+    // `--shards auto|N` (default auto = `--cores`: this bench formats and runs the store on those cores)
     let shards =
         store::layout::StoreShards::parse(&arg(a, "--shards").unwrap_or_else(|| "auto".into()))?
             .resolve(num(a, "--cores", 1)? as usize);
     let mut p = nvmestore::mkfs_params_for(g.capacity_bytes(), shards);
     p.allow_volatile_cache = flag(a, "--allow-vwc");
+    // `--omap-pile`: the omap pile tier (adr 0815; mkfs refuses it with an omap engine)
+    p.omap_pile = flag(a, "--omap-pile");
     let wm = WAL_MIB.load(std::sync::atomic::Ordering::Relaxed);
     if wm > 0 {
         p.wal_blocks = (wm << 20) / store::BLK as u64;
     }
-    // `--elastic [--base-pct N] [--chunk-blocks N]`: chunk-table store (adr 0021 am. 47; build with --features elastic)
+    // `--elastic [--base-pct N] [--chunk-blocks N]`: chunk-table store (adr 0021 am. 47)
     if flag(a, "--elastic") {
         p.chunked = true;
         p.base_pct = num(a, "--base-pct", u64::from(p.base_pct))? as u32;
@@ -220,18 +246,14 @@ pub(crate) enum Sizing {
 fn mount_cfg(ctrl: &AnyCtrl, c: &Rc<Counters>, sizing: Sizing) -> Result<St, String> {
     let t = Instant::now();
     // open every queue up front so a failure is reported, not panicked inside the mount closure
-    let mut d0 = ctrl.open_queue()?;
-    let (sb, _) = store::layout::read_super(&mut d0, &mut MonoClock::default())
-        .map_err(|e| format!("superblock: {e:?}"))?;
+    let probe = crate::devopen::read_sb(ctrl).map_err(|e| format!("superblock: {e}"))?;
+    // the elastic pool owner takes one queue more (its lending table writes, adr 0021 am. 52)
+    let extra = osd::nvmestore::pool_queue_for(&probe.sb) as u32;
     let mut qs = vec![CountDev {
-        d: d0,
+        d: probe.dev,
         c: c.clone(),
     }];
-    // the elastic pool owner takes one queue more (its lending table writes, adr 0021 am. 52)
-    #[cfg(feature = "elastic")]
-    let extra = (sb.features & store::layout::FEAT_CHUNKED != 0) as u32;
-    #[cfg(not(feature = "elastic"))]
-    let extra = 0;
+    let sb = probe.sb;
     for _ in 1..sb.shards + extra {
         qs.push(CountDev {
             d: ctrl.open_queue()?,
@@ -276,6 +298,46 @@ pub(crate) fn pgc(seed: u32) -> CollT {
         pgid: PgT::new(1, seed),
         shard: ShardId::NO_SHARD,
     })
+}
+
+/// Create (idempotently) the collection of every PG in `seeds` and touch its pg-meta object: the one PG preparation
+/// of every bench (a persisted device is re-runnable, so an existing collection is tolerated).
+pub(crate) fn create_pgs<D: store::dev::BlockDev>(
+    st: &mut Store<D, MonoClock>,
+    seeds: impl IntoIterator<Item = u32>,
+) -> Result<(), String> {
+    for pg in seeds {
+        let mut t = OTxn::new();
+        t.push(TOp::MkColl {
+            cid: pgc(pg),
+            bits: 0,
+            exist_ok: true,
+        });
+        t.touch(pgc(pg), &pgmeta(pg));
+        st.commit(&store::Mounting::new(), &t)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The one store bring-up of the `bench-*` commands on a simulated device: mkfs, mount and the PG collections of
+/// `seeds`. The caller passes only its `SimConfig` (on `disk`), `MkfsParams` and `StoreCfg` differences.
+pub(crate) fn sim_store(
+    disk: &SimDisk,
+    mk: &MkfsParams,
+    cfg: StoreCfg,
+    seeds: impl IntoIterator<Item = u32>,
+) -> Result<SimSt, String> {
+    {
+        let mut dev = disk.queue();
+        let mut clk = SimClock::default();
+        mkfs(&mut dev, &mut clk, mk).map_err(|e| format!("mkfs: {e:?}"))?;
+    }
+    let d = disk.clone();
+    let (mut st, _) = Store::mount(move || d.queue(), MonoClock::default(), cfg)
+        .map_err(|e| format!("mount: {e:?}"))?;
+    create_pgs(&mut st, seeds)?;
+    Ok(st)
 }
 
 pub(crate) fn obj(name: &str, seed: u32) -> Ghobject {
@@ -378,7 +440,7 @@ struct Res {
     ops: u64,
     secs: f64,
     bytes: u64,
-    lat: Vec<u32>, // us
+    lat: Vec<u64>, // us
     wr: u64,
     wr_lbas: u64,
     rd: u64,
@@ -430,7 +492,7 @@ fn drive(
     let mut big: Vec<bool> = vec![false; cap];
     let mut big_done = 0u64;
     let (mut inflight, mut issued, mut done) = (0usize, 0u64, 0u64);
-    let mut lat: Vec<u32> = Vec::with_capacity(1 << 20);
+    let mut lat: Vec<u64> = Vec::with_capacity(1 << 20);
     let mut acked: Vec<u64> = Vec::new();
     let (w0, wl0, r0, o0) = (cn.wr.get(), cn.wr_lbas.get(), cn.rd.get(), cn.other.get());
     let u0 = wal_stats(st);
@@ -626,7 +688,7 @@ fn drive(
                 if big[(tk as usize) % cap] {
                     big_done += 1;
                 } else {
-                    lat.push(((now - issue[(tk as usize) % cap]) / 1000) as u32);
+                    lat.push((now - issue[(tk as usize) % cap]) / 1000);
                 }
                 let b = (now / 100_000_000) as usize;
                 if b >= buckets.len() {
@@ -763,6 +825,11 @@ fn ck_stats(st: &mut St, reset: bool) -> (u64, u64, u64, u64, u64) {
 /// `--wal-coalesce K` (adr 0021 am. 37) for every bench mount; `usize::MAX` = store default.
 /// `--wal-mib N`: per-shard WAL ring MiB at the bench mkfs (0 = `layout::wal_blocks_for`).
 static WAL_MIB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `--pile-budget BYTES` (crash write / verify): pile budget per shard of a pile store (adr 0815); 0 = store default.
+static PILE_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `--run-soft-bytes BYTES` (crash write / verify): the run memory soft size per shard (adr 0476); small = a pile store
+/// spills its runs every few thousand txns of the writer; 0 = store default.
+static RUN_SOFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static WAL_COALESCE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
 /// `--ckpt-delta-leaves N` (adr 0021 am. 39); `usize::MAX` = store default.
@@ -779,26 +846,29 @@ static PARK_LOOKAHEAD: std::sync::atomic::AtomicUsize =
 static VAL_EXT_MIN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
 
-/// `--lend-auto`: elastic pool requests on (adr 0021 am. 52; build with --features elastic).
-#[cfg(feature = "elastic")]
+/// `--lend-auto`: elastic pool requests on (adr 0021 am. 52).
 static LEND_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--lend-wm N`: pool request watermark in percent of a chunk (default: store default).
-#[cfg(feature = "elastic")]
 static LEND_WM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// `--reclaim-mbps N`: evacuation rate of the elastic reclaim (adr 0021 am. 57; reclaim runs with `--lend-auto`); 0 = store
 /// default.
-#[cfg(feature = "elastic")]
 static RECLAIM_MBPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn bench_cfg() -> StoreCfg {
     let mut c = StoreCfg::default();
-    #[cfg(feature = "elastic")]
+    match PILE_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        n => c.shard.pile_budget_bytes = n,
+    }
+    match RUN_SOFT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        n => c.shard.run_soft_bytes = n,
+    }
     match RECLAIM_MBPS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => {}
         n => c.shard.reclaim_mbps = n.min(u32::MAX as usize) as u32,
     }
-    #[cfg(feature = "elastic")]
     {
         c.shard.lend_auto = LEND_AUTO.load(std::sync::atomic::Ordering::Relaxed);
         let w = LEND_WM.load(std::sync::atomic::Ordering::Relaxed);
@@ -830,13 +900,6 @@ fn bench_cfg() -> StoreCfg {
     c
 }
 
-pub(crate) fn pct(v: &[u32], p: f64) -> u32 {
-    if v.is_empty() {
-        return 0;
-    }
-    v[(((v.len() - 1) as f64) * p) as usize]
-}
-
 fn report(name: &str, mut r: Res, lba: u64) {
     r.lat.sort_unstable();
     let sg = stop_go(&r.buckets);
@@ -847,10 +910,10 @@ fn report(name: &str, mut r: Res, lba: u64) {
         r.ops,
         r.ops as f64 / r.secs,
         r.bytes as f64 / r.secs / 1e6,
-        pct(&r.lat, 0.5),
-        pct(&r.lat, 0.99),
-        pct(&r.lat, 0.999),
-        pct(&r.lat, 0.9999),
+        outfmt::percentile(&r.lat, 0.5).unwrap_or(0),
+        outfmt::percentile(&r.lat, 0.99).unwrap_or(0),
+        outfmt::percentile(&r.lat, 0.999).unwrap_or(0),
+        outfmt::percentile(&r.lat, 0.9999).unwrap_or(0),
         r.lat.last().copied().unwrap_or(0),
         r.wr as f64 / ops,
         r.wr_lbas as f64 * lba as f64 / 1024.0 / r.wr.max(1) as f64,
@@ -909,14 +972,11 @@ fn bench_inner(a: &[String]) -> Result<(), String> {
     if let Some(n) = num_opt(a, "--park-lookahead")? {
         PARK_LOOKAHEAD.store(n as usize, std::sync::atomic::Ordering::Relaxed);
     }
-    #[cfg(feature = "elastic")]
     LEND_AUTO.store(flag(a, "--lend-auto"), std::sync::atomic::Ordering::Relaxed);
-    #[cfg(feature = "elastic")]
     RECLAIM_MBPS.store(
         num(a, "--reclaim-mbps", 0)? as usize,
         std::sync::atomic::Ordering::Relaxed,
     );
-    #[cfg(feature = "elastic")]
     if let Some(n) = num_opt(a, "--lend-wm")? {
         LEND_WM.store(n as usize, std::sync::atomic::Ordering::Relaxed);
     }
@@ -994,13 +1054,14 @@ fn bench_inner(a: &[String]) -> Result<(), String> {
     if cores > 1 {
         let shards = st.sb.shards;
         let lba = st.sb.lba_size as u64;
-        st.sync().map_err(|e| e.to_string())?;
+        st.sync(&store::Mounting::new())
+            .map_err(|e| e.to_string())?;
         drop(st);
         let base = num(a, "--cpu", 2)? as usize;
         return bench_mc(&ctrl, cores, base, shards, lba, pgs, objs, secs, &modes);
     }
     let mut env = make_env((0..pgs).collect(), objs);
-    prep_pgs(&mut st, &env)?;
+    create_pgs(&mut st, env.seeds.iter().copied())?;
     let lba = st.sb.lba_size as u64;
     let mut rng = Rng::new(7);
     let fm = Mode {
@@ -1015,8 +1076,8 @@ fn bench_inner(a: &[String]) -> Result<(), String> {
         r,
         lba,
     );
-    st.sync().map_err(|e| e.to_string())?;
-    #[cfg(feature = "elastic")]
+    st.sync(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     if let Some(mib) = num_opt(a, "--reclaim-prep")? {
         reclaim_prep(&mut st, &env, mib)?;
     }
@@ -1024,7 +1085,6 @@ fn bench_inner(a: &[String]) -> Result<(), String> {
         let r = drive(&mut st, &cn, &mut env, m, secs, &mut rng, false)?;
         report(&m.name, r, lba);
     }
-    #[cfg(feature = "elastic")]
     if arg(a, "--reclaim-prep").is_some() {
         let s = st
             .shards
@@ -1068,21 +1128,6 @@ fn make_env(seeds: Vec<u32>, objs: u32) -> Env {
         seeds,
         omap_next: 0,
     }
-}
-
-fn prep_pgs(st: &mut St, env: &Env) -> Result<(), String> {
-    for k in 0..env.pgs {
-        let pg = env.seeds[k as usize];
-        let mut t = OTxn::new();
-        t.push(TOp::MkColl {
-            cid: pgc(pg),
-            bits: 0,
-            exist_ok: true,
-        });
-        t.touch(pgc(pg), &pgmeta(pg));
-        st.commit(&t).map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 /// `--cores N`: one thread per core pinned to `base + t`, each mounts the shards `s % N == t` with its own device
@@ -1151,7 +1196,7 @@ fn bench_mc(
                         )
                         .map_err(|e| format!("mount core {t}: {e}"))?;
                         let mut env = make_env(seeds_of(t), objs);
-                        prep_pgs(&mut st, &env)?;
+                        create_pgs(&mut st, env.seeds.iter().copied())?;
                         let mut rng = Rng::new(7 + t as u64);
                         let fm = Mode {
                             name: "fill".into(),
@@ -1161,7 +1206,8 @@ fn bench_mc(
                         };
                         bar.wait();
                         drive(&mut st, &cn, &mut env, &fm, 0.0, &mut rng, true)?;
-                        st.sync().map_err(|e| e.to_string())?;
+                        st.sync(&store::Mounting::new())
+                            .map_err(|e| e.to_string())?;
                         let mut out = Vec::new();
                         for m in modes {
                             bar.wait();
@@ -1346,7 +1392,63 @@ pub fn crash(a: &[String]) -> i32 {
     }
 }
 
+/// Pile tier counters and gauges summed over the shards (nothing without the tier).
+fn print_pile(st: &St, what: &str) {
+    let (mut s, mut g, mut on) = ([0u64; 7], [0u64; 3], false);
+    for sh in &st.shards {
+        if let (Some(p), Some((runs, bytes, waiting))) = (sh.sh.pile_stats(), sh.sh.pile_gauges()) {
+            on = true;
+            for (i, v) in [
+                p.spills,
+                p.merges,
+                p.filings,
+                p.file_records,
+                p.freed_runs,
+                p.range_cuts,
+                p.replayed_refs,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                s[i] += v;
+            }
+            g[0] += runs as u64;
+            g[1] += bytes;
+            g[2] += waiting as u64;
+        }
+    }
+    if on {
+        println!(
+            "{what}: pile spills {} merges {} filings {} filing records {} freed runs {} range cuts {} references replayed {}; now runs {} bytes {} waiting objects {}",
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], g[0], g[1], g[2]
+        );
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// The object of a crash txn's omap key: the PG's pg-meta object, or with `--omap-object` a pool object of the PG
+/// (`crash-omap`): only pool objects take omap runs and so the pile tier (adr 0476, 0815).
+fn crash_omap_obj(on_object: bool, pg: u32) -> Ghobject {
+    if on_object {
+        obj("crash-omap", pg)
+    } else {
+        pgmeta(pg)
+    }
+}
+
+/// `--pile-budget BYTES` and `--run-soft-bytes BYTES` of the crash commands (before their mount).
+fn crash_pile_budget(a: &[String]) -> Result<(), String> {
+    if let Some(n) = num_opt(a, "--pile-budget")? {
+        PILE_BUDGET.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(n) = num_opt(a, "--run-soft-bytes")? {
+        RUN_SOFT.store(n as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 fn crash_write(a: &[String]) -> Result<(), String> {
+    crash_pile_budget(a)?;
     let ctrl = open_ctrl(a, true)?;
     let cn = Rc::new(Counters::default());
     let (_ctrl, mut st) = if flag(a, "--mkfs") {
@@ -1361,6 +1463,7 @@ fn crash_write(a: &[String]) -> Result<(), String> {
     if qd == 0 {
         return Err("--qd 0: no txn is ever in flight (nothing to measure)".into());
     }
+    let on_object = flag(a, "--omap-object");
     for pg in 0..CRASH_PGS {
         let mut t = OTxn::new();
         t.push(TOp::MkColl {
@@ -1369,29 +1472,52 @@ fn crash_write(a: &[String]) -> Result<(), String> {
             exist_ok: true,
         });
         t.touch(pgc(pg), &pgmeta(pg));
-        st.commit(&t).map_err(|e| e.to_string())?;
+        if on_object {
+            t.touch(pgc(pg), &crash_omap_obj(true, pg));
+        }
+        st.commit(&store::Mounting::new(), &t)
+            .map_err(|e| e.to_string())?;
     }
     println!("crash write: ready");
     let _ = std::io::stdout().flush();
     let (mut next, mut inflight) = (0u64, 0usize);
     let mut acked = Vec::new();
+    let mut last_pile_print = 0u64;
     loop {
         while inflight < qd && next < CRASH_TXNS {
             let (pg, locs) = crash_loc(next);
             let bufs = [pattern_block(next, 0), pattern_block(next, 1)];
+            let key = format!("pglog.{next:016}").into_bytes();
+            let mut enc = Vec::new(); // the batch encoding the txn borrows (outlives it)
             let mut t = OTxn::new();
             for (k, (oi, off)) in locs.iter().enumerate() {
                 t.write(pgc(pg), &obj(&oname(pg, *oi), pg), *off, &bufs[k]);
             }
-            t.push(TOp::OmapSetKeys {
-                cid: pgc(pg),
-                oid: pgmeta(pg),
-                pairs: vec![(
-                    format!("pglog.{next:016}").into_bytes().into(),
-                    bufs[0][..100].to_vec().into(),
-                )],
-            });
-            st.queue(&t, next + 1).map_err(|e| format!("queue: {e}"))?;
+            // a pool object's key goes as a client batch (`OmapSetRun`, a map encoding): only batches take runs and so
+            // the pile (adr 0476, 0815); the pg-meta key as before
+            if on_object {
+                denc::SortedKv::encode_into(&mut enc, 1, [(key.as_slice(), &bufs[0][..100])]);
+                let Ok(denc::KvShape::Sorted(run)) = denc::SortedKv::parse(&enc) else {
+                    return Err("crash write: one-key batch does not encode".into());
+                };
+                t.push(TOp::OmapSetRun {
+                    cid: pgc(pg),
+                    oid: crash_omap_obj(true, pg),
+                    run: store::obj::KvRunData::new(run),
+                });
+            } else {
+                t.push(TOp::OmapSetKeys {
+                    cid: pgc(pg),
+                    oid: pgmeta(pg),
+                    pairs: vec![(key.into(), bufs[0][..100].to_vec().into())],
+                });
+            }
+            match st.queue(&t, next + 1) {
+                Ok(_) => {}
+                // backpressure (run room, a pile spill under way): poll, then queue the same txn again
+                Err(store::obj::ObjError::WouldBlock) => break,
+                Err(e) => return Err(format!("queue: {e}")),
+            }
             next += 1;
             inflight += 1;
         }
@@ -1405,6 +1531,11 @@ fn crash_write(a: &[String]) -> Result<(), String> {
             inflight -= acked.len();
             // ack seen -> ledger (one write(2) per batch; survives kill -9 of this process)
             lf.write_all(&buf).map_err(|e| e.to_string())?;
+            // pile store: its work so far, every 8,192 txns (where a kill landed)
+            if next / 8192 != last_pile_print / 8192 {
+                last_pile_print = next;
+                print_pile(&st, &format!("crash write: txn {next}"));
+            }
         }
         if next >= CRASH_TXNS && inflight == 0 {
             println!("crash write: finished all {CRASH_TXNS} txns");
@@ -1414,9 +1545,12 @@ fn crash_write(a: &[String]) -> Result<(), String> {
 }
 
 fn crash_verify(a: &[String]) -> Result<(), String> {
+    crash_pile_budget(a)?;
     let ctrl = open_ctrl(a, false)?;
     let cn = Rc::new(Counters::default());
     let mut st = mount(&ctrl, &cn)?;
+    // what the crashed writer left in the pile (runs back from the manifest, waiting objects)
+    print_pile(&st, "crash verify: after mount");
     let rep = st.check(true).map_err(|e| format!("fsck: {e}"))?;
     if !rep.errors.is_empty() {
         return Err(format!(
@@ -1452,6 +1586,7 @@ fn crash_verify(a: &[String]) -> Result<(), String> {
     let (mut present_unacked, mut absent_unacked, mut bad) = (0u64, 0u64, 0u64);
     // every txn up to max_acked + window: acked -> fully present; unacked -> all-or-nothing
     let upto = (max_acked + 2000).min(CRASH_TXNS - 1);
+    let on_object = flag(a, "--omap-object");
     for i in 0..=upto {
         let (pg, locs) = crash_loc(i);
         let mut have = [false; 2];
@@ -1470,7 +1605,7 @@ fn crash_verify(a: &[String]) -> Result<(), String> {
         }
         let key = format!("pglog.{i:016}").into_bytes();
         let kv = st
-            .omap_get(&pgc(pg), &pgmeta(pg), &[key.as_slice()])
+            .omap_get(&pgc(pg), &crash_omap_obj(on_object, pg), &[key.as_slice()])
             .map_err(|e| e.to_string())?;
         let has_key = kv.contains_key(&key);
         let all = have[0] && have[1] && has_key;
@@ -1553,7 +1688,8 @@ fn bench_cold(a: &[String]) -> Result<(), String> {
             exist_ok: true,
         });
         t.touch(pgc(pg), &pgmeta(pg));
-        st.commit(&t).map_err(|e| e.to_string())?;
+        st.commit(&store::Mounting::new(), &t)
+            .map_err(|e| e.to_string())?;
     }
     // random-looking names (rados bench style): neighbours in time are far apart in key order
     let cname = |i: u64| {
@@ -1585,7 +1721,8 @@ fn bench_cold(a: &[String]) -> Result<(), String> {
         st.poll(&mut acked).map_err(|e| format!("poll: {e}"))?;
         inflight -= acked.len();
     }
-    st.checkpoint().map_err(|e| e.to_string())?;
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     println!(
         "cold: populated {nobj} objects in {:.1} s",
         t0.elapsed().as_secs_f64()
@@ -1634,7 +1771,8 @@ fn bench_cold(a: &[String]) -> Result<(), String> {
             );
         }
         report(&tag, res, lba);
-        st.checkpoint().map_err(|e| e.to_string())?;
+        st.checkpoint(&store::Mounting::new())
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1659,7 +1797,7 @@ fn drive_cold(
     let mut gated = 0usize;
     let mut t0v: Vec<u64> = vec![0; qd * 4 + 64];
     let (mut inflight, mut tok, mut done) = (0usize, 0u64, 0u64);
-    let mut lat: Vec<u32> = Vec::with_capacity(1 << 20);
+    let mut lat: Vec<u64> = Vec::with_capacity(1 << 20);
     let mut acked: Vec<u64> = Vec::new();
     let (w0, wl0, r0, o0) = (cn.wr.get(), cn.wr_lbas.get(), cn.rd.get(), cn.other.get());
     let loads0: u64 = st.shards.iter().map(|s| s.sh.tree_stats().loads).sum();
@@ -1759,7 +1897,7 @@ fn drive_cold(
         if !acked.is_empty() {
             let now = t0.elapsed().as_nanos() as u64;
             for &tk in &acked {
-                lat.push(((now - t0v[(tk as usize) % cap]) / 1000) as u32);
+                lat.push((now - t0v[(tk as usize) % cap]) / 1000);
                 done += 1;
                 inflight -= 1;
             }
@@ -1824,7 +1962,6 @@ fn trace_snap(st: &St) -> (u64, u64, u64, u64, u64, u64, u64) {
 }
 
 /// Borrowed (non-hole) chunks of shard `s`.
-#[cfg(feature = "elastic")]
 fn lent_of(st: &St, s: u32) -> usize {
     st.lent_chunks(s).map_or(0, |v| {
         v.iter().filter(|e| e.0 != store::alloc::HOLE).count()
@@ -1834,7 +1971,6 @@ fn lent_of(st: &St, s: u32) -> usize {
 /// `--reclaim-prep MiB` (adr 0021 am. 57 perf gate): after the fill, one extra PG on shard 0 grows by `MiB` of 4 MiB
 /// objects (past its base: borrowed chunks), then 7 of 8 go. The borrowed chunks are sparse: the modes run while
 /// they are evacuated and returned.
-#[cfg(feature = "elastic")]
 fn reclaim_prep(st: &mut St, env: &Env, mib: u64) -> Result<(), String> {
     let seed = (1000u32..2000)
         .find(|s| st.shard_of(&pgc(*s)) == 0)
@@ -1846,22 +1982,24 @@ fn reclaim_prep(st: &mut St, env: &Env, mib: u64) -> Result<(), String> {
         bits: 0,
         exist_ok: true,
     });
-    st.commit(&t).map_err(|e| e.to_string())?;
+    st.commit(&store::Mounting::new(), &t)
+        .map_err(|e| e.to_string())?;
     let n = mib.div_ceil(4) as u32;
     for i in 0..n {
         let mut t = OTxn::new();
         t.write(c, &obj(&oname(seed, i), seed), 0, &env.data[..OBJ_BYTES]);
-        st.commit(&t)
+        st.commit(&store::Mounting::new(), &t)
             .map_err(|e| format!("reclaim prep write {i}: {e}"))?;
     }
     let lent = lent_of(st, 0);
     for i in (0..n).filter(|i| i % 8 != 0) {
         let mut t = OTxn::new();
         t.remove(c, &obj(&oname(seed, i), seed));
-        st.commit(&t)
+        st.commit(&store::Mounting::new(), &t)
             .map_err(|e| format!("reclaim prep remove {i}: {e}"))?;
     }
-    st.sync().map_err(|e| e.to_string())?;
+    st.sync(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     println!(
         "reclaim prep: {n} x 4 MiB on shard 0, lent {lent}, kept {}",
         n.div_ceil(8)

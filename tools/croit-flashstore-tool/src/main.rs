@@ -6,14 +6,16 @@
 //! croit-flashstore-osd provisioning tool.
 //!
 //! Output: every subcommand takes `--format plain|json|json-pretty` (jsonl for `list`, `raw`, `upgrade`; objectstore = classic json|json-pretty;
-//! mkfs, bench*, crash, dump, ecxor, b3sum are text only); shared parser: crates/outfmt, doc/ops/croit-flashstore-tool.md.
+//! bench*, crash, ecxor, b3sum are text only); shared parser: crates/outfmt, doc/ops/croit-flashstore-tool.md.
 //!   croit-flashstore-tool hwcheck [--format plain|json|json-pretty] [--root DIR] [--conf FILE]   (read-only host check, adr 0166)
+//!   croit-flashstore-tool pve-alias --id N [--remove] [--cluster C] [--root DIR]   (Proxmox: ceph-osd@N alias of croit-flashstore-osd@N, docs/how-to/proxmox.md)
 //!   croit-flashstore-tool host-tune [--check ID]... [--iface IF] [--apply] [--revert STATE] [--emit-persist]   (applies hwcheck's host fixes on request, adr 0465)
 //!   croit-flashstore-tool mkfs --dev kernel:/dev/NODE | spdk:PCI[,ns=N] | file:PATH[,size=8G]   (file: = DEV/LAB ONLY)
-//!                     [--store-shards auto|N (alias --shards; auto = --cores, default 8)] [--cores N] [--format-lba4k] [--wipe] [--no-discard] [--allow-vwc] [--conf F]
+//!                     [--store-shards auto|N (alias --shards; auto = default 8)] [--format-lba4k] [--wipe] [--no-discard] [--allow-vwc] [--conf F]
 //!   croit-flashstore-tool mkfs --data DIR   (legacy dev directory store, DevMemStore PGs) [--mon-host ADDR] [--keyring bootstrap-osd.keyring]
 //!                     [--entity client.bootstrap-osd] [--osd-uuid UUID] [--id N]
 //!                     [--crush-device-class nvme] [--size BYTES]
+//!   croit-flashstore-tool zap --dev SPEC --yes-destroy-all-data [--format-lba4k]   (plain 4096-byte blocks; optionally format SPDK to 4096+0 first, then deallocate + zero, verified blank, no mon)
 
 #[cfg(all(feature = "mimalloc", not(feature = "alloc-count")))]
 #[global_allocator]
@@ -23,6 +25,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod alloc_count;
 mod asok;
 mod budget;
+mod pve_alias;
 #[cfg(feature = "alloc-count")]
 #[global_allocator]
 static ALLOC: alloc_count::Counting = alloc_count::Counting::new();
@@ -71,8 +74,16 @@ mod walinspect;
 
 mod b3sum;
 mod ecxor;
+#[cfg(feature = "mon-std")]
+mod lockbox;
 #[cfg(all(feature = "kernel-nvme", target_os = "linux"))]
 mod nvme_rebind;
+#[cfg(feature = "mon-std")]
+mod sed;
+#[cfg(feature = "mon-std")]
+mod sed_cli;
+#[cfg(feature = "mon-std")]
+mod sed_key;
 
 /// Value of `--key VALUE` (the first `key`), `None` when the flag is absent or last.
 #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
@@ -147,12 +158,14 @@ enum Kind {
 fn kind(cmd: &str) -> Option<Kind> {
     match cmd {
         "prepare" | "activate" | "inspect" | "asok" | "fsck" | "repair" | "sizes" | "expand"
-        | "free" | "bench-scan" | "support-bundle" | "nvme-rebind" | "hugepage-budget" => {
-            Some(Kind::Doc)
-        }
+        | "free" | "mkfs" | "zap" | "dump" | "bench-scan" | "support-bundle" | "nvme-rebind"
+        | "hugepage-budget" | "pve-alias" | "sed-unlock" | "sed-lock" | "sed-reset"
+        | "sed-psid-revert" | "sed-status" | "sed-hint" | "sed-key-export" | "sed-key-import"
+        | "sed-key-check" => Some(Kind::Doc),
         "list" | "raw" | "upgrade" | "wal-inspect" => Some(Kind::Records),
-        "b3sum" | "ecxor" | "mkfs" | "bench" | "crash" | "bench-purge" | "bench-full"
-        | "bench-read" | "dump" => Some(Kind::TextOnly),
+        "b3sum" | "ecxor" | "bench" | "crash" | "bench-purge" | "bench-full" | "bench-read" => {
+            Some(Kind::TextOnly)
+        }
         _ => None,
     }
 }
@@ -175,8 +188,10 @@ fn take_format(a: &[String]) -> Result<(outfmt::Format, Vec<String>), String> {
 /// Usage of the subcommands this build has (doc/ops/croit-flashstore-tool.md has every option).
 fn usage() -> String {
     let mut u = vec![
-        "usage: croit-flashstore-tool hwcheck | host-tune | asok | b3sum | ecxor   [--format plain|json|json-pretty]",
+        "usage: croit-flashstore-tool hwcheck | host-tune | asok   [--format plain|json|json-pretty]",
+        "       croit-flashstore-tool b3sum | ecxor   (text output only)",
         "       croit-flashstore-tool hugepage-budget --id N [--cluster C] [--conf F]   (MB the daemon reserves; read by croit-flashstore-prep)",
+        "       croit-flashstore-tool pve-alias --id N [--remove] [--cluster C] [--root DIR]   (Proxmox GUI bridge: ceph-osd@N becomes an alias of croit-flashstore-osd@N)",
     ];
     #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
     u.extend([
@@ -186,8 +201,10 @@ fn usage() -> String {
         "       croit-flashstore-tool fsck [--deep] | repair [--deep] | sizes | expand | free [--extents] | upgrade [--omap-lsm] [--dry-run]",
         "                    (each: --dev SPEC | --id N | --data-path DIR; offline)",
         "       croit-flashstore-tool objectstore (--id N | --dev SPEC) --op ...   (offline PG export/import, doc/ops/objectstore-tool.md)",
+        "                    (encrypted fsck, repair and read-only objectstore: select the OSD directory for mon custody",
+        "                     [--mon-host ADDR], or supply --escrow FILE from sed-key-export)",
         "       croit-flashstore-tool raw --dev SPEC [--bs ..] [--qd ..] [--write] [--rand]   (device line rate below the store)",
-        "       croit-flashstore-tool dump --dev SPEC --out DIR   (read-only forensic copy of the store metadata)",
+        "       croit-flashstore-tool dump --dev SPEC --out DIR [--format F]   (read-only forensic copy of the store metadata)",
         "       croit-flashstore-tool support-bundle (--id N | --dev SPEC) --out DIR [--format F]   (read-only support bundle)",
         "       croit-flashstore-tool wal-inspect (--id N | --dev SPEC) [--shard N] [--preview-loss] [--format plain|json|json-pretty|jsonl]   (read-only WAL decode)",
     ]);
@@ -196,15 +213,34 @@ fn usage() -> String {
         any(feature = "lab", feature = "spdk", feature = "kernel-nvme")
     ))]
     u.extend([
-        "       croit-flashstore-tool prepare --dev SPEC ...   (mkfs + mon registration)",
-        "       croit-flashstore-tool mkfs (--dev SPEC | --data DIR) [--mon-host ADDR] [--keyring FILE] [--entity E] [--osd-uuid U] [--id N]",
+        "       croit-flashstore-tool prepare --dev SPEC ...   (mkfs + mon registration; --sed-opal = drive-side (TCG Opal) encryption, requires --id N; --encrypt = the store's own AES-256-XTS encryption, requires --id N and a cephx cluster, combinable with --sed-opal)",
+        "       croit-flashstore-tool mkfs (--dev SPEC | --data DIR) [--mon-host ADDR] [--keyring FILE] [--entity E] [--osd-uuid U] [--id N] [--format F]   (refuses --encrypt/--sed-opal: use prepare)",
+        "       croit-flashstore-tool zap --dev SPEC --yes-destroy-all-data [--format-lba4k] [--format plain|json|json-pretty]   (exclusive claim; plain 4096-byte writes/verify; --format-lba4k formats an incompatible SPDK namespace to 4096+0 without PI first, DESTROYS data, same scope check as prepare; then deallocate + zero the probe ranges, verified blank; refuses Opal locking enabled, never touches Opal state, no mon)",
     ]);
     #[cfg(all(feature = "kernel-nvme", target_os = "linux"))]
     u.push("       croit-flashstore-tool nvme-rebind --pci BDF --driver vfio-pci|uio_pci_generic [--dry-run]   (prep: exclusive admission + rebind to the SPDK driver)");
+    #[cfg(feature = "mon-std")]
+    u.extend([
+        "       croit-flashstore-tool sed-unlock --id N [--cluster C] [--conf F] [--mon-host H]   (fetch the mon key, verify the drive, unlock the Opal range)",
+        "       croit-flashstore-tool sed-lock --id N [--cluster C] [--conf F] [--mon-host H]   (fetch the mon key, verify the drive, lock the Opal range: the state a power loss leaves; the OSD must be stopped)",
+        "       croit-flashstore-tool sed-reset (--device (BDF | /dev/nvmeX | kernel:/dev/nvmeXnY) | --id N) --yes-destroy-all-data   (REVERT_TPR with the public SID: crypto-erase + factory state)",
+        "       croit-flashstore-tool sed-psid-revert --device (BDF | /dev/nvmeX | kernel:/dev/nvmeXnY) --serial SERIAL [--psid-file FILE] --yes-destroy-all-data   (last-resort PSID factory revert of the whole controller; --serial must be the drive's serial; PSID from a 0600 file or stdin)",
+        "       croit-flashstore-tool sed-status --device (BDF | /dev/nvmeX | kernel:/dev/nvmeXnY) [--id N] [--cluster C]   (read-only Opal discovery + lock state + OSD marker)",
+        "       croit-flashstore-tool sed-hint --id N [--cluster C] [--conf F] [--data-dir D]   (read-only: INFO line when the drive is Opal 2 capable and osd.N is not Opal-encrypted)",
+        "       croit-flashstore-tool sed-key-export --id N (--out FILE | --stdout)   (escrow the OSD's key: 0600 file with uuid, fsid, checksum; serves Opal and store-encryption OSDs)",
+        "       croit-flashstore-tool sed-key-import --id N --in FILE   (restore an escrowed key into the mon + lockbox, verified by read-back)",
+        "       croit-flashstore-tool sed-key-check --id N [--in FILE]   (prove the key opens the drive / decrypts the store; read-only)",
+        "       (sed-unlock, sed-lock, sed-reset, sed-psid-revert and prepare --sed-opal refuse unless flashstore_sed_opal_enable = true;",
+        "        sed-status and the sed-key-* escrow commands are not gated)",
+    ]);
     #[cfg(feature = "lab")]
     u.push("       croit-flashstore-tool bench | bench-* | crash   (lab build only)");
     u.push("(doc/ops/croit-flashstore-tool.md)");
-    u.push("OMAP engines: fresh prepare/mkfs --omap-engine btree|lsm|rocksdb; RocksDB requires --rocksdb-dir ABSOLUTE_ROOT and the rocksdb build feature. Offline tools require the same --rocksdb-dir.");
+    u.push("Build record (adr 0788): the OSD writes its build id to <data dir>/flashstore_build at mkfs and at every writable mount.");
+    u.push("A store command that names the OSD data dir (--id N, --data-path DIR) refuses a store this build did not write: exit 6, one line naming store build and tool build; a dir without the record (an older store) counts as another build. --ignore-version-mismatch (fsck, repair, sizes, expand, free, wal-inspect, upgrade, objectstore) proceeds with a WARNING naming both.");
+    u.push("A store opened through a bare --dev (dump, bench*, mkfs, zap) has no data dir and no build check. inspect and list never refuse: they report store_build, tool_build, match (`dir.build` of inspect, `build` of a list row).");
+    u.push("OMAP engines: fresh prepare/mkfs --omap-engine lsm|btree|rocksdb (default lsm); RocksDB requires --rocksdb-dir ABSOLUTE_ROOT and the rocksdb build feature. Offline tools require the same --rocksdb-dir.");
+    u.push("--encrypt excludes --omap-engine rocksdb|splinterdb: both keep OMAP keys and values in files outside the encrypted device (adr 0763).");
     u.join("\n")
 }
 
@@ -269,8 +305,37 @@ fn main() {
         Some("ecxor") => std::process::exit(ecxor::run(&r)),
         Some("asok") => std::process::exit(asok::run(&r, f)),
         Some("hugepage-budget") => std::process::exit(budget::run(&r, f)),
+        Some("pve-alias") => std::process::exit(pve_alias::run(&r, f)),
         #[cfg(all(feature = "kernel-nvme", target_os = "linux"))]
         Some("nvme-rebind") => std::process::exit(nvme_rebind::run(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-unlock") => std::process::exit(sed_cli::unlock(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-lock") => std::process::exit(sed_cli::lock(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-reset") => std::process::exit(sed_cli::reset(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-psid-revert") => std::process::exit(sed_cli::psid_revert(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-status") => std::process::exit(sed_cli::status(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-hint") => std::process::exit(sed_cli::hint(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-key-export") => std::process::exit(sed_key::export(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-key-import") => std::process::exit(sed_key::import(&r, f)),
+        #[cfg(feature = "mon-std")]
+        Some("sed-key-check") => std::process::exit(sed_key::check(&r, f)),
+        #[cfg(not(feature = "mon-std"))]
+        Some(
+            "sed-unlock" | "sed-lock" | "sed-reset" | "sed-psid-revert" | "sed-status" | "sed-hint"
+            | "sed-key-export" | "sed-key-import" | "sed-key-check",
+        ) => {
+            eprintln!(
+                "croit-flashstore-tool: the sed-opal commands need a build with the mon client (feature mon-std)"
+            );
+            std::process::exit(2);
+        }
         #[cfg(all(
             feature = "mon-std",
             any(feature = "lab", feature = "spdk", feature = "kernel-nvme")
@@ -286,7 +351,12 @@ fn main() {
             feature = "mon-std",
             any(feature = "lab", feature = "spdk", feature = "kernel-nvme")
         ))]
-        Some("mkfs") => std::process::exit(mkfs::run(&r)),
+        Some("mkfs") => std::process::exit(mkfs::run(&r, f)),
+        #[cfg(all(
+            feature = "mon-std",
+            any(feature = "lab", feature = "spdk", feature = "kernel-nvme")
+        ))]
+        Some("zap") => std::process::exit(mkfs::zap(&r, f)),
         #[cfg(feature = "lab")]
         Some("bench") => std::process::exit(bench::bench(&r)),
         #[cfg(feature = "lab")]
@@ -300,7 +370,7 @@ fn main() {
         #[cfg(feature = "lab")]
         Some("bench-scan") => std::process::exit(bench_scan::run(&r, f)),
         #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
-        Some("dump") => std::process::exit(dump::run(&r)),
+        Some("dump") => std::process::exit(dump::run(&r, f)),
         #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
         Some("support-bundle") => std::process::exit(support_bundle::run(&r, f)),
         #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
@@ -321,6 +391,15 @@ fn main() {
         Some("upgrade") => std::process::exit(ops::upgrade(&r, f)),
         #[cfg(any(feature = "lab", feature = "spdk", feature = "kernel-nvme"))]
         Some("wal-inspect") => std::process::exit(walinspect::run(&r, f)),
+        Some("help" | "--help" | "-h") => {
+            println!(
+                "{}\n{}\n\n{}",
+                osd::version::identity_line(),
+                osd::version::ATTRIBUTION,
+                usage()
+            );
+            std::process::exit(0);
+        }
         _ => {
             eprintln!("{}", usage());
             std::process::exit(2);

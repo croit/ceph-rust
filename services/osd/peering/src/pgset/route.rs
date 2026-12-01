@@ -14,6 +14,44 @@ const WAIT_PG_MAX: usize = 1024;
 /// repop has no resend while the interval stays, it would hang the client write.
 const WAIT_MAP_MAX: usize = 4096;
 
+/// Scheduler cost of a received recovery message (spec op-qos.md 2.2 rule 2), `None` = not one. Push: the cost it
+/// carries, bounded by what one message can carry (see the arm); push reply / pull per op: mclock 1 / the remaining
+/// bytes in [1, `osd_recovery_max_chunk`], wpq `osd_push_per_object_cost` + `osd_recovery_max_chunk`; scan /
+/// backfill / backfill remove: no data (the floor).
+pub(crate) fn recovery_msg_cost(body: &Body, mclock: bool, max_chunk: u64) -> Option<u64> {
+    let Body::Repl(r) = body else {
+        return None;
+    };
+    let legacy = crate::recovery::REC_MSG_COST + max_chunk;
+    Some(match r {
+        // The cost field is peer-supplied: a classic sender builds it as the sum of its PushOps, one per object with
+        // its data and omap carved from one `osd_recovery_max_chunk` budget plus the per-object constant
+        // (`PushOp::cost`, `build_push`). Never charge more than that: one bogus value would push the class's limit
+        // tag whole messages into the future.
+        ReplMsg::Push(m) => {
+            let per_op = max_chunk
+                .max(1)
+                .saturating_add(crate::recovery::REC_MSG_COST);
+            m.cost.min((m.pushes.len() as u64).saturating_mul(per_op))
+        }
+        ReplMsg::PushReply(m) => m.replies.len() as u64 * if mclock { 1 } else { legacy },
+        ReplMsg::Pull(m) => m
+            .pulls
+            .iter()
+            .map(|p| match mclock {
+                true => p
+                    .recovery_info
+                    .size
+                    .saturating_sub(p.recovery_progress.data_recovered_to)
+                    .clamp(1, max_chunk.max(1)),
+                false => legacy,
+            })
+            .sum(),
+        ReplMsg::Scan(_) | ReplMsg::Backfill(_) | ReplMsg::BackfillRemove(_) => 0,
+        _ => return None,
+    })
+}
+
 impl PgSet {
     pub(super) fn drop_msg(&mut self, why: &'static str) {
         *self.dropped.entry(why).or_default() += 1;
@@ -70,7 +108,9 @@ impl PgSet {
         let Some(cur) = self.cur.clone() else {
             // another core may have been handed the map before this one: the message waits for the first map
             if self.waiting_map.values().map(Vec::len).sum::<usize>() < WAIT_MAP_MAX {
-                self.waiting_map.entry(e.max(1)).or_default().push(m);
+                let e = e.max(1);
+                self.note_parked(e, now);
+                self.waiting_map.entry(e).or_default().push(m);
             } else {
                 self.drop_msg("no map yet");
             }
@@ -78,6 +118,7 @@ impl PgSet {
         };
         if e > cur.epoch() {
             self.request_map();
+            self.note_parked(e, now);
             self.waiting_map.entry(e).or_default().push(m);
             return;
         }
@@ -86,6 +127,7 @@ impl PgSet {
             .map(|s| s.pgid.pool)
             .find(|p| self.is_passive(*p))
         {
+            self.drain_unloaded_push_reply(&m, &cur);
             self.note_passive(pool);
             if self.declines(pool) {
                 // adr 0039 am. 1: answer as an empty backfill target that refuses backfill (silence stalls peering)
@@ -97,27 +139,24 @@ impl PgSet {
             self.drop_msg("message for passive (erasure) pool");
             return;
         }
+        if body_spgs(&m.body).iter().any(|s| self.guard_holds(s.pgid)) {
+            self.drain_unloaded_push_reply(&m, &cur);
+            // dedup classic guard: no peering, recovery or removal of a PG it holds (doc/spec/dedup-linking.md 10)
+            self.drop_msg("message for a pg held passive by the dedup classic guard");
+            return;
+        }
         // PG removal addresses a list
         if let Body::Peering(PeeringMsg::MOSDPGRemove(r)) = &*m.body {
             let epoch = r.epoch;
             for spg in r.pgs.clone() {
                 if self.pgs.contains_key(&spg) {
                     self.deliver(spg, now, m.clone(), store);
+                } else if self.loading.contains_key(&spg) {
+                    // its stored state is loading (adr 0756 step 13): the removal runs after the load like any message
+                    self.wait_for_pg(spg, remove_one(&m, spg, epoch));
                 } else if !self.parked_old.is_empty() {
                     // a PG of an old-map replay gets its own remove behind the replay (not lost)
-                    let one = Inbound {
-                        ingress: m.ingress.clone(),
-                        from: m.from,
-                        tid: m.tid,
-                        prio: m.prio,
-                        body: Box::new(Body::Peering(PeeringMsg::MOSDPGRemove(
-                            pgwire::MOSDPGRemove {
-                                epoch,
-                                pgs: vec![spg],
-                            },
-                        ))),
-                    };
-                    let _ = self.queue_behind_old(spg, one);
+                    let _ = self.queue_behind_old(spg, remove_one(&m, spg, epoch));
                 }
             }
             return;
@@ -134,11 +173,29 @@ impl PgSet {
             self.drop_msg("pg owned by another core");
             return;
         }
+        if self.loading.contains_key(&spg) {
+            // the PG's stored state is loading as queued store work (adr 0756 step 13): its messages wait in the pending
+            // path, none may create a second incarnation or answer for the stored copy
+            if !self.drain_unloaded_push_reply(&m, &cur) {
+                self.wait_for_pg(spg, m);
+            }
+            return;
+        }
         if self.pgs.get(&spg).is_some_and(|p| !p.is_deleting()) {
+            // every peer message of a live PG is foreground work for the idle signal (replica and EC sub-writes, log
+            // updates, peering), charged or not (adr 0524 am. 8)
+            self.qos.note_fg(now);
+            let mclock = self.qos.cfg().mclock;
+            if let Some(cost) = recovery_msg_cost(&m.body, mclock, self.cfg.recovery_max_chunk) {
+                self.qos.charge_msg(u32::from(m.prio), cost, now);
+            }
             self.deliver(spg, now, m, store);
             return;
         }
         // PG absent (or being deleted)
+        if self.drain_unloaded_push_reply(&m, &cur) {
+            return;
+        }
         let Some(m) = self.queue_behind_old(spg, m) else {
             return;
         };
@@ -175,10 +232,21 @@ impl PgSet {
         }
     }
 
+    /// A reply delivered before the replacement is hosted still consumes its classic FIFO position.
+    fn drain_unloaded_push_reply(&mut self, m: &Inbound, cur: &MapHandle) -> bool {
+        if let Body::Repl(ReplMsg::PushReply(reply)) = &*m.body
+            && let Some(saved) = self.unloaded_push_acks.get_mut(&reply.pgid)
+        {
+            saved.acks.drain_inbound(&**cur, m);
+            return true;
+        }
+        false
+    }
+
     /// Keep `m` until PG `spg` exists here (created) or its delete is done (`PgRemoved` routes it again). The bound
     /// is far above what peers send one PG before it exists (a few peering messages per interval); past it the
     /// message is a counted drop.
-    fn wait_for_pg(&mut self, spg: SpgT, m: Inbound) {
+    pub(super) fn wait_for_pg(&mut self, spg: SpgT, m: Inbound) {
         let q = self.waiting_pg.entry(spg).or_default();
         if q.len() < WAIT_PG_MAX {
             q.push(m);
@@ -301,7 +369,7 @@ impl PgSet {
             history.same_interval_since
         ));
         let pg = Pg::create(self.cfg.clone(), spg, map, history, past, now);
-        self.pgs.insert(spg, pg);
+        self.install_pg(pg);
         self.gate_created_child(spg);
         self.deliver(spg, now, m, store);
     }
@@ -443,6 +511,11 @@ impl PgSet {
         m: MOSDPGCreate2,
         store: &impl PgStoreOps,
     ) -> Vec<Action> {
+        // the boot load has not run yet: keep the create and replay it once it has (adr 0780)
+        if self.boot_input_held_for_replay("pg create before boot load") {
+            self.boot_held.push(BootHeld::Create(m));
+            return vec![];
+        }
         let Some(cur) = self.cur.clone() else {
             return vec![];
         };
@@ -451,6 +524,7 @@ impl PgSet {
             // here (dropping it made every create of a busy mon lag one epoch behind forever)
             self.request_map();
             let e = m.epoch;
+            self.note_parked(e, now);
             self.waiting_create.entry(e).or_default().push(m);
             return self.finish_at(now, store);
         }
@@ -468,7 +542,15 @@ impl PgSet {
                 self.drop_msg("create2 for passive (erasure) pool");
                 continue;
             }
+            if self.guard_holds(spg.pgid) {
+                self.drop_msg("create2 for a pg held passive by the dedup classic guard");
+                continue;
+            }
             if self.pgs.contains_key(spg) {
+                continue;
+            }
+            if self.loading.contains_key(spg) || self.detached.contains(spg) {
+                // Its stored copy is loading or fenced during a move. A create must not install a second instance.
                 continue;
             }
             let Some((history, past)) = m.pg_extra.get(spg).cloned() else {
@@ -497,7 +579,7 @@ impl PgSet {
                 h.epoch_pool_created = *created;
             }
             let pg = Pg::create(self.cfg.clone(), *spg, map, h, past, now);
-            self.pgs.insert(*spg, pg);
+            self.install_pg(pg);
             self.gate_created_child(*spg);
             self.advance_pg(*spg, now, store);
         }
@@ -508,6 +590,22 @@ pub(super) fn persisted_spg(action: &Action) -> Option<SpgT> {
     match action {
         Action::Persist { spg, .. } => Some(*spg),
         _ => None,
+    }
+}
+
+/// The `MOSDPGRemove` of `m` narrowed to `spg` (`m` addressed a list).
+fn remove_one(m: &Inbound, spg: SpgT, epoch: u32) -> Inbound {
+    Inbound {
+        ingress: m.ingress.clone(),
+        from: m.from,
+        tid: m.tid,
+        prio: m.prio,
+        body: Box::new(Body::Peering(PeeringMsg::MOSDPGRemove(
+            pgwire::MOSDPGRemove {
+                epoch,
+                pgs: vec![spg],
+            },
+        ))),
     }
 }
 
@@ -675,5 +773,51 @@ mod route_tests {
         }
         assert_eq!(set.waiting_create.values().map(Vec::len).sum::<usize>(), 50);
         assert_eq!(reqs, 1, "one outstanding map request");
+    }
+
+    /// A peer-supplied `MOSDPGPush::cost` is bounded to what one message can carry (spec op-qos.md 2.2 rule 2): a
+    /// bogus `u64::MAX` charges one message's step, never a wrap or a tag far in the future.
+    #[test]
+    fn a_bogus_push_cost_charges_one_bounded_step() {
+        use crate::qos::{Admit, Profile, Qos, QosCfg, Work};
+
+        let (now, mib, max_chunk) = (1_000, 1u64 << 20, 8u64 << 20);
+        let push = |cost: u64, ops: usize| {
+            Body::Repl(ReplMsg::Push(replwire::MOSDPGPush {
+                pushes: vec![replwire::PushOp::default(); ops],
+                cost,
+                ..Default::default()
+            }))
+        };
+        // recovery class with a limit but no reservation: a charge shows up as the limit tag alone
+        let cfg = || QosCfg {
+            class: QosCfg::mclock_classes(
+                Profile::Custom,
+                [(0.0, 1, 0.0), (0.0, 1, 0.05), (0.0, 1, 0.0)],
+                1200.0 * mib as f64,
+            ),
+            ..QosCfg::default()
+        };
+        // the tag `cost` leaves behind, read back as the time the next recovery unit is held until
+        let limit_tag = |cost: u64| {
+            let mut q = Qos::new(cfg());
+            q.charge_msg(15, cost, now);
+            match q.may(Work::Recovery, 15, now) {
+                Admit::Wait(Some(t)) => t,
+                other => panic!("recovery not held at its limit: {other:?}"),
+            }
+        };
+        let one_op = max_chunk + crate::recovery::REC_MSG_COST;
+        let bounded = recovery_msg_cost(&push(u64::MAX, 1), true, max_chunk).unwrap();
+        assert_eq!(bounded, one_op, "bounded to one PushOp's worth");
+        let t = limit_tag(bounded);
+        assert!(t > now && t < u64::MAX, "{t}");
+        // the same charge with one PushOp per object moves twice as far, never more
+        assert_eq!(
+            recovery_msg_cost(&push(u64::MAX, 2), true, max_chunk).unwrap(),
+            2 * one_op
+        );
+        // the raw peer value saturates instead of wrapping (no panic in debug, no bogus near-zero tag)
+        assert!(limit_tag(u64::MAX) > t);
     }
 }

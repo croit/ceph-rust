@@ -54,12 +54,20 @@ pub const CEPH_VERSION_SHORT: &str = match option_env!("FLASHSTORE_CEPH_VERSION"
 };
 /// Release name.
 pub const CEPH_RELEASE: &str = "umbrella";
-/// Reference commit of the tracked release.
-pub const CEPH_SHA: &str = "b060042deb05d33e6cc358970cfb8221240bcf3e";
+/// Commit id presented in `ceph version X (id)`: the release tag, or the build-time `FLASHSTORE_CEPH_SHA`
+/// override (a release build sets the tracked release's 40-hex commit so `ceph versions` groups this daemon
+/// with stock ones).
+pub const CEPH_SHA: &str = match option_env!("FLASHSTORE_CEPH_SHA") {
+    Some(v) if !v.is_empty() => v,
+    _ => "v21.2.0",
+};
 /// croit-flashstore-osd's own version.
 pub const FLASHSTORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// `croit-flashstore-osd version` / `--version` / startup line: the Ceph release we present, then our own build version.
+/// Who built it, shown by `croit-flashstore-osd --help` / `--version` and the tool's help.
+pub const ATTRIBUTION: &str = "croit FlashStore OSD - a drop-in ceph-osd for NVMe, initially engineered by croit.io for the Ceph project.";
+
 pub fn identity_line() -> String {
     format!("croit-flashstore-osd {CEPH_VERSION_SHORT} {CEPH_RELEASE} (build {FLASHSTORE_VERSION})")
 }

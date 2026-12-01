@@ -9,7 +9,7 @@
 //! depends only on the same offset within its packet. Decode is generic GF(2) elimination: for an MDS code the answer
 //! is unique, so only the encode matrix has to match the plugin.
 
-use crate::gf::{DecodeError, PLAN_BYTES, PLAN_COUNT};
+use crate::gf::{CachedPlan, DecodeError, PlanCache};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitTech {
@@ -397,6 +397,9 @@ impl BitCodec {
     pub fn k(&self) -> usize {
         self.k
     }
+    pub fn tech(&self) -> BitTech {
+        self.tech
+    }
     /// Any k chunks decode (false for the tolerated blaum_roth w=7: only some k-sets do).
     pub fn is_mds(&self) -> bool {
         self.mds
@@ -538,7 +541,16 @@ impl BitCodec {
             return false;
         }
         // a plan without wanted chunks is the elimination test: cached like every other plan
-        DECODE_PLANS.with(|cache| cache.borrow_mut().get(self, Have::Idx(have), &[]).is_ok())
+        DECODE_PLANS.with(|cache| {
+            cache
+                .borrow_mut()
+                .with(
+                    |p| p.matches(self, Have::Idx(have), &[]),
+                    || self.plan(Have::Idx(have), &[]).ok(),
+                    |_| (),
+                )
+                .is_some()
+        })
     }
 
     /// Rebuild the raw chunks `want` from exactly k distinct surviving chunks `have = (raw, bytes)`.
@@ -565,17 +577,53 @@ impl BitCodec {
             return Err(DecodeError::Unrecoverable);
         }
         // the XOR plan depends only on (have, want): reuse it
-        if Plan::bytes(k, want.len(), self.w) > PLAN_BYTES {
-            let plan = self.plan(Have::Slices(have), want)?;
-            self.decode_with(&plan, have, out);
-            return Ok(());
-        }
         DECODE_PLANS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let i = cache.get(self, Have::Slices(have), want)?;
-            self.decode_with(&cache.plans[i], have, out);
-            Ok(())
+            cache
+                .borrow_mut()
+                .with(
+                    |p| p.matches(self, Have::Slices(have), want),
+                    || self.plan(Have::Slices(have), want).ok(),
+                    |plan| self.decode_with(plan, have, out),
+                )
+                .ok_or(DecodeError::Unrecoverable)
         })
+    }
+
+    /// Coefficients of the raw chunks `want` over exactly k distinct surviving chunks `have`, as clay's sub-code
+    /// interface needs them (spec ec-parity.md 10.3): for each wanted chunk and each survivor, `mask[l]` selects the
+    /// survivor's source packets `x` (bit `x`) XORed into packet `l` of the wanted chunk. `None` when the survivors are
+    /// singular (a duplicate or a non-MDS set), an index is out of range, or w != 8 (a clay symbol is one byte).
+    pub(crate) fn coef_masks(&self, have: &[usize], want: &[usize]) -> Option<Vec<[u8; 8]>> {
+        let (k, w) = (self.k, self.w);
+        if w != 8 || have.len() != k || have.iter().chain(want).any(|&r| r >= k + self.m) {
+            return None;
+        }
+        let kw = k * w;
+        let inv = self.survivors_inverse(have)?;
+        let mut out = Vec::with_capacity(want.len() * have.len());
+        let mut masks = vec![[0u8; 8]; have.len()];
+        for &raw in want {
+            masks.iter_mut().for_each(|m| *m = [0; 8]);
+            for l in 0..w {
+                let g = self.gen_row(raw, l);
+                let mut comb = vec![0u64; words(kw)];
+                for i in 0..kw {
+                    if g[i / 64] >> (i % 64) & 1 == 1 {
+                        comb.iter_mut().zip(&inv[i]).for_each(|(d, s)| *d ^= *s);
+                    }
+                }
+                for (j, m) in masks.iter_mut().enumerate() {
+                    for x in 0..w {
+                        let s = j * w + x;
+                        if comb[s / 64] >> (s % 64) & 1 == 1 {
+                            m[l] |= 1 << x;
+                        }
+                    }
+                }
+            }
+            out.extend_from_slice(&masks);
+        }
+        Some(out)
     }
 }
 
@@ -630,41 +678,16 @@ impl Plan {
             .saturating_mul(std::mem::size_of::<usize>())
             .saturating_add(want.saturating_mul(w).saturating_mul(k * w * 2))
     }
+}
 
-    fn bytes_now(&self) -> usize {
+impl CachedPlan for Plan {
+    fn size(&self) -> usize {
         Plan::bytes(self.k, self.want.len(), self.w)
     }
 }
 
-struct Plans {
-    plans: Vec<Plan>,
-    bytes: usize,
-}
-
-impl Plans {
-    /// Index of the plan for `(codec, have, want)`, built on first use (LRU order, bounded size).
-    fn get(&mut self, c: &BitCodec, have: Have<'_>, want: &[usize]) -> Result<usize, DecodeError> {
-        if let Some(i) = self.plans.iter().position(|p| p.matches(c, have, want)) {
-            let plan = self.plans.remove(i);
-            self.plans.push(plan);
-        } else {
-            let plan = c.plan(have, want)?;
-            let bytes = Plan::bytes(c.k, want.len(), c.w);
-            while self.plans.len() == PLAN_COUNT || self.bytes + bytes > PLAN_BYTES {
-                let evicted = self.plans.remove(0);
-                self.bytes -= evicted.bytes_now();
-            }
-            self.bytes += bytes;
-            self.plans.push(plan);
-        }
-        Ok(self.plans.len() - 1)
-    }
-}
-
 thread_local! {
-    static DECODE_PLANS: std::cell::RefCell<Plans> = std::cell::RefCell::new(Plans {
-        plans: Vec::with_capacity(PLAN_COUNT), bytes: 0,
-    });
+    static DECODE_PLANS: std::cell::RefCell<PlanCache<Plan>> = std::cell::RefCell::new(PlanCache::new());
 }
 
 #[cfg(test)]

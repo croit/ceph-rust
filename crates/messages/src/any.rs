@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -6,6 +6,7 @@
 //! [`Message`] enum + type-id dispatch.
 
 use crate::header::Header2;
+use crate::msg::Message as _;
 use crate::msg::Segments;
 use crate::*;
 use bytes::Bytes;
@@ -40,6 +41,12 @@ crate::message_enum! {
         MCommandReply => MCommandReply,
         MOSDDedupList => MOSDDedupList,
         MOSDDedupListReply => MOSDDedupListReply,
+        MOSDDedupProbe => MOSDDedupProbe,
+        MOSDDedupProbeReply => MOSDDedupProbeReply,
+        MOSDDedupConvert => MOSDDedupConvert,
+        MOSDDedupConvertReply => MOSDDedupConvertReply,
+        MOSDDedupResolve => MOSDDedupResolve,
+        MOSDDedupResolveReply => MOSDDedupResolveReply,
         MOSDMap => MOSDMap,
         MMonGetOSDMap => MMonGetOSDMap,
         MOSDBoot => MOSDBoot,
@@ -102,10 +109,23 @@ fn decode_inner(
     shared: Option<&Bytes>,
     shared_front: Option<&Bytes>,
 ) -> Result<Message> {
+    // a PROBE answer's data (a whole object) stays a reference to the received buffer
+    if h.ty == MOSDDedupProbeReply::MSG_TYPE
+        && let Some(b) = shared
+    {
+        return MOSDDedupProbeReply::decode_shared(h.version, front, b)
+            .map(Message::MOSDDedupProbeReply);
+    }
     Message::decode_known(h.ty, h.version, front, middle, data).unwrap_or_else(|| {
-        // a large front (PG messages carrying payload in it, e.g. legacy EC sub-writes) stays a reference to the rx
-        // buffer: one spliced run, read through `Segments::front_bytes` / `front_shared`
-        let shared_front = shared_front.filter(|f| f.len() >= SHARED_FRONT_MIN);
+        // The front stays a reference to the receive buffer: when it is large enough to matter on its own (PG messages
+        // carrying payload in it, e.g. legacy EC sub-writes), or when the frame's data segment already keeps that
+        // buffer alive, so the reference retains nothing the message does not retain anyway (an ordinary client op, a
+        // PG or replication message: the typed decoder then reads the front through `Segments::front_bytes` /
+        // `front_shared` without a copy). An empty front stays inline bytes; without a data segment, a small front is
+        // copied so the receive buffer can be released.
+        let shared_front = shared_front.filter(|f| {
+            f.len() >= SHARED_FRONT_MIN || (shared.is_some_and(|d| !d.is_empty()) && !f.is_empty())
+        });
         Ok(Message::Unknown {
             ty: h.ty,
             version: h.version,
@@ -157,10 +177,11 @@ pub fn decode_with_header_shared(
     decode_with_header_inner(h, front, middle, data, Some(data), None)
 }
 
-/// Unknown types keep a front of at least this many bytes by reference ([`decode_with_header_owned`]).
+/// Unknown types keep a front of at least this many bytes by reference; a smaller front is a reference too when the
+/// data segment already keeps the frame's buffer alive ([`decode_with_header_owned`]).
 pub const SHARED_FRONT_MIN: usize = 64 * 1024;
 
-/// [`decode_with_header_shared`] that also keeps a large front of an unknown type by reference (no copy).
+/// [`decode_with_header_shared`] that also keeps the front of an unknown type by reference (no copy).
 pub fn decode_with_header_owned(
     h: &Header2,
     front: &Bytes,

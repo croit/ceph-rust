@@ -145,6 +145,37 @@ fn degraded_write_parks_unless_backoff_on_degraded() {
     }
 }
 
+/// spec replication.md 6.7: an op that parks on an unreadable or degraded object starts that object's recovery first
+/// (one direct per-object start), for a read of our own missing object and for a write-ordered request on a degraded
+/// one.
+#[test]
+fn a_parked_op_starts_its_object_recovery_first() {
+    let mut pg = TPg::new();
+    pg.missing.insert(head("o"));
+    let mut eng = engine(&pg);
+    let mut outs = run(&mut pg, &mut eng, 1, 1, client(7), read_req(b"o"));
+    assert!(reply_of(&mut outs, 1, 1).is_none());
+    assert_eq!(eng.parked_len(), 1, "the read waits on the object");
+    assert_eq!(
+        pg.started,
+        vec![head("o")],
+        "the blocked read's object starts its recovery before the wait"
+    );
+
+    let mut pg = TPg::new();
+    pg.degraded.insert(head("w"));
+    let mut eng = engine(&pg);
+    let write = mkop(b"w", vec![OsdOp::write(0, b"x".to_vec())]);
+    let mut outs = run(&mut pg, &mut eng, 1, 1, client(7), write);
+    assert!(reply_of(&mut outs, 1, 1).is_none());
+    assert_eq!(eng.parked_len(), 1, "the write waits on the object");
+    assert_eq!(
+        pg.started,
+        vec![head("w")],
+        "the degraded write's object starts its recovery before the wait"
+    );
+}
+
 #[test]
 fn a_parked_object_lookup_does_not_walk_the_parked_set() {
     // every arriving op asks whether its object is parked: one lookup in the per-object index, never a scan over all

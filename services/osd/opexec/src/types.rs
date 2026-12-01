@@ -5,10 +5,11 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Plain data types shared by the executor and the engine.
 
-use denc::types::{EntityAddr, EntityName, Hobject, OsdReqId, SpgT, UTime};
+use denc::types::{EntityAddr, EntityName, Hobject, OsdReqId, SpgT, Time, UTime};
 use opwire::OpInfo;
 use peering::WriteEntry;
 use replwire::{ObjectInfo, SnapContext, SnapSet};
+use std::sync::Arc;
 
 /// Per-request limits (client-ops.md s3.8). Defaults = the classic option defaults; the OSD sets them from its config
 /// (`osd_max_*`, see [`Limits`] field docs) at start and on every config change.
@@ -87,6 +88,8 @@ pub struct ObjState {
     /// The store holds a `snapset` attribute equal to `ss` (read by `load_state` or written by the last write): a write
     /// that leaves the snapset as it is does not set the attribute again.
     pub ss_stored: bool,
+    /// Dedup linking (doc/spec/dedup-linking.md 8): the head's link attr while its data lives in a master.
+    pub link: Option<opwire::dedup_link::LinkAttr>,
 }
 
 impl ObjState {
@@ -95,9 +98,66 @@ impl ObjState {
     }
 }
 
+/// The object state an execution starts from: owned, or — for a read on a hot object — the object-state cache's
+/// immutable entry, shared with every other reader of the object (adr 0160 D5). A read only borrows it (`Exec::pre` is
+/// a reference and the object info stays a `Cow::Borrowed`), a write materializes an owned state before it takes the
+/// object info over. Nothing crosses cores: the cache and its owners live in the PG core's engine.
+// A cached read shares `ObjState`; the owned form is what a store load, a write or an in-flight write's state gives. The
+// enum is moved once per execution: a box would add an allocation on the paths that materialize it (per write), which is
+// what this type exists to avoid.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the owned state adds an allocation per write, the paths this type optimizes"
+)]
+#[derive(Debug, Clone)]
+pub enum PreState {
+    Owned(ObjState),
+    Shared(Arc<ObjState>),
+}
+
+impl Default for PreState {
+    fn default() -> Self {
+        PreState::Owned(ObjState::default())
+    }
+}
+
+impl PreState {
+    /// The owned state, converting a shared one where there is no other owner (the cache entry was taken out), else by
+    /// copying it (a write).
+    pub fn into_owned(self) -> ObjState {
+        match self {
+            PreState::Owned(s) => s,
+            PreState::Shared(a) => Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()),
+        }
+    }
+
+    /// The owned state of this execution, for the one caller that may change it (the plain overwrite).
+    pub fn materialize(&mut self) -> &mut ObjState {
+        if matches!(self, PreState::Shared(_)) {
+            let s = std::mem::take(self);
+            *self = PreState::Owned(s.into_owned());
+        }
+        match self {
+            PreState::Owned(s) => s,
+            // the other arm was replaced above
+            PreState::Shared(_) => unreachable!(),
+        }
+    }
+}
+
+impl std::ops::Deref for PreState {
+    type Target = ObjState;
+    fn deref(&self) -> &ObjState {
+        match self {
+            PreState::Owned(s) => s,
+            PreState::Shared(a) => a,
+        }
+    }
+}
+
 /// Everything the executor needs to know about one message.
 #[derive(Debug, Clone)]
-pub struct Msg {
+pub struct Msg<'a> {
     pub spg: SpgT,
     /// This authenticated single plain READ was admitted for placement; ask
     /// the store for verified block CRCs. The transport still owns its grant.
@@ -112,9 +172,9 @@ pub struct Msg {
     pub snapc: SnapContext,
     pub reqid: OsdReqId,
     /// Client mtime (0 = unset).
-    pub mtime: UTime,
+    pub mtime: Time,
     /// OSD wall clock.
-    pub now: UTime,
+    pub now: Time,
     pub caller: Caller,
     /// Version the next log entry would get.
     pub at_version: denc::types::Eversion,
@@ -130,8 +190,8 @@ pub struct Msg {
     /// The local store has no room for this write beyond its reserves: a mutating message that is not a pure shrink
     /// is answered -ENOSPC (plain reply, no log entry; ADR 0021 amendment 6).
     pub no_room: bool,
-    /// Snaps the osdmap says are removed (client snapc is filtered, s5.7 step 1).
-    pub removed_snaps: Vec<(u64, u64)>,
+    /// Snaps the osdmap says are removed (client snapc is filtered, s5.7 step 1; a ROLLBACK resolves through it).
+    pub removed_snaps: crate::snap::RemovedSnaps<'a>,
     /// Erasure-coded pool (primary role): WRITEFULL replaces the object (truncate to 0, then write), the form append-only
     /// EC pools accept.
     pub ec_pool: bool,
@@ -142,6 +202,22 @@ pub struct Msg {
     pub require_osd_release: u8,
     /// Source object fetched for a copy-from / copy-from2 op of this message (engine, before execution).
     pub copy: Option<std::sync::Arc<CopySrc>>,
+    /// A dedup linking call of the OSD (link.rs), not a client message: the epoch the PG's current interval started at.
+    pub link_since: Option<u32>,
+    /// A dedup linking call on an EC PG whose up and acting OSDs all advertise the EC link feature
+    /// ([`crate::Env::ec_link_peers`]); `false` otherwise.
+    pub link_ec: bool,
+    /// A transaction or read of the engine's own DEDUP on its master (engine/dedup.rs), not a client message.
+    pub dedup_internal: bool,
+    /// Dedup linking (engine/linkserve.rs, doc/spec/dedup-linking.md 8): the master's bytes fetched for this message
+    /// of a linked head. Data reads of the linked head are served from it; one it does not cover fails -EIO (a linked
+    /// object's data is never read from the store, where it is zeros).
+    pub link: Option<std::sync::Arc<LinkData>>,
+    /// The message replaces the linked head's content (WRITEFULL first, no reader, no clone): its own txn drops the
+    /// link attr.
+    pub unlink: bool,
+    /// The engine's promote of a linked head (`LINK_PROMOTE`), not a client message: failures get a plain answer.
+    pub promote: bool,
     /// Osdmap values object classes read for this message's pool (default for a message without a CALL op).
     pub cls_map: ClsMap,
 }
@@ -157,6 +233,9 @@ pub struct EcCaps {
     pub requires_aligned_append: bool,
     /// `required_alignment` of an append-only EC pool: the pool's stripe width (0 = no offset alignment rule).
     pub required_alignment: u64,
+    /// Data and coding chunks of the pool's code (0 = not known).
+    pub k: u32,
+    pub m: u32,
 }
 
 /// Osdmap values object classes read (spec cls_journal.md, append): `journal.append` pads to the allocation unit only
@@ -169,6 +248,58 @@ pub struct ClsMap {
     pub pool_stripe_width: u64,
 }
 
+/// Bytes of a linked object fetched from its master for one message (engine/linkserve.rs): the link they belong to
+/// and windows of the object's data, each the concatenation of its pieces (shared buffers of the master's reply).
+#[derive(Debug, Default)]
+pub struct LinkData {
+    pub link: opwire::dedup_link::LinkAttr,
+    pub windows: Vec<LinkWindow>,
+}
+
+/// `len` bytes from object offset `off`: the pieces in order, each with its crc32c (seed `!0`) when known.
+#[derive(Debug, Default)]
+pub struct LinkWindow {
+    pub off: u64,
+    pub len: u64,
+    pub pieces: Vec<(bytes::Bytes, Option<u32>)>,
+}
+
+impl LinkData {
+    /// Bytes `[off, off + len)` by reference (slices of the pieces; a crc stays with a piece taken whole); `None` when
+    /// no window covers the range.
+    pub fn read(&self, off: u64, len: u64) -> Option<Vec<(bytes::Bytes, Option<u32>)>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let end = off.checked_add(len)?;
+        let w = self
+            .windows
+            .iter()
+            .find(|w| w.off <= off && end <= w.off + w.len)?;
+        let mut skip = (off - w.off) as usize;
+        let mut left = len as usize;
+        let mut out = Vec::new();
+        for (b, c) in &w.pieces {
+            if left == 0 {
+                break;
+            }
+            if skip >= b.len() {
+                skip -= b.len();
+                continue;
+            }
+            let n = (b.len() - skip).min(left);
+            out.push(if skip == 0 && n == b.len() {
+                (b.clone(), *c)
+            } else {
+                (b.slice(skip..skip + n), None)
+            });
+            left -= n;
+            skip = 0;
+        }
+        (left == 0).then_some(out)
+    }
+}
+
 /// A fully fetched copy source (copy.md): what `copy-from` writes into the destination.
 #[derive(Debug, Clone, Default)]
 pub struct CopySrc {
@@ -176,7 +307,8 @@ pub struct CopySrc {
     pub mtime: UTime,
     /// User xattrs (names without the store `_` prefix).
     pub attrs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
-    pub data: Vec<u8>,
+    /// The source's data (single-chunk copy): shared with the source reply, moved into the write without a copy.
+    pub data: bytes::Bytes,
     pub omap_header: Vec<u8>,
     pub omap: Vec<(Vec<u8>, Vec<u8>)>,
     /// truncate_seq / truncate_size to store: the client's (copy-from2 TRUNCATE_SEQ) else the source's.
@@ -222,6 +354,14 @@ pub enum Effect {
         /// legacy short form: ack all watches of the caller
         legacy: bool,
     },
+    /// Dedup linking (link.rs): delete the dedup record `key` (`Env::dedup_record_del`) when the message completes.
+    /// `answer` = index of the op whose outdata answer becomes -EAGAIN when the deletion is not possible right now (a
+    /// fence must not be reported before it holds); `None` = a best-effort cleanup (a stale record is harmless).
+    DedupRecordDel {
+        key: Vec<u8>,
+        incarnation: u64,
+        answer: Option<usize>,
+    },
 }
 
 /// What happens to the message after execution.
@@ -251,6 +391,13 @@ pub struct WritePlan {
     /// Store room the transaction needs ([`replwire::Transaction::room_cost`]: payload bytes, tree entries set or
     /// removed); set only for growing writes whose cost the request does not show (cls calls), (0, 0) otherwise.
     pub room: (u64, u64),
+    /// Candidate for a deferred dedup record of a whole-object write (doc/spec/dedup-collection.md 13), queued by the
+    /// primary once the write is durable.
+    pub cand: Option<peering::DedupCand>,
+    /// Signed change of the PG's `num_bytes` (the head's size plus the clones' unique bytes) and `num_object_clones`
+    /// this write causes, after minus before (spec replication.md 5.4 "Stats of clones"). Applied once per accepted
+    /// write.
+    pub stat: replwire::snap::StatDelta,
 }
 
 /// Executor result.

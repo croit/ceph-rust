@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Header-time admission (`Decoder::set_gate`, doc/design/memory-envelope.md G1): a MESSAGE frame whose preamble is
@@ -437,7 +437,7 @@ fn an_alone_frame_is_decided_at_its_preamble() {
     d.set_gate(Some(gate.clone()));
     d.set_data_probe(Some(probe(MB as u64, false)));
     // another frame holds half the pool: the 4 MiB frame waits at its front, no byte of it is charged
-    let hog = gate.admit(MB, false, &mut None).unwrap();
+    let hog = gate.admit(MB, false, &mut None, 0).unwrap();
     d.feed(&w);
     assert!(d.poll_owned().unwrap().is_none());
     assert!(d.awaiting_credit(), "the front waits for the empty pool");

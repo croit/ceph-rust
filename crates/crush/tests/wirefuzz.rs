@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Wire-fuzz robustness tests for the CRUSH map codec (AGENTS.md wire-fuzz goal, target 4).
@@ -30,106 +30,17 @@
 //! start from valid encodings (the crate's own `CrushMap::encode`) and disturb them.
 //!
 //! Default case count is small (this crate's wirefuzz tests finish in < 20 s in debug);
-//! `WIREFUZZ_CASES` raises it for long runs (lab/wirefuzz-long.sh).
+//! `WIREFUZZ_CASES` raises it for long runs (internal/wirefuzz-long.sh).
 
 use crush::codec;
 use crush::{Bucket, BucketKind, ChooseArg, ChooseArgs, CrushMap, Rule, Step, Tunables};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
-
-/// Case count: 256 by default, `WIREFUZZ_CASES` raises it for long runs.
-fn cases() -> u32 {
-    std::env::var("WIREFUZZ_CASES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(256)
-}
-
-/// The proptest! block below shares this case-count config.
-fn cfg() -> ProptestConfig {
-    ProptestConfig::with_cases(cases())
-}
-
-/// Arbitrary bytes, biased short (decoders must fail fast, not grind).
-fn bytes() -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(any::<u8>(), 0..2048)
-}
+use wirefuzz_kit::{apply, bytes, cfg, mutation};
 
 /// Short, non-empty names: the name-map reader treats a zero length prefix as the legacy
 /// 64-bit-key form, so roundtrippable maps carry no empty names.
 const NAME: &str = r"[a-z0-9.]{1,12}";
-
-/// Extreme values written into a u32 length field.
-#[derive(Clone, Copy, Debug)]
-enum LenExtreme {
-    Zero,
-    Max,
-    IMin,
-    MinusOne,
-    PlusOne,
-}
-
-/// One local mutation of a valid encoding.
-#[derive(Clone, Copy, Debug)]
-enum Mutation {
-    Flip(usize, u8),
-    Delete(usize),
-    Insert(usize, u8),
-    Len(usize, LenExtreme),
-}
-
-fn mutation() -> impl Strategy<Value = Mutation> {
-    prop_oneof!(
-        (0usize..512, any::<u8>()).prop_map(|(p, b)| Mutation::Flip(p, b)),
-        (0usize..512).prop_map(Mutation::Delete),
-        (0usize..=512, any::<u8>()).prop_map(|(p, b)| Mutation::Insert(p, b)),
-        (0usize..512, 0..5usize).prop_map(|(p, i)| {
-            Mutation::Len(
-                p,
-                match i {
-                    0 => LenExtreme::Zero,
-                    1 => LenExtreme::Max,
-                    2 => LenExtreme::IMin,
-                    3 => LenExtreme::MinusOne,
-                    _ => LenExtreme::PlusOne,
-                },
-            )
-        })
-    )
-}
-
-fn apply(enc: &[u8], m: &Mutation) -> Vec<u8> {
-    let mut v = enc.to_vec();
-    match m {
-        Mutation::Flip(p, b) => {
-            if !v.is_empty() {
-                let i = *p % v.len();
-                v[i] = *b;
-            }
-        }
-        Mutation::Delete(p) => {
-            if *p < v.len() {
-                v.remove(*p);
-            }
-        }
-        Mutation::Insert(p, b) => v.insert((*p).min(v.len()), *b),
-        Mutation::Len(p, x) if v.len() >= 4 => {
-            let p = (*p).min(v.len() - 4);
-            let cur = u32::from_le_bytes(v[p..p + 4].try_into().unwrap());
-            let val = match x {
-                LenExtreme::Zero => 0,
-                LenExtreme::Max => u32::MAX,
-                LenExtreme::IMin => i32::MIN as u32,
-                LenExtreme::MinusOne => cur.wrapping_sub(1),
-                LenExtreme::PlusOne => cur.wrapping_add(1),
-            };
-            v[p..p + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        _ => {}
-    }
-    v
-}
 
 // ---- value strategies ------------------------------------------------------
 

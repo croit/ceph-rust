@@ -16,7 +16,7 @@ use cls::rgw_gc::{
     GcChain, GcObj, GcObjInfo, ListOp as GcListOp, ListRet as GcListRet, SetEntryOp,
 };
 use common::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 use denc::{Encode, Encoder};
 
 #[test]
@@ -268,7 +268,8 @@ fn gc_set_entry_writes_name_and_time_index_and_reschedules() {
     let mut s = MemStore::new();
     let now = s.env.now;
     gc_set(&mut s, "tagA", 100);
-    let tk = time_key(now.sec + 100, now.nsec);
+    let at = |secs: i64| Time::new(now.sec + secs, now.nsec).to_wire();
+    let tk = time_key(at(100).sec, now.nsec);
     assert_eq!(keys_of(&s), vec!["0_tagA".to_string(), tk.clone()]);
     let a = s.omap_get(GC, "0_tagA").unwrap().to_vec();
     assert_eq!(a, s.omap_get(GC, &tk).unwrap());
@@ -279,13 +280,13 @@ fn gc_set_entry_writes_name_and_time_index_and_reschedules() {
             stored.time,
             stored.chain.objs.len()
         ),
-        ("tagA", UTime::new(now.sec + 100, now.nsec), 2)
+        ("tagA", at(100), 2)
     );
     // setting again moves the time key
     gc_set(&mut s, "tagA", 500);
     assert_eq!(
         keys_of(&s),
-        vec!["0_tagA".to_string(), time_key(now.sec + 500, now.nsec)]
+        vec!["0_tagA".to_string(), time_key(at(500).sec, now.nsec)]
     );
     // defer: unknown tag -> ENOENT; known -> rescheduled with the stored chain
     let df = |tag: &str, secs| {
@@ -298,7 +299,7 @@ fn gc_set_entry_writes_name_and_time_index_and_reschedules() {
     ok(&mut s, GC, "rgw", "gc_defer_entry", &df("tagA", 7));
     assert_eq!(
         keys_of(&s),
-        vec!["0_tagA".to_string(), time_key(now.sec + 7, now.nsec)]
+        vec!["0_tagA".to_string(), time_key(at(7).sec, now.nsec)]
     );
     assert_eq!(
         d::<GcObjInfo>(s.omap_get(GC, "0_tagA").unwrap())
@@ -314,10 +315,10 @@ fn gc_list_expiry_paging_and_remove() {
     let mut s = MemStore::new();
     let now = s.env.now;
     for (i, secs) in [10u32, 20, 30, 1000].iter().enumerate() {
-        s.env.now = UTime::new(now.sec, i as u32); // distinct nsec: distinct time keys
+        s.env.now = Time::new(now.sec, u32::try_from(i).unwrap_or(0)); // distinct nsec: distinct time keys
         gc_set(&mut s, &format!("t{i}"), *secs);
     }
-    s.env.now = UTime::new(now.sec + 35, 0);
+    s.env.now = Time::new(now.sec + 35, 0);
     // expired only: the first three; the name index ("0_...") is never listed
     let l = gc_list(&mut s, "", 0, true);
     let tags: Vec<&str> = l

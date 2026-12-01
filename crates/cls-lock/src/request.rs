@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Input payloads of the seven cls `lock` methods (spec 9.3).
@@ -7,7 +7,9 @@
 //! bytes; an envelope is `u8 version 1, u8 compat 1, u32 body length`. All
 //! lengths are checked before any payload is allocated.
 
-use denc::types::EntityName;
+use crate::wire::{AssertOp, BreakOp, GetInfoOp, LockOp, SetCookieOp, UnlockOp};
+use denc::Encode;
+use denc::types::{EntityName, UTime};
 
 /// The class name of every method.
 pub const CLASS: &[u8] = b"lock";
@@ -165,16 +167,8 @@ impl Request<'_> {
     /// Encode the payload. The lengths were checked by [`Self::payload_len`]
     /// before the payload is allocated.
     pub fn encode(&self) -> Result<Vec<u8>, TooLong> {
-        let total = self.payload_len()?;
-        if total == 0 {
-            return Ok(Vec::new());
-        }
-        let body = total - 6;
-        let mut out = Vec::with_capacity(total);
-        out.push(1);
-        out.push(1);
-        out.extend_from_slice(&(body as u32).to_le_bytes());
-        match *self {
+        self.payload_len()?;
+        let encoded = match *self {
             Self::Lock {
                 name,
                 kind,
@@ -184,66 +178,66 @@ impl Request<'_> {
                 duration_sec,
                 duration_nsec,
                 flags,
-            } => {
-                field(&mut out, name);
-                out.push(kind);
-                field(&mut out, cookie);
-                field(&mut out, tag);
-                field(&mut out, description);
-                out.extend_from_slice(&duration_sec.to_le_bytes());
-                out.extend_from_slice(&duration_nsec.to_le_bytes());
-                out.push(flags);
+            } => LockOp {
+                name: name.to_vec(),
+                ty: kind,
+                cookie: cookie.to_vec(),
+                tag: tag.to_vec(),
+                description: description.to_vec(),
+                duration: UTime::new(duration_sec, duration_nsec),
+                flags,
             }
-            Self::Unlock { name, cookie } => {
-                field(&mut out, name);
-                field(&mut out, cookie);
+            .encode_to_vec(),
+            Self::Unlock { name, cookie } => UnlockOp {
+                name: name.to_vec(),
+                cookie: cookie.to_vec(),
             }
+            .encode_to_vec(),
             Self::Break {
                 name,
                 locker,
                 cookie,
-            } => {
-                field(&mut out, name);
-                out.push(locker.ty);
-                out.extend_from_slice(&locker.num.to_le_bytes());
-                field(&mut out, cookie);
+            } => BreakOp {
+                name: name.to_vec(),
+                locker,
+                cookie: cookie.to_vec(),
             }
-            Self::GetInfo { name } => field(&mut out, name),
-            Self::List => unreachable!("list_locks has no payload"),
+            .encode_to_vec(),
+            Self::GetInfo { name } => GetInfoOp {
+                name: name.to_vec(),
+            }
+            .encode_to_vec(),
+            Self::List => return Ok(Vec::new()),
             Self::Assert {
                 name,
                 kind,
                 cookie,
                 tag,
-            } => {
-                field(&mut out, name);
-                out.push(kind);
-                field(&mut out, cookie);
-                field(&mut out, tag);
+            } => AssertOp {
+                name: name.to_vec(),
+                ty: kind,
+                cookie: cookie.to_vec(),
+                tag: tag.to_vec(),
             }
+            .encode_to_vec(),
             Self::SetCookie {
                 name,
                 kind,
                 cookie,
                 tag,
                 new_cookie,
-            } => {
-                field(&mut out, name);
-                out.push(kind);
-                field(&mut out, cookie);
-                field(&mut out, tag);
-                field(&mut out, new_cookie);
+            } => SetCookieOp {
+                name: name.to_vec(),
+                ty: kind,
+                cookie: cookie.to_vec(),
+                tag: tag.to_vec(),
+                new_cookie: new_cookie.to_vec(),
             }
-        }
-        debug_assert_eq!(out.len(), total);
-        Ok(out)
+            .encode_to_vec(),
+        };
+        // The lengths of every field were checked above; a failure here is the same overflow.
+        encoded.map_err(|_| TooLong)
     }
-}
-
-/// Append one `str` field; the caller checked the length.
-fn field(out: &mut Vec<u8>, value: &[u8]) {
-    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
-    out.extend_from_slice(value);
 }
 
 #[cfg(test)]

@@ -25,6 +25,15 @@ struct NoWrite(SimDev);
 
 impl BlockDev for NoWrite {
     type Buf = <SimDev as BlockDev>::Buf;
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn note_pass(&mut self, now: u64) {
+        self.0.note_pass(now);
+    }
+    fn oldest_in_flight(&self) -> Option<store::dev::OldestIo> {
+        self.0.oldest_in_flight()
+    }
     fn geometry(&self) -> Geometry {
         self.0.geometry()
     }
@@ -49,8 +58,8 @@ impl BlockDev for NoWrite {
     fn alloc_buf_ram_uninit(&mut self, len: usize) -> Self::Buf {
         self.0.alloc_buf_ram_uninit(len)
     }
-    fn trim_ram(&mut self) {
-        self.0.trim_ram()
+    fn trim_ram(&mut self, consumer: u32, budget: u64) {
+        self.0.trim_ram(consumer, budget)
     }
     fn view_buf(&mut self, data: &bytes::Bytes) -> Option<Self::Buf> {
         self.0.view_buf(data)
@@ -151,7 +160,8 @@ fn build(dir: &Path) -> (SimDisk, Vec<Export>) {
     for seed in [3, 0, 1, 2, 4] {
         make_pg(&r, spg(1, seed), 4);
     }
-    r.ad.with_store(|s| s.checkpoint()).unwrap();
+    r.ad.with_store(|s| s.checkpoint(&store::Mounting::for_tests()))
+        .unwrap();
     let o = run(&mut r, &["--op", "remove", "--pgid", "1.4", "--force"], b"");
     assert_eq!(o.code, 0, "remove 1.4: {}", o.err);
     // written after the last checkpoint: the next mount replays them
@@ -316,9 +326,14 @@ fn degraded_session(
         bits: 0,
         exist_ok: true,
     });
-    let e = ad.with_store(|s| s.commit(&t)).unwrap_err();
+    let e = ad
+        .with_store(|s| s.commit(&store::Mounting::for_tests(), &t))
+        .unwrap_err();
     assert!(e.to_string().contains("read-only"), "{e}");
-    assert!(ad.with_store(|s| s.checkpoint()).is_err());
+    assert!(
+        ad.with_store(|s| s.checkpoint(&store::Mounting::for_tests(),))
+            .is_err()
+    );
 
     drop(ad);
     drop(meta);

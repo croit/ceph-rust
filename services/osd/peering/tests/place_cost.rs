@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Cost of the control core's placement work at a map gate (adr 0639, `peering::place`) on an e9455-shaped map, per
+//! Cost of the control core's placement work at a map gate (adr 0639, `peering::place`) on an reference_host-shaped map, per
 //! map change: a full membership scan (restart, CRUSH / weight / OSD-set change) and the incremental `Mine::next` for
 //! the changes of normal operation, each followed by `arrivals` (what `place_moves` in the osd crate runs per gate).
 //!
-//! Map: 30 OSDs on 8 hosts (4 x 6 + 3 x 2), equal weights, jewel tunables; the pools of the e9455 stall-diag run:
+//! Map: 30 OSDs on 8 hosts (4 x 6 + 3 x 2), equal weights, jewel tunables; the pools of the reference_host stall-diag run:
 //! `.mgr` (1 PG, size 3), rbd metadata (8 PGs, size 3), replicated 1024 PGs size 3 (failure domain host), EC 512 PGs
 //! 4 positions (host), EC 256 PGs 11 positions (osd). EC rules as classic writes them (chooseleaf / choose tries).
 //!
@@ -38,7 +38,7 @@ fn host_of(o: i32) -> i32 {
     if o < 24 { o / 4 } else { 6 + (o - 24) / 3 }
 }
 
-fn e9455_map() -> OsdMap {
+fn reference_host_map() -> OsdMap {
     let mut m = OsdMap::default();
     m.epoch = 100;
     m.max_osd = OSDS;
@@ -133,10 +133,10 @@ fn gate(prev: &Mine, old: &OsdMap, new: &OsdMap, me: i32) -> (Mine, usize) {
 }
 
 #[test]
-#[ignore = "measurement: cargo test -p peering --release --test place_cost -- --ignored --nocapture"]
-fn gate_placement_cost_on_an_e9455_map() {
+#[ignore = "T4: measurement: cargo test -p peering --release --test place_cost -- --ignored --nocapture"]
+fn gate_placement_cost_on_an_reference_host_map() {
     let me = 0;
-    let base = e9455_map();
+    let base = reference_host_map();
     let mine = Mine::scan(&base, me, pools());
     assert!(
         mine.pgs.len() > 100,

@@ -11,7 +11,7 @@ use crate::intervals::PastIntervals;
 use denc::types::{Eversion, ShardId, Timespan};
 use denc::{BufMut, Decode, Decoder, Encode, Encoder, Result};
 
-/// PG feature bits advertised in notifies (`osd/pg_features.h`).
+/// PG feature bits advertised in notifies (the generic in-memory object cache).
 pub mod pg_features {
     /// pg_committed_to (PCT) support.
     pub const PCT: u64 = 1;

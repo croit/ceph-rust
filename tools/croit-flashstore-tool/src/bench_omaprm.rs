@@ -187,7 +187,8 @@ pub(crate) fn run(st: &mut St, a: &[String]) -> Result<(), String> {
     t.touch(c, &pgmeta(0));
     t.touch(c, &d);
     t.touch(c, &r);
-    st.commit(&t).map_err(|e| e.to_string())?;
+    st.commit(&store::Mounting::new(), &t)
+        .map_err(|e| e.to_string())?;
     let mut tok = 0u64;
     if phases.split(',').any(|p| p == "churn") {
         let t0 = Instant::now();

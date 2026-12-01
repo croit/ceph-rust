@@ -7,12 +7,14 @@
 //! the admin commands (`dump_op_traces`, `trace_summary`, `trace_reset`). Every entry is behind a one-word check at
 //! the call site (adr 0170-op-trace).
 use crate::backend::Backend;
+use crate::loglevel::{Subsys, dout};
 use crate::osd::Osd;
 use crate::tell::{EINVAL, Out, Res};
-use crate::trace::{self, Ev, Format};
+use crate::trace::{self, Ev};
 use crate::xcore::XMsg;
 use denc::types::EntityName;
 use opwire::MOSDOp;
+use outfmt::Format;
 use replwire::ReplMsg;
 use serde_json::{Value, json};
 
@@ -163,6 +165,13 @@ impl<B: Backend> Osd<B> {
 
     /// This core's part of a trace command.
     pub(crate) fn trace_query_local(&mut self, prefix: &str) -> (i32, Value) {
+        dout!(
+            self,
+            Subsys::Trace,
+            10,
+            "trace: {prefix} on core {}",
+            self.cl.spec.id
+        );
         match prefix {
             "trace_reset" => {
                 self.pg.tr.reset();
@@ -180,12 +189,10 @@ impl<B: Backend> Osd<B> {
         if prefix == "trace_reset" {
             return Self::ok(json!({"schema": 1, "reset": true}));
         }
-        let Some(f) = Format::parse(v.get("format").and_then(Value::as_str)) else {
-            return (
-                EINVAL,
-                "format: plain|json|json-pretty|jsonl".into(),
-                Out::default(),
-            );
+        // `dump_op_traces` takes jsonl; `trace_summary` refuses it below, as before
+        let f = match Self::cmd_format(v, prefix, true) {
+            Ok(f) => f,
+            Err(r) => return r,
         };
         let evs: Vec<Ev> = parts
             .iter()

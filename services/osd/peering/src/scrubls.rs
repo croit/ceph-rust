@@ -132,7 +132,9 @@ fn shard_bits(e: u32) -> u64 {
         (err::INFO_CORRUPT, S_INFO_CORRUPT),
         (err::SNAPSET_MISSING, S_SS_MISSING),
         (err::SNAPSET_CORRUPT, S_SS_CORRUPT),
-        (err::SIZE_INFO_MISMATCH | err::SIZE_MISMATCH, S_SIZE),
+        // only a shard size that disagrees with its own object_info; a size differing from the authoritative copy is
+        // the object-level `size_mismatch` (`obj_bits`), the shard itself has no error
+        (err::SIZE_INFO_MISMATCH, S_SIZE),
         (err::DATA_DIGEST_INFO_MISMATCH, S_DATA_DIGEST),
         (err::OMAP_DIGEST_INFO_MISMATCH, S_OMAP_DIGEST),
         (err::EC_HASH_MISMATCH, S_EC_HASH),
@@ -273,53 +275,57 @@ fn encode_snapset(h: &Hobject, errors: u64, clones: &[SnapId], missing: &[SnapId
     b
 }
 
-/// Page of encoded findings after `arg.start_after`. `None` = the start object is not in the list (stale cursor).
+/// Page of encoded findings after `arg.start_after`.
+/// The page order is the wire cursor's (`oid`, `namespace`, `snap`): an object that a re-scrub dropped since the previous
+/// page still has a defined place, so the cursor continues at the next entry instead of ending the listing.
 /// Report shard keys are scrub member keys (`primary` is ours); `who` names their `(osd, shard)`.
 pub fn ls(
     found: &[ObjReport],
     primary: i32,
     who: &dyn Fn(i32) -> (i32, i8),
     arg: &LsArg,
-) -> Option<Vec<Vec<u8>>> {
+) -> Vec<Vec<u8>> {
     let (name, nspace, snap) = &arg.start_after;
     let max = if arg.max_return == 0 {
         usize::MAX
     } else {
         arg.max_return as usize
     };
-    let is_start = |h: &Hobject| h.oid[..] == name[..] && h.nspace == *nspace && h.snap.0 == *snap;
     if arg.get_snapsets {
-        let recs = snap_records(found);
+        let mut recs = snap_records(found);
+        recs.sort_by(|a, b| cursor(&a.0).cmp(&cursor(&b.0)));
         let from = if name.is_empty() {
             0
         } else {
-            recs.iter().position(|r| is_start(&r.0))? + 1
+            recs.partition_point(|r| cursor(&r.0) <= (name.as_slice(), nspace.as_slice(), *snap))
         };
-        Some(
-            recs[from..]
-                .iter()
-                .take(max)
-                .map(|(h, e, c, m)| encode_snapset(h, *e, c, m))
-                .collect(),
-        )
+        recs[from..]
+            .iter()
+            .take(max)
+            .map(|(h, e, c, m)| encode_snapset(h, *e, c, m))
+            .collect()
     } else {
-        let objs: Vec<&ObjReport> = found
+        let mut objs: Vec<&ObjReport> = found
             .iter()
             .filter(|r| !r.shards.is_empty() || obj_bits(r) != 0)
             .collect();
+        objs.sort_by(|a, b| cursor(&a.soid).cmp(&cursor(&b.soid)));
         let from = if name.is_empty() {
             0
         } else {
-            objs.iter().position(|r| is_start(&r.soid))? + 1
+            objs.partition_point(|r| cursor(&r.soid) <= (name.as_slice(), nspace.as_slice(), *snap))
         };
-        Some(
-            objs[from..]
-                .iter()
-                .take(max)
-                .map(|r| encode_obj(r, primary, who))
-                .collect(),
-        )
+        objs[from..]
+            .iter()
+            .take(max)
+            .map(|r| encode_obj(r, primary, who))
+            .collect()
     }
+}
+
+/// Listing order of `scrub_ls` (its wire cursor): object name, namespace, snap.
+fn cursor(h: &Hobject) -> (&[u8], &[u8], u64) {
+    (h.oid.as_slice(), h.nspace.as_slice(), h.snap.0)
 }
 
 /// `scrub_ls_result_t`.
@@ -420,6 +426,32 @@ mod tests {
         assert_eq!(shard_bits(err::EC_SIZE_MISMATCH), S_EC_SIZE);
     }
 
+    /// `shard_info.err` of `osd` in an encoded `inconsistent_obj_wrapper` (the struct after the shard id's).
+    fn shard_errors(b: &[u8], osd: i32) -> u64 {
+        let key = [&[1u8, 1, 5, 0, 0, 0][..], &osd.to_le_bytes(), &[0xff]].concat();
+        let p = b
+            .windows(key.len())
+            .position(|w| w == key)
+            .expect("shard in the wrapper")
+            + key.len();
+        assert_eq!(&b[p..p + 2], &[3, 3], "the shard info follows its id");
+        u64::from_le_bytes(b[p + 6..p + 14].try_into().unwrap())
+    }
+
+    /// Two shards of different size with matching object_info: `size_mismatch` is the object's, never the shard's.
+    #[test]
+    fn cross_shard_size_mismatch_is_object_level_only() {
+        let r = rep("m", &[(1, err::SIZE_MISMATCH)], 0);
+        assert_eq!((r.info[&0].size, r.info[&1].size), (4, 3));
+        let b = encode_obj(&r, 0, &|o| (o, -1));
+        assert_eq!(u64::from_le_bytes(b[6..14].try_into().unwrap()), O_SIZE);
+        assert_eq!(shard_errors(&b, 0), 0);
+        assert_eq!(shard_errors(&b, 1), 0);
+        // the shard bit means "the size differs from this shard's own object_info"
+        assert_eq!(shard_bits(err::SIZE_INFO_MISMATCH), S_SIZE);
+        assert_eq!(shard_bits(err::SIZE_MISMATCH), 0);
+    }
+
     #[test]
     fn object_page_and_bits() {
         let found = vec![
@@ -431,7 +463,7 @@ mod tests {
             rep("b", &[(1, err::MISSING)], 0),
             rep("c", &[], 0), // nothing to list
         ];
-        let all = ls(&found, 0, &|o| (o, -1), &arg("", false, 0)).unwrap();
+        let all = ls(&found, 0, &|o| (o, -1), &arg("", false, 0));
         assert_eq!(all.len(), 2);
         // first record: obj errors = data digest (1<<4) | size (1<<6)
         let v = &all[0];
@@ -440,28 +472,52 @@ mod tests {
             u64::from_le_bytes(v[6..14].try_into().unwrap()),
             (1 << 4) | (1 << 6)
         );
-        // pagination: after "a" only "b"; unknown cursor = None
-        let p = ls(&found, 0, &|o| (o, -1), &arg("a", false, 0)).unwrap();
+        // pagination: after "a" only "b"
+        let p = ls(&found, 0, &|o| (o, -1), &arg("a", false, 0));
         assert_eq!(p.len(), 1);
         assert_eq!(p[0], all[1]);
-        assert_eq!(
-            ls(&found, 0, &|o| (o, -1), &arg("a", false, 1))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(ls(&found, 0, &|o| (o, -1), &arg("zzz", false, 0)).is_none());
+        assert_eq!(ls(&found, 0, &|o| (o, -1), &arg("a", false, 1)).len(), 1);
+        assert!(ls(&found, 0, &|o| (o, -1), &arg("zzz", false, 0)).is_empty());
         // max_return
-        assert_eq!(
-            ls(&found, 0, &|o| (o, -1), &arg("", false, 1))
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(ls(&found, 0, &|o| (o, -1), &arg("", false, 1)).len(), 1);
         // result wrapper: interval + count
         let r = encode_result(5, &all);
         assert_eq!(u32::from_le_bytes(r[6..10].try_into().unwrap()), 5);
         assert_eq!(u32::from_le_bytes(r[10..14].try_into().unwrap()), 2);
+    }
+
+    /// The `oid` of an encoded wrapper (the object id sits right behind the 8-byte object errors).
+    fn oid(b: &[u8]) -> &[u8] {
+        let n = u32::from_le_bytes(b[20..24].try_into().unwrap()) as usize;
+        &b[24..24 + n]
+    }
+
+    /// A cursor object that a re-scrub dropped since the previous page: the listing continues at the next entry
+    /// instead of ending (a client would miss the rest of the findings).
+    #[test]
+    fn cursor_not_in_the_list_continues_at_the_next_entry() {
+        let found = vec![
+            rep("a", &[(1, err::MISSING)], 0),
+            rep("c", &[(1, err::MISSING)], 0),
+            rep("e", &[(1, err::MISSING)], 0),
+        ];
+        let names = |v: &[Vec<u8>]| -> Vec<Vec<u8>> { v.iter().map(|b| oid(b).to_vec()).collect() };
+        // "b" is not in the list: the page continues at the next entry in the cursor order
+        let page = ls(&found, 0, &|o| (o, -1), &arg("b", false, 0));
+        assert_eq!(names(&page), [b"c".to_vec(), b"e".to_vec()]);
+        assert_eq!(
+            names(&ls(&found, 0, &|o| (o, -1), &arg("d", false, 0))),
+            [b"e".to_vec()]
+        );
+        // a cursor at the end leaves an empty page (not the whole list again)
+        assert!(ls(&found, 0, &|o| (o, -1), &arg("zzz", false, 0)).is_empty());
+        // snapsets page by the same cursor (the head object)
+        let mut h1 = rep("a", &[], oerr::CLONE_MISSING);
+        h1.missing_clones = vec![SnapId(1)];
+        let mut h2 = rep("c", &[], oerr::CLONE_MISSING);
+        h2.missing_clones = vec![SnapId(1)];
+        let spage = ls(&[h1, h2], 0, &|o| (o, -1), &arg("b", true, 0));
+        assert_eq!(names(&spage), [b"c".to_vec()]);
     }
 
     #[test]
@@ -530,15 +586,10 @@ mod tests {
             (clones.clone(), missing.clone()),
             (vec![SnapId(8)], vec![SnapId(4)])
         );
-        let page = ls(&found, 0, &|o| (o, -1), &arg("", true, 0)).unwrap();
+        let page = ls(&found, 0, &|o| (o, -1), &arg("", true, 0));
         assert_eq!(page.len(), 1);
         assert_eq!(&page[0][..2], &[2, 1]);
         // snapset errors never appear in the object list; the shard error of "x" does
-        assert_eq!(
-            ls(&found, 0, &|o| (o, -1), &arg("", false, 0))
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(ls(&found, 0, &|o| (o, -1), &arg("", false, 0)).len(), 1);
     }
 }

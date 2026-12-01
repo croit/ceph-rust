@@ -9,7 +9,7 @@ use cls::errno::*;
 use cls::mem::MemStore;
 use cls::otp::*;
 use common::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 
 const O: &str = "otp_obj";
 /// RFC 4226/6238 test secret "12345678901234567890" in hex.
@@ -54,7 +54,7 @@ fn get(s: &mut MemStore, all: bool, ids: &[&str]) -> Vec<OtpInfo> {
     d::<GetReply>(&ok(s, O, "otp", "otp_get", &e(&op))).found_entries
 }
 fn at(s: &mut MemStore, sec: u32) {
-    s.env.now = UTime::new(sec, 0);
+    s.env.now = Time::new(i64::from(sec), 0);
 }
 fn instance(s: &MemStore, id: &str) -> Instance {
     d(s.omap_get(O, &format!("otp/{id}")).unwrap())
@@ -529,4 +529,17 @@ fn current_time_after_set() {
     at(&mut s, 99);
     let out = ok(&mut s, O, "otp", "get_current_time", &e(&CurrentTimeOp {}));
     assert_eq!(out, [1, 1, 8, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+/// `get_current_time` past 2106: the internal clock keeps the true seconds and the reply's utime_t saturates at the
+/// u32 wire boundary instead of wrapping into the past.
+#[test]
+fn current_time_past_2106_saturates_on_the_wire() {
+    let mut s = MemStore::new();
+    s.env.now = Time::new(i64::from(u32::MAX) + 1, 500);
+    let out = ok(&mut s, O, "otp", "get_current_time", &e(&CurrentTimeOp {}));
+    assert_eq!(
+        out,
+        [1, 1, 8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xf4, 0x01, 0, 0]
+    );
 }

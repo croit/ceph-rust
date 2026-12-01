@@ -185,6 +185,10 @@ impl Pg {
             }
         }
 
+        // rule P: every child takes the parent's link candidates that map to it
+        let mut lps = std::mem::take(&mut self.lp)
+            .split(kids.len() + 1, |h| owner(h.hash))
+            .into_iter();
         let mut children: Vec<Pg> = Vec::with_capacity(kids.len());
         let mut split_ops: Vec<SplitChild> = Vec::with_capacity(kids.len());
         let mut logs_it = logs.into_iter();
@@ -210,6 +214,7 @@ impl Pg {
             child.lastmap = self.lastmap.clone();
             child.log = IndexedLog::new(logs_it.next().unwrap());
             child.missing = MissingSet::from_wire(ms_it.next().unwrap());
+            child.lp = lps.next().unwrap();
             // mode O: pwlc may point at entries that went to the other half (split_pwlc)
             let prev = crate::ecopt::rit_prev(&child.log.log);
             crate::ecopt::split_pwlc(&mut child.info, prev);
@@ -237,6 +242,7 @@ impl Pg {
                     missing: child.missing.to_wire(),
                     past_intervals: child.past.clone(),
                     epoch,
+                    bytes_counted: true,
                 }),
             });
             children.push(child);
@@ -246,6 +252,7 @@ impl Pg {
         self.log = IndexedLog::new(logs_it.next().unwrap());
         self.missing = MissingSet::from_wire(ms_it.next().unwrap());
         self.missing.rewrite_all();
+        self.lp = lps.next().unwrap();
         let prev = crate::ecopt::rit_prev(&self.log.log);
         crate::ecopt::split_pwlc(&mut self.info, prev);
         self.info.stats.stats.sum = parts[kids.len()];
@@ -358,6 +365,9 @@ impl Pg {
             incomplete = true; // no merge facts to compare with: be safe
         }
         let cfg = self.cfg.clone();
+        // rule P: the objects of entries above crt (ours and the sources') may be linked over data the merged log no
+        // longer rolls back into: they join L, punched by the pass of this txn (crt := the merged head)
+        self.lp_join_above_crt();
         // the log is emptied below: its entries leave it, so an EC shard gives up their rollback stash first, exactly
         // as the normal EC trim does (`ec_trim_log_to` -> `ec_advance`): the log is rolled forward to the head being
         // kept. Replicated: nothing to apply. Then trim the whole log: every entry becomes a dup.
@@ -379,6 +389,8 @@ impl Pg {
                 incomplete = true;
                 continue;
             };
+            sp.lp_join_above_crt();
+            self.lp.absorb(std::mem::take(&mut sp.lp));
             if !clean(&sp.info, &sp.missing)
                 || meta.source_seed != s
                 || sp.info.last_update != meta.source_version

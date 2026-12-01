@@ -3,11 +3,11 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Staging of one idle recompaction (adr 0533); the walk that finds the candidates is
 //! `obj::recompact`.
-use super::{Encoding, ExtRaw, Result, Stage};
+use super::{CoreClock, Encoding, ExtRaw, Result, Stage};
 use crate::BLK;
 use crate::compress::{Alg, Codec, CompSpec, bound, sample_incompressible};
-use crate::dev::{BlockDev, Clock};
-use crate::obj::onode::{CompMeta, F_COMP, F_INLINE, MAX_RUN};
+use crate::dev::BlockDev;
+use crate::obj::onode::{CompMeta, F_COMP, F_INLINE, MAX_RUN, blocks_for};
 use denc::types::{CollT, Ghobject};
 
 /// What [`Stage::recompact`] did with a cut chunk.
@@ -22,7 +22,7 @@ pub(crate) enum RcOut {
     Skip,
 }
 
-impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
+impl<D: BlockDev, C: CoreClock> Stage<'_, '_, D, C> {
     /// Idle recompaction of one cut compressed chunk: logical blocks `[cs, cs + raw)` of `oid` hold windows (adr 0059
     /// am. 4) of a compressed chunk whose span is exactly that range, plus what cut it (raw overwrites, holes). The blocks
     /// a rewrite frees (every chunk owned only by records of this range, every unshared plain block) are compared with the
@@ -47,6 +47,9 @@ impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
         let Some(id) = self.lookup(cid, oid)? else {
             return Ok(RcOut::Skip);
         };
+        if end > blocks_for(self.obj_size(id)) {
+            return Ok(RcOut::Skip); // a truncated tail: the range reaches past EOF
+        }
         let flags = self.w(id).on.flags;
         if flags & F_INLINE != 0 || pool.is_none() && flags & F_COMP == 0 {
             return Ok(RcOut::Skip);

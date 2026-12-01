@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -115,7 +115,7 @@ fn known_allocation_is_retained_on_deadline_cancel_and_close_before_map_converge
     }
 }
 #[test]
-fn monitor_loss_never_replays_handed_off_allocation_but_keeps_unsent_and_verified_work() {
+fn monitor_loss_resends_handed_off_allocation_and_keeps_unsent_and_verified_work() {
     let mut q = queue(3);
     let sent = q.submit(request(), 100).unwrap();
     let queued = q.submit(request(), 100).unwrap();
@@ -124,21 +124,27 @@ fn monitor_loss_never_replays_handed_off_allocation_but_keeps_unsent_and_verifie
     q.mark_sent(verified, 2).unwrap();
     q.on_reply(2, reply(44, 3), 1, 1).unwrap();
     q.monitor_lost();
-    assert!(matches!(
-        take(&mut q).outcome,
-        SnapshotOutcome::Failed {
-            error: SnapshotQueueError::MonitorLost,
-            possibly_sent: true,
-            reply: None
-        }
-    ));
-    assert_eq!(q.prepare(sent).unwrap_err(), SnapshotQueueError::Stale);
+    // Stock resends the pool operation on the new session; the answered one keeps its reply.
+    assert_eq!(q.poll_into(&mut [None]), 0);
+    assert!(q.prepare(sent).is_ok());
     assert!(q.prepare(queued).is_ok());
     assert_eq!(
         q.prepare(verified).unwrap_err(),
         SnapshotQueueError::AlreadySent
     );
+    q.mark_sent(sent, 3).unwrap();
+    // The lost session's correlation answers nothing; the resend allocates its own snap id.
     assert!(!q.on_reply(1, reply(99, 1), 2, 1).unwrap());
+    assert!(q.on_reply(3, reply(45, 1), 2, 1).unwrap());
+    let resent = take(&mut q);
+    assert_eq!(resent.token, sent);
+    assert!(matches!(
+        resent.outcome,
+        SnapshotOutcome::Completed(SnapshotReply {
+            snapshot_id: Some(45),
+            ..
+        })
+    ));
     q.progress(3, 3, 3).unwrap();
     let done = take(&mut q);
     assert_eq!(done.token, verified);

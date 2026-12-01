@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Shared cluster view (adr 0467 am. 4, step 1): the OSD map, the OSD service ticket and the client identity as one
@@ -10,7 +10,7 @@
 
 use arc_swap::ArcSwapOption;
 use cephx::{none::ByteEntityName, ticket::TicketHandler};
-use denc::types::Uuid;
+use denc::types::{EntityAddr, Uuid};
 use osdmap::OsdMap;
 use std::{
     sync::{
@@ -45,6 +45,9 @@ pub struct SoleViewFollowed;
 /// Single-writer, many-reader cell holding the newest [`ClusterView`].
 pub struct ViewCell {
     nonce: u32,
+    /// The publisher's whole instance address (IP and `nonce`), once its monitor session learned it
+    /// ([`ViewCell::set_address`]): followers advertise it as is instead of filling a blank IP per session.
+    address: OnceLock<EntityAddr>,
     /// The publisher dials no OSD and exactly one owner follows the view
     /// ([`ViewCell::new_sole`]): that owner is the only one using the address.
     sole: bool,
@@ -55,6 +58,8 @@ pub struct ViewCell {
     barrier: OnceLock<PublishBarrier>,
     /// Wakes [`ViewCell::wait_after`] once a snapshot is visible.
     published: (Mutex<()>, Condvar),
+    /// Drivers of the follower owners ([`ViewCell::add_follower_wake`]), woken after each publication.
+    follower_wakes: Mutex<Vec<FollowerWake>>,
 }
 
 impl std::fmt::Debug for ViewCell {
@@ -70,6 +75,10 @@ impl std::fmt::Debug for ViewCell {
 /// the two-phase publication of a sharded client (adr 0693, "Map change"). It returns when every owner holding
 /// requests has retargeted them against the snapshot, or has been reported as failed.
 pub type PublishBarrier = Box<dyn Fn(&Arc<ClusterView>) + Send + Sync>;
+
+/// Wake of a follower owner's driver, called on the publishing thread after every publication
+/// ([`ViewCell::add_follower_wake`]). Returns `false` once that driver is gone; the cell then drops it.
+pub type FollowerWake = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Inputs of one publication attempt (what the leader currently holds).
 #[derive(Debug)]
@@ -109,12 +118,14 @@ impl ViewCell {
     fn build(nonce: u32, sole: bool) -> Arc<Self> {
         Arc::new(Self {
             nonce,
+            address: OnceLock::new(),
             sole,
             followed: AtomicBool::new(false),
             current: ArcSwapOption::empty(),
             peer_features: Default::default(),
             barrier: OnceLock::new(),
             published: (Mutex::new(()), Condvar::new()),
+            follower_wakes: Mutex::new(Vec::new()),
         })
     }
     /// Install the first phase of the publication (once, before the first request of a sharded client).
@@ -126,6 +137,17 @@ impl ViewCell {
     }
     pub fn nonce(&self) -> u32 {
         self.nonce
+    }
+    /// Pin the instance address every follower session advertises, as one stock messenger has one address: a
+    /// multihomed host otherwise shows each peer the IP of the interface that peer is reached through, and a
+    /// blocklist entry for one of them leaves the others writable. Set once, before a follower dials; refused
+    /// (`false`) when already set, when `address` has a blank IP or when its nonce is not [`Self::nonce`].
+    pub fn set_address(&self, address: EntityAddr) -> bool {
+        !address.is_blank_ip() && address.nonce == self.nonce && self.address.set(address).is_ok()
+    }
+    /// The pinned instance address ([`Self::set_address`]); `None` until set.
+    pub fn address(&self) -> Option<EntityAddr> {
+        self.address.get().copied()
     }
     /// Register a follower: `Ok(true)` for the one follower of a sole view (it owns the address alone),
     /// `Ok(false)` for a follower of a shared view. A second follower of a sole view is refused
@@ -139,6 +161,17 @@ impl ViewCell {
             return Err(SoleViewFollowed);
         }
         Ok(true)
+    }
+    /// Wake a follower owner's sleeping driver after every later publication. A follower takes a new snapshot only in
+    /// a turn of its own, and nothing else need wake it: an OSD drops the ops older than a PG split or primary change
+    /// without an answer and shares its newer map with the session owner (the leader) only, so a follower whose
+    /// requests ride the leader's sessions would keep waiting for its replies until an unrelated input woke it.
+    /// Registration is cold (once per follower driver); a publication is once per map or ticket change.
+    pub fn add_follower_wake(&self, wake: FollowerWake) {
+        self.follower_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(wake);
     }
     /// Features negotiated with each OSD (owners record, preparing threads read).
     pub fn peer_features(&self) -> &crate::PeerFeatures {
@@ -193,6 +226,10 @@ impl ViewCell {
         self.current.store(Some(next));
         drop(self.published.0.lock().unwrap_or_else(|e| e.into_inner()));
         self.published.1.notify_all();
+        self.follower_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|wake| wake());
         true
     }
     /// Block until a snapshot newer than `generation` is visible; `false` when `limit` passed first (the caller
@@ -262,6 +299,49 @@ mod tests {
         );
         assert_eq!(cell.generation(), 1);
         assert!(cell.wait_after(0, Duration::ZERO));
+    }
+
+    /// Every publication wakes each registered follower driver once; a gone driver is dropped, and an unchanged
+    /// input (no publication) wakes nobody.
+    #[test]
+    fn publish_wakes_registered_followers_and_drops_gone_ones() {
+        let cell = ViewCell::new(1);
+        let entity = ByteEntityName {
+            ty: cephx::none::ENTITY_CLIENT,
+            id: b"v".to_vec(),
+        };
+        let live = Arc::new(AtomicU64::new(0));
+        let gone = Arc::new(AtomicU64::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        {
+            let live = live.clone();
+            cell.add_follower_wake(Box::new(move || {
+                live.fetch_add(1, Ordering::SeqCst);
+                true
+            }));
+        }
+        {
+            let (gone, alive) = (gone.clone(), alive.clone());
+            cell.add_follower_wake(Box::new(move || {
+                gone.fetch_add(1, Ordering::SeqCst);
+                alive.load(Ordering::SeqCst)
+            }));
+        }
+        assert!(cell.publish(input(&entity, 5)));
+        assert_eq!(
+            (live.load(Ordering::SeqCst), gone.load(Ordering::SeqCst)),
+            (1, 1)
+        );
+        assert!(!cell.publish(input(&entity, 5)), "unchanged view");
+        assert_eq!(
+            (live.load(Ordering::SeqCst), gone.load(Ordering::SeqCst)),
+            (1, 1)
+        );
+        alive.store(false, Ordering::SeqCst);
+        assert!(cell.publish(input(&entity, 6)));
+        assert!(cell.publish(input(&entity, 7)));
+        assert_eq!(live.load(Ordering::SeqCst), 3);
+        assert_eq!(gone.load(Ordering::SeqCst), 2, "a gone driver is dropped");
     }
 
     #[test]

@@ -165,6 +165,11 @@ pub fn evaluate(i: &PoolEcInput) -> Verdict {
     let Some(mapping) = chunk_mapping(prof.mapping.as_deref(), k, m) else {
         return no("profile mapping is not a bijection over k+m positions");
     };
+    if literal_placement(prof.plugin.name(), i.flag_optimizations, &mapping)
+        && crate::placed::rewrites_data(&mapping, k as usize)
+    {
+        return no("legacy profile mapping rewrites client data");
+    }
     if let Some(c) = &prof.clay {
         primary_ok &= c.primary_capable(chunk as usize);
     }
@@ -211,6 +216,8 @@ pub fn evaluate(i: &PoolEcInput) -> Verdict {
         technique: prof.technique,
         profile: map.clone(),
         nonprimary,
+        // exact for a supported pool: chunk % (S*A1) == 0 and the chunk fits the 32-bit stripe_width,
+        // so S <= chunk/A1
         sub_chunks: prof.clay.as_ref().map_or(1, |c| c.s as u32),
         primary_ok,
     })
@@ -271,12 +278,27 @@ mod tests {
             ("c", "3"),
         ]);
         facts(evaluate(&input(&p, 10, 6, 6 * 4096)));
-        // pool size must be k+m; any chunk (unit 1), min_size literal
+        // pool size must be k+m; chunk aligned to the code unit (w*4 = 32, spec ec-shec.md 2), min_size literal
         assert!(reason(evaluate(&input(&p, 9, 6, 6 * 4096))).contains("k+m"));
-        assert_eq!(facts(evaluate(&input(&p, 10, 1, 6 * 33))).chunk_size, 33);
+        assert_eq!(facts(evaluate(&input(&p, 10, 1, 6 * 64))).chunk_size, 64);
+        assert!(reason(evaluate(&input(&p, 10, 1, 6 * 33))).contains("alignment"));
         // k = 1 (shec only)
         let p1 = pm(&[("plugin", "shec"), ("k", "1"), ("m", "1"), ("c", "1")]);
         assert_eq!(facts(evaluate(&input(&p1, 2, 1, 4096))).k, 1);
+        // w = 16 / 32: chunk aligned to w*4 (64 / 128, spec ec-shec.md 2)
+        for w in ["16", "32"] {
+            let pw = pm(&[
+                ("plugin", "shec"),
+                ("k", "4"),
+                ("m", "3"),
+                ("c", "2"),
+                ("w", w),
+            ]);
+            let f = facts(evaluate(&input(&pw, 7, 5, 4 * 4096)));
+            assert_eq!((f.k, f.m, f.chunk_size), (4, 3, 4096));
+            let bad = input(&pw, 7, 5, 4 * 4097);
+            assert!(reason(evaluate(&bad)).contains("alignment"), "{w}: {bad:?}");
+        }
         // mapping ignored (identity placement, spec ec-parity.md 5.2)
         let p2 = pm(&[
             ("plugin", "shec"),
@@ -372,9 +394,18 @@ mod tests {
             ("m", "1"),
             ("mapping", "_DD"),
         ]);
+        for overwrites in [false, true] {
+            let mut i = input(&p, 3, 2, 8192);
+            i.flag_overwrites = overwrites;
+            assert!(reason(evaluate(&i)).contains("rewrites client data"));
+            i.flag_optimizations = true;
+            i.nonprimary_shards = vec![2];
+            assert_eq!(facts(evaluate(&i)).chunk_mapping, [1, 2, 0]);
+        }
+        let p = pm(&[("plugin", "isa"), ("k", "2"), ("m", "1"), ("mapping", "_D")]);
         assert_eq!(
             facts(evaluate(&input(&p, 3, 2, 8192))).chunk_mapping,
-            vec![1, 2, 0]
+            [1, 0, 2]
         );
         let p = pm(&[
             ("plugin", "isa"),
@@ -492,34 +523,58 @@ mod tests {
             ("scalar_mds", "shec"),
         ]);
         assert!(facts(evaluate(&input(&p, 6, 5, 16384))).primary_ok);
-        // scalars without codec here: shard only (shec m >= 3 is not MDS, bit-matrix scalars: see adr 0072)
-        for (s, t, m, sw) in [
-            ("shec", "single", "3", 4 * 6912),
-            ("jerasure", "cauchy_good", "2", 4 * 524288),
-        ] {
-            let mut kv = vec![("plugin", "clay"), ("k", "4"), ("m", m), ("scalar_mds", s)];
+        // scalar shec with m >= 3 is a primary too (spec ec-parity.md 9): folded shec encode + per-lane solve
+        for (t, sw) in [("", 4 * 4096u32), ("multiple", 4 * 4096)] {
+            let mut kv = vec![("plugin", "clay"), ("k", "4"), ("m", "3"), ("d", "5")];
+            kv.push(("scalar_mds", "shec"));
             if !t.is_empty() {
                 kv.push(("technique", t));
             }
-            let f = facts(evaluate(&input(
-                &pm(&kv),
-                4 + m.parse::<u32>().unwrap(),
-                5,
-                sw,
-            )));
-            assert!(!f.primary_ok, "{s} {t}");
+            let prof = pm(&kv);
+            let f = facts(evaluate(&input(&prof, 7, 5, sw)));
+            assert_eq!((f.sub_chunks, f.primary_ok), (16, true), "shec {t}");
+            // a chunk that is not a multiple of S*32 is refused by the gate, like classic
+            let bad = input(&prof, 7, 5, 4 * 4000);
+            assert!(
+                reason(evaluate(&bad)).contains("alignment unit"),
+                "shec {t}"
+            );
         }
-        // non-identity mapping: served (literal placement, spec ec-parity.md 3.4); optimized: declined
+        // jerasure bit-matrix scalars are primaries too (spec ec-parity.md 10): sub-chunk 65536 = w*ps*4, so the chunk
+        // is a multiple of S*65536 (a chunk of S*32 is refused by the gate, like classic's get_chunk_size)
+        for tech in ["cauchy_orig", "cauchy_good", "liber8tion"] {
+            let p = pm(&[
+                ("plugin", "clay"),
+                ("k", "4"),
+                ("m", "2"),
+                ("scalar_mds", "jerasure"),
+                ("technique", tech),
+            ]);
+            let f = facts(evaluate(&input(&p, 6, 5, 4 * 524288)));
+            assert_eq!((f.sub_chunks, f.primary_ok), (8, true), "{tech}");
+            let r = reason(evaluate(&input(&p, 6, 5, 4 * 524288 - 4 * 4096)));
+            assert!(r.contains("alignment unit"), "{tech}: {r}");
+            let p = pm(&[
+                ("plugin", "clay"),
+                ("k", "3"),
+                ("m", "2"),
+                ("d", "4"),
+                ("scalar_mds", "jerasure"),
+                ("technique", tech),
+            ]);
+            assert!(
+                facts(evaluate(&input(&p, 5, 4, 3 * 524288))).primary_ok,
+                "{tech} (3,2,4)"
+            );
+        }
+        // a legacy mapping that puts client data in a parity slot is declined (spec ec-parity.md 3.4)
         let p = pm(&[
             ("plugin", "clay"),
             ("k", "2"),
             ("m", "2"),
             ("mapping", "_DD_"),
         ]);
-        let f = facts(evaluate(&input(&p, 4, 3, 8192)));
-        assert_eq!(f.chunk_mapping, [1, 2, 0, 3]);
-        assert!(literal_placement(f.plugin.name(), false, &f.chunk_mapping));
-        assert!(!literal_placement(f.plugin.name(), true, &f.chunk_mapping));
+        assert!(reason(evaluate(&input(&p, 4, 3, 8192))).contains("rewrites client data"));
         let p = pm(&[
             ("plugin", "clay"),
             ("k", "2"),
@@ -530,6 +585,25 @@ mod tests {
         let mut i = input(&p, 4, 3, 8192);
         (i.flag_optimizations, i.nonprimary_shards) = (true, vec![1]);
         assert!(reason(evaluate(&i)).contains("clay"));
+        // no fixed sub-chunk cap (spec ec-parity.md 8): (40,2,41) is q=2, t=21, so S = 2^21 > 2^20 and the chunk is
+        // S*A1 = 64 MiB; the bounds are the q^t / S*A1 arithmetic and the chunk % (S*A1) rule
+        let p = pm(&[("plugin", "clay"), ("k", "40"), ("m", "2"), ("d", "41")]);
+        let f = facts(evaluate(&input(&p, 42, 41, 40 * (1 << 26))));
+        assert_eq!(
+            (f.sub_chunks, f.chunk_size, f.primary_ok),
+            (1 << 21, 1 << 26, true)
+        );
+        assert!(
+            reason(evaluate(&input(&p, 42, 41, 40 * (1 << 25)))).contains("alignment unit"),
+            "(40,2,41) chunk below S*A1"
+        );
+        // q^t overflow (q=3, k+m+nu=129, t=43): the profile is refused -> passive, like classic's unusable pools
+        let p = pm(&[("plugin", "clay"), ("k", "124"), ("m", "3"), ("d", "126")]);
+        assert!(
+            reason(evaluate(&input(&p, 127, 125, 124 * 4096)))
+                .contains("invalid erasure code profile"),
+            "q^t overflow must stay passive"
+        );
     }
 
     #[test]
@@ -652,14 +726,8 @@ mod tests {
                 "m=2",
             ),
             (
-                &[
-                    ("plugin", "shec"),
-                    ("k", "4"),
-                    ("m", "3"),
-                    ("c", "2"),
-                    ("w", "16"),
-                ],
-                "w=16",
+                &[("plugin", "shec"), ("k", "4"), ("m", "3"), ("c", "4")],
+                "shec",
             ),
             (&[("plugin", "isa"), ("k", "33"), ("m", "2")], "> 32"),
             (

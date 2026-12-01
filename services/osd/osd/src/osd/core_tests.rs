@@ -230,6 +230,138 @@ fn fractional_scrub_intervals_reach_the_scheduler_from_every_config_layer() {
     }
 }
 
+/// `osd_recovery_delay_start` set on the mon (`ceph config set osd osd_recovery_delay_start 30`) with no local
+/// override defers recovery and backfill starts until start + 30 s: `start` runs before the mon config is in, so the
+/// mon value must reach the deadline when it lands. The deadline is exactly what keeps the OSD-wide reserver from
+/// granting a recovery/backfill slot (`peering::recovery`, `recovery_delayed`). A change while the deadline runs
+/// moves it; one after it expired does not (stock reads the option at boot).
+#[test]
+fn mon_recovery_delay_start_arms_the_boot_deadline() {
+    use std::sync::atomic::Ordering;
+    let mut o = mk_osd_with("mon-recovery-delay", conf(&[]));
+    let start = o.now;
+    let deadline = |o: &Osd| o.pg.set.config().rec_delay.load(Ordering::Relaxed);
+    assert_eq!(deadline(&o), 0, "no local value defers nothing at start");
+    let mon = |secs: &str| {
+        MonEvent::Config(BTreeMap::from([(
+            "osd_recovery_delay_start".to_owned(),
+            secs.to_owned(),
+        )]))
+    };
+    o.on_mon_event(mon("30"));
+    assert_eq!(
+        deadline(&o),
+        u64::try_from((start + Duration::from_secs(30)).as_nanos()).unwrap(),
+        "the mon value arms the deadline at start + 30 s"
+    );
+    // one simulated second in the deadline still runs: no recovery/backfill reservation is granted
+    o.set_now(start + Duration::from_secs(1));
+    assert!(
+        deadline(&o) > o.now.as_nanos() as u64,
+        "still deferred one second after the start"
+    );
+    // a change before the deadline moves it
+    o.on_mon_event(mon("60"));
+    assert_eq!(
+        deadline(&o),
+        u64::try_from((o.now + Duration::from_secs(60)).as_nanos()).unwrap(),
+        "a change while the deferral runs re-arms it"
+    );
+    let armed = deadline(&o);
+    o.set_now(Duration::from_secs(120));
+    o.on_mon_event(mon("90"));
+    assert_eq!(
+        deadline(&o),
+        armed,
+        "a change after the deadline leaves it alone"
+    );
+}
+
+/// A local `osd_recovery_delay_start` (conf file, environment or command line) wins over the mon value for the boot
+/// deadline, like every other option.
+#[test]
+fn local_recovery_delay_start_wins_over_the_mon_value() {
+    use std::sync::atomic::Ordering;
+    let mut o = mk_osd_with(
+        "mon-recovery-delay-local",
+        conf(&[("osd_recovery_delay_start", "10")]),
+    );
+    let start = o.now;
+    let armed = u64::try_from((start + Duration::from_secs(10)).as_nanos()).unwrap();
+    assert_eq!(
+        o.pg.set.config().rec_delay.load(Ordering::Relaxed),
+        armed,
+        "the local value arms 10 s"
+    );
+    o.on_mon_event(MonEvent::Config(BTreeMap::from([(
+        "osd_recovery_delay_start".to_owned(),
+        "30".to_owned(),
+    )])));
+    assert_eq!(
+        o.pg.set.config().rec_delay.load(Ordering::Relaxed),
+        armed,
+        "the mon value does not move a local deadline"
+    );
+}
+
+/// A public request from an OSD must not replace our objecter's session to that OSD.
+#[test]
+fn incoming_public_osd_does_not_supersede_outgoing_objecter() {
+    use msgr2::auth::{AuthNoneClient, AuthNoneServer};
+    let mut o = mk_osd("objecter-session-isolation");
+    let peer = EntityAddrVec::single(EntityAddr::v4(2, 17, [10, 0, 0, 42], 6800));
+    let out = o
+        .dial(MsgrId::Public, Purpose::Copy(42), EntityName::OSD, &peer)
+        .unwrap();
+    assert!(o.links[&out].conn.owns_session());
+    assert_eq!(
+        o.objecter.cfg.policies.get(EntityName::OSD),
+        msgr2::Policy::lossy_client(msgr2::OSDREPLYMUX)
+    );
+    let public = &o.msgr[MsgrId::Public as usize];
+    let mut server = Connection::server(
+        999_001,
+        public.cfg.clone(),
+        public.table.clone(),
+        Box::new(AuthNoneServer::default()),
+        peer.0[0],
+        Duration::ZERO,
+    );
+    let mut client = Connection::client(
+        999_002,
+        msgr2::Config::new(EntityName::osd(42), peer, o.objecter.cfg.policies.clone()),
+        SessionTable::new(71),
+        Box::new(AuthNoneClient {
+            name: EntityName::osd(42),
+            global_id: 0,
+        }),
+        EntityName::OSD,
+        o.public_addrs.clone(),
+        o.public_addrs.0[0],
+    );
+    client.on_connected(Duration::ZERO);
+    let mut ready = false;
+    for _ in 0..32 {
+        let bytes = client.poll_output();
+        if !bytes.is_empty() {
+            server.on_bytes(&bytes, Duration::ZERO);
+        }
+        let bytes = server.poll_output();
+        if !bytes.is_empty() {
+            client.on_bytes(&bytes, Duration::ZERO);
+        }
+        while let Some(event) = client.poll_event() {
+            ready |= matches!(event, Event::Connected(_));
+        }
+        while server.poll_event().is_some() {}
+    }
+    assert!(ready, "reverse request handshake did not reach READY");
+    assert!(
+        o.links[&out].conn.owns_session(),
+        "reverse request replaced the outgoing objecter session"
+    );
+}
+
 /// The RDMA upgrade is offered on the public and cluster messengers only, never on heartbeat links; default off.
 #[test]
 fn rdma_is_enabled_on_public_and_cluster_messengers_only() {
@@ -300,24 +432,43 @@ fn connection_timer_queries_visit_only_dirty_connections() {
 fn connection_timer_index_matches_scan_across_timeout_and_close() {
     let mut o = mk_osd("timer-transitions");
     for _ in 0..32 {
-        o.on_accept(
+        let id = o.on_accept(
             Listener::Public,
             crate::osd::sock4([10, 0, 0, 5], 10000),
             Duration::from_secs(1),
         );
+        // the test plays this peer itself: the session is up from the start, no handshake clock runs
+        o.links
+            .get_mut(&id)
+            .unwrap()
+            .conn
+            .harness_established(Duration::from_secs(1));
     }
-    for now in [2, 10, 100] {
+    // one accepted peer that never answers: its handshake clock is the only one that runs (spec msgr2 C13)
+    let silent = o.on_accept(
+        Listener::Public,
+        crate::osd::sock4([10, 0, 0, 5], 10001),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        o.links.get(&silent).unwrap().conn.next_timer(),
+        Some(Duration::from_secs(11))
+    );
+    for (now, alive) in [(2, true), (10, true), (100, false)] {
         o.on_timer(Duration::from_secs(now));
         let _ = o.next_timer();
         assert_eq!(
             o.conn_timers.borrow().first().map(|(d, _)| d),
             o.links.values().filter_map(|l| l.conn.next_timer()).min()
         );
+        // the peer that never answered holds the only handshake clock (10 s after its accept at 1 s) and its
+        // deadline is what closes it: the link's Fault(Timeout("ready")) takes it off the core
+        assert_eq!(o.links.contains_key(&silent), alive, "at {now} s");
     }
 }
 
 #[test]
-#[ignore = "connection deadline benchmark; run explicitly"]
+#[ignore = "T4: connection deadline benchmark; run explicitly"]
 fn connection_timer_bench() {
     for idle in [1, 1000] {
         let mut o = mk_osd(&format!("timer-bench-{idle}"));
@@ -348,7 +499,7 @@ fn mk_osd(tag: &str) -> Osd {
 }
 
 #[test]
-#[ignore = "pending-output microbenchmark; run explicitly"]
+#[ignore = "T4: pending-output microbenchmark; run explicitly"]
 fn output_flush_bench() {
     for idle in [1, 1000] {
         let mut o = mk_osd(&format!("output-bench-{idle}"));
@@ -461,7 +612,7 @@ fn link_events_raise_each_source_cores_share_of_the_next_inbox_drain() {
 }
 
 #[test]
-#[ignore = "local event dispatch benchmark"]
+#[ignore = "T4: local event dispatch benchmark"]
 fn perf_event_pump_with_idle_connections() {
     for idle in [1, 1000] {
         let mut o = mk_osd(&format!("event-pump-bench-{idle}"));
@@ -535,10 +686,19 @@ fn mk_osd_with(tag: &str, local_config: Vec<(String, String)>) -> Osd {
 fn mk_osd_rdma(tag: &str, local_config: Vec<(String, String)>, rdma: bool, placement: bool) -> Osd {
     let key = cephx::CryptoKey::generate(cephx::KeyType::Aes256Krb5, UTime::new(1, 0)).unwrap();
     let mut o = try_mk_osd(tag, key.to_base64().unwrap(), local_config, rdma, placement).unwrap();
-    o.start(Duration::from_secs(1));
+    start(&mut o, Duration::from_secs(1));
     o.init = Init::Done;
     o.hb.next_round = None;
     o
+}
+
+/// Start the OSD and give its mon client to the fixture: these tests play the mon themselves (they hand the OSD the
+/// mon's messages through `deliver` / `on_mon_message`), so no socket here serves the mon address `test_cfg` names and
+/// the client must not hunt it ([`monc::MonClient::harness_mon_by_hand`]) — a hunt for a mon nothing answers reports a
+/// loud `WARNING TIMEOUT mon hunt round` on every round of every test that runs for seconds.
+fn start(o: &mut Osd, now: Duration) {
+    o.start(now);
+    o.mc.harness_mon_by_hand();
 }
 
 /// An OSD of the identity `key` (empty = no key, auth none), not started.
@@ -565,25 +725,31 @@ fn try_mk_osd(
 /// Identity + superblock of the test OSD (osd.3) in a fresh `8 << 30` dev store at `current_epoch`.
 fn test_store(tag: &str, key: &str, current_epoch: u32) -> FileMetaStore {
     let mut st = FileMetaStore::open(tmpdir(tag), 8 << 30).unwrap();
-    st.store_identity(&Identity {
-        whoami: 3,
-        cluster_fsid: FSID,
-        osd_fsid: Uuid([9; 16]),
-        key: key.to_owned(),
-        crush_device_class: "nvme".into(),
-        created_at: "t".into(),
-        ceph_version_when_created: "v".into(),
-    })
+    st.store_identity(
+        &store::Mounting::for_tests(),
+        &Identity {
+            whoami: 3,
+            cluster_fsid: FSID,
+            osd_fsid: Uuid([9; 16]),
+            key: key.to_owned(),
+            crush_device_class: "nvme".into(),
+            created_at: "t".into(),
+            ceph_version_when_created: "v".into(),
+        },
+    )
     .unwrap();
-    st.store_superblock(&OsdSuperblock {
-        cluster_fsid: FSID,
-        whoami: 3,
-        osd_fsid: Uuid([9; 16]),
-        compat_features: CompatSet::osd_initial(),
-        purged_snaps_last: 1000,
-        current_epoch,
-        ..Default::default()
-    })
+    st.store_superblock(
+        &store::Mounting::for_tests(),
+        &OsdSuperblock {
+            cluster_fsid: FSID,
+            whoami: 3,
+            osd_fsid: Uuid([9; 16]),
+            compat_features: CompatSet::osd_initial(),
+            purged_snaps_last: 1000,
+            current_epoch,
+            ..Default::default()
+        },
+    )
     .unwrap();
     st
 }
@@ -609,6 +775,8 @@ fn test_cfg(local_config: Vec<(String, String)>, rdma: bool, placement: bool) ->
         rdma,
         placement,
         source_pull: placement,
+        net_steer_cpu: false,
+        net_port_steer: false,
     }
 }
 
@@ -629,7 +797,7 @@ fn keyless_osd_in_an_auth_none_cluster_starts_with_none_only() {
     let mut o = try_mk_osd("nokey-none", String::new(), local, false, false).unwrap();
     let l = o.keys.lists();
     assert_eq!((l.cluster, l.service), (vec![1], vec![1]));
-    o.start(Duration::from_secs(1));
+    start(&mut o, Duration::from_secs(1));
     let logs = format!("{:?}", o.logs);
     assert!(logs.contains("has no cephx key: cephx removed"), "{logs}");
     assert_eq!(logs.matches("has no cephx key").count(), 1, "{logs}");
@@ -804,7 +972,96 @@ fn deliver(o: &mut Osd, map: OsdMap, newest: u32) {
         newest_map: newest,
     };
     o.mc.set_osdmap(map.clone());
-    o.on_osdmap_event(std::sync::Arc::new(map), &msg);
+    o.on_osdmap_event(std::sync::Arc::new(map), msg);
+}
+
+/// Map events that wait behind a map commit are bounded: at `flashstore_map_pending_bytes` the OSD stops taking map
+/// messages from the mon (the transport stops reading its socket) and asks for the missing epochs again once the commit
+/// is through. Unbounded, every epoch the mon sent while a slow meta store held the commit kept one decoded map plus
+/// its wire message alive on the control core.
+#[test]
+fn pending_map_events_stop_the_mon_intake_at_the_byte_budget() {
+    let budget: usize = 16 * 1024;
+    let mut o = mk_osd_with(
+        "map-intake-budget",
+        conf(&[("flashstore_map_pending_bytes", "16384")]),
+    );
+    o.state = State::Preboot;
+    let m5 = mk_map(5, 4, &[0, 1, 2], &o, 0);
+    deliver(&mut o, m5, 5);
+    let m6 = mk_map(6, 4, &[0, 1, 2, 3], &o, 6);
+    deliver(&mut o, m6, 6);
+    assert_eq!(o.state, State::Active);
+    let mon = MON_BASE;
+    assert!(
+        o.input_ready(mon),
+        "the intake is open before the commit parks"
+    );
+    // the meta store stops acking: the next map commit stays pending, every later map event waits behind it
+    o.store.as_mut().unwrap().park_meta();
+    let newest = 200;
+    let mut costs = Vec::new();
+    for e in 7..=newest {
+        if !o.input_ready(mon) {
+            break; // the transport stops reading the mon socket
+        }
+        let m = mk_map(e, 4, &[0, 1, 2, 3], &o, e);
+        let blob = m.encode_full().unwrap();
+        costs.push(m.mem_bytes() + blob.len());
+        deliver(&mut o, m, newest);
+    }
+    assert!(
+        costs.len() < 100,
+        "the intake never stopped: {} maps taken",
+        costs.len()
+    );
+    assert!(
+        !o.input_ready(mon),
+        "the mon intake stays paused over the budget"
+    );
+    assert_eq!(
+        o.map.as_ref().unwrap().epoch,
+        6,
+        "no map applies while its commit waits"
+    );
+    let one = *costs.last().unwrap();
+    assert!(
+        o.held_map_bytes() <= budget + one,
+        "{} bytes held for a {budget} byte budget: the queue grew past one message",
+        o.held_map_bytes()
+    );
+    // the commit goes through: the held events apply in order and the intake opens again
+    o.store.as_mut().unwrap().unpark_meta();
+    while o.meta_poll() {}
+    let last = 6 + costs.len() as u32;
+    assert_eq!(o.map.as_ref().unwrap().epoch, last, "log: {:?}", o.logs);
+    assert_eq!(o.sb.current_epoch, last);
+    for e in 7..=last {
+        assert!(
+            o.sb.mapc
+                .range(..=e)
+                .next_back()
+                .is_some_and(|(&s, &l)| s + l > e),
+            "epoch {e} is missing from the stored history: {:?}",
+            o.sb.mapc
+        );
+    }
+    assert!(o.input_ready(mon), "the intake resumes after the commit");
+    assert_eq!(o.held_map_bytes(), 0);
+    assert!(
+        o.t.subs
+            .iter()
+            .any(|s| s.0 == "osdmap" && s.1 == u64::from(last) + 1),
+        "the OSD asks for the epochs the paused intake left: {:?}",
+        o.t.subs
+    );
+    // the mon answers: the rest of the stream applies in order
+    for e in last + 1..=newest {
+        let m = mk_map(e, 4, &[0, 1, 2, 3], &o, e);
+        deliver(&mut o, m, newest);
+    }
+    assert_eq!(o.map.as_ref().unwrap().epoch, newest);
+    assert_eq!(o.sb.current_epoch, newest);
 }
 
 fn boots(o: &Osd) -> Vec<MOSDBoot> {
@@ -837,7 +1094,7 @@ fn pg_map_loading_skips_unstored_epoch_gaps() {
     o.store
         .as_mut()
         .unwrap()
-        .commit_maps(&blobs, &o.sb)
+        .commit_maps(&store::Mounting::for_tests(), &blobs, &o.sb)
         .unwrap();
     for (from, want) in [
         (5_000, vec![1, 10_000, 10_001]),
@@ -857,6 +1114,30 @@ fn pg_map_loading_skips_unstored_epoch_gaps() {
 
 fn count<F: Fn(&AnyMessage) -> bool>(o: &Osd, f: F) -> usize {
     o.t.sent.iter().filter(|m| f(m)).count()
+}
+
+/// The failed-dial suffix and the heartbeat-failure report render the local endpoint through one helper: both lines
+/// name the same addresses and interface, whichever side of the log they come from.
+#[test]
+fn heartbeat_lines_share_one_local_endpoint_description() {
+    let mut o = mk_osd("hb-local-desc");
+    assert_eq!(o.hb_local_desc(true), "local 10.1.0.4");
+    assert_eq!(o.hb_local_desc(false), "local 10.0.0.4");
+    o.cfg
+        .sys_metadata
+        .insert("back_iface".into(), "eth2".into());
+    assert_eq!(o.hb_local_desc(true), "local 10.1.0.4 on eth2");
+    assert_eq!(o.hb_local_desc(false), "local 10.0.0.4");
+    assert_eq!(o.hb_path_desc(99, true), "peer , local 10.1.0.4 on eth2");
+    assert_eq!(
+        o.dial_direction(MsgrId::HbBackCli),
+        " on back path (local 10.1.0.4 on eth2)"
+    );
+    assert_eq!(
+        o.dial_direction(MsgrId::HbFrontCli),
+        " on front path (local 10.0.0.4)"
+    );
+    assert_eq!(o.dial_direction(MsgrId::Cluster), "");
 }
 
 #[test]
@@ -1211,6 +1492,108 @@ fn wrongly_marked_down_waits_for_healthy_peers() {
     }
     o.tick();
     assert_eq!(o.state, State::Preboot);
+}
+
+/// The rebind of a wrongly-marked-down OSD pings its fresh peer set at once, without a tick and without waiting for the
+/// randomized round grid: the health gate needs replies, and every round of waiting delays the MOSDBoot the mon expects.
+#[test]
+fn rebind_pings_the_new_peer_set_without_a_tick() {
+    let mut o = mk_osd("wmd-ping-now");
+    o.state = State::Booting;
+    let m = mk_map(9, 6, &[0, 1, 2, 3, 4, 5], &o, 9);
+    deliver(&mut o, m, 9);
+    assert_eq!(o.state, State::Active);
+    let before = o.t.out.len();
+    let m = mk_map(10, 6, &[0, 1, 2, 4, 5], &o, 0);
+    deliver(&mut o, m, 10);
+    assert_eq!(o.state, State::WaitingForHealthy);
+    let peers: Vec<i32> = o.hb.peers.keys().copied().collect();
+    assert_eq!(peers, [0, 1, 2, 4, 5]);
+    let pings: Vec<u64> = o.t.out[before..]
+        .iter()
+        .filter(|f| {
+            <MOSDPing as messages::Message>::decode(f.2.1, &f.3.front, &[], &[])
+                .is_ok_and(|p| p.op == MOSDPing::PING)
+        })
+        .map(|f| f.0)
+        .collect();
+    for osd in peers {
+        let p = &o.hb.peers[&osd];
+        for (dir, link) in [("back", p.back), ("front", p.front)] {
+            let link = link.unwrap_or_else(|| panic!("osd.{osd} has no {dir} link"));
+            assert!(
+                pings.contains(&link),
+                "no PING on the osd.{osd} {dir} link {link}: {pings:?}"
+            );
+        }
+    }
+}
+
+/// A PING_REPLY that satisfies the health gate boots right there: the mon already marked us down, so the MOSDBoot must
+/// not wait for the next 1 s tick (the ratio rule itself is unchanged).
+#[test]
+fn healthy_ping_reply_boots_without_a_tick() {
+    let mut o = mk_osd("wmd-reply-boot");
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    assert_eq!(o.state, State::Active);
+    let before = o.t.out.len();
+    let m = mk_map(10, 4, &[0, 1, 2], &o, 0);
+    deliver(&mut o, m, 10);
+    assert_eq!(o.state, State::WaitingForHealthy);
+    assert!(boots(&o).is_empty());
+    let (back, front) = {
+        let p = &o.hb.peers[&0];
+        (p.back.unwrap(), p.front.unwrap())
+    };
+    let pings: Vec<(u64, UTime)> = o.t.out[before..]
+        .iter()
+        .filter_map(|f| {
+            let p = <MOSDPing as messages::Message>::decode(f.2.1, &f.3.front, &[], &[]).ok()?;
+            (p.op == MOSDPing::PING).then_some((f.0, p.ping_stamp))
+        })
+        .collect();
+    let stamp = |link: u64| {
+        pings
+            .iter()
+            .find(|(l, _)| *l == link)
+            .map(|(_, s)| *s)
+            .unwrap_or_else(|| panic!("no PING on link {link}: {pings:?}"))
+    };
+    // both paths of osd.0 answer: 1 >= 0.33 * 3 peers, so the gate opens
+    for link in [back, front] {
+        let reply = MOSDPing {
+            fsid: FSID,
+            map_epoch: 10,
+            op: MOSDPing::PING_REPLY,
+            ping_stamp: stamp(link),
+            pad_len: 0,
+            up_from: 1,
+            mono_ping_stamp: messages::span_from_nanos(1_000_000_000),
+            mono_send_stamp: messages::span_from_nanos(2_000_000_000),
+            delta_ub: None,
+        };
+        o.on_ping(link, reply);
+        if link == back {
+            assert_eq!(
+                o.state,
+                State::WaitingForHealthy,
+                "one answered path is not a healthy peer"
+            );
+        }
+    }
+    assert_eq!(
+        o.state,
+        State::Preboot,
+        "the healthy reply boots at once, without a tick"
+    );
+    assert!(boots(&o).is_empty(), "preboot asks the mon first");
+    // the mon answers MMonGetVersion (the harness answers 77 without a session): preboot decides the boot
+    assert_eq!(o.pending_version, Some(77));
+    o.pending_version = None;
+    o.preboot(1, 10);
+    assert_eq!(boots(&o).len(), 1, "log: {:?}", o.logs);
 }
 
 /// A waiting OSD keeps its failure observations to itself: the mon ignores reports from a down reporter.
@@ -1950,8 +2333,117 @@ fn failure_report_then_cancel() {
     assert_eq!(last.failed_for, 21);
 }
 
+/// The "reporting osd.N failed" line leaves only with the report itself (review 9d F2): without a mon session the
+/// failure stays queued, silently, and a report that did leave is logged once for its failure episode, never per tick.
+#[test]
+fn failure_report_logs_only_when_sent_and_once_per_episode() {
+    let mut o = mk_osd("fail-log");
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    assert_eq!(o.state, State::Active);
+    o.now = Duration::from_secs(100);
+    {
+        let p = o.hb.peers.get_mut(&0).unwrap();
+        p.first_tx = Some(Duration::from_secs(60));
+        p.last_tx = Some(Duration::from_secs(60));
+        p.history.insert(
+            1,
+            crate::hb::Entry::new(Duration::from_secs(80), 2, Duration::ZERO),
+        );
+    }
+    o.heartbeat_check();
+    let failed = |o: &Osd| {
+        count(o, |m| {
+            matches!(m, AnyMessage::MOSDFailure(f)
+                if f.target_osd == 0 && f.flags & MOSDFailure::FLAG_FAILED != 0)
+        })
+    };
+    let logged = |o: &Osd| {
+        o.logs
+            .iter()
+            .filter(|l| l.text.contains("reporting osd.0 failed"))
+            .count()
+    };
+    // no mon session: the report stays queued and nothing is logged
+    o.t.mon_send_unavailable = true;
+    o.flush_failures();
+    assert_eq!(failed(&o), 0, "no session, nothing sent");
+    assert_eq!(logged(&o), 0, "no session, nothing logged");
+    assert!(o.hb.failure_queue.contains_key(&0), "still queued");
+    assert!(!o.hb.failure_pending.contains_key(&0), "not pending");
+    // the session is back: one report, one line
+    o.t.mon_send_unavailable = false;
+    o.flush_failures();
+    assert_eq!(failed(&o), 1, "the queued failure leaves with the session");
+    assert_eq!(logged(&o), 1, "sent once, logged once");
+    // the same episode is never logged (or sent) again
+    for t in [101u64, 102, 103] {
+        o.now = Duration::from_secs(t);
+        o.flush_failures();
+        assert_eq!(failed(&o), 1, "no repeat at {t}s");
+        assert_eq!(logged(&o), 1, "no second line at {t}s");
+    }
+}
+
+/// A failure the 1 s tick detects is reported on that tick (osd-lifecycle 7.2), not up to `osd_mon_report_interval`
+/// (5 s) later: a peer whose ping deadline expires one tick after a report was sent leaves on the next tick. The
+/// report interval keeps the periodic work, and a report that is still pending is never repeated by a later tick.
+#[test]
+fn peer_ping_expiry_after_a_mon_report_is_reported_on_that_tick() {
+    let mut o = mk_osd("hb-report-tick");
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    assert_eq!(o.state, State::Active);
+    let failed = |o: &Osd| {
+        count(o, |x| {
+            matches!(x, AnyMessage::MOSDFailure(f)
+                if f.target_osd == 1 && f.flags & MOSDFailure::FLAG_FAILED != 0)
+        })
+    };
+    // the report interval ran at 10 s; the peer's last ping expires one tick later
+    o.now = Duration::from_secs(10);
+    o.last_mon_report = o.now;
+    {
+        let p = o.hb.peers.get_mut(&1).unwrap();
+        p.first_tx = Some(Duration::from_secs(1));
+        p.last_tx = Some(Duration::from_secs(1));
+        p.history.insert(
+            1,
+            crate::hb::Entry::new(Duration::from_millis(10_500), 2, Duration::ZERO),
+        );
+    }
+    assert_eq!(failed(&o), 0, "nothing detected yet");
+    // tick at 11 s: the deadline is past, and the report leaves in this tick (4 s before the next report interval)
+    o.on_timer(Duration::from_secs(11));
+    assert_eq!(
+        failed(&o),
+        1,
+        "the failure leaves on the tick that detected it"
+    );
+    assert!(o.hb.failure_pending.contains_key(&1), "recorded as pending");
+    let report =
+        o.t.sent
+            .iter()
+            .find_map(|m| match m {
+                AnyMessage::MOSDFailure(f) if f.target_osd == 1 => Some(f.clone()),
+                _ => None,
+            })
+            .unwrap();
+    assert_eq!(report.failed_for, 10, "failed_since = first_tx at 1 s");
+    // still pending: no later tick repeats it before the report interval
+    for t in [12u64, 13, 14] {
+        o.on_timer(Duration::from_secs(t));
+        assert_eq!(failed(&o), 1, "no repeat at {t}s");
+    }
+    // the report interval itself does not repeat a pending report either (a new mon session requeues it)
+    o.on_timer(Duration::from_secs(15));
+    assert_eq!(failed(&o), 1, "a pending report is not re-sent");
+}
+
 /// A one-NIC flap names the silent path (back vs front), the peer address on that path, and the local address/interface
-/// (CS-5247 / CS-5002). The front path that keeps answering is not named.
+/// (CS-XXXX / CS-XXXX). The front path that keeps answering is not named.
 #[test]
 fn heartbeat_failure_log_names_the_failed_path_and_endpoints() {
     let mut o = mk_osd("hb-fail-path");
@@ -1995,7 +2487,7 @@ fn heartbeat_failure_log_names_the_failed_path_and_endpoints() {
 }
 
 /// The dial-warning key distinguishes the front and back heartbeat messengers, so a one-NIC flap is deduplicated per
-/// direction, never collapsed into one entry (CS-5247 / CS-5002).
+/// direction, never collapsed into one entry (CS-XXXX / CS-XXXX).
 #[test]
 fn dial_warn_key_distinguishes_heartbeat_directions() {
     use crate::osd::{DialWarn, MsgrId, Purpose};
@@ -2385,10 +2877,16 @@ fn tell_commands() {
             .filter_map(|x| x.as_str())
             .collect();
         let prefix = words.join(" ");
-        // bench and scrub_purged_snaps answer later (chunked, see tellx_tests)
+        // bench and scrub_purged_snaps answer later (chunked, see tellx_tests), the meta writes at their ack
         if matches!(
             prefix.as_str(),
-            "debug_up_thru" | "lab_panic" | "bench" | "scrub_purged_snaps"
+            "debug_up_thru"
+                | "lab_panic"
+                | "bench"
+                | "scrub_purged_snaps"
+                | "trim stale osdmaps"
+                | "reset_purged_snaps_last"
+                | "rotate-stored-key"
         ) {
             continue;
         }
@@ -2885,6 +3383,34 @@ fn read_eio_alert_counts_only_failed_client_reads() {
     assert!(o.os_alerts().is_empty());
 }
 
+/// `flashstore_slow_io_ms` / `bluestore_slow_ops_warn_threshold` (spec ops-observability.md 3a, adr 0785): slow device
+/// commands are their own alert code, with the count and the latency threshold in the text.
+#[test]
+fn slow_device_io_raises_its_own_alert() {
+    let mut o = mk_osd("slowio");
+    assert!(o.os_alerts().is_empty(), "healthy: no alert");
+    o.note_slow_io(1, 1_500_000_000, 10);
+    let a = o.os_alerts();
+    let text = a
+        .get("FLASHSTORE_SLOW_IO")
+        .expect("the slow device IO alert")
+        .clone();
+    assert!(text.contains("slow device command(s)"), "{text}");
+    assert!(text.contains(">= 1000 ms"), "{text}");
+    assert!(!a.contains_key("BLUESTORE_SLOW_OP_ALERT"), "{a:?}");
+    // the classic count knobs gate it: 0 = off, a higher count than seen = nothing
+    for (v, why) in [("2", "1 slow command < threshold 2"), ("0", "0 = off")] {
+        o.conf
+            .set(
+                crate::config::Level::Mon,
+                "bluestore_slow_ops_warn_threshold",
+                v,
+            )
+            .unwrap();
+        assert!(!o.os_alerts().contains_key("FLASHSTORE_SLOW_IO"), "{why}");
+    }
+}
+
 /// PGs stopped by the past-interval bounds check (peering.md 3.8) raise `FLASHSTORE_PG_PAST_INTERVALS` with both ranges,
 /// aggregated from every core; the alert is recomputed per stat report and disappears when no PG is stopped.
 #[test]
@@ -2987,17 +3513,33 @@ fn ok_to_upgrade_metadata_is_present_and_consistent() {
 fn wall_from_clock_anchors_to_the_system_clock() {
     let mut o = mk_osd("wallclk");
     o.cfg.wall_from_clock = true;
-    o.start(Duration::from_millis(7_370)); // an arbitrary monotonic origin offset
+    start(&mut o, Duration::from_millis(7_370)); // an arbitrary monotonic origin offset
     o.set_now(Duration::from_millis(7_370));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     let w = o.wall();
-    let wall = Duration::new(u64::from(w.sec), w.nsec);
+    let wall = Duration::new(w.sec.max(0) as u64, w.nsec);
     let d = now.abs_diff(wall);
     assert!(
         d < Duration::from_millis(50),
         "wall {wall:?} vs system {now:?}"
+    );
+}
+
+/// A clock past 2106 is returned whole: `wall()` is the internal 64-bit stamp, only the wire encode saturates.
+#[test]
+fn wall_past_2106_keeps_the_true_time() {
+    let mut o = mk_osd("wall2106");
+    o.wall_origin_ns = (u64::from(u32::MAX) + 10) * 1_000_000_000;
+    o.set_now(Duration::from_secs(2));
+    let w = o.wall();
+    assert_eq!(w.sec, i64::from(u32::MAX) + 12, "no u32 wrap");
+    assert_eq!(w.nsec, 0);
+    assert_eq!(
+        w.to_wire(),
+        UTime::new(u32::MAX, 0),
+        "the wire stamp saturates"
     );
 }
 
@@ -3035,7 +3577,7 @@ fn tick_reanchors_wall_forward_only() {
     o.set_now(Duration::ZERO);
     let ns = |o: &Osd| {
         let w = o.wall();
-        u64::from(w.sec) * 1_000_000_000 + u64::from(w.nsec)
+        (w.sec.max(0) as u64) * 1_000_000_000 + u64::from(w.nsec)
     };
     // 1 s later the clock agrees: untouched
     o.set_now(Duration::from_secs(1));
@@ -3115,7 +3657,7 @@ fn tick_reanchors_mon_clock_both_ways() {
     o.set_now(Duration::from_secs(11));
     assert_eq!(
         o.wall().sec,
-        (base + 7211) as u32,
+        (base + 7211) as i64,
         "object stamps stay forward-only"
     );
 }
@@ -3125,7 +3667,8 @@ fn fake_sys2() -> u64 {
     FAKE_SYS2_NS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// `status` lists the startup `--set` keys that are valid Ceph options croit-flashstore-osd does not use (adr 0021 am. 60).
+/// `status` lists the startup `--set` keys that are valid Ceph options croit-flashstore-osd does not use, each with its
+/// audited class and reason (adr 0021 am. 60).
 #[test]
 fn status_reports_ignored_options() {
     let kv = |k: &str, v: &str| (k.to_owned(), v.to_owned());
@@ -3152,9 +3695,20 @@ fn status_reports_ignored_options() {
         serde_json::json!(["mds_cache_memory_limit", "rgw_thread_pool_size"])
     );
     assert_eq!(v["ignored_options_count"], 2);
+    assert_eq!(
+        v["option_class"],
+        serde_json::json!({"mds_cache_memory_limit": "not_applicable",
+            "rgw_thread_pool_size": "not_applicable"})
+    );
+    assert_eq!(
+        v["option_reason"]["rgw_thread_pool_size"],
+        "option of RGW, not an OSD option"
+    );
     let v = status(&mut mk_osd("noign"));
     assert_eq!(v["ignored_options"], serde_json::json!([]));
     assert_eq!(v["ignored_options_count"], 0);
+    assert_eq!(v["option_class"], serde_json::json!({}));
+    assert_eq!(v["option_reason"], serde_json::json!({}));
 }
 
 /// Startup `--set` EC switches must reach the PG set before any PG exists, so PGs created later (new pools) inherit them.
@@ -3244,7 +3798,7 @@ fn bounded_event_pump_resumes_without_new_network_input() {
 }
 
 #[test]
-#[ignore = "comparative close-event dispatch residence benchmark"]
+#[ignore = "T4: comparative close-event dispatch residence benchmark"]
 fn perf_bounded_event_residence() {
     for sample in 0..5 {
         let mut o = mk_osd(&format!("event-residence-{sample}"));
@@ -3359,12 +3913,323 @@ fn shutdown_drain_is_bounded() {
     deliver(&mut o, m, 9);
     live_op(&mut o, 1);
     o.shutdown(Duration::from_secs(5)); // drain window until 10 s
+    assert_eq!(
+        o.drain_until,
+        Some(Duration::from_secs(10)),
+        "the graceful path drains first"
+    );
     o.on_timer(Duration::from_secs(9));
     assert!(!mark_down_sent(&o));
     o.on_timer(Duration::from_secs(11));
     assert!(mark_down_sent(&o) && o.exit_code().is_none());
+    // the op never finished: the window ends loudly, and only then does the mark-down leave
+    assert!(
+        o.logs.iter().any(|l| l
+            .text
+            .contains("WARNING TIMEOUT shutdown drain exceeded 5s")
+            && l.text.contains("1 op(s) unfinished")),
+        "{:?}",
+        o.logs
+    );
     o.on_timer(Duration::from_secs(17)); // mon ack timeout (5 s)
     assert_eq!(o.exit_code(), Some(0));
+}
+
+/// A fatal stop marks the OSD down at once (osd-lifecycle 7.5, adr 0034 am. 10): a store write error fences serving
+/// and sends MOSDMarkMeDown(down_and_dead, request_ack) on the same tick. It opens no drain window — an op the failed
+/// store cannot finish was never acked, and waiting `osd_shutdown_drain_timeout` (5 s) only delays the mon's down
+/// mark. The ack wait and the exit stay as on the graceful path (`shutdown_drain_is_bounded` covers the drain there).
+#[test]
+fn a_store_write_error_marks_down_and_dead_without_waiting_for_the_drain() {
+    let mut o = mk_osd("failstop-no-drain");
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    assert_eq!(o.state, State::Active);
+    live_op(&mut o, 1); // the client write the store is about to refuse: in flight
+    let failed_at = o.now;
+    o.store_failed("write failed (EIO)");
+    assert!(o.pg.dead, "serving is fenced");
+    assert_eq!(o.state, State::Stopping);
+    assert_eq!(o.now, failed_at, "the mark-down waits for no clock");
+    assert!(
+        o.drain_until.is_none(),
+        "a fatal stop opens no drain window"
+    );
+    assert!(
+        !o.logs
+            .iter()
+            .any(|l| l.text.contains("draining in-flight ops")),
+        "no drain: {:?}",
+        o.logs
+    );
+    let mut md =
+        o.t.sent
+            .iter()
+            .find_map(|m| match m {
+                AnyMessage::MOSDMarkMeDown(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("mark-me-down sent at once");
+    assert!(md.down_and_dead && md.request_ack);
+    assert!(
+        o.exit_code().is_none(),
+        "the mon ack is still awaited as on the graceful path"
+    );
+    // the ack ends it as in the graceful path, with the fatal exit status
+    md.request_ack = false;
+    o.on_mon_message(AnyMessage::MOSDMarkMeDown(md));
+    assert_eq!(o.exit_code(), Some(1));
+}
+
+/// Graceful -> fatal escalation (adr 0034 am. 10): a store failure that arrives while a graceful drain is still
+/// waiting for ops cuts that drain short. The failed store can never finish them, so the mark-down leaves at once
+/// instead of at the drain deadline — and the drain's loud timeout line is never printed.
+#[test]
+fn a_fatal_store_failure_cuts_a_running_graceful_drain_short() {
+    let mut o = mk_osd("failstop-cut-drain");
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    live_op(&mut o, 1); // the client write the drain is waiting for
+    o.shutdown(Duration::from_secs(5)); // graceful: drain window until 10 s
+    assert_eq!(o.drain_until, Some(Duration::from_secs(10)));
+    assert!(!mark_down_sent(&o));
+    let cut_at = o.now;
+    o.store_failed("write failed (EIO)");
+    assert!(o.pg.dead, "serving is fenced");
+    assert_eq!(o.state, State::Stopping);
+    assert_eq!(o.now, cut_at, "the clock never reached the drain deadline");
+    assert!(o.drain_until.is_none(), "the drain is cut short");
+    assert!(o.shutdown_deadline.is_some(), "mark-down sent, ack awaited");
+    let md =
+        o.t.sent
+            .iter()
+            .find_map(|m| match m {
+                AnyMessage::MOSDMarkMeDown(d) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("mark-me-down sent at once");
+    assert!(md.down_and_dead && md.request_ack);
+    assert!(
+        o.logs
+            .iter()
+            .any(|l| l.text.contains("drain cut short by a fatal stop")),
+        "{:?}",
+        o.logs
+    );
+    // the drain deadline passes without a drain poll: no drain timeout line, only the ack timeout ends the wait
+    o.on_timer(Duration::from_secs(11));
+    assert!(
+        !o.logs
+            .iter()
+            .any(|l| l.text.contains("WARNING TIMEOUT shutdown drain exceeded")),
+        "{:?}",
+        o.logs
+    );
+    assert_eq!(o.exit_code(), Some(1), "the fatal exit status");
+}
+
+/// Escalation stops at the ack wait (adr 0034 am. 10): once MOSDMarkMeDown is out, a fatal stop sends no second one
+/// and does not disturb the wait; its exit code survives to the exit.
+#[test]
+fn a_fatal_stop_while_awaiting_the_ack_sends_no_second_mark_down() {
+    let mut o = mk_osd("failstop-ack-twice");
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    live_op(&mut o, 1);
+    o.shutdown(Duration::from_secs(5)); // drain window until 10 s
+    o.tracker.finish(1, 1, 5_000_000_000, 0, 0); // the op replied: the drain ends early
+    o.on_timer(Duration::from_secs(5));
+    let sent = count(&o, |m| matches!(m, AnyMessage::MOSDMarkMeDown(_)));
+    assert_eq!(sent, 1, "the graceful stop marked down");
+    assert!(o.shutdown_deadline.is_some(), "awaiting the mon ack");
+    o.store_failed("write failed (EIO)"); // a fatal stop arrives during the ack wait
+    assert_eq!(
+        count(&o, |m| matches!(m, AnyMessage::MOSDMarkMeDown(_))),
+        sent,
+        "no second mark-me-down"
+    );
+    assert_eq!(o.fail_code, Some(1), "the fatal stop's exit code is kept");
+    assert_eq!(o.state, State::Stopping);
+    assert!(
+        o.exit_code().is_none(),
+        "the wait is unchanged: still awaiting the ack"
+    );
+    // the ack still ends it, with the fatal exit status
+    let mut ack =
+        o.t.sent
+            .iter()
+            .find_map(|m| match m {
+                AnyMessage::MOSDMarkMeDown(d) => Some(d.clone()),
+                _ => None,
+            })
+            .unwrap();
+    ack.request_ack = false;
+    o.on_mon_message(AnyMessage::MOSDMarkMeDown(ack));
+    assert_eq!(o.exit_code(), Some(1));
+}
+
+/// adr 0756 plan row 12: the exit checkpoint is queued work of the core, not a wait. Its request names the target, the
+/// core's store polls drive it, and only its completion ends the shutdown: a checkpoint that needs one more chunk leaves
+/// the core running (it serves the next event) and the next poll finishes it.
+#[test]
+fn a_shutdown_checkpoint_needing_one_more_chunk_keeps_the_core_and_ends_with_the_next_poll() {
+    let mut o = mk_osd_with(
+        "shut-exit-ck",
+        conf(&[("osd_fast_shutdown_notify_mon", "false")]),
+    );
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    // the store's checkpoint covers one more chunk than its first step takes (never the blocking form: it panics)
+    o.pg.store.set_exit_checkpoint_steps(1);
+    o.pg.store.panic_on_blocking_checkpoint();
+    o.shutdown(Duration::from_secs(5));
+    assert_eq!(o.state, State::Stopping);
+    assert!(
+        o.exit_code().is_none(),
+        "the checkpoint is still pending after one step: the core does not wait for the device"
+    );
+    assert!(
+        !o.logs
+            .iter()
+            .any(|l| l.text.contains("shutdown: store checkpointed")),
+        "nothing reports a checkpoint that has not finished"
+    );
+    // the core's loop goes on while the device works: an operator command is answered in between
+    let (code, out, _) = o
+        .run_command(r#"{"prefix":"status"}"#, &crate::tell::ReplyTo::Internal)
+        .expect("status answered while the exit checkpoint runs");
+    assert_eq!(code, 0, "{out}");
+    // the next store poll takes the checkpoint's last step: the core reports it and ends
+    assert!(
+        o.poll_store(Duration::from_secs(5)),
+        "the poll moved the shutdown"
+    );
+    assert_eq!(o.exit_code(), Some(0));
+    assert_eq!(
+        o.logs
+            .iter()
+            .filter(|l| l.text.contains("shutdown: store checkpointed"))
+            .count(),
+        1,
+        "one report per core"
+    );
+}
+
+/// adr 0756 plan row 12: no event-loop shutdown path calls the blocking store checkpoint. The strict dev store panics
+/// when it is called at all, and the whole shutdown sequence (drain -> store step -> report) runs through.
+#[test]
+fn the_shutdown_path_never_calls_the_blocking_store_checkpoint() {
+    let mut o = mk_osd_with(
+        "shut-no-block",
+        conf(&[("osd_fast_shutdown_notify_mon", "false")]),
+    );
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    o.pg.store.panic_on_blocking_checkpoint();
+    o.shutdown(Duration::from_secs(5));
+    assert_eq!(o.exit_code(), Some(0));
+    assert!(
+        o.logs
+            .iter()
+            .any(|l| l.text.contains("shutdown: store checkpointed")),
+        "the queued checkpoint still made the store durable"
+    );
+}
+
+/// The guard of the test above is real: the blocking form of that store does panic.
+#[test]
+#[should_panic(expected = "blocking exit checkpoint called on an event-loop core")]
+fn the_strict_dev_store_panics_on_a_blocking_exit_checkpoint() {
+    let st = crate::devstore::DevMemStore::new();
+    st.panic_on_blocking_checkpoint();
+    let _ = st.checkpoint_on_exit(&store::Mounting::for_tests());
+}
+
+/// A store that cannot checkpoint (read-only mount, failed store) is reported as skipped, loudly and with the meaning
+/// it always had: the next start replays the WAL. The OSD still exits cleanly (adr 0756 plan row 12).
+#[test]
+fn a_store_that_cannot_checkpoint_reports_it_skipped_and_the_osd_still_exits() {
+    let mut o = mk_osd_with(
+        "shut-ck-refused",
+        conf(&[("osd_fast_shutdown_notify_mon", "false")]),
+    );
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    o.pg.store.refuse_exit_checkpoint();
+    o.shutdown(Duration::from_secs(5));
+    assert_eq!(o.exit_code(), Some(0));
+    assert!(
+        o.logs.iter().any(|l| l.prio == 0
+            && l.text.contains(
+                "shutdown: store checkpoint skipped: read-only mount: checkpoint refused"
+            )
+            && l.text.contains("next start replays the WAL")),
+        "the skip says what happens at the next start"
+    );
+    assert!(
+        !o.logs
+            .iter()
+            .any(|l| l.text.contains("shutdown: store checkpointed")),
+        "a skipped checkpoint is never reported as done"
+    );
+}
+
+/// adr 0756 step 7: an exit checkpoint phase longer than the store's stall period is reported by core 0 once per
+/// period, naming the cores that have not reported and the phase's seconds. The line changes nothing: the shutdown
+/// keeps waiting for the device and ends when it moves.
+#[test]
+fn shutdown_exit_stall_names_the_cores_still_checkpointing() {
+    let mut o = mk_osd_with(
+        "shut-exit-stall",
+        conf(&[("osd_fast_shutdown_notify_mon", "false")]),
+    );
+    o.state = State::Booting;
+    let m = mk_map(9, 4, &[0, 1, 2, 3], &o, 9);
+    deliver(&mut o, m, 9);
+    // this core's store checkpoint needs a device that does not move within the test
+    o.pg.store.set_exit_checkpoint_steps(u32::MAX);
+    let stall = |o: &Osd| -> Vec<String> {
+        o.logs
+            .iter()
+            .filter(|l| l.text.contains("WARNING STALL"))
+            .map(|l| l.text.clone())
+            .collect()
+    };
+    o.shutdown(Duration::from_secs(5)); // the exit phase starts here
+    assert!(o.exit_code().is_none());
+    // inside the store's stall period nothing is reported
+    o.poll_store(Duration::from_secs(34));
+    assert!(stall(&o).is_empty(), "no line before the period");
+    // a full period: one line names the core that has not reported and the phase's seconds
+    o.poll_store(Duration::from_secs(36));
+    assert_eq!(
+        stall(&o),
+        vec!["WARNING STALL shutdown exit checkpoint waiting for cores [0] (31s)".to_string()],
+        "one line per period, naming the waiting core"
+    );
+    o.poll_store(Duration::from_secs(50)); // still inside the period
+    assert_eq!(stall(&o).len(), 1, "one line per period, not per poll");
+    assert!(
+        o.exit_code().is_none(),
+        "the line changes nothing: the shutdown still waits for the device"
+    );
+    // the device moves on: the checkpoint ends, and with it the shutdown (nothing of the wait remains)
+    o.pg.store.set_exit_checkpoint_steps(0);
+    o.poll_store(Duration::from_secs(51));
+    assert_eq!(o.exit_code(), Some(0));
+    assert!(
+        o.logs
+            .iter()
+            .any(|l| l.text.contains("shutdown: store checkpointed")),
+        "the released checkpoint is reported"
+    );
+    assert_eq!(stall(&o).len(), 1, "a finished phase reports nothing");
 }
 
 /// `osd_shutdown_drain_timeout` has no schema, so the mon can set any text: a non-finite or out-of-range value must
@@ -3420,7 +4285,7 @@ fn drain_does_not_count_cores_that_have_not_reported() {
         spec,
     )
     .unwrap();
-    o.start(Duration::from_secs(1));
+    start(&mut o, Duration::from_secs(1));
     o.drain_begin();
     assert_eq!(o.drain_until, Some(o.now + Duration::from_secs(5)));
     let sentinel = usize::MAX.to_string();
@@ -3450,17 +4315,20 @@ fn failsafe_percent_spelling_reaches_the_map_full_thresholds() {
     assert_eq!(o.local_fullness(), osd_state::FULL);
 }
 
-/// `bench_cleanup` removes the scratch objects of a bench a crash left behind: a cleanup that cannot remove them must
-/// be reported, not silently keep the device fuller than the next bench assumes.
+/// The open removes the scratch objects of a bench a crash left behind: a cleanup that cannot remove them fails the
+/// open (loud), not silently keep the device fuller than the next bench assumes.
 #[test]
 fn bench_scratch_cleanup_failure_is_reported() {
     let key = cephx::CryptoKey::generate(cephx::KeyType::Aes256Krb5, UTime::new(1, 0)).unwrap();
     let st = test_store("bench-clean", &key.to_base64().unwrap(), 0);
-    std::fs::create_dir(st.dir().join("bench.0")).unwrap(); // remove_file fails on a directory
-    let mut o = Osd::new(test_cfg(vec![], false, false), st).unwrap();
-    o.start(Duration::from_secs(1));
-    let logs = format!("{:?}", o.logs);
-    assert!(logs.contains("bench scratch cleanup failed"), "{logs}");
+    std::fs::write(st.dir().join("bench.1"), b"x").unwrap();
+    let dir = st.dir().to_owned();
+    drop(st);
+    let st = FileMetaStore::open(&dir, 8 << 30).unwrap();
+    assert!(!dir.join("bench.1").exists(), "leftover removed at open");
+    drop(st);
+    std::fs::create_dir(dir.join("bench.0")).unwrap(); // remove_file fails on a directory
+    assert!(FileMetaStore::open(&dir, 8 << 30).is_err());
 }
 
 /// Startup refuses a superblock carrying any unknown feature bit (compat, ro_compat or incompat, like classic)
@@ -3482,7 +4350,8 @@ fn startup_refuses_unknown_required_superblock_features() {
             }
             _ => unreachable!(),
         }
-        st.store_superblock(&sb).unwrap();
+        st.store_superblock(&store::Mounting::for_tests(), &sb)
+            .unwrap();
         let cfg = test_cfg(
             vec![("auth_cluster_required".into(), "none".into())],
             false,
@@ -3510,9 +4379,73 @@ fn an_unusable_stored_map_is_reported_not_silently_dropped() {
     std::fs::write(st.dir().join("maps/42.full"), b"not a map").unwrap();
     let mut o = Osd::new(test_cfg(vec![], false, false), st).unwrap();
     assert_eq!(o.epoch(), 0, "the unusable map is dropped");
-    o.start(Duration::from_secs(1));
+    start(&mut o, Duration::from_secs(1));
     let logs = format!("{:?}", o.logs);
     assert!(logs.contains("stored osdmap epoch 42 unusable"), "{logs}");
+}
+
+/// The 1 s tick-driven pump counts the queued output frames it carries out: frames that had no queued output wake when
+/// the tick fired and that the pump then queued new frames for (the transport's output pass pops that wake and pulls
+/// every frame of the connection, the old ones included). Frames whose connection the pump queues nothing for keep
+/// waiting (nothing polls the link) and are not a rescue.
+#[test]
+fn tick_pump_counts_frames_no_wake_would_have_sent() {
+    let mut o = mk_osd("tick-pump");
+    let id = o.on_accept(
+        Listener::Public,
+        crate::osd::sock4([10, 0, 0, 9], 10003),
+        Duration::from_secs(1),
+    );
+    o.links
+        .get_mut(&id)
+        .unwrap()
+        .conn
+        .harness_established(Duration::from_secs(1));
+    for tid in [1, 2] {
+        assert!(
+            o.links
+                .get_mut(&id)
+                .unwrap()
+                .conn
+                .send_message(msgr2::Message {
+                    tid,
+                    ..Default::default()
+                })
+        );
+    }
+    assert!(o.links[&id].conn.output_woken(), "a queued send woke it");
+    // the token is consumed without a poll: nothing would carry those frames out (a lost output wake)
+    while o.poll_output_ready().is_some() {}
+    let mut stranded = Vec::new();
+    o.take_stranded_output(&mut stranded);
+    assert_eq!(stranded, vec![(id, 2)]);
+    // the pump queues nothing on that link: the frames stay where they are, not a rescue
+    o.note_tick_pump(&stranded);
+    assert_eq!(o.perf.op.tick_pump_rescues, 0);
+    // the pump queues one frame there: its wake carries the two stranded frames out too
+    assert!(
+        o.links
+            .get_mut(&id)
+            .unwrap()
+            .conn
+            .send_message(msgr2::Message {
+                tid: 3,
+                ..Default::default()
+            })
+    );
+    o.note_tick_pump(&stranded);
+    assert_eq!(
+        (o.perf.op.tick_pump_rescues, o.perf.op.tick_pump_frames),
+        (1, 2)
+    );
+    let warned: Vec<&str> = o
+        .logs
+        .iter()
+        .filter(|l| l.text.starts_with("WARNING tick rescued"))
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(warned.len(), 1, "one line per second: {warned:?}");
+    assert!(warned[0].contains(" rescued 2 queued frames (conn "));
 }
 
 /// adr 0074 am. 4: the core parking with an output notification still queued is a lost wake-up, counted in perf
@@ -3533,6 +4466,25 @@ fn park_with_queued_output_is_counted_as_lost_wakeup() {
     assert_eq!(o.poll_output_ready(), Some(id));
     o.note_park();
     assert_eq!(o.counters_now()["osd.knet_wake_parked_ready"].1.value, 1);
+}
+
+/// OSD-12: the idle re-check before a ring sleep covers every queue this core still owes, not only held input and
+/// handed work. `poll_store` returning `queued_events` hid a decoded event or a relay resume token until the next
+/// iteration; a core that sleeps with one queued strands it until the sleep cap.
+#[test]
+fn idle_recheck_covers_event_pump_and_relay_resume() {
+    let mut o = mk_osd("idle-recheck");
+    while o.poll_store(Duration::from_secs(1)) {}
+    assert!(o.core_idle());
+    o.event_pump_pending = true;
+    assert!(!o.core_idle(), "a decoded event the pump owes is work");
+    o.event_pump_pending = false;
+    assert!(o.core_idle());
+    let resume = o.pipes.rx_resume.register(3);
+    resume.notify();
+    assert!(!o.core_idle(), "a relay queue left to resume is work");
+    assert_eq!(o.pipes.rx_resume.pop(), Some(3));
+    assert!(o.core_idle());
 }
 
 /// Options consumed at startup (`flashstore_cores`, ...) arrive as local config: `config get/show/diff` report them,
@@ -3597,6 +4549,21 @@ fn pg_log_and_stats_options_reach_the_pgs() {
         (c.stats_interval, c.stats_epochs, c.recovery_max_chunk),
         (5_000_000_000, 500, 8 << 20)
     );
+    assert_eq!(
+        (
+            c.stats_period_scrubbing,
+            c.stats_period_idle,
+            c.stats_publish_period(true),
+            c.stats_publish_period(false)
+        ),
+        (
+            15_000_000_000,
+            120_000_000_000,
+            5_000_000_000,
+            5_000_000_000
+        ),
+        "scrub-state periods, capped by the 5 s 'at least this often' bound"
+    );
     assert_eq!((c.max_push_objects, c.max_push_cost), (10, 8 << 20));
     for (k, v) in [
         ("osd_min_pg_log_entries", "500"),
@@ -3607,6 +4574,8 @@ fn pg_log_and_stats_options_reach_the_pgs() {
         ("osd_pg_log_dups_tracked", "50"),
         ("osd_pg_stat_report_interval_max_seconds", "2"),
         ("osd_pg_stat_report_interval_max_epochs", "40"),
+        ("osd_stats_update_period_scrubbing", "7"),
+        ("osd_stats_update_period_not_scrubbing", "30"),
         ("osd_recovery_max_chunk", "1048576"),
         ("osd_max_push_objects", "4"),
         ("osd_max_push_cost", "1048576"),
@@ -3632,6 +4601,31 @@ fn pg_log_and_stats_options_reach_the_pgs() {
         (c.stats_interval, c.stats_epochs, c.recovery_max_chunk),
         (2_000_000_000, 40, 1 << 20)
     );
+    assert_eq!(
+        (
+            c.stats_period_scrubbing,
+            c.stats_period_idle,
+            c.stats_publish_period(true),
+            c.stats_publish_period(false)
+        ),
+        (7_000_000_000, 30_000_000_000, 2_000_000_000, 2_000_000_000),
+        "a runtime change applies to the scrub-state periods; the 2 s bound still caps them"
+    );
+    for (k, v) in [
+        ("osd_stats_update_period_scrubbing", "1"),
+        ("osd_stats_update_period_not_scrubbing", "1"),
+    ] {
+        o.conf
+            .set(Level::Override, k, v)
+            .expect("valid option value");
+    }
+    o.conf_changed();
+    let c = o.pg.set.config().clone();
+    assert_eq!(
+        (c.stats_publish_period(true), c.stats_publish_period(false)),
+        (1_000_000_000, 1_000_000_000),
+        "the scrub-state period decides below the bound"
+    );
     assert_eq!((c.max_push_objects, c.max_push_cost), (4, 1 << 20));
     assert_eq!(
         crate::config::classify("osd_pg_stat_report_interval_max_epochs"),
@@ -3643,6 +4637,164 @@ fn pg_log_and_stats_options_reach_the_pgs() {
     assert!(o.pg_set_num_pgs(7));
     assert!(!o.pg_set_num_pgs(7), "unchanged count: no push");
     assert_eq!(o.pg.set.config().num_pgs_hint, 7);
+}
+
+/// `osd_requested_scrub_priority` (spec scrub.md 12.1.7): the message priority of an operator-requested scrub comes
+/// from the option (default 5) and follows a runtime change; other urgencies keep the pool / `osd_scrub_priority`.
+#[test]
+fn requested_scrub_priority_reaches_the_pgs() {
+    let mut o = mk_osd("reqprio");
+    assert_eq!(o.pg.set.config().scrub.message_priority(true, None), 5);
+    o.conf
+        .set(Level::Override, "osd_requested_scrub_priority", "7")
+        .expect("valid option value");
+    o.conf_changed();
+    let c = o.pg.set.config().clone();
+    assert_eq!(c.scrub.requested_priority, 7);
+    assert_eq!(
+        c.scrub.message_priority(true, Some(9)),
+        7,
+        "operator priority, pool override ignored"
+    );
+    assert_eq!(c.scrub.message_priority(false, Some(9)), 9);
+}
+
+/// `osd_scrub_disable_reservation_queuing` (spec scrub.md 4.1, 11): the replica-side switch comes from the option and
+/// follows a runtime change.
+#[test]
+fn reservation_queuing_switch_reaches_the_pgs() {
+    let mut o = mk_osd("scrubqueue");
+    assert!(!o.pg.set.config().scrub.disable_reservation_queuing);
+    o.conf
+        .set(
+            Level::Override,
+            "osd_scrub_disable_reservation_queuing",
+            "true",
+        )
+        .expect("valid option value");
+    o.conf_changed();
+    assert!(o.pg.set.config().scrub.disable_reservation_queuing);
+}
+
+/// `osd_scrub_queued_snaptrims_limit` (spec scrub.md 12.1.3): the gate value comes from the option (default 500, 0 =
+/// off) and follows a runtime change.
+#[test]
+fn queued_snaptrims_limit_reaches_the_pgs() {
+    let mut o = mk_osd("snaptrimlimit");
+    assert_eq!(o.pg.set.config().scrub.queued_snaptrims_limit, 500);
+    o.conf
+        .set(Level::Override, "osd_scrub_queued_snaptrims_limit", "7")
+        .expect("valid option value");
+    o.conf_changed();
+    assert_eq!(o.pg.set.config().scrub.queued_snaptrims_limit, 7);
+    o.conf
+        .set(Level::Override, "osd_scrub_queued_snaptrims_limit", "0")
+        .expect("0 = off");
+    o.conf_changed();
+    assert_eq!(o.pg.set.config().scrub.queued_snaptrims_limit, 0);
+}
+
+/// `osd_blocked_scrub_grace_period` (spec scrub.md 3.8): the grace of the blocked-chunk warning comes from the option
+/// (default 120 s) and follows a runtime change.
+#[test]
+fn blocked_scrub_grace_reaches_the_pgs() {
+    let mut o = mk_osd("blockedgrace");
+    assert_eq!(o.pg.set.config().scrub.blocked_grace, 120 * 1_000_000_000);
+    o.conf
+        .set(Level::Override, "osd_blocked_scrub_grace_period", "30")
+        .expect("valid option value");
+    o.conf_changed();
+    assert_eq!(o.pg.set.config().scrub.blocked_grace, 30 * 1_000_000_000);
+}
+
+/// `bluestore_log_scrub_op_age` / `bluestore_slow_scrub_ops_warn_threshold` (spec ops-observability.md 3a): slow scrub
+/// store ops are their own alert input with their own threshold, separate from the commit count.
+#[test]
+fn slow_scrub_ops_have_their_own_threshold() {
+    let mut o = mk_osd("slowscrub");
+    o.note_slow_scrub_ops(1, 6_000_000_000, 10);
+    let a = o.os_alerts();
+    let text = a.values().next().expect("alert").clone();
+    assert!(text.contains("slow scrub op(s)"), "{text}");
+    assert!(!text.contains("slow store commit"), "{text}");
+    // the scrub threshold is its own: disabling/raising it does not touch the commit threshold
+    o.conf
+        .set(
+            crate::config::Level::Mon,
+            "bluestore_slow_scrub_ops_warn_threshold",
+            "2",
+        )
+        .unwrap();
+    assert!(o.os_alerts().is_empty(), "1 slow scrub op < threshold 2");
+    o.conf
+        .set(
+            crate::config::Level::Mon,
+            "bluestore_slow_scrub_ops_warn_threshold",
+            "0",
+        )
+        .unwrap();
+    assert!(o.os_alerts().is_empty(), "0 = off");
+    // a slow commit does not raise the scrub input
+    o.store_commit_done(6_000_000_000, 20);
+    let text = o.os_alerts().values().next().cloned().unwrap_or_default();
+    assert!(text.contains("slow store commit"), "{text}");
+    assert!(!text.contains("slow scrub op(s)"), "{text}");
+    // both options are read options now: a runtime change of the age is applied without a warning
+    o.conf
+        .set(
+            crate::config::Level::Override,
+            "bluestore_log_scrub_op_age",
+            "2",
+        )
+        .unwrap();
+    o.conf_changed();
+    assert_eq!(
+        crate::config::classify("bluestore_log_scrub_op_age"),
+        crate::config::KeyClass::Read
+    );
+}
+
+/// The per-cause scrub retry delays come from the options (defaults = classic, spec scrub.md 6.2 / 12.2 G11) and
+/// follow a runtime change: the value is read where the retry is armed.
+#[test]
+fn scrub_retry_delays_reach_the_pgs() {
+    use peering::ScrubRetry;
+    let sec = |n: u64| n * 1_000_000_000;
+    let mut o = mk_osd("scrubretry");
+    let c = o.pg.set.config().clone();
+    let s = c.scrub.clone();
+    assert_eq!(
+        (
+            s.retry,
+            s.retry_after_noscrub,
+            s.retry_new_interval,
+            s.retry_trimming,
+        ),
+        (sec(30), sec(60), sec(10), sec(10))
+    );
+    for (k, v) in [
+        ("osd_scrub_retry_delay", "5"),
+        ("osd_scrub_retry_after_noscrub", "6"),
+        ("osd_scrub_retry_new_interval", "8"),
+        ("osd_scrub_retry_trimming", "9"),
+    ] {
+        o.conf
+            .set(Level::Override, k, v)
+            .expect("valid option value");
+    }
+    o.conf_changed();
+    let c = o.pg.set.config().clone();
+    let s = &c.scrub;
+    assert_eq!(
+        (
+            s.retry_delay(ScrubRetry::Delay),
+            s.retry_delay(ScrubRetry::AfterNoscrub),
+            s.retry_delay(ScrubRetry::NewInterval),
+            s.retry_delay(ScrubRetry::Trimming),
+        ),
+        (sec(5), sec(6), sec(8), sec(9)),
+        "each cause takes its own option after the runtime change"
+    );
 }
 
 /// adr 0160 D5 (am. 9): the object-state cache per PG is the share over the PGs the OSD hosts, re-sized when that count
@@ -3725,6 +4877,39 @@ fn recovery_retry_sleep_and_min_size_options_reach_the_pgs() {
     );
 }
 
+/// adr 0031 am. 13 / adr 0037 am. 4: the startup config self-tunes the trim concurrency — the Trim slot budget
+/// `osd_max_trimming_pgs` = this OSD's PG cores (`CoreSpec::n`, the count the QoS splits its capacity over) and
+/// `osd_pg_max_concurrent_snap_trims` = 8 steps per round. `config get` shows the derived value; an operator setting
+/// (here at runtime) wins.
+#[test]
+fn trim_concurrency_defaults_are_flash_sized() {
+    let mut o = mk_osd("trim-defaults");
+    let cores = o.cl.spec.n;
+    let c = o.pg.set.config().clone();
+    assert_eq!(
+        (c.max_trimming_pgs, c.snap_trim_concurrent),
+        (cores, 8),
+        "one trimming PG per PG core and 8 steps per round"
+    );
+    let r = o
+        .run_command(
+            r#"{"prefix":"config get","var":"osd_max_trimming_pgs"}"#,
+            &crate::tell::ReplyTo::Asok(0),
+        )
+        .expect("config get");
+    let text = String::from_utf8_lossy(&r.2.into_bytes()).into_owned();
+    assert!(
+        text.contains(&format!("\"osd_max_trimming_pgs\":\"{cores}\"")),
+        "{text}"
+    );
+    // an operator setting wins (the runtime path: the limit answers queued requests, adr 0031 am. 9)
+    o.conf
+        .set(crate::config::Level::Override, "osd_max_trimming_pgs", "3")
+        .expect("valid");
+    o.conf_changed();
+    assert_eq!(o.pg.set.config().max_trimming_pgs, 3);
+}
+
 /// `flashstore_report_objectstore` (storeid.rs): the default presents the BlueStore names, `flashstore` renames the
 /// metadata value and default, the perf logger, the tell commands and the health codes; a bad value refuses the start.
 #[test]
@@ -3803,6 +4988,86 @@ fn slow_store_commits_log_one_aggregate_line_per_interval() {
     o.now = std::time::Duration::from_secs(31);
     o.slow_ops_note();
     assert_eq!(slow_lines(&mut o).len(), 1);
+}
+
+/// The slow commit line also says WHY: the state of this core's store when the worst commit of the interval was
+/// reported slow. The prefix stays byte-identical (scripts grep it); the state is rendered from the snapshot.
+#[test]
+fn slow_store_commit_line_reports_the_state_at_the_worst_commit() {
+    let mut o = mk_osd("slowcommitstate");
+    let slow_lines = |o: &mut Osd| {
+        std::iter::from_fn(|| o.poll_log().map(|l| l.text))
+            .filter(|t| t.contains("slow store commit"))
+            .collect::<Vec<_>>()
+    };
+    let _ = slow_lines(&mut o);
+    o.store_commit_done(6_000_000_000, 10);
+    // the dev store keeps no WAL / checkpoint state: its snapshot is the empty one, naming every field
+    assert_eq!(
+        o.perf.slow_commit_state,
+        store::shard::CommitState::default()
+    );
+    // a store state as it is read at detection time (a checkpoint, a running freeze, deltas over their cap, a full WAL
+    // with a waiting txn, a busy device and a parked queue)
+    o.perf.slow_commit_state = store::shard::CommitState {
+        ckpt: true,
+        ckpt_ms: 12_800,
+        freeze_left: 7,
+        delta_bytes: 61 << 20,
+        delta_cap: 48 << 20,
+        wal_used: 97,
+        wal_cap: 100,
+        wal_wait: true,
+        dev_inflight: 3,
+        parked: 41,
+    };
+    o.now = std::time::Duration::from_secs(20);
+    o.slow_ops_note();
+    let lines = slow_lines(&mut o);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        lines[0],
+        "slow store commit: 1 commits slower than bluestore_log_op_age, worst 6000 ms (state at worst: ckpt running \
+         12 s, freeze left 7, deltas 61/48 MiB, wal 97 % (a txn waits on the ckpt), dev inflight 3, parked 41)"
+    );
+    // the interval is closed: the next line starts from an empty state, not from this one
+    assert_eq!(
+        o.perf.slow_commit_state,
+        store::shard::CommitState::default()
+    );
+    o.store_commit_done(6_500_000_000, 40);
+    o.now = std::time::Duration::from_secs(40);
+    o.slow_ops_note();
+    let lines = slow_lines(&mut o);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("worst 6500 ms (state at worst: ckpt off, deltas 0/0 MiB, wal n/a"),
+        "{lines:?}"
+    );
+}
+
+/// A commit below `bluestore_log_op_age` is not slow: no line, no state snapshot.
+#[test]
+fn fast_store_commit_logs_no_slow_line_and_takes_no_state() {
+    let mut o = mk_osd("fastcommitquiet");
+    let slow_lines = |o: &mut Osd| {
+        std::iter::from_fn(|| o.poll_log().map(|l| l.text))
+            .filter(|t| t.contains("slow store commit"))
+            .collect::<Vec<_>>()
+    };
+    let _ = slow_lines(&mut o);
+    o.store_commit_done(4_000_000_000, 10); // 4 s < the 5 s default
+    o.now = std::time::Duration::from_secs(20);
+    o.slow_ops_note();
+    assert!(
+        slow_lines(&mut o).is_empty(),
+        "no slow line for a fast commit"
+    );
+    assert_eq!(o.perf.slow_commits, 0);
+    assert_eq!(
+        o.perf.slow_commit_state,
+        store::shard::CommitState::default()
+    );
 }
 
 #[test]
@@ -3915,8 +5180,8 @@ fn incompatible_service_headers_are_rejected_before_dispatch() {
 fn heartbeat_and_pg_clocks_share_the_process_origin_across_core_start_times() {
     let mut control = mk_osd("lease-origin-control");
     let mut worker = mk_osd("lease-origin-worker");
-    control.start(Duration::from_secs(2));
-    worker.start(Duration::from_secs(12));
+    start(&mut control, Duration::from_secs(2));
+    start(&mut worker, Duration::from_secs(12));
     control.set_now(Duration::from_secs(20));
     worker.set_now(Duration::from_secs(20));
     assert_eq!(control.mnow(), Duration::from_secs(20));
@@ -4059,4 +5324,162 @@ fn heartbeat_bounds_use_signed_peer_send_times_and_reject_inverted_or_stale_samp
             "classic-visible replies remain unchanged"
         );
     }
+}
+
+/// rev6 NET-3: the ingress pools are process-wide, so one core names a frame that waits too long at its header. Every
+/// core ticks, so a worker core must print nothing (it would repeat the control core's line once per core).
+#[test]
+fn ingress_wait_line_is_reported_by_the_control_core_only() {
+    for core in [0usize, 1] {
+        let key = cephx::CryptoKey::generate(cephx::KeyType::Aes256Krb5, UTime::new(1, 0)).unwrap();
+        let tag = format!("ingress-wait-core-{core}");
+        let spec = CoreSpec::new(core, 2, 2, 32).unwrap();
+        let mut o = Osd::control(
+            test_cfg(vec![], false, false),
+            test_store(&tag, &key.to_base64().unwrap(), 0),
+            crate::devstore::DevMemStore::new(),
+            spec,
+        )
+        .unwrap();
+        start(&mut o, Duration::from_secs(1));
+        // the client pool holds one frame; a second one parks at its header 31 s before the tick
+        let gate = o.cl.ingress.frame_gate(0);
+        let limit = o.cl.ingress.pool_stats()[0].limit;
+        let now_ns = o.mnow().as_nanos() as u64;
+        let _full = gate
+            .admit(limit as usize, false, &mut None, now_ns)
+            .expect("the whole client pool");
+        let mut wait = None;
+        assert!(gate.admit(1, false, &mut wait, now_ns).is_none() && wait.is_some());
+        while o.poll_log().is_some() {}
+        o.ingress_wait_tick(o.mnow() + Duration::from_secs(31));
+        let lines: Vec<String> = std::iter::from_fn(|| o.poll_log().map(|l| l.text)).collect();
+        let want = if core == 0 {
+            vec![format!(
+                "WARNING TIMEOUT ingress wait exceeded 30s (pool client, head waiter core 0, waiting 31s, 1 waiters, used {limit}/{limit} bytes)"
+            )]
+        } else {
+            vec![]
+        };
+        assert_eq!(lines, want, "core {core}");
+    }
+}
+
+// ---- boot capacity bench of the op QoS (spec op-qos.md 3.3, crate::qosbench)
+
+/// Spec op-qos.md 3.3: the bench runs only under mclock, without `osd_mclock_skip_benchmark`, and only while the
+/// capacity is the default (any other value = set by an operator or an earlier boot), unless forced.
+#[test]
+fn the_bench_is_due_only_with_mclock_and_the_default_capacity() {
+    let mut o = mk_osd("qosbench-due");
+    assert_eq!(o.qos_bench_due(), Some(21500.0));
+    o.conf
+        .set(crate::config::Level::Mon, crate::qosbench::KEY, "30000")
+        .unwrap();
+    assert_eq!(o.qos_bench_due(), None, "already measured");
+    assert!(std::iter::from_fn(|| o.poll_log()).any(|l| {
+        l.text
+            .contains("cur_iops: 30000.00. Skip OSD benchmark test.")
+    }));
+    o.conf
+        .set(
+            crate::config::Level::Cmdline,
+            "osd_mclock_force_run_benchmark_on_init",
+            "true",
+        )
+        .unwrap();
+    assert_eq!(o.qos_bench_due(), Some(0.0), "forced: current printed as 0");
+    o.conf
+        .set(
+            crate::config::Level::Cmdline,
+            "osd_mclock_skip_benchmark",
+            "true",
+        )
+        .unwrap();
+    assert_eq!(o.qos_bench_due(), None);
+    let mut o = mk_osd("qosbench-wpq");
+    o.conf
+        .set(crate::config::Level::Mon, "osd_op_queue", "wpq")
+        .unwrap();
+    assert_eq!(o.qos_bench_due(), None, "wpq: no bench");
+}
+
+/// The write phase goes through the store's scratch objects (queued meta writes, each one's ack queues the next) and
+/// leaves none behind; the result is stored; the precheck of `bench` refuses a run its limits do not allow, before any
+/// write.
+#[test]
+fn the_bench_writes_scratch_objects_only_and_honours_the_bench_limits() {
+    let mut o = mk_osd("qosbench-run");
+    let _ = std::iter::from_fn(|| o.poll_log()).count();
+    assert!(o.capacity_bench_start(64 * 4096, 21500.0));
+    assert!(
+        o.cap_bench.is_none(),
+        "the dev store's writes are durable at once"
+    );
+    let logs: Vec<String> = std::iter::from_fn(|| o.poll_log())
+        .map(|l| l.text)
+        .collect();
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("run_test: osd bench result - bandwidth: ")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| l == "cleanup: Clean-up done."),
+        "{logs:?}"
+    );
+    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir().join(format!(
+        "croit-flashstore-osd-qosbench-run-{}",
+        std::process::id()
+    )))
+    .unwrap()
+    .filter_map(|e| e.ok())
+    .filter(|e| e.file_name().to_string_lossy().starts_with("bench."))
+    .collect();
+    assert!(left.is_empty(), "scratch left: {left:?}");
+    o.conf
+        .set(
+            crate::config::Level::Cmdline,
+            "osd_bench_small_size_max_iops",
+            "99",
+        )
+        .unwrap();
+    assert!(!o.capacity_bench_start(crate::qosbench::COUNT, 21500.0));
+    let e: Vec<String> = std::iter::from_fn(|| o.poll_log())
+        .map(|l| l.text)
+        .collect();
+    assert!(
+        e.iter()
+            .any(|l| l.contains("osd bench err")
+                && l.contains("'count' values greater than 12165120")),
+        "{e:?}"
+    );
+}
+
+/// In the band the result goes to the mon (`config set` for `osd.N`); a refusal applies it in memory; outside the
+/// band the capacity stays and the cluster log says so with classic's phrase.
+#[test]
+fn a_result_is_stored_in_band_and_warned_outside() {
+    let mut o = mk_osd("qosbench-result");
+    let _ = std::iter::from_fn(|| o.poll_log()).count();
+    o.qos_capacity_result(31234.5, 21500.0);
+    let (tid, v) = o.qos_capacity_tid.clone().unwrap();
+    assert_eq!(v, "31234.500000");
+    assert!(std::iter::from_fn(|| o.poll_log()).any(
+        |l| l.text == "mon_cmd_set_config Set osd_mclock_max_capacity_iops_ssd = 31234.500000"
+    ));
+    assert!(!o.qos_capacity_set_reply(tid + 1, 0), "another command");
+    assert!(o.qos_capacity_set_reply(tid, -1));
+    assert_eq!(o.conf.get(crate::qosbench::KEY), Some("31234.500000"));
+    assert_eq!(
+        o.pg.set.qos().cfg().min_cost,
+        (peering::qos::DEFAULT_BANDWIDTH as f64 / 31234.5) as u64,
+        "the refused value is effective in memory"
+    );
+    o.qos_capacity_result(500.0, 21500.0);
+    assert!(std::iter::from_fn(|| o.poll_log()).any(|l| l.text.contains(
+        "OSD bench result of 500.000000 IOPS is not within the threshold limit range of 1000.000000 IOPS and \
+         80000.000000 IOPS for osd.3. IOPS capacity is unchanged at 21500.000000 IOPS."
+    )));
+    assert_eq!(o.qos_capacity_tid, None, "nothing sent");
 }

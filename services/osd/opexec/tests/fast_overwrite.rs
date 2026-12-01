@@ -29,6 +29,8 @@ fn both(
     (ra.flags, rb.flags) = (0, 0);
     assert_eq!(format!("{ra:?}"), format!("{rb:?}"), "reply of tid {tid}");
     assert_eq!(a.0.txns, b.0.txns, "transactions after tid {tid}");
+    assert_eq!(a.0.bytes, b.0.bytes, "num_bytes deltas after tid {tid}");
+    assert_eq!(a.0.clones, b.0.clones, "clone deltas after tid {tid}");
     assert_eq!(
         format!("{:?}", a.0.entries),
         format!("{:?}", b.0.entries),
@@ -118,7 +120,7 @@ fn overwrites(ec: bool) {
     // not eligible (same on both): snap context newer than the object's, then plain again under it
     let mut snapped = mkop(b"o", vec![OsdOp::write(0, pat(10, 10))]);
     snapped.snap_seq = 5;
-    snapped.snaps = vec![5];
+    snapped.snaps = vec![5].into();
     go(&mut a, &mut b, snapped.clone());
     go(&mut a, &mut b, snapped);
     // read back

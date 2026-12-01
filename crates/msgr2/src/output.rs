@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -74,6 +74,11 @@ impl OutputNotify {
                 .push_back((self.id, self.pending.clone()));
         }
     }
+    /// A [`notify`](Self::notify) is queued and unconsumed: the transport's next drain polls this connection. Read-only
+    /// query for diagnostics (the OSD's 1 s tick output check); the re-arming sweep adr 0074 am. 4 removed is not back.
+    pub fn is_pending(&self) -> bool {
+        self.pending.get()
+    }
 }
 
 /// Per-core connection events, reusing the output queue's deduplicated/preallocated readiness primitive.
@@ -86,6 +91,10 @@ impl EventQueue {
     }
     pub fn pop(&self) -> Option<u64> {
         self.0.pop()
+    }
+    /// No event queued (the owning core drained it).
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 

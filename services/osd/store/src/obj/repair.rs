@@ -6,11 +6,13 @@
 //! Structural/checksum damage refuses.
 use super::keys::{T_EXT, ref_key};
 use super::onode::{Ext, ref_encode, vext, vext_encode};
+use super::shardio::{CoreClk, CoreClock};
 use super::{ObjError, Result, Store};
 use crate::BLK;
 use crate::StoreError;
 use crate::dev::{BlockDev, Clock, IoBuf};
 use crate::fsck::RepairPlan;
+use crate::mounting::Mounting;
 use crate::shard::Txn;
 use std::collections::HashSet;
 
@@ -115,16 +117,17 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     ///
     /// Crash safety: every correction is an ordinary durable txn; a crash leaves a store that mounts (replay) and a
     /// second repair finds what is left. An IO error ends the repair with the completed actions and an `after` line.
-    pub fn repair(&mut self, deep: bool) -> Result<RepairReport> {
+    /// The caller (an offline tool, a test) holds the [`Mounting`] token: repair is a blocking form and never runs on an
+    /// event-loop core (adr 0756 Decision 8).
+    pub fn repair(&mut self, mount: &Mounting, deep: bool) -> Result<RepairReport> {
         if self.shards.len() != self.nshards() {
             return Err(ObjError::Invalid("repair requires every shard".into()));
         }
         let mut report = RepairReport::default();
-        // Raw-device census IO owns this queue's completions. Mount/placement walks may leave asynchronous page
-        // prefetches in flight; consume those through their shard owner before handing the queue to Sio.
+        // The census uses the mounted superblock and reads durable data through the shard queue.
+        // Drain asynchronous page prefetches before handing ownership of the queue's completions to Sio.
         attempt!(report, self.repair_drain());
-        let (sb, _) = crate::layout::read_super(self.shards[0].sh.dev(), &mut self.clk)?;
-        if let Some(m) = refuse_engine(sb.features) {
+        if let Some(m) = refuse_engine(self.sb.features) {
             report.refused = true;
             report.after.push(m.into());
             return Ok(report);
@@ -146,7 +149,12 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         let refs = super::onode::fsck_refs;
         // Before the first checkpoint: it may allocate metadata cells from blocks the durable state calls free.
         let mut bad = Vec::new();
-        let plans = match crate::fsck::repair_plan(self.shards[0].sh.dev(), &mut self.clk, &refs) {
+        let plans = match crate::fsck::repair_plan_with_super(
+            self.shards[0].sh.dev(),
+            &mut self.clk,
+            &self.sb,
+            &refs,
+        ) {
             Ok(plans) => {
                 report
                     .before
@@ -163,11 +171,13 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         };
         let verify_data = deep || plans.iter().any(|p| !p.relocate.is_empty());
         let mut fixes = Vec::with_capacity(self.shards.len());
-        for s in &mut self.shards {
+        for i in 0..self.shards.len() {
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
             let mut records = Vec::new();
             let r = attempt!(
                 report,
-                super::check::check_shard_plan(s, &mut self.clk, verify_data, Some(&mut records))
+                super::check::check_shard_plan(s, &mut clk, verify_data, Some(&mut records))
             );
             bad.extend(r.errors.iter().map(|e| format!("shard {}: {e}", s.idx)));
             report.before.extend(
@@ -200,20 +210,27 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             }
         }
         if bad.is_empty() {
-            for s in &mut self.shards {
+            for i in 0..self.shards.len() {
+                let (s, mut clk) =
+                    CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
                 let plan = plans
                     .iter()
                     .find(|p| p.shard == s.idx)
                     .expect("checked by the fence");
                 attempt!(
                     report,
-                    repair_owners(s, &mut self.clk, plan, &mut report.actions)
+                    repair_owners(s, &mut clk, plan, &mut report.actions)
                 );
             }
-            attempt!(report, self.checkpoint());
+            attempt!(report, self.checkpoint(mount));
             attempt!(report, self.repair_drain());
-            match crate::fsck::repair_plan(self.shards[0].sh.dev(), &mut self.clk, &refs) {
-                Ok(plans) => return self.apply(report, plans, fixes, deep),
+            match crate::fsck::repair_plan_with_super(
+                self.shards[0].sh.dev(),
+                &mut self.clk,
+                &self.sb,
+                &refs,
+            ) {
+                Ok(plans) => return self.apply(mount, report, plans, fixes, deep),
                 Err(e) => bad.push(e),
             }
         }
@@ -228,10 +245,12 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     /// Transfer completion ownership from the asynchronous shard readers to the synchronous offline census.
     fn repair_drain(&mut self) -> Result<()> {
-        for s in &mut self.shards {
-            s.wait(&mut self.clk, |s| {
+        for i in 0..self.shards.len() {
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
+            s.wait(&mut clk, crate::sio::Wait::Repair, |s| {
                 let d = s.sh.dev();
-                d.queue_space() == d.queue_depth()
+                d.in_flight() == 0
             })?;
         }
         Ok(())
@@ -239,6 +258,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     fn apply(
         &mut self,
+        mount: &Mounting,
         mut report: RepairReport,
         plans: Vec<RepairPlan>,
         fixes: Vec<Vec<super::check::Correction>>,
@@ -259,11 +279,13 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 }
             }
         }
-        for ((s, records), plan) in self.shards.iter_mut().zip(fixes).zip(ordered) {
+        for (i, (records, plan)) in fixes.into_iter().zip(ordered).enumerate() {
+            let (s, mut clk) =
+                CoreClk::split(&mut self.shards, &mut self.clk, &mut self.next_sweep, i);
             for batch in plan.leaks.chunks(FREES_PER_TXN) {
                 let mut t = Txn::new(0);
                 t.frees.extend_from_slice(batch);
-                attempt!(report, repair_txn(s, &mut self.clk, t, true));
+                attempt!(report, repair_txn(s, &mut clk, t, true));
                 report.actions.extend(
                     batch
                         .iter()
@@ -273,7 +295,17 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             for (m, key, value) in records {
                 let mut t = Txn::new(0);
                 t.put(&key, &value);
-                attempt!(report, repair_txn(s, &mut self.clk, t, false));
+                attempt!(report, repair_txn(s, &mut clk, t, false));
+                // the accepted txn carries a corrected collection record: the shard's in-memory copy follows it here, as
+                // after any accepted txn, so a repair that stops later (an error, a checkpoint, a drain) leaves the copy
+                // equal to the tree and nothing stages from a stale base (adr 0756 step 13)
+                if let Some(cid) = super::keys::decode_coll_key(&key) {
+                    let rec = match super::onode::CollInfo::decode(&value) {
+                        Some(i) => super::shardio::CollRec::Info(i),
+                        None => super::shardio::CollRec::Bad,
+                    };
+                    s.coll_rec_set(cid, rec);
+                }
                 report
                     .actions
                     .push(format!("shard {}: rewrote from recount: {m}", s.idx));
@@ -281,8 +313,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             if plan.used_counter.is_some() || plan.meta_counter.is_some() {
                 // a checkpoint writes the root counters from the allocator and meta bitmap; an idle shard skips it
                 // unless something was logged since the last one
-                attempt!(report, repair_txn(s, &mut self.clk, Txn::new(0), true));
-                attempt!(report, s.checkpoint(&mut self.clk));
+                attempt!(report, repair_txn(s, &mut clk, Txn::new(0), true));
+                attempt!(report, s.checkpoint(&mut clk));
                 if let Some((old, _)) = plan.used_counter {
                     report.actions.push(format!(
                         "shard {}: root usage counter {old} -> {}",
@@ -298,10 +330,15 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 }
             }
         }
-        attempt!(report, self.checkpoint());
+        attempt!(report, self.checkpoint(mount));
         attempt!(report, self.repair_drain());
         let refs = super::onode::fsck_refs;
-        if let Err(e) = crate::fsck::fsck(self.shards[0].sh.dev(), &mut self.clk, Some(&refs)) {
+        if let Err(e) = crate::fsck::fsck_with_super(
+            self.shards[0].sh.dev(),
+            &mut self.clk,
+            &self.sb,
+            Some(&refs),
+        ) {
             report.after.push(e);
         }
         let checked = attempt!(report, self.check(deep));
@@ -313,7 +350,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 /// Correct ownership before reclaiming anything; every correction is an ordinary durable txn, an interrupted one is
 /// found again by the next census. Old physical blocks are never freed here: the second census reclaims what is no
 /// longer referenced.
-fn repair_owners<D: BlockDev, C: Clock>(
+fn repair_owners<D: BlockDev, C: CoreClock>(
     s: &mut super::ShardStore<D>,
     clk: &mut C,
     plan: &RepairPlan,
@@ -330,12 +367,12 @@ fn repair_owners<D: BlockDev, C: Clock>(
             let mut claim = Vec::new();
             while at < end && claim.len() < CLAIMS_PER_TXN {
                 let k = (end - at).min(piece) as u32;
-                let data = s.read_runs(clk, &[(at, k)])?;
-                let crcs = block_crcs(at, &data[0]);
+                let data = s.read_run(clk, at, k)?;
+                let crcs = block_crcs(at, &data);
                 claim.push(crate::state::Extent {
                     blk: at,
                     nblk: k,
-                    crcs,
+                    crcs: crcs.into(),
                 });
                 at += u64::from(k);
             }
@@ -361,8 +398,8 @@ fn repair_owners<D: BlockDev, C: Clock>(
             (Ext::decode(&value[5..]).ok_or_else(bad)?, Some(len))
         };
         let old = ext.pba;
-        let data = s.read_runs(clk, &[(old, ext.len())])?;
-        if block_crcs(old, &data[0]) != ext.crcs {
+        let data = s.read_run(clk, old, ext.len())?;
+        if block_crcs(old, &data) != ext.crcs {
             // the pre-check (object check with data checksums) refuses this before any write
             return Err(ObjError::Invalid(format!(
                 "owner {key:02x?}: checksum mismatch; left unchanged"
@@ -370,12 +407,12 @@ fn repair_owners<D: BlockDev, C: Clock>(
         }
         let dest = s.sh.alloc_sys(ext.len())?;
         ext.pba = dest;
-        ext.crcs = block_crcs(dest, &data[0]);
+        ext.crcs = block_crcs(dest, &data);
         let mut t = Txn::new(0);
         let encoded =
             value_len.map_or_else(|| ext.encode(), |len| vext_encode(len, dest, &ext.crcs));
         t.put(key, &encoded);
-        for (i, bytes) in data[0].chunks(piece as usize * BLK).enumerate() {
+        for (i, bytes) in data.chunks(piece as usize * BLK).enumerate() {
             let mut buf = s.sh.alloc_buf(bytes.len() / BLK);
             buf.copy_from_slice(bytes);
             t.data.push((dest + i as u64 * piece, buf));
@@ -444,7 +481,7 @@ fn block_crcs(pba: u64, data: &[u8]) -> Vec<u32> {
 
 /// Submit one system txn (it may use the system reserves: a repair must work on a full device; `shrink`: frees only,
 /// every reserve) and wait until it is durable.
-fn repair_txn<D: BlockDev, C: Clock>(
+fn repair_txn<D: BlockDev, C: CoreClock>(
     s: &mut super::ShardStore<D>,
     clk: &mut C,
     mut t: Txn<D::Buf>,
@@ -462,7 +499,9 @@ fn repair_txn<D: BlockDev, C: Clock>(
             Err((e, _)) => return Err(e.into()),
         }
     };
-    s.wait(clk, |s| s.sh.durable_lsn() >= lsn)
+    s.wait(clk, crate::sio::Wait::Durable, |s| {
+        s.sh.durable_lsn() >= lsn
+    })
 }
 
 #[cfg(test)]

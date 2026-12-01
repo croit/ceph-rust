@@ -158,6 +158,7 @@ fn dialled(mc: &mut Mc) -> (u64, Connection) {
         id,
         Link {
             pull: None,
+            rx_loan: 0,
             pending_input: None,
             held: Default::default(),
             conn,
@@ -173,6 +174,7 @@ fn dialled(mc: &mut Mc) -> (u64, Connection) {
             pre: None,
             placement: Default::default(),
             preauth_charged: 0,
+            dedup_refused: false,
         },
     );
     o.pump();

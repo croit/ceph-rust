@@ -16,6 +16,9 @@ workspace = true
 [features]
 # TEST ONLY: MemStore fault knobs (replica cold-page waits) for the integration tests; never in production builds (adr 0024).
 test-knobs = []
+# TEST ONLY (adr 0024, adr 0787-lab-object-blocks): `PgStoreOps::object_blocks`, the extents of a local object copy for
+# the lab `object_blocks` tell command. Absent from production builds.
+lab-object-blocks = []
 
 [dependencies]
 deadline = { path = "../../../crates/deadline" }
@@ -33,6 +36,9 @@ crc = { path = "../../../crates/crc" }
 bytes = "1.12.1"
 foldhash = "0.2.0"
 arc-swap = "1.9.3"
+sha2 = "0.11.1"
+memchr = "2.8.3"
+smallvec = "1.16.5"
 
 [dev-dependencies]
 crush = { path = "../../../crates/crush" }

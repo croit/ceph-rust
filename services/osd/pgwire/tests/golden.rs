@@ -235,7 +235,7 @@ fn missing_structs() {
     }
 }
 
-/// croit fork `wip-ifed-dedup` vectors (testdata/pgwire/fork-dedup, gen-fork-dedup.sh; adr 0593-dedup-deep-scrub-reformat):
+/// upstream reference `wip-ifed-dedup` vectors (testdata/pgwire/fork-dedup, gen-fork-dedup.sh; adr 0593-dedup-deep-scrub-reformat):
 /// pg_stat_t v32 carries `last_deep_scrub_start_stamp`. The fork always writes the new version; croit-flashstore-osd writes it only
 /// while the stamp is set: with a stamp the bytes are identical, without one croit-flashstore-osd's bytes are the fork's minus the 8
 /// stamp bytes (struct_v 31, envelope length - 8) and decode to the same value. pg_history_t: the fork's 21.1.x layout

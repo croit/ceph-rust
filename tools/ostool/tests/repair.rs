@@ -58,7 +58,8 @@ fn put_snapset(r: &Rig, name: &str, ss: &SnapSet) {
     t.sys = true;
     let raw = denc::to_vec(ss).unwrap();
     t.setattr(CollT::Pg(s), &g, b"snapset", &raw);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
 }
 fn set_digest(r: &Rig, name: &str) {
     let s = spg(1, 0);
@@ -70,7 +71,8 @@ fn set_digest(r: &Rig, name: &str) {
     let mut t = OTxn::new();
     t.sys = true;
     t.setattr(CollT::Pg(s), &gh(s, &h), b"_", &raw);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
 }
 
 #[test]
@@ -555,9 +557,11 @@ fn slow_omap_reports_failed_reads_with_nonzero_exit() {
                 )],
             });
         }
-        r.ad.with_store(|s| s.commit(&t)).unwrap();
+        r.ad.with_store(|s| s.commit(&store::Mounting::for_tests(), &t))
+            .unwrap();
     }
-    r.ad.with_store(|s| s.checkpoint()).unwrap();
+    r.ad.with_store(|s| s.checkpoint(&store::Mounting::for_tests()))
+        .unwrap();
     let mut r = remount(r);
     // Warm collection/object lookup, leaving the omap tree cold.
     let out = run(&mut r, &["--op", "list", "--pgid", "1.0"], b"");

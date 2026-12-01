@@ -13,6 +13,13 @@ use std::fmt::Write;
 pub const INFOVER_KEY: &str = "_infover";
 pub const EPOCH_KEY: &str = "_epoch";
 pub const INFO_KEY: &str = "_info";
+/// Value byte of [`NB_COUNTED_KEY`]: the version of the counting rule the stored `num_bytes` follows (adr 0781).
+pub const NB_COUNTED_RULE: u8 = 2;
+/// Present with the current rule version = the `num_bytes` and `num_object_clones` of `_info` are maintained by the PG's
+/// logical counters (head sizes + clone unique bytes, clone count). Absent or an older rule (1: bytes only; 0 / absent: a
+/// build before adr 0781) = not counted, a load marks the stats invalid and the next scrub recounts. FlashStore-local,
+/// ignored by anything else.
+pub const NB_COUNTED_KEY: &str = "_numbytes";
 pub const BIGINFO_KEY: &str = "_biginfo";
 pub const FASTINFO_KEY: &str = "_fastinfo";
 pub const MAY_INCLUDE_DELETES_KEY: &str = "may_include_deletes_in_missing";

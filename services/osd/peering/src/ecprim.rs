@@ -13,21 +13,26 @@
 //! * Read service: stripe spans of one object from the cheapest k (or the wanted data) shards, decoded when a data shard
 //!   is missing, retried on shard errors with the remaining shards.
 
+use crate::ecrec::EcRecov;
 use crate::pg::{HeldComplaint, Pg, St};
-use crate::primary::{Chosen, RepOp};
-use crate::store::{PgStoreOps, StoreOp, with_lease};
+use crate::primary::{Chosen, PeerSet, RepOp};
+use crate::store::{PgStoreOps, StoreOp, StoreReadError, run_reads, with_lease};
+use crate::strays::SourceGeneration;
 use crate::types::*;
 use bytes::Bytes;
-use denc::types::{Eversion, Hobject, OsdReqId, PgShard};
+use denc::types::{Eversion, Hobject, OsdReqId, PgShard, ShardId};
 use ecback::{OCtx, OWritePlan, OldObj, PdwMode, WritePlan};
 use ecwire::{
     ECSubRead, ECSubReadReply, ECSubWrite, MOSDECSubOpRead, MOSDECSubOpReadReply, MOSDECSubOpWrite,
     MOSDECSubOpWriteReply,
 };
 use pgwire::{LogEntry, LogOp, ObjectModDesc, PgInfo};
+use replwire::ObjectInfo;
 use replwire::txn::Transaction;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
+use std::rc::Rc;
 
 const EIO: i32 = 5;
 
@@ -40,7 +45,17 @@ pub(crate) struct EcWrite {
     versions: Vec<Eversion>,
     new_temp: Option<Hobject>,
     discard_temp: Option<Hobject>,
+    /// Signed change of the PG's `num_bytes` and `num_object_clones` this write causes (spec replication.md 5.4; the
+    /// same op-layer value the replicated path applies), added when the write is logged.
+    stat: replwire::snap::StatDelta,
     plan: Option<Plan>,
+    /// The store reads of the write generation, resolved at the queue front (adr 0756 step 13).
+    stored: EcStored,
+    /// Residency lease for the store reads of RMW object_info or write generation (0 = none).
+    /// Released when those reads complete, or at an interval change.
+    stored_lease: u64,
+    /// The wait of those reads for store loads (reported once per complaint period).
+    stored_held: HeldComplaint,
     /// Mode O: old data-shard bytes per (object, raw shard) = (shard offset, bytes).
     old_o: BTreeMap<(Hobject, usize), (u64, Vec<u8>)>,
     /// Mode O: `(object, shard range lo, hi, raw shards)` still to read.
@@ -68,6 +83,53 @@ pub(crate) struct EcWrite {
     /// Legacy RMW (`write_cover`): logical ranges each object is written over when the txn holds only plain writes
     /// and attr ops (`None` otherwise): data chunks written whole are not read for the RMW (adr 0043 am. 6).
     cover: Option<BTreeMap<Hobject, Vec<(u64, u64)>>>,
+}
+
+/// The store reads of a write's generation (adr 0756 step 13, form R): the prior version of every written object
+/// ([`Pg::write_entry_prior`]: the write's own earlier entry, the log window, then the stored object_info) and the stored
+/// snap mapping of a clone MODIFY/DELETE ([`PgStoreOps::snapmap_get_checked`]). [`Pg::ec_stored_ready`] reads them in one
+/// refusable run while the write is at the queue front, just before it generates: every earlier write of its objects is
+/// committed then, so these are the versions the generation logs, and the generation - which cannot re-run - reads no
+/// store page, so a cold one never turns into a failed write.
+#[derive(Debug, Default)]
+pub(crate) struct EcStored {
+    /// Object -> prior version (0'0 = the object does not exist).
+    prior: BTreeMap<Hobject, Eversion>,
+    /// Clone -> its stored snap mapping (`None` = unmapped).
+    snaps: BTreeMap<Hobject, Option<Vec<u64>>>,
+}
+
+impl EcStored {
+    /// Prior version of `o`, as the submit resolved it. A missing entry is a bug (the submit reads every store fallback
+    /// the generation reaches), never "the object does not exist".
+    fn prior(&self, o: &Hobject) -> Result<Eversion, StoreReadError> {
+        match self.prior.get(o) {
+            Some(v) => Ok(*v),
+            None => {
+                debug_assert!(
+                    false,
+                    "ec write: prior of {} not resolved at the queue front",
+                    tname(o)
+                );
+                Err(StoreReadError::Later)
+            }
+        }
+    }
+
+    /// Stored snap mapping of clone `o` (`None` = unmapped); a missing entry is a bug like [`Self::prior`].
+    fn snaps(&self, o: &Hobject) -> Result<Option<Vec<u64>>, StoreReadError> {
+        match self.snaps.get(o) {
+            Some(s) => Ok(s.clone()),
+            None => {
+                debug_assert!(
+                    false,
+                    "ec write: snap mapping of {} not resolved at the queue front",
+                    tname(o)
+                );
+                Err(StoreReadError::Later)
+            }
+        }
+    }
 }
 
 /// Legacy (L0/L1) or optimized (O) write plan.
@@ -120,6 +182,8 @@ pub(crate) struct EcRd {
     /// `EcPrim::reads` key (the wake token of a client read, [`crate::wake::ec_rd_tok`]).
     id: u64,
     purpose: Purpose,
+    /// Committed primary object_info for a degraded foreground read. Recovery is bound by its RecOp.
+    generation: Option<Rc<ObjectInfo>>,
     soid: Hobject,
     s0: u64,
     s1: u64,
@@ -149,7 +213,31 @@ pub(crate) struct EcRd {
     t0: u64,
 }
 
+pub(crate) fn source_version(oi: &ObjectInfo, shard: u32, optimized: bool) -> Eversion {
+    if optimized {
+        ecback::version_for_shard(oi, shard)
+    } else {
+        oi.version
+    }
+}
+
 impl EcRd {
+    fn checks_generation(&self) -> bool {
+        self.purpose == Purpose::Recov || self.generation.is_some()
+    }
+
+    fn source_version(&self, recov: &EcRecov, shard: u32, optimized: bool) -> Option<Eversion> {
+        if self.purpose == Purpose::Recov {
+            recov
+                .chunk(&self.soid, self.id)
+                .map(|op| op.source_version(shard, optimized))
+        } else {
+            self.generation
+                .as_deref()
+                .map(|oi| source_version(oi, shard, optimized))
+        }
+    }
+
     /// Shard range `(off, len)` every planned shard is asked for (chunk size `c`).
     fn asked(&self, c: u64) -> (u64, u64) {
         self.srange
@@ -198,6 +286,9 @@ pub(crate) struct CacheEnt {
 pub(crate) struct Asked {
     pub tid: u64,
     pub osd: i32,
+    /// The shard that was asked there: a reply stamped with another `from` is a protocol error (never mark that shard
+    /// missing, never take its bytes as this shard's).
+    pub shard: ShardId,
     /// Map epoch the sub-read was sent in.
     pub epoch: u32,
 }
@@ -387,10 +478,7 @@ impl Pg {
                 info.overwrites,
             )
         };
-        // legacy pools: classic literal index sequence of a non-identity mapping (spec ec-parity.md 3.4)
-        let literal =
-            ec::gate::literal_placement(&info.plugin, info.optimized, &info.chunk_mapping);
-        let be = be.and_then(|b| b.literal_placement(literal));
+        let be = be.and_then(|b| b.with_legacy_placement(&info.plugin, info.optimized));
         self.ecb = be.map(|mut b| {
             b.omap = info.omap;
             (info.clone(), std::sync::Arc::new(b))
@@ -559,7 +647,7 @@ impl Pg {
     /// Primary side of `update_peer_info` (prim spec B.3): merge the pwlc a primary-capable peer reports, then raise
     /// every nonprimary peer's info by our pwlc entry for its shard (partial writes that skipped it).
     pub(crate) fn ec_prim_update_peer_pwlc(&mut self, from: PgShard, oinfo: &PgInfo) {
-        if !self.ec_opt() {
+        if !self.ec_opt() || oinfo.is_incomplete() {
             return;
         }
         let np = self.is_np_shard(from);
@@ -875,13 +963,25 @@ impl Pg {
             .map(|p| p.osd)
     }
 
-    /// Read sources of `soid`: the member shards ([`Self::ec_avail`]) plus the shards strays serve ([`Self::ec_stray_src`]).
-    pub(crate) fn ec_sources(&self, soid: &Hobject) -> (Vec<u32>, BTreeMap<u32, i32>) {
-        let mut avail = self.ec_avail(soid);
-        let src = self.ec_stray_src(soid, &avail);
-        avail.extend(src.keys().copied());
-        avail.sort_unstable();
-        (avail, src)
+    /// The acting holder of a position, if it is a current source of this object.
+    fn ec_acting_holder(&self, soid: &Hobject, sh: u32) -> Option<i32> {
+        let osd = *self.acting.get(sh as usize)?;
+        let p = PgShard {
+            osd,
+            shard: ShardId(sh as i8),
+        };
+        (self.prim.acting_recovery_backfill.contains(&p)
+            && !self.prim.backfill_targets.contains(&p)
+            && self.ec_member_has(&p, soid))
+        .then_some(osd)
+    }
+
+    /// A full current acting set needs no per-reply generation proof. Writes on this object are
+    /// fenced by the client read's write wait and by the RMW's committed dependencies.
+    fn ec_acting_complete(&self, soid: &Hobject, be: &ecback::Backend) -> bool {
+        be.mapping
+            .iter()
+            .all(|&sh| self.ec_acting_holder(soid, sh).is_some())
     }
 
     // ---- write pipeline ----------------------------------------------------------------------------------------
@@ -919,17 +1019,6 @@ impl Pg {
         store: &impl PgStoreOps,
     ) -> Result<u64, crate::WriteErr> {
         let _s = wprof::span(wprof::S::EcPlan);
-        // write gap EWMA (1/8) for the adaptive idle roll-forward; gaps above 1 s count as 1 s
-        let now = self.now;
-        if self.ep.last_submit != 0 {
-            let gap = now.saturating_sub(self.ep.last_submit).min(SEC);
-            self.ep.gap_ewma = if self.ep.gap_ewma == 0 {
-                gap
-            } else {
-                self.ep.gap_ewma - self.ep.gap_ewma / 8 + gap / 8
-            };
-        }
-        self.ep.last_submit = now.max(1);
         let be = self.ecb().cloned().ok_or(crate::WriteErr::NotActive)?;
         let epoch = self.map.epoch();
         let mut v = self.log.head().max(self.ep.reserved);
@@ -949,18 +1038,36 @@ impl Pg {
         }
         .map_err(|_| crate::WriteErr::TooBig(22))?;
         let cover = if self.ec_opt() { None } else { write_cover(&t) };
-        let mut olds: BTreeMap<Hobject, OldObj> = BTreeMap::new();
-        for g in &t.objs {
-            if g.generation != denc::types::Ghobject::NO_GEN {
-                return Err(crate::WriteErr::TooBig(22));
-            }
-            if !olds.contains_key(&g.hobj) {
-                let o = self
-                    .ec_old_obj(&g.hobj, store)
-                    .map_err(crate::WriteErr::TooBig)?;
-                olds.insert(g.hobj.clone(), o);
-            }
+        // the old state of every object is one refusable run (adr 0756 step 8): a read that needs a store load refuses
+        // the write before anything is logged, sent or counted; it is submitted again after the store wake
+        let olds = store
+            .reads_refusable(|| {
+                let mut olds: BTreeMap<Hobject, OldObj> = BTreeMap::new();
+                for g in &t.objs {
+                    if g.generation != denc::types::Ghobject::NO_GEN {
+                        return Err(crate::WriteErr::TooBig(22));
+                    }
+                    if !olds.contains_key(&g.hobj) {
+                        let o = self
+                            .ec_old_obj(&g.hobj, store)
+                            .map_err(crate::WriteErr::TooBig)?;
+                        olds.insert(g.hobj.clone(), o);
+                    }
+                }
+                Ok(olds)
+            })
+            .map_err(|_| crate::WriteErr::Blocked)??;
+        // write gap EWMA (1/8) for the adaptive idle roll-forward; gaps above 1 s count as 1 s
+        let now = self.now;
+        if self.ep.last_submit != 0 {
+            let gap = now.saturating_sub(self.ep.last_submit).min(SEC);
+            self.ep.gap_ewma = if self.ep.gap_ewma == 0 {
+                gap
+            } else {
+                self.ep.gap_ewma - self.ep.gap_ewma / 8 + gap / 8
+            };
         }
+        self.ep.last_submit = now.max(1);
         if !w.txn_middle.is_empty() {
             return Err(crate::WriteErr::TooBig(22));
         }
@@ -1085,7 +1192,11 @@ impl Pg {
             versions,
             new_temp: w.new_temp,
             discard_temp: w.discard_temp,
+            stat: w.stat,
             plan: Some(plan),
+            stored: EcStored::default(),
+            stored_lease: 0,
+            stored_held: HeldComplaint::default(),
             mds,
             objects,
             deps: deps.into_iter().collect(),
@@ -1105,6 +1216,93 @@ impl Pg {
         });
         self.ec_pump(store);
         Ok(tid)
+    }
+
+    /// The store reads [`Pg::ec_generate`] needs for write `w`, in one refusable run (adr 0756 step 13): the prior
+    /// version of every object whose prior the write's own earlier entry does not answer ([`Pg::write_entry_prior`]: the
+    /// log window, then the stored object_info) and the stored snap mapping of a clone MODIFY/DELETE that carries a mod
+    /// descriptor ([`PgStoreOps::snapmap_get_checked`]). A refused read leaves nothing of the run behind: `Later`. `Err`
+    /// is the read the store answered with an error, named as the generation named it.
+    fn ec_stored_reads(
+        &self,
+        w: &EcWrite,
+        store: &impl PgStoreOps,
+    ) -> Result<EcStored, &'static str> {
+        let mut out = EcStored::default();
+        let mut seen: BTreeSet<&Hobject> = BTreeSet::new();
+        for we in &w.entries {
+            if seen.insert(&we.soid) {
+                // the generation's first entry for this object has no earlier entry of the write to answer it
+                let prior = self
+                    .write_entry_prior(&[], we, store)
+                    .map_err(|_| "ec write: local object_info unreadable, refused")?;
+                out.prior.insert(we.soid.clone(), prior);
+            }
+            // Snapshot trim mutates the mapper independently of shard attrs/data (spec ec.md 8.1): the generation records
+            // the old mapping of a clone MODIFY/DELETE. An earlier entry of the write may answer it with its own map op,
+            // but only if it has one: read once per object, the generation uses the same value for every entry.
+            if we.op != LogOp::ERROR
+                && w.mds.contains_key(&we.soid)
+                && crate::snaps::is_clone(&we.soid)
+                && matches!(we.op, LogOp::MODIFY | LogOp::DELETE)
+                && !out.snaps.contains_key(&we.soid)
+            {
+                let m = store
+                    .snapmap_get_checked(self.spg, &we.soid)
+                    .map_err(|_| "ec write: old snapshot mapping unreadable, refused")?;
+                out.snaps.insert(we.soid.clone(), m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve the store reads the front write's generation does, under the write's lease (adr 0756 step 13, form R).
+    /// They run here, with every earlier write of the write's objects committed (`deps` are done), so these are the
+    /// versions the generation logs; the generation itself then reads no store page. `false` = a read needs store loads:
+    /// the write stays at the queue front and `ec_pump` runs again after the store wake. A read the store cannot answer
+    /// fails the write (EIO, nothing logged) under the generation's own operator line.
+    fn ec_stored_ready(&mut self, store: &impl PgStoreOps) -> bool {
+        let Some(lease) = self.ep.writes.front().map(|w| w.stored_lease) else {
+            return true;
+        };
+        let r = {
+            let w = self.ep.writes.front().expect("front");
+            run_reads(store, lease, false, || self.ec_stored_reads(w, store))
+        };
+        let mut got = None;
+        let (ready, unreadable) = match r {
+            Ok(Ok(g)) => {
+                got = Some(g);
+                (true, None)
+            }
+            // unreadable is never "absent": the prior version decides rollback
+            Ok(Err(line)) => (true, Some(line)),
+            // what the next run loads stays resident until the write generated (released in `ec_pump`)
+            Err(_) => (false, None),
+        };
+        let open = (!ready && lease == 0).then(|| self.lease_open(store));
+        let (now, spg) = (self.now, self.spg);
+        let w = self.ep.writes.front_mut().expect("front");
+        if let Some(l) = open {
+            w.stored_lease = l;
+        }
+        if let Some(g) = got {
+            w.stored = g;
+        }
+        if unreadable.is_some() {
+            w.failed = Some(-EIO);
+        }
+        if !ready {
+            w.stored_held.hold(now);
+            let tid = w.tid;
+            w.stored_held.warn(now, "ec write store reads", |secs| {
+                format!("pg {spg}, write tid {tid} held {secs} s for the store reads of its generation; still waiting")
+            });
+        }
+        if let Some(line) = unreadable {
+            self.error(line);
+        }
+        ready
     }
 
     /// Is a write to an object in `[start, end)` not committed on every shard yet (queued, old stripes being read,
@@ -1149,20 +1347,31 @@ impl Pg {
             let Some(front) = self.ep.writes.front() else {
                 break;
             };
-            let done = front.failed.is_some()
-                || (!front.has_reads() || (front.reads_started && front.pending_reads == 0));
+            // a write that failed its reads generates as it is, without waiting for the store
+            let failed = front.failed.is_some();
+            let done =
+                failed || (!front.has_reads() || (front.reads_started && front.pending_reads == 0));
             if !done {
                 break;
             }
             // the stash of our own shard reads old blocks: have them resident, never wait for the device inside the apply
-            if front.failed.is_none() && !self.ec_own_ready(store) {
+            if !failed && !self.ec_own_ready(store) {
+                self.ep.store_wait = true;
+                break;
+            }
+            // the store reads of the generation (adr 0756 step 13, form R) are resolved just before it, so the write
+            // logs the versions every earlier write of its objects left and the apply reads no store page; a refused
+            // read keeps the write at the queue front and the pump runs again after the store wake
+            if !failed && !self.ec_stored_ready(store) {
                 self.ep.store_wait = true;
                 break;
             }
             let w = self.ep.writes.pop_front().unwrap();
             let lease = w.own_lease;
+            let read_lease = w.stored_lease;
             self.ec_generate(w, store);
             self.lease_release(store, lease); // the stash read its blocks in the apply
+            self.lease_release(store, read_lease); // the generation read its entries' store answers
             self.ec_xc_serve_front();
         }
         let front = self.ep.front_tid();
@@ -1299,26 +1508,77 @@ impl Pg {
 
     fn ec_start_reads(&mut self, tid: u64, store: &impl PgStoreOps) {
         let _s = wprof::span(wprof::S::EcRead);
-        let Some(w) = self.ep.writes.iter_mut().find(|w| w.tid == tid) else {
-            return;
-        };
-        w.reads_started = true;
-        let spans = w.to_read.clone();
-        let o_spans = w.o_reads.clone();
-        w.pending_reads = spans.len() + o_spans.len();
         let Some(be) = self.ecb().cloned() else {
             return;
         };
+        let Some(w) = self.ep.writes.iter().find(|w| w.tid == tid) else {
+            return;
+        };
+        let lease = w.stored_lease;
+        // Bind after the write's dependencies have committed, before any of its reads start.
+        let objects = || {
+            w.to_read
+                .iter()
+                .map(|(o, ..)| o)
+                .chain(w.o_reads.iter().map(|(o, ..)| o))
+        };
+        let generations = if objects().all(|soid| self.ec_acting_complete(soid, &be)) {
+            Ok(Ok(BTreeMap::new()))
+        } else {
+            run_reads(store, lease, false, || {
+                let mut generations = BTreeMap::new();
+                for soid in objects() {
+                    if !self.ec_acting_complete(soid, &be) && !generations.contains_key(soid) {
+                        if self.missing.contains(soid) {
+                            return Err(EIO);
+                        }
+                        let oi = self.ec_obj_info(soid, store)?.ok_or(EIO)?;
+                        generations.insert(soid.clone(), Rc::new(oi));
+                    }
+                }
+                Ok(generations)
+            })
+        };
+        let open = (generations.is_err() && lease == 0).then(|| self.lease_open(store));
+        if generations.is_ok() {
+            self.lease_release(store, lease);
+        }
+        let (now, spg) = (self.now, self.spg);
+        let w = self
+            .ep
+            .writes
+            .iter_mut()
+            .find(|w| w.tid == tid)
+            .expect("read owner");
+        let generations = match generations {
+            Ok(Ok(generations)) => generations,
+            Ok(Err(e)) => {
+                w.stored_lease = 0;
+                w.failed = Some(neg(e));
+                return;
+            }
+            Err(_) => {
+                if let Some(l) = open {
+                    w.stored_lease = l;
+                }
+                w.stored_held.hold(now);
+                w.stored_held.warn(now, "ec RMW object_info", |secs| {
+                    format!("pg {spg}, write tid {tid} held {secs} s; still waiting")
+                });
+                self.ep.store_wait = true;
+                return;
+            }
+        };
+        w.stored_lease = 0;
+        w.stored_held = HeldComplaint::default();
+        w.reads_started = true;
+        let spans = w.to_read.clone();
+        let o_spans = w.o_reads.clone();
+        let own = w.own.clone();
+        w.pending_reads = spans.len() + o_spans.len();
         let raw: Vec<usize> = (0..be.k).collect();
         // own stash source (a parity shard of ours is not read by the RMW): tree pages (and any data the store copies) now,
         // not after the read
-        let own = self
-            .ep
-            .writes
-            .iter()
-            .find(|w| w.tid == tid)
-            .map(|w| w.own.clone())
-            .unwrap_or_default();
         for (o, off, len) in &own {
             let _ = self.ec_stash_warm(o, *off, *len, store);
         }
@@ -1332,6 +1592,7 @@ impl Pg {
             if self
                 .ec_read_begin(
                     Purpose::Rmw(tid),
+                    generations.get(&soid).cloned(),
                     soid,
                     (s0 * be.s, (s0 + n) * be.s),
                     want,
@@ -1347,7 +1608,14 @@ impl Pg {
         for (soid, lo, hi, raws) in o_spans {
             self.ep.rmw_reads += 1;
             if self
-                .ec_read_begin_shard(Purpose::RmwO(tid), soid, (lo, hi), raws, store)
+                .ec_read_begin_shard(
+                    Purpose::RmwO(tid),
+                    generations.get(&soid).cloned(),
+                    soid,
+                    (lo, hi),
+                    raws,
+                    store,
+                )
                 .is_err()
                 && let Some(w) = self.ep.writes.iter_mut().find(|w| w.tid == tid)
             {
@@ -1373,8 +1641,7 @@ impl Pg {
         else {
             return raw.to_vec();
         };
-        let (avail, src) = self.ec_sources(soid);
-        if !src.is_empty() || !be.mapping.iter().all(|s| avail.contains(s)) {
+        if !self.ec_acting_complete(soid, be) {
             return raw.to_vec();
         }
         let want: Vec<usize> = raw
@@ -1403,6 +1670,7 @@ impl Pg {
         sub: Vec<(i32, i32)>,
         epoch: u32,
         recov: bool,
+        check_generation: bool,
     ) {
         let mut op = ECSubRead {
             from: self.me,
@@ -1411,6 +1679,10 @@ impl Pg {
         };
         op.to_read.insert(soid.clone(), vec![(off, len, 0)]);
         op.subchunks.insert(soid.clone(), sub);
+        if check_generation {
+            // Read the generation in the same sub-op as the shard bytes.
+            op.attrs_to_read.insert(soid.clone());
+        }
         let m = MOSDECSubOpRead {
             pgid: denc::types::SpgT {
                 pgid: self.spg.pgid,
@@ -1439,7 +1711,7 @@ impl Pg {
         let Some(be) = self.ecb().cloned() else {
             return;
         };
-        let (avail, src) = self.ec_sources(soid);
+        let avail = self.ec_avail(soid);
         let read: Vec<u32> = want_raw
             .iter()
             .filter_map(|r| be.mapping.get(*r).copied())
@@ -1450,7 +1722,7 @@ impl Pg {
         let me = self.my_shard();
         let epoch = self.map.epoch();
         for sh in be.mapping.clone() {
-            if sh == me || read.contains(&sh) || !avail.contains(&sh) || src.contains_key(&sh) {
+            if sh == me || read.contains(&sh) || !avail.contains(&sh) {
                 continue;
             }
             let Some(osd) = self.ec_osd_holding(soid, sh) else {
@@ -1461,14 +1733,24 @@ impl Pg {
             }
             self.write_tid += 1;
             let tid = self.write_tid;
-            self.ep.warm_tids.insert(tid, Asked { tid, osd, epoch });
+            self.ep.warm_tids.insert(
+                tid,
+                Asked {
+                    tid,
+                    osd,
+                    shard: ShardId(sh as i8),
+                    epoch,
+                },
+            );
             self.ep.warm_reads += 1;
             let sub = vec![(0, be.sub_chunks() as i32)];
-            self.ec_send_subread(osd, sh, tid, (soid, off, len), sub, epoch, false);
+            self.ec_send_subread(osd, sh, tid, (soid, off, len), sub, epoch, false, false);
         }
     }
 
-    /// Generate the shard transactions of the front write, log it, apply our own shard and fan out.
+    /// Generate the shard transactions of the front write, log it, apply our own shard and fan out. The store reads the
+    /// entries need (the prior object_info, a clone's snap mapping) were resolved at the queue front, just before this
+    /// ([`EcStored`], adr 0756 step 13): nothing here waits for the device.
     fn ec_generate(&mut self, mut w: EcWrite, store: &impl PgStoreOps) {
         let _s = wprof::span(wprof::S::EcGen);
         let tid = w.tid;
@@ -1552,7 +1834,9 @@ impl Pg {
         for (we, v) in w.entries.iter().zip(&w.versions) {
             // prior_version 0'0 tells a divergent shard "the write created the object": classic (PGLog case 2) and our shard
             // role then REMOVE it instead of rolling back. An object whose entries left the log keeps its stored version.
-            let prior = match self.write_entry_prior(&entries, we, store) {
+            // The lookup order stays the batch, the log, the store; its stored answer was resolved at the queue front
+            // under the write's lease (adr 0756 step 13), so nothing here waits for the device.
+            let prior = match self.write_entry_prior_with(&entries, we, |o| w.stored.prior(o)) {
                 Ok(p) => p,
                 Err(_) => {
                     self.error("ec write: local object_info unreadable, refused");
@@ -1580,7 +1864,7 @@ impl Pg {
                     let mut snaps = match old {
                         Some(crate::snaps::MapOp::Set { snaps, .. }) => snaps,
                         Some(crate::snaps::MapOp::Remove { .. }) => Vec::new(),
-                        None => match store.snapmap_get_checked(self.spg, &we.soid) {
+                        None => match w.stored.snaps(&we.soid) {
                             Ok(s) => s.unwrap_or_default(),
                             Err(_) => {
                                 self.error("ec write: old snapshot mapping unreadable, refused");
@@ -1636,6 +1920,7 @@ impl Pg {
             crate::ecpg::EcAppend::Applied,
             store.lazy_info(),
         );
+        self.add_pg_stat(&w.entries, w.stat);
         if let Some(temp) = &w.new_temp {
             self.temps.insert(temp.clone());
         }
@@ -1656,17 +1941,31 @@ impl Pg {
             .or_else(|| w.new_temp.clone())
             .or_else(|| w.discard_temp.clone())
             .unwrap_or_default();
+        self.backfill_note_write(&entries);
         // async-recovery targets that miss an object of this write: log-only sub-write, their missing set follows the
         // entries (ec-optimized-prim.md should_send, ec.md 9.5)
         let async_empty = self.async_targets_missing(&entries);
-        let peers: Vec<PgShard> = self
+        // inline: the fan-out is the acting set minus us, one entry per member shard (no heap vector per write)
+        let peers: SmallVec<[PgShard; 8]> = self
             .prim
             .acting_recovery_backfill
             .iter()
             .copied()
             .filter(|p| *p != self.me && p.shard.0 >= 0)
             .collect();
-        let mut waiting = BTreeSet::new();
+        // the write's pg stats and log entries, encoded once for the whole fan-out (`Bytes::clone` per sub-write, the
+        // replicated `send_repops` shape); without peers nothing is sent, so nothing is encoded
+        let (stats, logbl) = if peers.is_empty() {
+            (Bytes::new(), Bytes::new())
+        } else {
+            (
+                self.stat_cache.encode(&self.info.stats),
+                crate::plog::encode_log_entries(&entries)
+                    .expect("encode entries")
+                    .0,
+            )
+        };
+        let mut waiting = PeerSet::default();
         for p in peers {
             let beyond = async_empty.contains(&p)
                 || (!w.entries.is_empty()
@@ -1686,7 +1985,7 @@ impl Pg {
                     self.ep.pending_rf.insert(p);
                 }
                 (
-                    Bytes::copy_from_slice(&t.inline),
+                    t.inline.clone(),
                     t.zc.clone(),
                     t.hints.clone().into(),
                     t.payload_at,
@@ -1708,7 +2007,7 @@ impl Pg {
                     tid,
                     reqid: w.reqid,
                     soid: first_soid.clone(),
-                    stats: self.info.stats.clone(),
+                    stats: stats.clone(),
                     txn_middle: Bytes::new(),
                     txn_data: txn,
                     txn_zc,
@@ -1721,7 +2020,7 @@ impl Pg {
                         last
                     },
                     trim_to: self.prim.pg_trim_to,
-                    log_entries: entries.clone(),
+                    logbl: logbl.clone(),
                     temp_added: w.new_temp.iter().cloned().collect(),
                     temp_removed: w.discard_temp.iter().cloned().collect(),
                     updated_hit_set_history: None,
@@ -1797,8 +2096,6 @@ impl Pg {
         };
         r.waiting.remove(&p);
         wprof::lat(1, r.t0);
-        self.prim.peer_lcod.insert(p, m.op.last_complete);
-        self.calc_min_lcod();
         self.complete_repops();
     }
 
@@ -1840,7 +2137,8 @@ impl Pg {
         let opt = self.ec_opt();
         let all = std::mem::take(&mut self.ep.next_write_all);
         let pending = std::mem::take(&mut self.ep.pending_rf);
-        let peers: Vec<PgShard> = self
+        // inline: one entry per member shard of the acting set (no heap vector per roll-forward round)
+        let peers: SmallVec<[PgShard; 8]> = self
             .prim
             .acting_recovery_backfill
             .iter()
@@ -1849,6 +2147,9 @@ impl Pg {
             .filter(|p| *p != self.me && p.shard.0 >= 0 && (!opt || all || pending.contains(p)))
             .collect();
         let empty: Bytes = Transaction::new().encode_v9().expect("empty txn").into();
+        // one encoding of the dummy's stats for every sub-write of this round; it carries no log entries
+        let stats = self.stat_cache.encode(&self.info.stats);
+        let logbl = Bytes::from_static(&ecwire::EMPTY_LOG);
         for p in peers {
             self.write_tid += 1;
             let tid = self.write_tid;
@@ -1864,7 +2165,7 @@ impl Pg {
                     tid,
                     reqid: OsdReqId::default(),
                     soid: Hobject::MIN(),
-                    stats: self.info.stats.clone(),
+                    stats: stats.clone(),
                     txn_middle: Bytes::new(),
                     txn_data: empty.clone(),
                     txn_zc: Vec::new(),
@@ -1873,7 +2174,7 @@ impl Pg {
                     txn_payload_at: None,
                     at_version: Eversion::default(),
                     trim_to: self.prim.pg_trim_to,
-                    log_entries: Vec::new(),
+                    logbl: logbl.clone(),
                     temp_added: Default::default(),
                     temp_removed: Default::default(),
                     updated_hit_set_history: None,
@@ -1911,6 +2212,7 @@ impl Pg {
     pub(crate) fn ec_read_begin(
         &mut self,
         purpose: Purpose,
+        generation: Option<Rc<ObjectInfo>>,
         soid: Hobject,
         (lo, hi): (u64, u64),
         want_raw: Vec<usize>,
@@ -1927,6 +2229,7 @@ impl Pg {
                 srange: None,
                 want_raw,
             },
+            generation,
             store,
         )
     }
@@ -1935,6 +2238,7 @@ impl Pg {
     pub(crate) fn ec_read_begin_shard(
         &mut self,
         purpose: Purpose,
+        generation: Option<Rc<ObjectInfo>>,
         soid: Hobject,
         (slo, shi): (u64, u64),
         want_raw: Vec<usize>,
@@ -1952,21 +2256,34 @@ impl Pg {
                 srange: Some((slo, shi)),
                 want_raw,
             },
+            generation,
             store,
         )
     }
 
-    fn ec_read_start(&mut self, spec: ReadSpec, store: &impl PgStoreOps) -> Result<u64, i32> {
+    fn ec_read_start(
+        &mut self,
+        spec: ReadSpec,
+        generation: Option<Rc<ObjectInfo>>,
+        store: &impl PgStoreOps,
+    ) -> Result<u64, i32> {
         let (s0, s1) = spec.stripes;
         let soid = &spec.soid;
         let want_raw = &spec.want_raw;
         let be = self.ecb().cloned().ok_or(EIO)?;
-        let (avail, src) = self.ec_sources(soid);
+        let (avail, src) = if spec.purpose == Purpose::Recov {
+            let oi = self.ep.recov.ops.get(soid).ok_or(EIO)?.bound_info().clone();
+            self.ec_sources(soid, SourceGeneration::Bound(&oi))
+        } else if let Some(oi) = &generation {
+            self.ec_sources(soid, SourceGeneration::Bound(oi))
+        } else {
+            (be.mapping.clone(), BTreeMap::new())
+        };
         let plan = be.plan_read(s0, s1, want_raw, &avail)?;
         if !plan.direct {
             self.ep.degraded_reads += 1;
         }
-        Ok(self.ec_rd_register(spec, (avail, src), plan, store))
+        Ok(self.ec_rd_register(spec, generation, (avail, src), plan, store))
     }
 
     /// Clay recovery: rebuild the stripes `[s0, s1)` of shard `lost` from the repair sub-chunks of the helpers (fewer
@@ -1981,7 +2298,11 @@ impl Pg {
         let Some(be) = self.ecb().cloned() else {
             return false;
         };
-        let (mut avail, src) = self.ec_sources(soid);
+        let Some(rebuild) = self.ep.recov.ops.get(soid) else {
+            return false;
+        };
+        let oi = rebuild.bound_info().clone();
+        let (mut avail, src) = self.ec_sources(soid, SourceGeneration::Bound(&oi));
         avail.retain(|s| *s != lost);
         let Some(plan) = be.plan_repair(s0, s1, lost, &avail) else {
             return false;
@@ -2004,7 +2325,7 @@ impl Pg {
             srange: None,
             want_raw: Vec::new(),
         };
-        self.ec_rd_register(spec, (avail, src), plan, store);
+        self.ec_rd_register(spec, None, (avail, src), plan, store);
         true
     }
 
@@ -2012,6 +2333,7 @@ impl Pg {
     fn ec_rd_register(
         &mut self,
         spec: ReadSpec,
+        generation: Option<Rc<ObjectInfo>>,
         (avail, src): (Vec<u32>, BTreeMap<u32, i32>),
         plan: ecback::ReadPlan,
         store: &impl PgStoreOps,
@@ -2056,6 +2378,7 @@ impl Pg {
             EcRd {
                 id,
                 purpose,
+                generation,
                 soid,
                 s0,
                 s1,
@@ -2091,6 +2414,14 @@ impl Pg {
         };
         let (off, len) = rd.asked(be.c);
         let soid = rd.soid.clone();
+        let recov = rd.purpose == Purpose::Recov;
+        let check_generation = rd.checks_generation();
+        if recov && self.ep.recov.chunk(&soid, id).is_none() {
+            let rd = self.ep.reads.remove(&id).unwrap();
+            self.ec_rd_done(rd, Err(EIO), None, store);
+            return;
+        }
+        let optimized = self.ec_opt();
         let src = rd.src.clone();
         let sub = rd.plan.repair.as_ref().map(|r| r.ranges.clone());
         let todo: Vec<u32> = rd
@@ -2105,13 +2436,53 @@ impl Pg {
             let stray = src.get(&sh).copied();
             // our own copy only when it is current (a backfill target of our shard id may hold the object instead)
             if stray.is_none() && sh == self.my_shard() && self.ec_member_has(&self.me, &soid) {
+                let expected = self.ep.reads[&id].source_version(&self.ep.recov, sh, optimized);
                 // our own shard: read when the blocks are resident, else the device reads are submitted and `ec_pump` asks again
                 // after the store woke (a blocking read stalls every PG of this core)
                 let lease = self.ep.reads.get(&id).map_or(0, |r| r.own_lease);
                 let warm = with_lease(store, lease, || self.ec_range_warm(&soid, off, len, store));
-                if !warm {
+                // our shard is a read source like every peer's: L0 checks it against hinfo (ec.md 7.2) before its bytes
+                // are returned or reconstructed from; the store-known crc spares the hash pass
+                let l0 = self
+                    .pool
+                    .ec
+                    .as_ref()
+                    .is_some_and(|e| !e.overwrites && !e.optimized);
+                // one form R run (adr 0756 step 8). A re-run under the read's lease is one run of its read session, so
+                // the PG's client writes cannot starve it; it misses only writes queued after its first run, none that
+                // matters: a client read waits for the writes of its object in flight (`ec_wait`) and a later one marks
+                // it stale, an RMW read follows the writes it depends on, a recovery read is of an object whose client
+                // writes wait as degraded
+                let run = if warm {
+                    run_reads(store, lease, lease != 0, || {
+                        if let Some(expected) = expected {
+                            match store.object_version(self.spg, &soid) {
+                                Ok(have) if have != expected => return Ok(None),
+                                Ok(_) => {}
+                                Err(_) => {
+                                    return Err((
+                                        EIO,
+                                        Some("ec read: local object_info unreadable"),
+                                    ));
+                                }
+                            }
+                        }
+                        store
+                            .ec_read_crc(self.spg, &soid, off, len)
+                            .map_err(|e| (e, None))
+                            .and_then(|(d, size, crc)| {
+                                if l0 {
+                                    self.ec_hinfo_check(store, &soid, off, &d, size, crc)?;
+                                }
+                                Ok(Some((d, size)))
+                            })
+                    })
+                } else {
+                    Err(StoreReadError::Later)
+                };
+                let Ok(r) = run else {
                     let (now, spg) = (self.now, self.spg);
-                    // what the next probes load stays resident until the local read (below) consumed it
+                    // what the next probes and runs load stays resident until the local read (below) consumed it
                     let open = self
                         .ep
                         .reads
@@ -2130,22 +2501,11 @@ impl Pg {
                         self.ep.store_wait = true;
                     }
                     continue;
+                };
+                if let Err((_, Some(why))) = r {
+                    self.error(why);
                 }
-                // our shard is a read source like every peer's: L0 checks it against hinfo (ec.md 7.2) before its bytes
-                // are returned or reconstructed from; the store-known crc spares the hash pass
-                let l0 = self
-                    .pool
-                    .ec
-                    .as_ref()
-                    .is_some_and(|e| !e.overwrites && !e.optimized);
-                let r = store
-                    .ec_read_crc(self.spg, &soid, off, len)
-                    .and_then(|(d, size, crc)| {
-                        if l0 {
-                            self.ec_hinfo_check(store, &soid, off, &d, size, crc)?;
-                        }
-                        Ok((d, size))
-                    });
+                let r = r.map_err(|(e, _)| e);
                 if lease != 0 {
                     self.lease_release(store, lease);
                     if let Some(rd) = self.ep.reads.get_mut(&id) {
@@ -2154,34 +2514,65 @@ impl Pg {
                 }
                 if self.cfg.ec_trace {
                     let t = match &r {
-                        Ok((d, size)) => format!(
+                        Ok(Some((d, size))) => format!(
                             "rd#{id} sh{sh} local [{off},+{len}) -> {} (shard size {size}) lu {} head {}",
                             d.len(),
                             self.info.last_update,
                             self.log.log.head
                         ),
+                        Ok(None) => {
+                            format!("rd#{id} sh{sh} local generation differs from {expected:?}")
+                        }
                         Err(e) => format!("rd#{id} sh{sh} local [{off},+{len}) -> err {e}"),
                     };
                     self.ec_trace(|| t);
                 }
                 let shape = self.ec_reply_shape(id);
+                let mut unreadable = false;
                 if let Some(rd) = self.ep.reads.get_mut(&id) {
-                    let d = r.map(|(d, _)| match &rd.plan.repair {
-                        Some(rp) => be.gather_sub(&d, &rp.ranges),
-                        None => d,
+                    let data = r.map(|d| {
+                        d.map(|(d, _)| match &rd.plan.repair {
+                            Some(rp) => be.gather_sub(&d, &rp.ranges),
+                            None => d,
+                        })
                     });
-                    match d {
-                        Ok(d) if shape.is_some_and(|s| s.fits(d.len() as u64)) => {
+                    match data {
+                        Ok(Some(d)) if shape.is_some_and(|s| s.fits(d.len() as u64)) => {
                             rd.got.insert(sh, Bytes::from(d));
+                        }
+                        Ok(None) => {
+                            rd.failed.insert(sh);
                         }
                         _ => {
                             rd.failed.insert(sh);
+                            unreadable = true;
                         }
                     }
                 }
+                if unreadable
+                    && recov
+                    && let Some(need) = self.ep.recov.need(&soid)
+                {
+                    // our own copy of the object is unreadable while recovery reads it: mark it missing and rebuild it
+                    // from the peers instead of reading around it ([`Pg::ec_recov_shard_damaged`])
+                    self.ec_recov_shard_damaged(
+                        self.me,
+                        &soid,
+                        need,
+                        "our copy's data or object_info is unreadable",
+                    );
+                }
                 continue;
             }
-            let Some(osd) = stray.or_else(|| self.ec_osd_holding(&soid, sh)) else {
+            let Some(osd) = stray.or_else(|| {
+                if check_generation {
+                    self.ec_osd_holding(&soid, sh)
+                } else {
+                    self.ec_acting_holder(&soid, sh)
+                }
+            }) else {
+                // no member holds a current copy: it already carries the object in its missing set (or is down, or a
+                // backfill target below its cursor), so this is no unreadable copy to record (`ec_recov_shard_damaged`)
                 if let Some(rd) = self.ep.reads.get_mut(&id) {
                     rd.failed.insert(sh);
                 }
@@ -2192,17 +2583,29 @@ impl Pg {
             self.ec_trace(|| format!("rd#{id} sh{sh} ask osd.{osd} tid {tid} [{off},+{len})"));
             self.ep.rd_tids.insert(tid, id);
             if let Some(rd) = self.ep.reads.get_mut(&id) {
-                rd.pending.insert(sh, Asked { tid, osd, epoch });
+                rd.pending.insert(
+                    sh,
+                    Asked {
+                        tid,
+                        osd,
+                        shard: ShardId(sh as i8),
+                        epoch,
+                    },
+                );
             }
             let sub = sub
                 .clone()
                 .unwrap_or_else(|| vec![(0, be.sub_chunks() as i32)]);
-            let recov = self
-                .ep
-                .reads
-                .get(&id)
-                .is_some_and(|rd| matches!(rd.purpose, Purpose::Recov));
-            self.ec_send_subread(osd, sh, tid, (&soid, off, len), sub, epoch, recov);
+            self.ec_send_subread(
+                osd,
+                sh,
+                tid,
+                (&soid, off, len),
+                sub,
+                epoch,
+                recov,
+                check_generation,
+            );
         }
     }
 
@@ -2217,6 +2620,10 @@ impl Pg {
             };
             if rd.plan.shards.iter().all(|s| rd.got.contains_key(s)) {
                 let rd = self.ep.reads.remove(&id).unwrap();
+                if rd.purpose == Purpose::Recov && self.ep.recov.chunk(&rd.soid, id).is_none() {
+                    self.ec_rd_done(rd, Err(EIO), None, store);
+                    return;
+                }
                 if self.cfg.ec_trace {
                     let span = rd.asked(be.c).1;
                     let lens: Vec<String> = rd
@@ -2429,14 +2836,32 @@ impl Pg {
             .collect()
     }
 
+    /// The wake token of a client read of `soid` in flight (stale ones included: their sub-reads may still be held on a
+    /// shard), `None` when there is none.
+    pub fn ec_read_on(&self, soid: &Hobject) -> Option<u64> {
+        self.ep
+            .reads
+            .values()
+            .find(|r| r.purpose == Purpose::Client && r.soid == *soid)
+            .map(|r| crate::wake::ec_rd_tok(r.id))
+    }
+
     /// Logical size of `soid` from the committed object_info of our shard (`None` = absent).
     pub fn ec_obj_size(&self, soid: &Hobject, store: &impl PgStoreOps) -> Result<Option<u64>, i32> {
+        self.ec_obj_info(soid, store).map(|oi| oi.map(|oi| oi.size))
+    }
+
+    fn ec_obj_info(
+        &self,
+        soid: &Hobject,
+        store: &impl PgStoreOps,
+    ) -> Result<Option<ObjectInfo>, i32> {
         // one attribute, not the whole xattr map (every client read asks this 2-3 times)
         match store.ec_getattr(self.spg, soid, b"_") {
             Err(e) if e.abs() == 2 => Ok(None),
             Err(e) => Err(e.abs()),
-            Ok(Some(b)) => denc::from_slice::<replwire::ObjectInfo>(&b)
-                .map(|o| Some(o.size))
+            Ok(Some(b)) => denc::from_slice::<ObjectInfo>(&b)
+                .map(Some)
                 .map_err(|_| EIO),
             Ok(None) => Err(EIO),
         }
@@ -2450,31 +2875,35 @@ impl Pg {
         off: u64,
         len: u64,
         store: &impl PgStoreOps,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>, StoreReadError> {
         use denc::types::SnapId;
         if SnapId(snapid) == SnapId::NOSNAP || SnapId(snapid) == SnapId::SNAPDIR {
             return self.ec_wait(head, off, len, store);
         }
         // the head (or a clone of it) is missing on our shard: its SnapSet is stale, the op parks on it (see `ec_wait`)
         if self.read_blocked(head) {
-            return None;
+            return Ok(None);
         }
         // the committed SnapSet is stale while a write on the head is in flight (it may make a new clone)
         if self.ep.by_obj.contains_key(head) {
-            return Some(crate::wake::ec_tok(head));
+            return Ok(Some(crate::wake::ec_tok(head)));
         }
+        // one attribute, not the whole map: a head with many xattrs holds more attribute pages than a shard's tree cache
+        // and the probe (unleased on its first pass) would reload the map from its first page on every retry
         let ss = store
-            .ec_getattrs(self.spg, head)
+            .reads_refusable(|| store.ec_getattr(self.spg, head, b"snapset"))?
             .ok()
-            .and_then(|a| a.get(b"snapset".as_slice()).cloned())
+            .flatten()
             .and_then(|b| denc::from_slice::<replwire::SnapSet>(&b).ok());
         let Some(ss) = ss else {
-            return None; // no snapset: the op layer answers (ENOENT / head)
+            return Ok(None); // no snapset: the op layer answers (ENOENT / head)
         };
         if snapid > ss.seq {
             return self.ec_wait(head, off, len, store);
         }
-        let c = ss.clones.iter().find(|c| c.0 >= snapid)?;
+        let Some(c) = ss.clones.iter().find(|c| c.0 >= snapid) else {
+            return Ok(None);
+        };
         let mut clone = head.clone();
         clone.snap = *c;
         self.ec_wait(&clone, off, len, store)
@@ -2484,36 +2913,40 @@ impl Pg {
     /// that announces the change: the client read of the shards that covers the range ([`crate::wake::ec_rd_tok`],
     /// started here or already in flight), or the write on the object ([`crate::wake::ec_tok`]). Everything that cannot
     /// be served (absent object, no code, read failed) is ready: the op runs and `ec_cache_read` reports the error.
+    /// `Err(StoreReadError::Later)`: a store read of the object's state needs a store load (submitted; adr 0756 step 8,
+    /// [`PgStoreOps::reads_refusable`] under the op's lease in use): the op waits for the store wake.
     pub fn ec_wait(
         &mut self,
         soid: &Hobject,
         off: u64,
         len: u64,
         store: &impl PgStoreOps,
-    ) -> Option<u64> {
-        let be = self.ecb().cloned()?;
+    ) -> Result<Option<u64>, StoreReadError> {
+        let Some(be) = self.ecb().cloned() else {
+            return Ok(None);
+        };
         if !self.is_primary() || self.refuse.is_some() {
-            return None;
+            return Ok(None);
         }
         // a write on the object is queued or not committed on every shard yet: the local object may not exist yet (a
         // creating write queued behind an RMW write of another object), shards would mix old and new stripes (and the
         // cache is dropped at its completion anyway); park, the completion wakes the op
         if self.ep.by_obj.contains_key(soid) {
-            return Some(crate::wake::ec_tok(soid));
+            return Ok(Some(crate::wake::ec_tok(soid)));
         }
         self.ec_drop_taken();
         // our own shard misses the object (we were down while it was written): the local object_info, and so the size
         // the read would be clipped to, is stale. Nothing is read: the op parks on the missing object and is warmed again
         // once it is recovered (a cache filled now would outlive the recovery: EIO or a short read after it)
         if self.read_blocked(soid) {
-            return None;
+            return Ok(None);
         }
-        let Ok(Some(size)) = self.ec_obj_size(soid, store) else {
-            return None;
+        let Ok(Some(oi)) = store.reads_refusable(|| self.ec_obj_info(soid, store))? else {
+            return Ok(None);
         };
-        let end = off.saturating_add(len).min(size);
+        let end = off.saturating_add(len).min(oi.size);
         if off >= end || self.ep.rd_err.contains_key(soid) {
-            return None;
+            return Ok(None);
         }
         let covered = |ep: &EcPrim| {
             ep.cache
@@ -2521,7 +2954,7 @@ impl Pg {
                 .any(|c| c.soid == *soid && c.lo <= off && c.hi >= end)
         };
         if covered(&self.ep) {
-            return None;
+            return Ok(None);
         }
         // the read in flight that covers the range: its completion wakes this op, not the ops on other reads of the object
         if let Some(id) = self.ep.reads.values().find_map(|r| {
@@ -2532,25 +2965,34 @@ impl Pg {
                 && r.hi >= end)
                 .then_some(r.id)
         }) {
-            return Some(crate::wake::ec_rd_tok(id));
+            return Ok(Some(crate::wake::ec_rd_tok(id)));
         }
         if self.cfg.ec_trace {
-            let v = store
-                .ec_getattr(self.spg, soid, b"_")
-                .ok()
-                .flatten()
-                .and_then(|b| denc::from_slice::<replwire::ObjectInfo>(&b).ok())
-                .map_or_else(|| "?".to_string(), |o| o.version.to_string());
-            let t = format!("cread {} [{off},{end}) oi size {size} v {v}", tname(soid));
+            let t = format!(
+                "cread {} [{off},{end}) oi size {} v {}",
+                tname(soid),
+                oi.size,
+                oi.version
+            );
             self.ec_trace(|| t);
         }
-        let want = be.raw_chunks_of(off, end - off).ok()?;
+        let Ok(want) = be.raw_chunks_of(off, end - off) else {
+            return Ok(None);
+        };
         // Err: the op runs now and `ec_cache_read` finds nothing cached: EIO for this op only
-        let id = self
-            .ec_read_begin(Purpose::Client, soid.clone(), (off, end), want, store)
-            .ok()?;
+        let generation = (!self.ec_acting_complete(soid, &be)).then(|| Rc::new(oi));
+        let Ok(id) = self.ec_read_begin(
+            Purpose::Client,
+            generation,
+            soid.clone(),
+            (off, end),
+            want,
+            store,
+        ) else {
+            return Ok(None);
+        };
         // a purely local completion (a single wanted chunk on our own shard) is already cached
-        (!covered(&self.ep)).then(|| crate::wake::ec_rd_tok(id))
+        Ok((!covered(&self.ep)).then(|| crate::wake::ec_rd_tok(id)))
     }
 
     /// Logical bytes `[off, off+len)` (clamped to the object size by the caller's `ec_wait` clip) from the cache.
@@ -2641,7 +3083,7 @@ impl Pg {
 
     /// Did a map since `a` was sent show its OSD down (or down and up again: the instance asked is gone with the message)?
     pub(crate) fn ec_src_gone(&self, a: &Asked) -> bool {
-        !self.map.is_up(a.osd) || self.map.up_from(a.osd) > a.epoch
+        self.src_gone(a.osd, Some(a.epoch))
     }
 
     /// Same-interval map change: sub-reads whose OSD went down are given up (classic drops such a location, spec
@@ -2739,6 +3181,7 @@ impl Pg {
             return;
         };
         let shape = self.ec_reply_shape(id);
+        let optimized = self.ec_opt();
         let Some(rd) = self.ep.reads.get_mut(&id) else {
             self.ep.rd_tids.remove(&tid);
             return;
@@ -2752,16 +3195,40 @@ impl Pg {
             self.discard("ec read reply from an osd not asked");
             return;
         };
+        let source = PgShard {
+            osd: from,
+            shard: ShardId(sh as i8),
+        };
+        let check_generation = rd.checks_generation();
+        let recov = rd.purpose == Purpose::Recov;
+        let expected = rd.source_version(&self.ep.recov, sh, optimized);
+        if check_generation && m.op.from != source {
+            self.discard("ec read reply from a shard not asked");
+            return;
+        }
         rd.pending.remove(&sh);
         let ECSubReadReply {
             mut buffers_read,
+            attrs_read,
             errors,
             ..
         } = m.op;
-        let got = if let Some(e) = errors.get(&rd.soid) {
-            rd.failed.insert(sh);
+        let soid = rd.soid.clone();
+        let have = expected.and_then(|_| {
+            attrs_read
+                .get(&soid)
+                .and_then(crate::ecopt::attrs_oi)
+                .map(|oi| oi.version)
+        });
+        let mut unreadable = false;
+        let got = if let Some(e) = errors.get(&soid) {
+            unreadable = true;
             Err(*e)
-        } else if let Some(bufs) = buffers_read.remove(&rd.soid) {
+        } else if check_generation && (expected.is_none() || have != expected) {
+            // A readable copy of a different generation cannot serve this read, but isn't necessarily damaged.
+            unreadable = have.is_none();
+            Err(EIO)
+        } else if let Some(bufs) = buffers_read.remove(&soid) {
             match <[_; 1]>::try_from(bufs) {
                 Ok([(at, data)])
                     if shape.is_some_and(|s| at == s.off && s.fits(data.len() as u64)) =>
@@ -2771,16 +3238,45 @@ impl Pg {
                     Ok(n)
                 }
                 _ => {
-                    rd.failed.insert(sh);
+                    unreadable = true;
                     Err(EIO)
                 }
             }
         } else {
-            rd.failed.insert(sh);
+            unreadable = true;
             Err(0)
         };
+        if got.is_err() {
+            rd.failed.insert(sh);
+        }
+        let stray = rd.src.get(&sh) == Some(&from);
+        let stale = rd.stale;
         self.ep.rd_tids.remove(&tid);
-        self.ec_trace(|| format!("rd#{id} sh{sh} reply osd.{from} tid {tid}: {got:?}"));
+        if stray
+            && !stale
+            && let (Some(have), Some(expected)) = (have, expected)
+            && have != expected
+            && let Some(missing) = self.prim.peer_missing.get_mut(&source)
+            && !missing.contains(&soid)
+        {
+            // This stray cannot serve the bound generation. Keep the observed mismatch in the
+            // same location bookkeeping used by recovery and unfound.
+            missing.add(soid.clone(), expected, have, false);
+        } else if unreadable
+            && recov
+            && expected.is_some()
+            && let Some(need) = self.ep.recov.need(&soid)
+        {
+            // the source shard cannot serve the object: mark its copy missing and rebuild it from the healthy shards
+            // instead of reading around it ([`Pg::ec_recov_shard_damaged`])
+            self.ec_recov_shard_damaged(
+                source,
+                &soid,
+                need,
+                "the source shard's data or object_info is unreadable",
+            );
+        }
+        self.ec_trace(|| format!("rd#{id} sh{sh} reply osd.{from} tid {tid}: {got:?}, generation {have:?} expected {expected:?}"));
         self.ec_rd_check(id, store);
     }
 }
@@ -3007,7 +3503,7 @@ mod lead_role_tests {
                 tid,
                 RepOp {
                     version: Eversion::new(5, tid),
-                    waiting: BTreeSet::new(),
+                    waiting: PeerSet::default(),
                     local_done: false,
                     ec_objects: objects,
                     t0: 0,
@@ -3037,7 +3533,7 @@ mod lead_role_tests {
             n + 1,
             RepOp {
                 version: Eversion::new(5, n + 1),
-                waiting: BTreeSet::new(),
+                waiting: PeerSet::default(),
                 local_done: false,
                 ec_objects: vec![shared],
                 t0: 0,

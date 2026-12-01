@@ -5,11 +5,11 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Local QD1 scheduling benchmark: kernel TCP plus simulated, polled block IO; no physical NVMe.
 use super::*;
-use crate::knet::{Binds, Driver, KCfg, Steer, bind_all};
+use crate::knet::{Binds, Driver, KCfg, Steer, bind_all, local_addr};
 use crate::stream::IoCmd;
 use bytes::Bytes;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::AtomicBool;
 use store::dev::{BlockDev, Completion, SimConfig, SimDev, SimDisk};
 
@@ -171,21 +171,15 @@ fn idle_period_polls_for_one_wake_latency_then_sleeps() {
 }
 
 #[test]
-#[ignore = "local kernel TCP + simulated media benchmark"]
+#[ignore = "T4: local kernel TCP + simulated media benchmark"]
 fn perf_qd1_idle_read_write() {
     for idle in [Idle::Sleep, Idle::Spin] {
-        let guards: Vec<_> = (0..4)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let ports: [u16; 4] = std::array::from_fn(|i| guards[i].local_addr().unwrap().port());
-        drop(guards);
-        let fds = bind_all(
-            &Binds(ports.map(|p| vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, p))])),
-            1,
-            &Steer::Hash,
-            16,
-        )
-        .unwrap();
+        // kernel-assigned ports of the listeners themselves: nothing probed and released can take one in between
+        let binds = Binds(std::array::from_fn(|_| {
+            vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]
+        }));
+        let fds = bind_all(&binds, 1, &Steer::Hash, 16).unwrap();
+        let ports: [u16; 4] = std::array::from_fn(|i| local_addr(&fds[0][i][0]).unwrap().port());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let (tx, rx) = std::sync::mpsc::channel();

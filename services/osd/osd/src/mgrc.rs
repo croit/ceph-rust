@@ -6,6 +6,7 @@
 //! Mgr client (spec 8): follow the MgrMap, connect over the public messenger, MMgrOpen, honour
 //! MMgrConfigure, periodic MMgrReport + MPGStats.
 use crate::backend::Backend;
+use crate::loglevel::{Subsys, dout};
 use crate::osd::{MsgrId, Osd, Purpose, State};
 use denc::types::{EntityAddrVec, EntityName};
 use messages::{
@@ -29,6 +30,9 @@ pub(crate) struct MgrState {
     pub last_attempt: Option<Duration>,
     /// Raw `mgr_connect_retry_interval` of the last "not a usable duration" warning.
     pub retry_warned: Option<String>,
+    /// Reports dropped because the previous one was still unwritten (0 = the mgr reads; the count is reported once
+    /// when it reads again).
+    pub skipped: u32,
     pub reporter: PerfReporter,
     /// `conf.version()` of the last `config_bl` sent (MMgrOpen or a report): reports send the blob only when it moved.
     pub config_version: u64,
@@ -46,6 +50,7 @@ impl MgrState {
             retry_at: None,
             last_attempt: None,
             retry_warned: None,
+            skipped: 0,
             reporter: PerfReporter::new(),
             config_version: 0,
         }
@@ -123,7 +128,7 @@ impl<B: Backend> Osd<B> {
         let a = self.mgr.addrs.clone();
         self.mgr.link = self.dial(MsgrId::Public, Purpose::Mgr, EntityName::MGR, &a);
         if self.mgr.link.is_none() {
-            self.log("mgr: no v2 address in MgrMap");
+            dout!(self, Subsys::Mgrc, 1, "mgr: no v2 address in MgrMap");
         }
     }
 
@@ -134,6 +139,7 @@ impl<B: Backend> Osd<B> {
         self.mgr.link = None;
         self.mgr.stats_period = 0;
         self.mgr.next_report = None;
+        self.mgr.skipped = 0;
         if self.mgr.available {
             let retry_at = self.now.saturating_add(self.mgr_retry_interval());
             self.mgr.retry_at = Some(retry_at);
@@ -146,6 +152,7 @@ impl<B: Backend> Osd<B> {
         }
         self.mgr.stats_period = 0;
         self.mgr.next_report = None;
+        self.mgr.skipped = 0;
         self.mgr.reporter.reset();
         let config_bl = self.config_bl().unwrap_or_else(|| vec![0; 8]);
         self.mgr.config_version = self.conf.version();
@@ -154,7 +161,7 @@ impl<B: Backend> Osd<B> {
         let mut open = MMgrOpen::osd(self.id.whoami);
         open.config_bl = config_bl;
         open.config_defaults_bl = defaults;
-        self.log("mgr session open: sending MMgrOpen");
+        dout!(self, Subsys::Mgrc, 1, "mgr session open: sending MMgrOpen");
         self.send_link(id, open);
     }
 
@@ -193,9 +200,43 @@ impl<B: Backend> Osd<B> {
             self.mgr.next_report = None;
             return;
         }
+        // One report at a time (spec 8.3): the mgr session queues without a byte bound, so a mgr that keeps the
+        // session up but stops reading would grow the queue with every tick. A report still unwritten on the wire
+        // makes this tick drop its report instead (the next tick carries the newer counters); the link's deadline
+        // stays with the msgr2 layer.
+        if self.mgr_report_unwritten(l) {
+            self.mgr.skipped = self.mgr.skipped.saturating_add(1);
+            if self.mgr.skipped == 1 {
+                self.logl(
+                    0,
+                    format!(
+                        "WARNING mgr session {l} is not reading: dropping new reports until the previous one is written out"
+                    ),
+                );
+            }
+            self.mgr.next_report =
+                Some(self.now + Duration::from_secs(u64::from(self.mgr.stats_period)));
+            return;
+        }
+        if self.mgr.skipped > 0 {
+            let skipped = std::mem::take(&mut self.mgr.skipped);
+            self.logl(
+                0,
+                format!("mgr session {l} reads again: {skipped} report(s) dropped"),
+            );
+        }
         self.send_mgr_report(l);
         self.mgr.next_report =
             Some(self.now + Duration::from_secs(u64::from(self.mgr.stats_period)));
+    }
+
+    /// Whether the mgr session still holds a message the messenger has not written to the socket (the previous report,
+    /// or the MMgrOpen before it). The driver stops polling a link while a socket write of that link is in flight, so a
+    /// mgr that stops reading leaves its messages queued here instead of taking new ones.
+    fn mgr_report_unwritten(&self, l: u64) -> bool {
+        self.links
+            .get(&l)
+            .is_some_and(|k| k.conn.unwritten_messages() > 0)
     }
 
     /// `num_shards_repaired` of osd_stat: damaged objects repaired from a peer, minus what `clear_shards_repaired` cleared.
@@ -226,7 +267,7 @@ impl<B: Backend> Osd<B> {
         );
         st.hb_peers = self.hb.peers.keys().copied().collect();
         st.hb_pingtime = self.hb_pingtime(
-            self.wall().sec,
+            self.wall(),
             self.conf.u64("osd_mon_heartbeat_stat_stale", 3600) as u32,
         );
         st.num_shards_repaired = self.shards_repaired_shown();

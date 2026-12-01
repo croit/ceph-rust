@@ -12,7 +12,7 @@ use common::*;
 use denc::types::EntityAddr;
 use opexec::{ClientReq, Engine, head_of};
 use opwire::{OsdOp, errno};
-use peering::{PgStoreOps, StoreOp, StoreTxn};
+use peering::{StoreOp, StoreTxn};
 use std::collections::BTreeMap;
 
 const OBJS: usize = 6;
@@ -170,7 +170,7 @@ impl Model {
             18 => {
                 self.settle();
                 self.check(); // replies before the reset (it forgets unsent output)
-                self.eng.reset();
+                self.eng.reset(released(&self.pg), |_| {});
                 self.eng.retry(&mut self.pg);
             }
             _ => self.settle(),

@@ -41,9 +41,9 @@ fn start_reads(s: &mut Sim, h: &denc::types::Hobject, reads: &[(u64, u64)]) -> b
     s.call(prim, |set, now, store| {
         let (r, acts) = set
             .with_pg(now, lead, store, |pg| {
-                reads
-                    .iter()
-                    .fold(true, |a, &(o, l)| pg.ec_wait(h, o, l, store).is_none() && a)
+                reads.iter().fold(true, |a, &(o, l)| {
+                    pg.ec_wait(h, o, l, store) == Ok(None) && a
+                })
             })
             .expect("pg");
         ready = r;

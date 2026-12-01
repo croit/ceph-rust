@@ -11,7 +11,7 @@ use crate::ecroll::{EcCtx, cleanup_entry};
 use crate::held::{Probe, WaitOn};
 use crate::pg::{Pending, Pg, St};
 use crate::plog::recompute_last_complete;
-use crate::store::{PgStoreOps, StoreOp, with_lease};
+use crate::store::{PgStoreOps, StashCursor, StoreOp, StoreReadError, run_reads, with_lease};
 use crate::types::*;
 use bytes::Bytes;
 use denc::types::{Eversion, Hobject};
@@ -36,6 +36,24 @@ pub(crate) enum EcAppend {
 }
 const EOPNOTSUPP: i32 = -95;
 const EINVAL: i32 = -22;
+/// Stash objects per batch of the activation's stash GC listing ([`PgStoreOps::ec_list_stash`], adr 0756 step 13): one
+/// residency lease covers the pages a batch reads (the same slice the blocking listing took).
+const EC_STASH_BATCH: usize = 256;
+
+/// The activation's stash GC listing in flight (adr 0040, adr 0756 step 13, form R): a batch refused for a store load
+/// keeps the listing here until the store wake re-runs it. The lease belongs to the waiting batch and is released when
+/// the batch completes (`Pg::ec_stash_gc`), at an interval change and at PG teardown (`Pg::ec_stash_end`).
+#[derive(Debug, Default)]
+pub(crate) struct EcStashGc {
+    /// The stash objects the batches so far listed.
+    listed: Vec<(Hobject, u64)>,
+    /// Where the listing continues ([`PgStoreOps::ec_list_stash`]).
+    cur: StashCursor,
+    /// Residency lease of the batch in flight (0 = none): opened at its first refusal.
+    lease: u64,
+    /// Since when the listing waits for store loads (the loud complaint; the wait itself is the entry's).
+    held: crate::pg::HeldComplaint,
+}
 
 /// Every store range `(soid, off, len)` a sub-read reads ([`sub_read_ranges`]; an extent or sub-chunk list the read
 /// refuses warms nothing: `on_ec_read` reports it as an object error).
@@ -143,6 +161,17 @@ impl Pg {
         Some(c)
     }
 
+    /// Activation is an authoritative boundary, including info-only activation
+    /// with no new log entries. Repair phantom needs persisted by older builds.
+    pub(crate) fn ec_reconcile_missing(&mut self) {
+        if self.ec_opt()
+            && crate::plog::reconcile_ec_missing(&self.log, &mut self.missing, &mut self.txn)
+        {
+            recompute_last_complete(&self.log, &mut self.info, &self.missing);
+            self.info_dirty = true;
+        }
+    }
+
     /// Mode O (spec 8): apply the pwlc entry `src` carries for OUR shard to our info and log head (raises
     /// `last_update` over partial writes that skipped us). Persisted via info + explicit head.
     pub(crate) fn ec_apply_own_pwlc(&mut self, src: &pgwire::PgInfo) -> bool {
@@ -158,7 +187,8 @@ impl Pg {
         }
         if head != self.log.log.head {
             self.log.log.head = head;
-            self.txn.push(StoreOp::LogSetHead(head));
+            // the rollback cursors stay: persisted crt = in-memory crt (adr 0777-ec-dedup-source-linking 5)
+            self.txn.push(StoreOp::LogSetHeadKeep(head));
         }
         self.info_dirty = true;
         true
@@ -243,17 +273,68 @@ impl Pg {
     }
 
     /// Stash GC at activation (adr 0040): a stash object that no log entry newer than `rollback_info_trimmed_to`
-    /// accounts for is a leak (missed roll-forward, crash between steps): delete it.
+    /// accounts for is a leak (missed roll-forward, crash between steps): delete it. The listing is a form R read
+    /// (adr 0756 step 13, [`PgStoreOps::ec_list_stash`] in batches of [`EC_STASH_BATCH`] objects): a refused batch keeps
+    /// the listing as state ([`Pg::ec_stash`]) and the step runs again after the store wake (`Pg::store_wait`,
+    /// `PgSet::retry_repops`); the completed listing removes the same objects as the blocking form, in the same txn.
     pub(crate) fn ec_stash_gc(&mut self, store: &impl PgStoreOps) {
-        let Some(ctx) = self.ec_ctx() else { return };
-        let stash = store.ec_list_stash(self.spg);
-        if stash.is_empty() {
+        let Some(mut g) = self.ec_stash.take() else {
             return;
+        };
+        let Some(ctx) = self.ec_ctx() else {
+            // no EC shard role any more: there is no stash to collect
+            self.lease_release(store, g.lease);
+            return;
+        };
+        let spg = self.spg;
+        loop {
+            let lease = g.lease;
+            let r = store.reads_later(lease, || {
+                store.ec_list_stash(spg, &mut g.cur, EC_STASH_BATCH)
+            });
+            match r {
+                Ok((listed, done)) => {
+                    g.listed.extend(listed);
+                    // one lease per batch: the batch is listed, its pages are no longer waited for
+                    let lease = std::mem::take(&mut g.lease);
+                    self.lease_release(store, lease);
+                    if !done {
+                        continue;
+                    }
+                    self.ec_stash_apply(&ctx, g.listed);
+                    return;
+                }
+                Err(StoreReadError::Later) => {
+                    if g.lease == 0 {
+                        g.lease = self.lease_open(store);
+                    }
+                    let now = self.now;
+                    g.held.hold(now);
+                    g.held.warn(now, "EC stash listing", |secs| {
+                        format!("pg {spg}, activation stash GC waits {secs} s for store loads; still waiting")
+                    });
+                    self.ec_stash = Some(g);
+                    return;
+                }
+                Err(_) => {
+                    // a store error ended the listing: its removal runs on what the batches before it listed, as the
+                    // blocking listing did (it returns what it read)
+                    let lease = std::mem::take(&mut g.lease);
+                    self.lease_release(store, lease);
+                    self.ec_stash_apply(&ctx, g.listed);
+                    return;
+                }
+            }
         }
+    }
+
+    /// The activation's stash GC removal on its complete listing ([`Pg::ec_stash_gc`]): every listed stash object no log
+    /// entry newer than `rollback_info_trimmed_to` accounts for is a leak (missed roll-forward, crash between steps).
+    fn ec_stash_apply(&mut self, ctx: &EcCtx, listed: Vec<(Hobject, u64)>) {
         let rit = self.log.log.rollback_info_trimmed_to;
         let mut keep: std::collections::BTreeSet<(Hobject, u64)> = Default::default();
         for e in self.log.entries().iter().filter(|e| e.version > rit) {
-            if let Ok(c) = cleanup_entry(&ctx, e) {
+            if let Ok(c) = cleanup_entry(ctx, e) {
                 for op in c {
                     if let crate::store::ShardOp::Remove { soid, generation } = op {
                         keep.insert((soid, generation));
@@ -261,7 +342,7 @@ impl Pg {
                 }
             }
         }
-        let rm: Vec<crate::store::ShardOp> = stash
+        let rm: Vec<crate::store::ShardOp> = listed
             .into_iter()
             .filter(|k| !keep.contains(k))
             .map(|(soid, generation)| crate::store::ShardOp::Remove { soid, generation })
@@ -273,6 +354,14 @@ impl Pg {
                 rm.len()
             ));
             self.txn.push(StoreOp::Shard(rm));
+        }
+    }
+
+    /// The activation's stash GC listing ends without its removal (interval change, merge quiesce, teardown): release
+    /// the batch's lease and drop the listing. The next activation lists again ([`Pg::ec_stash_gc`]).
+    pub(crate) fn ec_stash_end(&mut self, store: &impl PgStoreOps) {
+        if let Some(g) = self.ec_stash.take() {
+            self.lease_release(store, g.lease);
         }
     }
 
@@ -301,10 +390,13 @@ impl Pg {
             self.error("ec write for another shard or unsupported pool");
             return None;
         }
+        let Ok(entries) = denc::from_slice::<Vec<LogEntry>>(&m.op.logbl) else {
+            self.fatal("ec write: log entries do not decode");
+            return None;
+        };
         // a duplicate (every entry already in our log) is never applied or acked twice (see `on_repop`); it is decided
         // before the wait verdict: a duplicate never waits for loads (no lease, no hold clock, no space note)
-        if m.op
-            .log_entries
+        if entries
             .last()
             .is_some_and(|e| e.version <= self.info.last_update)
         {
@@ -312,7 +404,7 @@ impl Pg {
             return None;
         }
         let mut prev = self.info.last_update;
-        for e in &m.op.log_entries {
+        for e in &entries {
             if e.version <= prev {
                 self.fatal("ec write: version not increasing");
                 return None;
@@ -348,19 +440,18 @@ impl Pg {
             return Some((m, on));
         }
         if let Some(tx) = tr_txn {
-            let es: Vec<String> =
-                m.op.log_entries
-                    .iter()
-                    .map(|e| {
-                        format!(
-                            "{} op{} {} ws{:#x}",
-                            e.version,
-                            e.op.0,
-                            crate::ecprim::tname(&e.soid),
-                            e.written_shards.0[0]
-                        )
-                    })
-                    .collect();
+            let es: Vec<String> = entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{} op{} {} ws{:#x}",
+                        e.version,
+                        e.op.0,
+                        crate::ecprim::tname(&e.soid),
+                        e.written_shards.0[0]
+                    )
+                })
+                .collect();
             let t = format!(
                 "subwrite from osd.{from} tid {} e{} applied {applied} entries [{}] txn{tx} (lu before {})",
                 m.op.tid,
@@ -369,6 +460,16 @@ impl Pg {
                 self.info.last_update
             );
             self.ec_trace(|| t);
+        }
+        // every field this handler uses is decoded before the first mutation: a message that does not decode changes
+        // nothing (temps, txn), it only fail-stops like classic
+        let Some(stats) = self.stat_cache.decode(&m.op.stats) else {
+            self.fatal("ec write: pg stats do not decode");
+            return None;
+        };
+        // unchanged stats (the steady state) are not cloned: only a differing value replaces the stored one
+        if self.info.stats != *stats {
+            self.info.stats = stats.clone();
         }
         let op = m.op;
         for t in &op.temp_added {
@@ -381,7 +482,6 @@ impl Pg {
                 self.txn.push(StoreOp::RemoveObject(t.clone()));
             }
         }
-        self.info.stats = op.stats;
         // classic order: the sub-write transaction first, then log + roll-forward (an EC_OMAP roll-forward may target
         // the stash generation this very transaction creates)
         if applied && txn_nonempty {
@@ -396,7 +496,7 @@ impl Pg {
             EcAppend::NotApplied
         };
         self.ec_append_log(
-            op.log_entries,
+            entries,
             op.trim_to,
             op.pg_committed_to,
             mode,
@@ -457,12 +557,13 @@ impl Pg {
         ec_wait_verdict(cold, probe)
     }
 
-    /// Does the sub-read wait for its blocks (tree path + data) to be resident?
+    /// Does the sub-read wait for its blocks (tree path + data) to be resident? Their loads start here, in parallel; a
+    /// cold one waits on `WaitOn::Reads` (never forced, OQ 208).
     fn ec_read_must_wait(
         &self,
         op: &ecwire::ECSubRead,
         store: &impl PgStoreOps,
-        probe: &mut Probe,
+        probe: &Probe,
     ) -> Option<WaitOn> {
         if !store.admission_ready_for(self.spg) {
             return Some(WaitOn::Admission);
@@ -475,7 +576,7 @@ impl Pg {
             });
             cold
         });
-        ec_wait_verdict(cold, probe)
+        cold.then_some(WaitOn::Reads)
     }
 
     /// Start the device reads of a sub-read queued behind a waiting head (`held::Step::kick`): the data blocks of every
@@ -554,6 +655,10 @@ impl Pg {
         let mut map_ops = Vec::new();
         for e in entries {
             self.note_entry(&e, applied, ctx.as_ref(), &mut map_ops);
+            if opt && applied && crate::ecroll::sets_link(&e) {
+                // rule P: the entry may have set a link over data its rollback keeps
+                self.lp.join(e.soid.clone(), e.version);
+            }
             self.log.append_keep(e.clone());
             appended.push(e);
         }
@@ -683,16 +788,7 @@ impl Pg {
         self.ec_advance(to, true);
         let cfg = self.cfg.clone();
         let t = self.log.trim_ex(to, &cfg);
-        self.txn.push(StoreOp::LogTrim {
-            to,
-            dups_from: t.dups_from,
-            tail_up: true,
-        });
-        if t.dups_rewrite {
-            self.txn.push(StoreOp::LogDups(
-                self.log.log.dups.iter().cloned().collect(),
-            ));
-        }
+        self.push_log_trim(to, t);
         // re-assert the cursors after the trim (store order: a trim may reset them to the tail)
         self.txn.push(StoreOp::LogCursors {
             can_rollback_to: self.log.log.can_rollback_to,
@@ -714,7 +810,8 @@ impl Pg {
         }
     }
 
-    /// `Some(m)` = the blocks of the read are not resident yet (device reads submitted): held like a waiting sub-write.
+    /// `Some(m)` = the read waits at the head of the held queue: its blocks are not resident yet (device reads submitted)
+    /// or its form R run was refused (adr 0756 step 8); it runs again after the store wake, never forced (OQ 208).
     pub(crate) fn on_ec_read(
         &mut self,
         from: i32,
@@ -739,13 +836,59 @@ impl Pg {
             self.error("ec read for unsupported pool");
             return None;
         }
-        // mode O: never hinfo (spec 7.1)
         self.lat_note(0, m.op.tid);
-        let hinfo_check = !ec.overwrites && !ec.optimized;
         if let Some(on) = self.ec_read_must_wait(&m.op, store, probe) {
             return Some((m, on));
         }
-        let op = m.op;
+        // every read of the reply is one form R run under the head's lease (adr 0756 step 8): a read that needs a store
+        // load refuses the run, nothing of it is sent or noted, and the message keeps its place; the sub-ops of the PG
+        // that arrive meanwhile wait behind it
+        let Ok((rep, tr, bad)) = run_reads(store, probe.lease, false, || {
+            self.ec_sub_read_reply(&m.op, &ec, store)
+        }) else {
+            return Some((m, WaitOn::Reads));
+        };
+        for why in bad {
+            self.error(why);
+        }
+        if let Some(t0) = self.lat_in.remove(&(0, rep.tid)) {
+            wprof::lat(6, t0);
+        }
+        if let Some(t) = tr {
+            let s = format!(
+                "subread from osd.{from} tid {} e{}:{t} lu {} lc {} head {} crt {} rewound e{}",
+                rep.tid,
+                m.map_epoch,
+                self.info.last_update,
+                self.info.last_complete,
+                self.log.log.head,
+                self.log.log.can_rollback_to,
+                self.ec_rewound_at
+            );
+            self.ec_trace(|| s);
+        }
+        let reply = MOSDECSubOpReadReply {
+            pgid: self.primary_spg(),
+            map_epoch: self.map.epoch(),
+            op: rep,
+            min_epoch: m.min_epoch,
+            trace: [0; 3],
+        };
+        self.send(from, Body::Ec(reply.into()), 0);
+        None
+    }
+
+    /// The reply to sub-read `op` from our shard ([`Pg::on_ec_read`], one form R run): the reply, its trace text
+    /// (`Config::ec_trace`) and the error reasons to note ([`Pg::error`]) once the run is kept.
+    fn ec_sub_read_reply(
+        &self,
+        op: &ecwire::ECSubRead,
+        ec: &pgwire::EcPoolInfo,
+        store: &impl PgStoreOps,
+    ) -> (ECSubReadReply, Option<String>, Vec<&'static str>) {
+        // mode O: never hinfo (spec 7.1)
+        let hinfo_check = !ec.overwrites && !ec.optimized;
+        let mut bad = Vec::new();
         let mut rep = ECSubReadReply {
             from: self.me,
             tid: op.tid,
@@ -773,7 +916,7 @@ impl Pg {
             let one =
                 rep.data_segment && !hinfo_check && op.to_read.len() == 1 && extents.len() == 1;
             for (off, len, _flags) in extents {
-                if one && matches!(sub_read_ranges(&ec, subs, *off, *len), Ok(None)) {
+                if one && matches!(sub_read_ranges(ec, subs, *off, *len), Ok(None)) {
                     match store.ec_read_shared(self.spg, soid, *off, *len) {
                         Ok((parts, size)) => {
                             if let Some(t) = tr.as_mut() {
@@ -808,7 +951,7 @@ impl Pg {
                     continue;
                 }
                 // clay sub-chunk reads (ec-clay.md 7.1): gather the ranges of every chunk stride
-                let got = match sub_read_ranges(&ec, subs, *off, *len) {
+                let got = match sub_read_ranges(ec, subs, *off, *len) {
                     Err(e) => Err(e),
                     Ok(None) => store.ec_read_crc(self.spg, soid, *off, *len),
                     Ok(Some(rs)) => rs
@@ -832,8 +975,10 @@ impl Pg {
                 match got {
                     Ok((data, size, crc)) => {
                         if hinfo_check
-                            && let Err(e) = self.ec_hinfo_check(store, soid, *off, &data, size, crc)
+                            && let Err((e, why)) =
+                                self.ec_hinfo_check(store, soid, *off, &data, size, crc)
                         {
+                            bad.extend(why);
                             err = Some(e);
                             break;
                         }
@@ -876,37 +1021,13 @@ impl Pg {
             }
         }
         if ec.optimized && !ec.is_nonprimary(self.me.shard.0.max(0) as u32) {
-            self.ec_read_omap(&op, &mut rep, store);
-        }
-        if let Some(t0) = self.lat_in.remove(&(0, rep.tid)) {
-            wprof::lat(6, t0);
-        }
-        if let Some(t) = tr {
-            let s = format!(
-                "subread from osd.{from} tid {} e{}:{t} lu {} lc {} head {} crt {} rewound e{}",
-                rep.tid,
-                m.map_epoch,
-                self.info.last_update,
-                self.info.last_complete,
-                self.log.log.head,
-                self.log.log.can_rollback_to,
-                self.ec_rewound_at
-            );
-            self.ec_trace(|| s);
+            self.ec_read_omap(op, &mut rep, store);
         }
         if rep.buffers_read.is_empty() {
             // the object failed after its data was read (attrs, omap): its pieces go with it
             rep.data_more.clear();
         }
-        let reply = MOSDECSubOpReadReply {
-            pgid: self.primary_spg(),
-            map_epoch: self.map.epoch(),
-            op: rep,
-            min_epoch: m.min_epoch,
-            trace: [0; 3],
-        };
-        self.send(from, Body::Ec(reply.into()), 0);
-        None
+        (rep, tr, bad)
     }
 
     /// Mode O sub-read omap fields on a primary-capable shard (spec 12.3): header for `omap_headers_to_read`,
@@ -914,7 +1035,7 @@ impl Pg {
     /// "no omap" is complete at once.
     /// Keys are raw bytes on the wire (any byte string, as the store holds them).
     fn ec_read_omap(
-        &mut self,
+        &self,
         op: &ecwire::ECSubRead,
         rep: &mut ECSubReadReply,
         store: &impl PgStoreOps,
@@ -974,41 +1095,41 @@ impl Pg {
     /// size, or a whole-shard read whose crc differs from our recorded hash is -EIO. Applies to every L0 read source:
     /// a peer's sub-read and the primary's own shard. `crc` = `crc32c(CRC_SEED, data)` when the store already knows it
     /// (verified whole blocks); the bytes are hashed only when it is unknown and the read covers the whole shard.
+    /// `Err((errno, reason))`: the reason is noted ([`Pg::error`]) by the caller once its read run is kept (none for a
+    /// failed attribute read).
     pub(crate) fn ec_hinfo_check(
-        &mut self,
+        &self,
         store: &impl PgStoreOps,
         soid: &Hobject,
         off: u64,
         data: &[u8],
         size: u64,
         crc: Option<u32>,
-    ) -> Result<(), i32> {
-        let raw = store.ec_getattr(self.spg, soid, ec::HINFO_KEY.as_bytes())?;
+    ) -> Result<(), (i32, Option<&'static str>)> {
+        let bad = |why| Err((EIO, Some(why)));
+        let raw = store
+            .ec_getattr(self.spg, soid, ec::HINFO_KEY.as_bytes())
+            .map_err(|e| (e, None))?;
         let raw = raw.as_deref().filter(|b| !b.is_empty());
         if raw.is_none() && size == 0 {
             // empty object without hinfo: valid (a fresh hinfo of size 0, the classic backend creates one)
             return Ok(());
         }
         let Some(raw) = raw else {
-            self.error("ec read: missing hinfo");
-            return Err(EIO);
+            return bad("ec read: missing hinfo");
         };
         let Ok(hi) = ec::HashInfo::decode(raw) else {
-            self.error("ec read: undecodable hinfo");
-            return Err(EIO);
+            return bad("ec read: undecodable hinfo");
         };
         if hi.total_chunk_size != size {
-            self.error("ec read: hinfo size mismatch");
-            return Err(EIO);
+            return bad("ec read: hinfo size mismatch");
         }
         if off == 0 && data.len() as u64 == hi.total_chunk_size {
             let Some(want) = hi.hashes.get(self.spg.shard.0 as usize) else {
-                self.error("ec read: missing shard hash");
-                return Err(EIO);
+                return bad("ec read: missing shard hash");
             };
             if crc.unwrap_or_else(|| crc::crc32c(CRC_SEED, data)) != *want {
-                self.error("ec read: bad shard hash");
-                return Err(EIO);
+                return bad("ec read: bad shard hash");
             }
         }
         Ok(())
@@ -1017,8 +1138,8 @@ impl Pg {
 
 // ---- trace helpers (Config::ec_trace, OQ 41) ----------------------------------------------------------------------
 
-/// Verdict of a held sub-write's / sub-read's probe (`Pg::repop_must_wait` rules): wait while `cold` (its device reads
-/// complete and wake it), unless a forced replay applies it.
+/// Verdict of a held sub-write's probe (`Pg::repop_must_wait` rules): wait while `cold` (its device reads complete and
+/// wake it), unless a forced replay applies it (its stash `clone_range` sources are read when its txn applies).
 fn ec_wait_verdict(cold: bool, probe: &mut Probe) -> Option<WaitOn> {
     if std::mem::take(&mut probe.force) || !cold {
         return None;

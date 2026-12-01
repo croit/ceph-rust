@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
-//! Lending table of the shared chunk pool (adr 0021 am. 49, elastic shards step 2; cargo feature `elastic`).
+//! Lending table of the shared chunk pool (adr 0021 am. 49, elastic shards step 2).
 //!
 //! The pool = the chunks behind the base of every shard region (`ShardDir::data_blocks` .. whole chunks of the region),
 //! `per` chunks per region, pool index `p = region * per + k` (k = 0 adjacent to the base). One entry per pool chunk:
@@ -569,6 +569,19 @@ impl Ctl {
         true
     }
 
+    /// Queue a request for one chunk now, outside the watermark/want path (the store's queued grant, adr 0756 step 11,
+    /// and its tests): marks it in flight so the shard's own path does not ask twice, and opens the pool for the answer.
+    /// False = a request of this shard is already on its way.
+    pub fn ask(&mut self) -> bool {
+        if self.inflight {
+            return false;
+        }
+        self.inflight = true;
+        self.open = true;
+        self.requests += 1;
+        true
+    }
+
     /// The owner answered. `granted`: a chunk was added to the shard by the caller.
     pub fn reply(&mut self, granted: bool, pool: u64, now: u64) {
         self.inflight = false;
@@ -744,11 +757,6 @@ impl<D: BlockDev> Pool<D> {
             }
             _ => self.bad_returns += 1,
         }
-    }
-
-    /// A shard was denied outside `pump` (blocking gate path): it gets `Grew` when a chunk comes back.
-    pub fn note_denied(&mut self, shard: u32) {
-        self.denied[shard as usize] = true;
     }
 
     /// Requests or returns waiting or being written.

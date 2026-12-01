@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -54,18 +54,15 @@ pub use destination::{
 };
 #[cfg(feature = "memory-windows")]
 pub use read::{
-    PendingReadBuffer, PreparedReadBuffer, ReadBufferPostError, ReadHandle, ReadPostError,
-    ReadState, ReadTarget, RemoteReadSource, SharedReadBuffer, quarantined_read_targets,
+    ReadHandle, ReadPostError, ReadState, ReadTarget, RemoteReadSource, quarantined_read_targets,
 };
 #[cfg(feature = "memory-windows")]
 pub use read_limits::{ReadDepths, ReadLimits};
 
 #[cfg(feature = "memory-windows")]
 pub use destination::{
-    AdvertisedReadSource, AdvertisedSharedReadSource, AdvertisedWindow, LocalReadSource,
-    LocalSharedReadSource, LocalWindow, PreparedReadSource, ReadSourceDescriptor, ReadSourcePool,
-    ReadSourcePoolReturnError, ReadSourcePoolTicket, ReadSourceRegistrationError, ReadVerification,
-    ReleaseHook, RetainedRange, SharedHostRegistration, SharedReadSourceBindError,
+    AdvertisedReadSource, AdvertisedWindow, LocalReadSource, LocalWindow, ReadSourceDescriptor,
+    ReadVerification, ReleaseHook, RetainedRange, SharedHostRegistration,
     SharedRegistrationRejected, SharedReleaseError, WindowAttempt, WindowBindError,
     WindowDescriptor, WindowState, quarantined_windows,
 };
@@ -73,9 +70,8 @@ pub use destination::{
 pub use receipt::{ReadReceipt, RetirementKind, RetirementRecord};
 #[cfg(feature = "memory-windows")]
 pub use write::{
-    AdvertisedWriteBuffer, LocalWriteBuffer, PlacedReadWrite, PreparedWriteBuffer,
-    RemoteWriteTarget, SharedWriteBuffer, WriteBufferBindError, WriteHandle, WritePostError,
-    WriteSource, WriteSourceRegistrationError, WriteSourcesRegistrationError, WriteState,
+    PlacedReadWrite, RemoteWriteTarget, WriteHandle, WritePostError, WriteSource,
+    WriteSourceRegistrationError, WriteSourcesRegistrationError, WriteState,
     quarantined_write_sources,
 };
 
@@ -201,12 +197,6 @@ mod ffi {
         pub fn rv_window_rkey(mw: *mut Opaque) -> u32;
         pub fn rv_reg(d: *mut Opaque, addr: *mut c_void, len: u64) -> *mut Opaque;
         pub fn rv_reg_destination(d: *mut Opaque, addr: *mut c_void, len: u64) -> *mut Opaque;
-        #[cfg(feature = "memory-windows")]
-        pub fn rv_reg_read_window_source(
-            d: *mut Opaque,
-            addr: *const c_void,
-            len: u64,
-        ) -> *mut Opaque;
         pub fn rv_dereg(m: *mut Opaque) -> c_int;
         pub fn rv_lkey(m: *mut Opaque) -> u32;
         #[cfg(feature = "gpu")]
@@ -428,8 +418,13 @@ impl Device {
     /// Device whose port carries the RoCEv2 GID `gid` (the msgr2 TCP local address). Control call. Fails with
     /// [`ERR_MTU`] when the port's active MTU is below [`crate::MIN_PATH_MTU`], with `AddrNotAvailable` when the host
     /// has RoCE ports but none carries the GID (the address is not configured now; it may be later), with `ENODEV` when
-    /// it has no RoCE port at all.
+    /// it has no RoCE port at all or its `libibverbs.so.1` is missing or below the floor ([`crate::library`]).
     pub fn open(gid: [u8; 16]) -> io::Result<Arc<Device>> {
+        // adr 0809: the host libibverbs.so.1 is resolved on the first device use. Without it (or without an entry point
+        // the shim needs) the host behaves like one without a RoCE port: ENODEV, RDMA off, connections stay TCP.
+        if crate::library::failure().is_some() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
         // SAFETY: `gid` is 16 readable bytes; the returned pointer is owned by the Device.
         let p = unsafe { ffi::rv_open_gid(gid.as_ptr()) };
         if p.is_null() {
@@ -668,6 +663,12 @@ impl Arena {
         self.base as u64 + i as u64 * self.slot as u64
     }
 
+    /// Local key of the arena's MR.
+    #[cfg(feature = "memory-windows")]
+    fn local_key(&self) -> u32 {
+        self.lkey
+    }
+
     /// # Safety
     /// The slot must not be owned by the HCA (not posted, or its WR completed).
     unsafe fn slice_mut(&mut self, i: u32, len: usize) -> &mut [u8] {
@@ -713,8 +714,6 @@ pub struct ZcMem {
     regions: Vec<(MemoryRange, u32, *mut ffi::Opaque)>,
     /// Owned caller memory, when registered through `register_owned`. Dropped after MR deregistration.
     owner: Option<Bytes>,
-    #[cfg(feature = "memory-windows")]
-    read_windows: bool,
 }
 
 // SAFETY: MR handles are thread-safe verbs objects; lookups only read `regions`, dereg runs in Drop with the last Arc.
@@ -731,7 +730,7 @@ impl ZcMem {
     /// after a refused deregistration). A posted source must remain immutable until its SENDs/WRITEs retire or the QP is destroyed.
     /// Use [`Self::register_owned`] for application allocations whose lifetime is not permanent.
     pub unsafe fn register(dev: &Arc<Device>, ranges: &[(u64, u64)]) -> io::Result<Arc<ZcMem>> {
-        Self::register_ranges(dev, ranges, None, false)
+        Self::register_ranges(dev, ranges, None)
     }
 
     /// Register immutable host memory and retain its allocation until deregistration. Control call, not per SEND.
@@ -739,60 +738,25 @@ impl ZcMem {
     /// data is rejected. GPU memory is not representable by `Bytes` and is not supported by this API.
     pub fn register_owned(dev: &Arc<Device>, data: Bytes) -> io::Result<Arc<ZcMem>> {
         let ranges = [(data.as_ptr() as u64, data.len() as u64)];
-        Self::register_ranges(dev, &ranges, Some(data), false)
-    }
-
-    /// Cold-register permanent host source arenas with MW_BIND permission.
-    /// This only prepares parent MRs; it does not create windows or authorize
-    /// a remote peer. Source pieces must remain owned and immutable until the
-    /// READ grant and all peer accesses have safely retired.
-    ///
-    /// # Safety
-    /// The initialized host mappings must remain mapped until process exit,
-    /// including after failed provider deregistration. This is not a GPU API.
-    #[cfg(feature = "memory-windows")]
-    pub unsafe fn register_read_windows(
-        dev: &Arc<Device>,
-        ranges: &[(u64, u64)],
-    ) -> io::Result<Arc<ZcMem>> {
-        Self::register_ranges(dev, ranges, None, true)
+        Self::register_ranges(dev, &ranges, Some(data))
     }
 
     fn register_ranges(
         dev: &Arc<Device>,
         ranges: &[(u64, u64)],
         owner: Option<Bytes>,
-        read_windows: bool,
     ) -> io::Result<Arc<ZcMem>> {
         let sorted = registration_ranges(ranges)?;
         let mut m = ZcMem {
             _dev: dev.clone(),
             regions: Vec::with_capacity(sorted.len()),
             owner,
-            #[cfg(feature = "memory-windows")]
-            read_windows,
         };
         for range in sorted {
             // SAFETY: register requires permanent host backing; register_owned retains immutable `Bytes` in `owner`.
             // Numeric bounds of every range were checked before the first provider call.
-            let mr = if read_windows {
-                #[cfg(feature = "memory-windows")]
-                {
-                    // SAFETY: permanent initialized mapping is required by the caller.
-                    unsafe {
-                        ffi::rv_reg_read_window_source(
-                            dev.p,
-                            range.address() as *const c_void,
-                            range.length(),
-                        )
-                    }
-                }
-                #[cfg(not(feature = "memory-windows"))]
-                unreachable!("READ-window registration requires memory-windows")
-            } else {
-                // SAFETY: the original registration contracts retain this mapping.
-                unsafe { ffi::rv_reg(dev.p, range.address() as *mut c_void, range.length()) }
-            };
+            // SAFETY: the original registration contracts retain this mapping.
+            let mr = unsafe { ffi::rv_reg(dev.p, range.address() as *mut c_void, range.length()) };
             if mr.is_null() {
                 return Err(os_err("ibv_reg_mr of the payload heap (RLIMIT_MEMLOCK?)"));
             }
@@ -855,6 +819,10 @@ pub struct CoreCfg {
     pub srq_depth: u32,
     /// Receive slot size = largest SEND the peer may post (advertised in [`Endpoint::slot`]).
     pub slot: u32,
+    /// Send slot size: copy target of one outgoing SEND. Independent of `slot`: a session posts SENDs of
+    /// `min(peer.slot, tx_slot)` bytes ([`Core::attach`]), so a core may receive finer than it sends (a client with 16 KiB
+    /// receive slots and 64 KiB send slots) while a symmetric core keeps both equal ([`CoreCfg::default`]).
+    pub tx_slot: u32,
     /// Send slots of the core (copy targets of outgoing stream bytes).
     pub tx_slots: u32,
     /// Largest receive window one session may hold (sessions start at [`crate::credit::MIN_WINDOW`], [`crate::grant`]).
@@ -862,7 +830,9 @@ pub struct CoreCfg {
     /// Optional bound on QPs this core may adopt. The CQ and grant pool reserve
     /// for this many sessions, never for more than the SRQ can admit.
     pub session_limit: Option<u32>,
-    /// Send queue depth per QP.
+    /// Send queue depth per QP. A SEND that finds the queue full waits (`rdma_queue_stalls`) and is never dropped: the
+    /// HCA's own ACK retires the WR, so a peer window larger than the queue depth is backpressure, never a deadlock
+    /// (`crate::tx` model test `a_client_window_above_the_send_queue_stalls_only_on_the_queue`).
     pub sq_depth: u32,
     /// Requested inline size (granted size may be smaller).
     pub inline: u32,
@@ -882,10 +852,11 @@ impl Default for CoreCfg {
         CoreCfg {
             srq_depth: 4096,
             slot: crate::DEFAULT_SLOT,
+            tx_slot: crate::DEFAULT_SLOT,
             tx_slots: 4096,
             max_window: crate::DEFAULT_MAX_WINDOW,
             session_limit: None,
-            sq_depth: 256,
+            sq_depth: 64,
             inline: 256,
             comp_vector: 0,
             tos: 106,
@@ -917,16 +888,19 @@ impl CoreCfg {
     }
 }
 
-/// Receive CQEs plus every SQ completion that can be outstanding without owner progress.
-/// Peer grants can fill the whole SQ, independently of our local receive window.
-/// QP ERR produces completions for unsignalled SENDs as well as local window WRs.
+/// Receive CQEs plus every SQ completion that can be outstanding without owner progress: one full SQ per session, live
+/// or still in teardown (a QP in ERR flushes every WR, unsignalled SENDs and local window WRs included, and detached QPs
+/// keep their session slot until the destroy is proven, [`crate::grant::Pool::remove`]). Peer grants can fill the whole
+/// SQ, independently of our local receive window.
 fn cq_per_session(cfg: CoreCfg) -> u64 {
     u64::from(cfg.sq_depth)
 }
 
 /// Reserve only sessions whose worst-case SQ completions fit the provider's
 /// CQ. The SRQ still has its full receive arena; admission uses the smaller
-/// session bound, so no completion can overflow a provider-limited CQ.
+/// session bound, and a detached QP keeps its session slot until its destroy is
+/// proven (`grant::Pool::remove` / `release`), so live plus detached sessions
+/// never exceed the sessions the CQ was sized for: no completion can overflow it.
 fn fit_cq_sessions(mut cfg: CoreCfg, max_cqe: u32) -> io::Result<CoreCfg> {
     let per_session = cq_per_session(cfg);
     let available = u64::from(max_cqe).checked_sub(u64::from(cfg.srq_depth));
@@ -953,6 +927,12 @@ fn cq_depth(cfg: CoreCfg) -> io::Result<c_int> {
     })
 }
 
+/// Largest SEND this core posts to `peer`: one peer receive slot of stream bytes, and never more than one of our send
+/// slots (the copy target). The two are independent: a client receives 16 KiB slots while it sends 64 KiB pieces.
+fn send_piece(cfg: CoreCfg, peer: &Endpoint) -> u32 {
+    peer.slot.min(cfg.tx_slot)
+}
+
 /// Raw CQ/SRQ handles a control thread needs to create QPs for a core.
 #[derive(Clone, Copy, Debug)]
 pub struct CoreHandles {
@@ -976,7 +956,7 @@ pub struct Qp {
     /// SGEs per SEND the QP accepts (1 or 2).
     sge: u32,
     /// What the HCA may still access through this QP after it left its core: released only after the QP is destroyed,
-    /// kept forever if the destroy failed. Allocated on first use (detach, abandoned READ: cold paths).
+    /// kept forever if the destroy failed.
     retained: Option<Box<Retained>>,
     #[cfg(feature = "memory-windows")]
     window_identity: Arc<crate::completion::WindowQpScope>,
@@ -997,6 +977,11 @@ struct Retained {
     /// point into (the HCA may read them).
     leases: Vec<Bytes>,
     zc: Option<Arc<ZcMem>>,
+    /// WRITE sources whose completion did not prove local retirement (`crate::completion::Marker`): the payload owner
+    /// and its registration, released only when this QP's destroy is proven. Markers deposit themselves here
+    /// (`completion::Marker::finish`), so the fault path never allocates.
+    #[cfg(feature = "memory-windows")]
+    writes: crate::completion::RetainedWrites,
     /// Destination ranges of READs abandoned without a successful CQE ([`Core::abandon_read`]) (the HCA may write them).
     #[cfg(feature = "memory-windows")]
     reads: Vec<RetainedRange>,
@@ -1008,6 +993,23 @@ struct Retained {
     /// hook runs ([`Qp::release_parents`]).
     #[cfg(feature = "memory-windows")]
     parents: Vec<(UnboundWindow, Option<ReleaseHook>)>,
+}
+
+#[cfg(feature = "memory-windows")]
+impl Retained {
+    /// Empty set with room for one full send queue: a QP has at most `sq_depth` WRs outstanding, so the owners of a
+    /// burst of failed completions (deposited on the poll thread, `crate::completion::Marker::finish`) and the
+    /// zero-copy leases of a detach fit without allocating there.
+    fn with_sq(sq_depth: u32) -> Box<Retained> {
+        Box::new(Retained {
+            leases: Vec::with_capacity(sq_depth as usize),
+            zc: None,
+            writes: crate::completion::retained_writes(sq_depth),
+            reads: Vec::new(),
+            windows: Vec::new(),
+            parents: Vec::new(),
+        })
+    }
 }
 
 // SAFETY: a QP is used by one thread at a time (control thread for setup/teardown, owning core for posting); moved, never
@@ -1062,6 +1064,10 @@ impl Qp {
             window_identity: Arc::new(crate::completion::WindowQpScope::default()),
             inline: inl,
             sge: sge.clamp(1, MAX_SGE),
+            // the owners kept until the destroy are allocated here, never on the data path (`Qp::retained`)
+            #[cfg(feature = "memory-windows")]
+            retained: Some(Retained::with_sq(h.cfg.sq_depth)),
+            #[cfg(not(feature = "memory-windows"))]
             retained: None,
             connected: std::cell::Cell::new(false),
             #[cfg(feature = "memory-windows")]
@@ -1291,13 +1297,18 @@ impl Qp {
         self.retained.get_or_insert_with(Box::default)
     }
 
-    /// Uncertain teardown: every retained owner stays for the process lifetime; abandoned READ ranges are counted.
+    /// Uncertain teardown: every retained owner stays for the process lifetime; abandoned READ ranges and WRITE sources
+    /// are counted.
     fn quarantine_retained(&mut self) {
         let Some(retained) = self.retained.take() else {
             return;
         };
         #[cfg(feature = "memory-windows")]
-        let (reads, parents) = (retained.reads.len(), retained.parents.len());
+        let (reads, parents, writes) = (
+            retained.reads.len(),
+            retained.parents.len(),
+            retained.writes.lock().map_or(0, |w| w.len()),
+        );
         // Forgotten before anything is reported: the NIC may still access these owners, so no unwind out of the
         // diagnostics below may drop them.
         std::mem::forget(retained);
@@ -1305,9 +1316,16 @@ impl Qp {
         {
             read::count_quarantined(reads);
             destination::count_quarantined_windows(parents);
+            crate::completion::count_quarantined_sources(writes);
             if reads != 0 {
                 report_teardown(format_args!(
                     "WARNING rdma: qpn {}: teardown uncertain: {reads} READ destination range(s) quarantined for good",
+                    self.qpn
+                ));
+            }
+            if writes != 0 {
+                report_teardown(format_args!(
+                    "WARNING rdma: qpn {}: teardown uncertain: {writes} WRITE source(s) quarantined for good",
                     self.qpn
                 ));
             }
@@ -1364,7 +1382,9 @@ struct Conn {
     touched: bool,
     /// Close fence ([`Core::fence`]).
     fence: Fence,
-    /// Core clock (ns) when a send was first refused for lack of credits since the last `Writable`.
+    /// Core clock (ns) when a send was first refused for lack of credits since the last `Writable`; the interval is
+    /// counted in `credit_stall_ns` and never faulted: a peer that holds its receive slots returns no credit for as long
+    /// as it cannot take input (adr 0175 am. 1, [`crate::hold`]).
     credit_since: Option<u64>,
     /// Generation of this connection in its SENDs' work-request ids ([`wr_id`]).
     epoch: u32,
@@ -1466,6 +1486,12 @@ fn valid_stream_receive(flags: u32) -> bool {
 
 /// Send what the session owes its peer now: control SENDs of the grant policy, credit-only SENDs once half a window is
 /// due ([`Pool::next_send`]), while the send queue has room.
+///
+/// A connection that holds its input sends nothing (returns early): the peer has to run out of credits while the owner
+/// cannot take input ([`crate::hold`], [`Core::pause`]), so no grant may leave — not the credits of its consumed slots
+/// and not the extras of its pool window, which a shrinking grant policy leaves owed
+/// ([`crate::credit::Credits::shrink`]) and this pass would otherwise announce. What is still due leaves once the
+/// owner takes input again ([`Core::resume`] re-posts the held slots and schedules this pass).
 fn flush_conn(
     c: &mut Conn,
     pool: &mut Pool,
@@ -1473,6 +1499,9 @@ fn flush_conn(
     post_failed: &mut Vec<u32>,
     qpn: u32,
 ) {
+    if c.hold.paused() {
+        return;
+    }
     while !c.faulted && !c.tx.sq.full() {
         let Some(imm) = pool.next_send(c.sid) else {
             break;
@@ -1632,39 +1661,57 @@ impl RxMem {
     }
 }
 
-/// Offered SENDs/bytes not confirmed accepted after a provider error.
-/// An unknown prefix keeps all offered data unconfirmed; SQ leases still pin
-/// every possible provider user through faulted-QP retirement.
+/// Offered SENDs/bytes not confirmed accepted after a provider error, and whether the list post failed (the connection
+/// faults either way).
+/// A provider that fails without naming the WR that failed leaves the prefix unknown: every staged WR counts as possibly
+/// posted, so its zero-copy lease keeps the memory until the faulted QP is retired, instead of the caller reusing it while
+/// the HCA may still read it.
 #[derive(Clone, Copy, Debug, Default)]
 struct Lost {
     wrs: u32,
     bytes: usize,
+    failed: bool,
 }
 
 /// Post the staged SEND list with one doorbell and clear it. A provider that takes only a prefix leaves the rest in
-/// [`Lost`]; the caller treats the connection as faulted.
+/// [`Lost`]; the caller treats the connection as faulted. `injected` is the test hook's provider answer
+/// ([`Core::inject_post_list_error`]) instead of a QP call.
 fn post_staged(
     qp: *mut ffi::Opaque,
     wrs: &mut Vec<ffi::SendWr>,
     lens: &mut Vec<u32>,
     stats: &mut Stats,
+    injected: Option<(c_int, c_int)>,
 ) -> Lost {
     if wrs.is_empty() {
         return Lost::default();
     }
-    let mut posted: c_int = 0;
-    // SAFETY: valid QP; `wrs` holds `wrs.len()` (<= BATCH) initialized entries whose addresses are registered or inline
-    // and stay valid until this call returns
-    let rc = unsafe { ffi::rv_post_send_list(qp, wrs.as_ptr(), wrs.len() as c_int, &mut posted) };
+    let (rc, posted) = match injected {
+        Some((rc, posted)) => (rc, posted),
+        None => {
+            let mut posted: c_int = 0;
+            // SAFETY: valid QP; `wrs` holds `wrs.len()` (<= BATCH) initialized entries whose addresses are registered or
+            // inline and stay valid until this call returns
+            let rc = unsafe {
+                ffi::rv_post_send_list(qp, wrs.as_ptr(), wrs.len() as c_int, &mut posted)
+            };
+            (rc, posted)
+        }
+    };
     stats.tx_doorbells += 1;
     let posted = if rc < 0 {
-        posted.max(0) as usize
+        match posted {
+            // -1: the provider did not name a failing WR (shim `rv_posted_prefix`) and may still have accepted a prefix
+            unknown if unknown < 0 => wrs.len(),
+            named => named as usize,
+        }
     } else {
         wrs.len()
     };
     let lost = Lost {
         wrs: (wrs.len() - posted) as u32,
         bytes: lens[posted..].iter().map(|&l| l as usize).sum(),
+        failed: rc < 0,
     };
     wrs.clear();
     lens.clear();
@@ -1810,6 +1857,10 @@ pub struct Core {
     write_post_error: Option<c_int>,
     #[cfg(all(test, feature = "memory-windows"))]
     read_post_error: Option<c_int>,
+    /// Test hook: the next SEND list post answers this `(rc, posted)` instead of calling the provider
+    /// ([`Core::inject_post_list_error`]).
+    #[cfg(test)]
+    post_list_error: Option<(c_int, c_int)>,
 }
 
 // SAFETY: a Core is built on the starting thread and then used by its one owning core thread only; the verbs objects
@@ -1823,11 +1874,12 @@ impl Core {
             cfg.max_window >= MIN_WINDOW
                 && cfg.max_window <= cfg.srq_depth
                 && cfg.slot >= crate::MIN_SLOT
+                && cfg.tx_slot >= crate::MIN_SLOT
         );
         let cfg = fit_cq_sessions(cfg, dev.max_cqe())?;
         let cqe = cq_depth(cfg)?;
         let rx = Arena::new(dev, cfg.srq_depth, cfg.slot)?;
-        let tx = Arena::new(dev, cfg.tx_slots, cfg.slot)?;
+        let tx = Arena::new(dev, cfg.tx_slots, cfg.tx_slot)?;
         let vector = cfg.comp_vector % dev.comp_vectors();
         // SAFETY: valid device
         let cq = unsafe { ffi::rv_cq(dev.p, cqe, vector as c_int) };
@@ -1889,6 +1941,8 @@ impl Core {
             write_post_error: None,
             #[cfg(all(test, feature = "memory-windows"))]
             read_post_error: None,
+            #[cfg(test)]
+            post_list_error: None,
         };
         for i in 0..cfg.srq_depth {
             c.rq.push(i);
@@ -1945,7 +1999,7 @@ impl Core {
         self.next_epoch = (epoch + 1) & EPOCH_MASK;
         let tx = Sender::new(
             self.cfg.sq_depth,
-            peer.slot.min(self.cfg.slot),
+            send_piece(self.cfg, peer),
             qp.inline.min(self.cfg.inline),
             qp.sge,
         );
@@ -2132,7 +2186,11 @@ impl Core {
         }
         Some(Detached {
             qp: c.qp,
-            held: Release { slots, credits },
+            held: Release {
+                slots,
+                credits,
+                session: Some(c.sid),
+            },
         })
     }
 
@@ -2207,6 +2265,15 @@ impl Core {
             if flow == Flow::Pause {
                 break;
             }
+        }
+        // What the hold deferred is due now: `flush_conn` sent nothing while the connection held its input.
+        if let Some(c) = self.conns.get_mut(&qpn)
+            && !c.hold.paused()
+            && !c.touched
+            && self.pool.due(c.sid)
+        {
+            c.touched = true;
+            self.touched.push(qpn);
         }
         self.flush_credits();
         n
@@ -2331,11 +2398,11 @@ impl Core {
     }
 
     /// What a destroyed QP held ([`Core::detach`]; its completions were drained before the destroy, [`Core::drained`]):
-    /// its send slots and receive credits are free again (connections waiting for slots are woken by the next
-    /// [`Core::poll`]).
+    /// its send slots and receive credits are free again, and its session slot if it held one ([`Release::session`]; a QP
+    /// that never had a session frees none). Connections waiting for slots are woken by the next [`Core::poll`].
     pub fn reclaim(&mut self, held: &Release) {
         self.txq.reclaim(&held.slots);
-        self.pool.release(held.credits);
+        self.pool.release(held.credits, held.session);
     }
 
     /// Install this core's registration once, on its own protection domain. Replacing a registration could deregister
@@ -2417,15 +2484,20 @@ impl Core {
         let (wrs, lens, istage) = (&mut self.wrs, &mut self.wr_lens, &mut self.istage);
         let (arena, stats) = (&mut self.tx, &mut self.stats);
         let inl = self.cfg.inline as usize;
+        #[cfg(test)]
+        let mut injected = self.post_list_error.take();
+        #[cfg(not(test))]
+        let mut injected = None;
         let mut lost = Lost::default();
         let mut r = self
             .txq
             .gather(qpn, &mut c.tx, self.pool.credits(c.sid), tsegs, |w: Wr| {
                 if wrs.len() == BATCH {
-                    let l = post_staged(qp, wrs, lens, stats);
+                    let l = post_staged(qp, wrs, lens, stats, injected.take());
                     lost.wrs += l.wrs;
                     lost.bytes += l.bytes;
-                    if l.wrs > 0 {
+                    lost.failed |= l.failed;
+                    if l.failed {
                         return false;
                     }
                 }
@@ -2458,8 +2530,8 @@ impl Core {
                         copy_run(segs, tsegs, &mut pos, dst);
                         sw.addr[k] = dst.as_ptr() as u64;
                     } else {
-                        // SAFETY: a free slot is not owned by the HCA; the part fits the slot (a SEND is at most the peer's
-                        // slot, which is at most ours)
+                        // SAFETY: a free slot is not owned by the HCA; the part fits the send slot (a SEND is at most the
+                        // peer's receive slot and at most our own send slot, [`send_piece`])
                         let dst = unsafe { arena.slice_mut(w.slot, slot_off + part.len) };
                         copy_run(segs, tsegs, &mut pos, &mut dst[slot_off..]);
                         sw.addr[k] = arena.addr(w.slot) + slot_off as u64;
@@ -2475,11 +2547,14 @@ impl Core {
                 lens.push(w.len as u32);
                 true
             });
-        let l = post_staged(qp, wrs, lens, stats);
+        let l = post_staged(qp, wrs, lens, stats, injected.take());
         lost.wrs += l.wrs;
         lost.bytes += l.bytes;
-        if lost.wrs > 0 {
+        lost.failed |= l.failed;
+        if lost.failed {
             r.failed = true;
+        }
+        if lost.wrs > 0 {
             r.posts -= lost.wrs.min(r.posts);
             r.taken -= lost.bytes.min(r.taken);
         }
@@ -2949,7 +3024,8 @@ impl Core {
 
     /// Grant policy step ([`crate::grant`]): call from the core loop with a monotonic clock in ns; it acts once per
     /// [`TICK`]. Lends credits to sessions that use their window, takes them back from idle ones, and sends the credit
-    /// and control SENDs that follow.
+    /// and control SENDs that follow. A session that stays credit-blocked is backpressure, never a fault: the peer may
+    /// hold its receive slots for as long as it cannot take input (adr 0175 am. 1, [`crate::hold`]).
     pub fn tick(&mut self, now_ns: u64) {
         self.now_ns = now_ns;
         if self
@@ -3114,6 +3190,13 @@ impl Core {
             &io::Error::other("injected receive post failure"),
         );
     }
+
+    /// Test hook: the next SEND list post answers `(rc, posted)` instead of calling the provider; `posted` -1 is a
+    /// provider that fails without naming the failing WR.
+    pub(crate) fn inject_post_list_error(&mut self, rc: c_int, posted: c_int) {
+        assert!(rc < 0 && posted < 64);
+        self.post_list_error = Some((rc, posted));
+    }
 }
 
 impl Core {
@@ -3159,6 +3242,93 @@ impl Drop for Core {
         }
         self.rx.retain = retain;
         self.tx.retain = retain;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The client core of rados-rt (`client_cfg`): 2048 x 16 KiB receive slots (32 MiB, unchanged), 512 x 64 KiB send
+    /// slots, window 256 credits (= 4 MiB in flight), up to 512 sessions.
+    fn client() -> CoreCfg {
+        CoreCfg {
+            srq_depth: 2048,
+            slot: 16 << 10,
+            tx_slot: crate::DEFAULT_SLOT,
+            tx_slots: 512,
+            max_window: 256,
+            session_limit: Some(512),
+            ..CoreCfg::default()
+        }
+    }
+
+    /// The CQ follows the provider: a large device (mlx5, max_cqe ~4M) covers the whole client cap, a small one (rxe,
+    /// max_cqe ~32k) admits a smaller session count instead of failing the core.
+    #[test]
+    fn client_cq_fits_512_sessions_on_a_large_device_and_degrades_on_rxe() {
+        let large = fit_cq_sessions(client(), 4 << 20).unwrap();
+        assert_eq!(large.max_sessions(), 512);
+        assert_eq!(
+            cq_depth(large).unwrap(),
+            (2048 + 512 * cq_per_session(large)) as c_int,
+            "the CQ holds the receive arena and one full SQ per session"
+        );
+
+        let per_session = cq_per_session(client());
+        let small = fit_cq_sessions(client(), 32767).unwrap();
+        assert!(small.max_sessions() < 512, "a smaller fit, not an error");
+        assert_eq!(
+            u64::from(small.max_sessions()),
+            (32767 - 2048) / per_session
+        );
+        assert!(cq_depth(small).unwrap() <= 32767);
+    }
+
+    /// The per-QP send queue is 64 WRs, a quarter of the old 256 (36 KiB pinned per QP with inline 256, was 144 KiB),
+    /// shared by OSD and client. A full queue waits and every entry retires with the HCA's own ACK, so a peer window
+    /// above the depth is backpressure: the `crate::tx` test `a_client_window_above_the_send_queue_stalls_only_on_the_queue`
+    /// streams a whole 256-credit window through it.
+    #[test]
+    fn default_send_queue_is_64_wrs_per_qp() {
+        assert_eq!(CoreCfg::default().sq_depth, 64);
+        // one full SQ of a client session plus the receive arena still fit the rxe CQ clamp
+        let small = fit_cq_sessions(client(), 32767).unwrap();
+        assert_eq!(small.max_sessions(), 479);
+        assert_eq!(cq_depth(small).unwrap(), 2048 + 479 * 64);
+    }
+
+    /// A SEND piece is `min(peer slot, tx slot)`: the client receives 16 KiB slots but keeps sending 64 KiB pieces, and a
+    /// finer peer receive slot still bounds the piece.
+    #[test]
+    fn client_send_piece_is_the_smaller_of_the_peer_slot_and_the_send_slot() {
+        let cfg = client();
+        let mut peer = Endpoint {
+            qpn: 1,
+            psn: 1,
+            gid: [0; 16],
+            window: MIN_WINDOW,
+            slot: crate::DEFAULT_SLOT,
+            mtu: 4096,
+            reads: None,
+        };
+        assert_eq!(
+            send_piece(cfg, &peer),
+            crate::DEFAULT_SLOT,
+            "64 KiB OSD slot"
+        );
+        peer.slot = 16 << 10;
+        assert_eq!(
+            send_piece(cfg, &peer),
+            16 << 10,
+            "a finer peer slot bounds it"
+        );
+        peer.slot = 1 << 20;
+        assert_eq!(send_piece(cfg, &peer), 64 << 10, "our send slot bounds it");
+        // the OSD (symmetric 64 KiB slots) is unchanged
+        let osd = CoreCfg::default();
+        peer.slot = crate::DEFAULT_SLOT;
+        assert_eq!(send_piece(osd, &peer), crate::DEFAULT_SLOT);
     }
 }
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -560,6 +560,9 @@ fn classification_helpers() {
     assert!(
         is_later(MASKTRUNC)
             && is_later(TMAP2OMAP)
+            && !is_later(TMAPUP)
+            && !is_later(TMAPPUT)
+            && !is_later(TMAPGET)
             && !is_later(MAPEXT)
             && !is_later(COPY_FROM2)
             && !is_later(CHECKSUM)
@@ -592,6 +595,13 @@ fn opinfo_classification() {
     assert!(i.rwordered);
     let i = OpInfo::classify(&[OsdOp::write(0, vec![1])], 0, &no_cls).unwrap();
     assert!(i.may_write && !i.may_read && i.rwordered);
+    // tmap (spec osd-tmap.md s9): the mode bits alone give the caps, tmapup is a read-modify-write
+    let i = OpInfo::classify(&[OsdOp::new(op::TMAPUP)], 0, &no_cls).unwrap();
+    assert!(i.may_read && i.may_write && i.read_data && i.rwordered);
+    let i = OpInfo::classify(&[OsdOp::new(op::TMAPPUT)], 0, &no_cls).unwrap();
+    assert!(i.may_write && !i.may_read && !i.read_data);
+    let i = OpInfo::classify(&[OsdOp::new(op::TMAPGET)], 0, &no_cls).unwrap();
+    assert!(i.may_read && !i.may_write && i.read_data && !i.rwordered);
     let i = OpInfo::classify(
         &[OsdOp::cmpext(0, vec![1]), OsdOp::write(0, vec![1])],
         0,
@@ -1188,7 +1198,7 @@ fn omap_list_out_matches_the_reply_encodings() {
 /// Microbench (ignored; `cargo test --release -p opwire --test unit perf_omap_vals_out -- --ignored --nocapture`): one
 /// 1024-entry omap-get-vals reply (14 B keys, 200 B values) through the map encoding vs straight from the listing.
 #[test]
-#[ignore]
+#[ignore = "T4: microbench of one 1024-entry omap-get-vals reply"]
 fn perf_omap_vals_out() {
     let e: Vec<(Vec<u8>, Vec<u8>)> = (0..1024u32)
         .map(|i| (format!("key.{i:010}").into_bytes(), vec![i as u8; 200]))
@@ -1257,7 +1267,7 @@ fn mosdop_identity_storage_preserves_all_wire_versions_and_payload_owners() {
                 OsdOp::write(5, b"shared-payload".to_vec()),
             ],
             snap_seq: 80,
-            snaps: vec![78, 71],
+            snaps: vec![78, 71].into(),
             retry_attempt: 3,
             features: 0x1234,
             ..Default::default()

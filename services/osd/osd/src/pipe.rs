@@ -88,6 +88,9 @@ impl<B: Backend> Osd<B> {
             return;
         };
         self.pipes.handed_off += 1;
+        // `dump_net_cores`: an inbound peer connection that did not stay on the core it landed on (counted by the
+        // landing core, once per connection)
+        self.perf.net.in_relayed += 1;
         self.pipes
             .rx_pending
             .reserve(self.pipes.z.len() + 1 - self.pipes.rx_pending.len());
@@ -142,6 +145,8 @@ impl<B: Backend> Osd<B> {
         conn.set_output_queue(&self.pipes.ready, hid);
         conn.set_event_queue(&self.event_ready, hid);
         conn.set_timer_queue(&self.timer_ready, hid);
+        // the owner's frame gate (its parker), not the landing core's: the relayed input is decoded here
+        self.set_rx_settings(&mut conn, MsgrId::Cluster);
         self.conn_timers.get_mut().register(hid);
         self.reserve_input_links();
         let caps_peer = opexec::caps::Peer::from_addr(&conn.target());
@@ -149,6 +154,7 @@ impl<B: Backend> Osd<B> {
             hid,
             Link {
                 pull: None,
+                rx_loan: 0,
                 pending_input: None,
                 held: Default::default(),
                 conn,
@@ -165,6 +171,7 @@ impl<B: Backend> Osd<B> {
                 placement: Default::default(),
                 // a handoff happens after AUTH_SIGNATURE: the link is authenticated (counted on its old core)
                 preauth_charged: 0,
+                dedup_refused: false,
             },
         );
         self.pipes.h.insert(
@@ -178,6 +185,9 @@ impl<B: Backend> Osd<B> {
             },
         );
         self.pipes.h_by_z.insert(zid, hid);
+        // resuming the connection decodes the frames the landing core buffered behind the handshake: one may already
+        // wait at a message header, refused by the landing core's gate
+        self.note_frame_wait(hid);
     }
 
     /// Owning core: bytes the landing core read from the socket. True if the connection has events to pump.
@@ -196,11 +206,11 @@ impl<B: Backend> Osd<B> {
                 pipe.rx_resume.notify();
                 return false;
             }
-            let Some(l) = self.links.get_mut(&hid) else {
+            let now = self.now;
+            if !self.rx_decode(hid, |c| c.on_bytes_guarded(&data, now, ingress)) {
                 return false;
-            };
-            l.conn.on_bytes_guarded(&data, self.now, ingress);
-            if l.pre_due() {
+            }
+            if self.links.get(&hid).is_some_and(|l| l.pre_due()) {
                 self.pre_scan(hid);
             }
             return self.links.get(&hid).is_some_and(|l| l.conn.has_events());
@@ -391,11 +401,11 @@ impl<B: Backend> Osd<B> {
             let Some((data, ingress)) = pipe.input.pop_front() else {
                 break;
             };
-            let Some(link) = self.links.get_mut(&hid) else {
+            let now = self.now;
+            if !self.rx_decode(hid, |c| c.on_bytes_guarded(&data, now, ingress)) {
                 return;
-            };
-            link.conn.on_bytes_guarded(&data, self.now, ingress);
-            if link.pre_due() {
+            }
+            if self.links.get(&hid).is_some_and(|l| l.pre_due()) {
                 self.pre_scan(hid);
             }
             if self.links.get(&hid).is_some_and(|l| l.conn.has_events()) {
@@ -444,6 +454,16 @@ impl<B: Backend> Osd<B> {
     pub(crate) fn pipe_tx(&mut self, conn: u64) -> Option<Vec<Bytes>> {
         let p = self.pipes.z.get_mut(&conn)?;
         Some(p.out.drain(..).collect())
+    }
+
+    /// Landing core: output waiting for the socket of `conn` pushed into `out` (the driver's send state); true when
+    /// `conn` is a relayed connection (its queue, not a link, owns the output).
+    pub(crate) fn pipe_tx_into(&mut self, conn: u64, out: &mut VecDeque<Bytes>) -> bool {
+        let Some(p) = self.pipes.z.get_mut(&conn) else {
+            return false;
+        };
+        out.extend(p.out.drain(..));
+        true
     }
 
     /// Landing core: forget closing relays that drained (the driver collects before it closes).

@@ -80,8 +80,7 @@ layout row is required; unknown builds are refused loudly instead of guessed.
   unproven; rejected for ingest. G09 stays the reference for the opposite direction (our context handed to stock
   consumers).
 - Heuristic scan for the md_config_t inside ConfigProxy instead of a layout row: not deterministic; rejected.
-- C++ shim compiled against Ceph headers: C++ is limited to contrib/nixl; it would also compile Ceph headers into
-  our library; rejected.
+- C++ shim compiled against Ceph headers: it would compile Ceph headers into our library.
 
 ## Open questions
 

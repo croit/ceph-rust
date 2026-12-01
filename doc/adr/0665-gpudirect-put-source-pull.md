@@ -8,7 +8,7 @@ Date: 2026-11-06
 
 ## Context
 
-KVBM/NIXL must store GPU memory in croit-flashstore-osd without a host copy (PUT). The
+Clients need to send GPU memory to croit-flashstore-osd without a host copy (PUT). The
 existing design already forbids naming OSD memory to a peer (adr 0469 D2) and
 defines the write direction as an OSD-initiated READ of the client's data
 segment (adr 0469 D1). The later host-READ work (adr 0606/0616/0617) added
@@ -104,8 +104,7 @@ RDMA-WRITEs into an OSD window) would expose OSD memory and is rejected.
 - Registration release: a GPU registration is released synchronously on the
   handle worker and returns only when no DMA can touch it; it returns -16
   (`EBUSY`) while READ handles on it are open. A host registration releases
-  asynchronously and signals its release callback; the NIXL backend's
-  `deregisterMem` waits for that callback and keeps the registration on -16.
+  asynchronously and signals its release callback; the caller waits for that callback before freeing the memory.
 - GPU sources use the same source-window state machine as host sources;
   only the parent differs: the registration's MR instead of a per-attempt
   registration of host bytes. `rados_write_from_registration_batch` on a GPU
@@ -172,9 +171,7 @@ RDMA-WRITEs into an OSD window) would expose OSD memory and is rejected.
 
 ## Alternatives
 
-- GPU source crc from the caller (ABI argument): NIXL's transfer API carries
-  no checksum, so the plugin would need a device-side crc kernel (C++/CUDA
-  beyond the thin shim); not taken now (open question).
+- GPU source CRC from the caller would require a device-side checksum when the caller has none.
 - GPU source crc by the client CPU over a host-readable mapping (DMA-BUF host,
   mock): only possible for those backings, a CPU pass over device-attached
   memory, and a second rule next to real VRAM; rejected (one rule for every

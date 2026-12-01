@@ -184,7 +184,7 @@ pub fn mirror_peer_ping<C: ClsCtx>(c: &mut C, inp: &[u8]) -> Result<(), Errno> {
             }
         }
     };
-    peer.last_seen = c.now();
+    peer.last_seen = c.now().to_wire();
     if !peer.is_valid() {
         return Err(EINVAL);
     }

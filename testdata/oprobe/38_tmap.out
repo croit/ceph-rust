@@ -1,0 +1,161 @@
+# 38_tmap
+> delete
+result=-2(ENOENT)
+  [0] delete rval=-2(ENOENT) out=<empty>
+> raw 12810 hex:7304000000696d673100000000
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=20 hex:000000000100000004000000696d673100000000
+> writefull hex:000000000100000001000000610100000031
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 12810 hex:72010000006173010000006200000000
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=17 hex:0000000001000000010000006200000000
+> writefull hex:0000000001000000010000006b00000000
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 12810 hex:63010000006b00000000
+result=-17(EEXIST)
+  [0] tmapup rval=-17(EEXIST) out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=17 hex:0000000001000000010000006b00000000
+> writefull hex:0000000001000000010000006b00000000
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 12810 hex:72010000007a
+result=-2(ENOENT)
+  [0] tmapup rval=-2(ENOENT) out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=17 hex:0000000001000000010000006b00000000
+> writefull hex:0100000048020000000100000061010000003101000000630100000033
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 12810 hex:73010000006301000000397301000000620100000032
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=39 hex:010000004803000000010000006101000000310100000062010000003201000000630100000039
+> writefull hex:0200000048310100000001000000610100000031
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 12810 hex:68020000004832
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=20 hex:0200000048320100000001000000610100000031
+> delete
+result=0
+  [0] delete rval=0 out=<empty>
+> raw 12810 hex:6800000000
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=8 hex:0000000000000000
+> delete
+result=0
+  [0] delete rval=0 out=<empty>
+> raw 12810 hex:63010000006100000000
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=17 hex:0000000001000000010000006100000000
+> writefull hex:0000000001000000010000006b00000000
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 12810 hex:52010000007a
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=17 hex:0000000001000000010000006b00000000
+> writefull hex:000000000100000001000000610100000031
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 12810 hex:73010000006101000000787301000000610100000079
+result=0
+  [0] tmapup rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=28 hex:00000000020000000100000061010000007801000000610100000079
+> delete
+result=0
+  [0] delete rval=0 out=<empty>
+> raw 12810 hex:7304000000696d67
+result=-22(EINVAL)
+  [0] tmapup rval=-22(EINVAL) out=<empty>
+> read 0 0
+result=-2(ENOENT)
+  [0] read rval=0 out=<empty>
+> delete
+result=-2(ENOENT)
+  [0] delete rval=-2(ENOENT) out=<empty>
+> raw 12810 hex:780100000061
+result=-22(EINVAL)
+  [0] tmapup rval=-22(EINVAL) out=<empty>
+> read 0 0
+result=-2(ENOENT)
+  [0] read rval=0 out=<empty>
+> delete
+result=-2(ENOENT)
+  [0] delete rval=-2(ENOENT) out=<empty>
+> raw 12810 hex:7301000000410000000068020000004832
+result=-22(EINVAL)
+  [0] tmapup rval=-22(EINVAL) out=<empty>
+> read 0 0
+result=-2(ENOENT)
+  [0] read rval=0 out=<empty>
+> delete
+result=-2(ENOENT)
+  [0] delete rval=-2(ENOENT) out=<empty>
+> raw 8715 hex:000000000100000004000000696d673100000000
+result=0
+  [0] tmapput rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=20 hex:000000000100000004000000696d673100000000
+> delete
+result=0
+  [0] delete rval=0 out=<empty>
+> raw 8715 hex:00000000020000000100000062010000003201000000610100000031
+result=0
+  [0] tmapput rval=0 out=<empty>
+> read 0 0
+result=0
+  [0] read rval=0 len=28 hex:00000000020000000100000061010000003101000000620100000032
+> writefull hex:000000000100000004000000696d673100000000
+result=0
+  [0] writefull rval=0 out=<empty>
+> raw 4620
+result=0
+  [0] tmapget rval=0 len=20 hex:000000000100000004000000696d673100000000
+> read 0 0
+result=0
+  [0] read rval=0 len=20 hex:000000000100000004000000696d673100000000
+> delete
+result=0
+  [0] delete rval=0 out=<empty>
+> raw 4620
+result=-2(ENOENT)
+  [0] tmapget rval=0 out=<empty>
+> read 0 0
+result=-2(ENOENT)
+  [0] read rval=0 out=<empty>
+> delete
+result=-2(ENOENT)
+  [0] delete rval=-2(ENOENT) out=<empty>
+> raw 4620; read 0 0
+result=-2(ENOENT)
+  [0] tmapget rval=0 out=<empty>
+  [1] read rval=0 out=<empty>

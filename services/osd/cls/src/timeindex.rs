@@ -49,6 +49,7 @@ pub fn add<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
 /// the pattern did not match (the entry is skipped).
 fn parse_key(k: &[u8]) -> Option<(UTime, Option<Vec<u8>>)> {
     let rest = k.strip_prefix(PREFIX)?;
+    // `%d`-style signed int of the microseconds field (bug-compat, see `utime_ctor`).
     let int = |s: &[u8]| -> Option<(i32, usize)> {
         let mut i = 0;
         if matches!(s.first(), Some(b'-' | b'+')) {
@@ -64,7 +65,7 @@ fn parse_key(k: &[u8]) -> Option<(UTime, Option<Vec<u8>>)> {
         let v: i128 = std::str::from_utf8(&s[..i]).ok()?.parse().ok()?;
         Some((v.clamp(i32::MIN as i128, i32::MAX as i128) as i32, i))
     };
-    let (sec, n1) = int(rest)?;
+    let (sec, n1) = sec_u64(rest)?;
     let rest = rest[n1..].strip_prefix(b".")?;
     let (usec, n2) = int(rest)?;
     // sscanf matched 2 items only (no "_" or nothing after it): the extension buffer keeps its previous content
@@ -86,16 +87,45 @@ fn parse_key(k: &[u8]) -> Option<(UTime, Option<Vec<u8>>)> {
     Some((utime_ctor(sec, usec), Some(rest[..end].to_vec())))
 }
 
-/// `utime_t(int sec, int nsec)`: fields cast to u32; carries only when nsec is STRICTLY above 1e9,
-/// sec saturates at u32::MAX (unlike `UTime::normalized`).
-fn utime_ctor(sec: i32, nsec: i32) -> UTime {
-    const G: u64 = 1_000_000_000;
-    let (s, n) = (sec as u32 as u64, nsec as u32 as u64);
-    if n > G {
-        UTime::new((s + n / G).min(u32::MAX as u64) as u32, (n % G) as u32)
+/// `%d`-style digits of the SECONDS field, saturating at `u32::MAX`: keys are written from an
+/// unsigned `u32` (`add`/`time_prefix`), so the 2038 `int` overflow must never apply. `%d` accepts
+/// a sign; a leading `'-'` (never written by `add`, hand-made keys only) keeps the classic result
+/// of the `utime_t(int sec, ...)` cast, i.e. the two's complement of the saturated magnitude.
+fn sec_u64(s: &[u8]) -> Option<(u64, usize)> {
+    let neg = s.first() == Some(&b'-');
+    let mut i = if matches!(s.first(), Some(b'-' | b'+')) {
+        1
     } else {
-        UTime::new(s as u32, n as u32)
+        0
+    };
+    let ds = i;
+    let mut v = 0u64;
+    while i < s.len() && s[i].is_ascii_digit() {
+        v = (v * 10 + (s[i] - b'0') as u64).min(u32::MAX as u64);
+        i += 1;
     }
+    if i == ds {
+        return None;
+    }
+    let v = if neg {
+        0u32.wrapping_sub(v as u32) as u64
+    } else {
+        v
+    };
+    Some((v, i))
+}
+
+/// `utime_t(sec, nsec)` with unsigned seconds: fields cast to u32; carries only when nsec is
+/// STRICTLY above 1e9, sec saturates at u32::MAX (unlike `UTime::normalized`).
+fn utime_ctor(sec: u64, nsec: i32) -> UTime {
+    const G: u64 = 1_000_000_000;
+    let n = nsec as u32 as u64;
+    let (s, n) = if n > G {
+        (sec + n / G, n % G)
+    } else {
+        (sec, n)
+    };
+    UTime::new(s.min(u32::MAX as u64) as u32, n as u32)
 }
 
 pub fn list<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {

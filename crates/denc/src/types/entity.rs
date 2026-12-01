@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -75,7 +75,8 @@ pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
 
 /// entity_addr_t. In-memory model: type, nonce, and the 28-byte sockaddr union as
-/// (host family, 26 data bytes).
+/// (host family, 26 data bytes). Canonical: the union bytes the addr2 form does not carry stay zero (spec
+/// encoding 7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EntityAddr {
     pub ty: u32,
@@ -195,6 +196,15 @@ impl EntityAddr {
         b
     }
 
+    /// Canonical zeroing of the sockaddr union bytes that the addr2 form never carries (spec encoding 7.3: AF_INET
+    /// `sa_data` is port + 4 address bytes + 8 sin_zero bytes, so 14 of the 26 union bytes travel; the rest stays
+    /// zero). Decoding must not keep bytes the encoder drops, or decode -> encode -> decode would change the value.
+    fn canonical_union_tail(family: u16, data: &mut [u8; 26]) {
+        if family == AF_INET {
+            data[14..].fill(0);
+        }
+    }
+
     /// Decode the part after the marker byte 0 (legacy form).
     fn decode_legacy_rest(d: &mut Decoder<'_>) -> Result<Self> {
         d.skip(3)?; // rest of the zero u32 "type" slot (marker is its first byte)
@@ -203,6 +213,7 @@ impl EntityAddr {
         let family = u16::from_be_bytes([ss[0], ss[1]]);
         let mut data = [0u8; 26];
         data.copy_from_slice(&ss[2..28]);
+        Self::canonical_union_tail(family, &mut data);
         let ty = if family != 0 {
             Self::TYPE_LEGACY
         } else {
@@ -236,6 +247,7 @@ impl EntityAddr {
             let family = d.u16()?;
             let mut data = [0u8; 26];
             data[..elen - 2].copy_from_slice(d.take(elen - 2)?);
+            Self::canonical_union_tail(family, &mut data);
             Ok(EntityAddr {
                 ty,
                 nonce,

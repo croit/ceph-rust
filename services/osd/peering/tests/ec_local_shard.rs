@@ -49,7 +49,7 @@ fn read_ec(s: &mut Sim, name: &str, len: u64) -> Result<Vec<u8>, i32> {
         s.call(osd, |set, now, store| {
             let (r, acts) = set
                 .with_pg(now, lead, store, |pg| {
-                    pg.ec_wait(&h, 0, len, store).is_none()
+                    pg.ec_wait(&h, 0, len, store) == Ok(None)
                 })
                 .expect("pg");
             ready = r;
@@ -61,7 +61,9 @@ fn read_ec(s: &mut Sim, name: &str, len: u64) -> Result<Vec<u8>, i32> {
         s.run_for(2 * MS);
     }
     let pg = s.pg(osd, lead).unwrap();
-    let size = pg.ec_obj_size(&h, &s.nodes[&osd].store).unwrap().ok_or(2)?;
+    let size = shard_obj_size(pg, &h, &s.nodes[&osd].store)
+        .unwrap()
+        .ok_or(2)?;
     let r = pg.ec_cache_read(&h, 0, len, size);
     s.ec_ops_ran(osd);
     r

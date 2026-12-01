@@ -15,13 +15,13 @@ const ENTRIES: u64 = 100_000;
 const BATCH: u64 = 1000;
 
 #[test]
-#[ignore = "bench"]
+#[ignore = "T4: bench"]
 fn snapmap_scan_cost() {
-    let (_disk, mut ad, _sim) = new_adapter(512, 1, 11);
+    let (_disk, ad, _sim) = new_adapter(512, 1, 11);
     let s = spg(1, 0);
     let mut t = StoreTxn::default();
     t.push(StoreOp::CreatePg);
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     for b in 0..ENTRIES / BATCH {
         let keys: Vec<Vec<u8>> = (0..BATCH)
             .map(|i| {
@@ -34,14 +34,17 @@ fn snapmap_scan_cost() {
         for k in &keys {
             txn.omap_set(CollT::Pg(s), &storeadapt::snapmap::mapper_obj(s), k, b"v");
         }
-        ad.with_store(|st| st.commit(&txn)).unwrap();
+        ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &txn))
+            .unwrap();
     }
     let t0 = Instant::now();
-    let (_ops, msgs) = ad.snapmap_check(s, &Hobject::MIN(), &Hobject::MAX());
+    let (_ops, msgs) = ad
+        .snapmap_check(s, &Hobject::MIN(), &Hobject::MAX())
+        .expect("scrub store read");
     let check_ms = t0.elapsed().as_secs_f64() * 1e3;
     assert!(msgs.is_empty(), "{msgs:?}");
     let t0 = Instant::now();
-    let found = ad.snapmap_key_scan(s);
+    let found = ad.snapmap_key_scan(s).expect("scrub store read");
     eprintln!(
         "{ENTRIES} mapper entries: first-chunk check {check_ms:.1} ms; key scan (deep only) {:.1} ms ({} msgs)",
         t0.elapsed().as_secs_f64() * 1e3,

@@ -24,8 +24,9 @@ pub struct Utilization {
     pub rx_pauses: u64,
     pub rx_pause_ns: u64,
     pub long_iters: [u64; 3],
-    /// PG deletion steps that queued a txn (cores only; adr 0524 am. 1): back to back (no client demand for a gap), paced.
-    pub rm_steps: [u64; 2],
+    /// PG deletion steps that queued a txn (cores only; adr 0524 am. 1, 8): admitted without client demand, admitted
+    /// while the client class was backlogged (paced), idle fast path (not charged, beyond the best-effort limit).
+    pub rm_steps: [u64; 3],
 }
 
 /// Why a decoded message was retained instead of run (`Osd::hold_input`); the link reads no further input meanwhile.
@@ -34,8 +35,8 @@ pub(crate) enum HoldWhy {
     /// An earlier retained message of the same input lane goes first.
     #[default]
     Fifo,
-    /// The cross-core output queue is full (`XOUT_MAX`).
-    Xout,
+    /// The cross-core lane to the named destination core is full (`XOUT_MAX` split over the other cores).
+    Xout(usize),
     /// The PG's store shard admits no new write (`admission_ready_for`).
     Store,
     /// The lane's ingress byte window is exhausted (released when earlier ops finish).
@@ -43,16 +44,26 @@ pub(crate) enum HoldWhy {
 }
 
 impl HoldWhy {
+    /// One representative per cause (the counters count causes, not destinations).
     pub(crate) const ALL: [HoldWhy; 4] = [
         HoldWhy::Fifo,
-        HoldWhy::Xout,
+        HoldWhy::Xout(0),
         HoldWhy::Store,
         HoldWhy::Ingress,
     ];
+    /// Index into `Utilization::holds` / the `hold_<cause>_*` counters.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            HoldWhy::Fifo => 0,
+            HoldWhy::Xout(_) => 1,
+            HoldWhy::Store => 2,
+            HoldWhy::Ingress => 3,
+        }
+    }
     pub(crate) fn name(self) -> &'static str {
         match self {
             HoldWhy::Fifo => "fifo",
-            HoldWhy::Xout => "xout",
+            HoldWhy::Xout(_) => "xout",
             HoldWhy::Store => "store",
             HoldWhy::Ingress => "ingress",
         }
@@ -107,7 +118,7 @@ impl<B: Backend> Osd<B> {
 
     /// A retained input was resumed after `held` (one hold episode of cause `why`).
     pub(crate) fn note_hold(&mut self, why: HoldWhy, held: std::time::Duration) {
-        let s = &mut self.perf.util.holds[why as usize];
+        let s = &mut self.perf.util.holds[why.index()];
         let ns = held.as_nanos() as u64;
         s.n += 1;
         s.ns = s.ns.saturating_add(ns);

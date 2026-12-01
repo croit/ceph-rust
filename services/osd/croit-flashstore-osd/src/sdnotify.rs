@@ -3,43 +3,18 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
-//! Minimal systemd notify protocol (sd_notify(3)) and the core liveness checker thread (`osd::liveness`).
+//! The OSD's systemd readiness state (sd_notify(3)) and the core liveness checker thread (`osd::liveness`). The
+//! notify transport (`notify`, `notify_at`) and the message encodings come from the shared `sdnotify` crate.
 //! `READY=1` + `STATUS=booting` once core 0 runs (store mounted, loop turning): from then on the start is complete,
 //! like the classic `Type=simple` unit, so waiting in preboot (`noup`, mon outage, map catch-up) never trips
 //! `TimeoutStartSec`; `STATUS=active` when up in the map; `WATCHDOG=1` pings. Notification is a no-op when
-//! `NOTIFY_SOCKET` is unset (foreground, container without notify); the checker always runs. No dependencies.
+//! `NOTIFY_SOCKET` is unset (foreground, container without notify); the checker always runs.
 //! Sends never block (nonblocking socket): a service manager that stops draining its queue must not stall a core (log
 //! callback) or the liveness checker. An undelivered `READY=1` is not latched; the checker resends it every second.
-use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Send one datagram to `$NOTIFY_SOCKET` (path or `@abstract`). true = the kernel accepted it or there is no
-/// `NOTIFY_SOCKET`; otherwise it is dropped (best effort).
-pub fn notify(msg: &str) -> bool {
-    match std::env::var_os("NOTIFY_SOCKET").filter(|p| !p.is_empty()) {
-        Some(p) => notify_at(&p, msg),
-        None => true,
-    }
-}
-
-fn notify_at(p: &std::ffi::OsStr, msg: &str) -> bool {
-    let Ok(s) = UnixDatagram::unbound() else {
-        return false;
-    };
-    if s.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let b = p.as_encoded_bytes();
-    if let Some(name) = b.strip_prefix(b"@") {
-        use std::os::linux::net::SocketAddrExt;
-        std::os::unix::net::SocketAddr::from_abstract_name(name)
-            .and_then(|a| s.send_to_addr(msg.as_bytes(), &a))
-            .is_ok()
-    } else {
-        s.send_to(msg.as_bytes(), std::path::Path::new(p)).is_ok()
-    }
-}
+pub use ::sdnotify::notify;
 
 /// `READY=1` delivered.
 static READY: AtomicBool = AtomicBool::new(false);
@@ -54,8 +29,8 @@ fn publish() {
         "booting"
     };
     if READY.load(Ordering::Relaxed) {
-        notify(&format!("STATUS={status}"));
-    } else if notify(&format!("READY=1\nSTATUS={status}")) {
+        notify(&::sdnotify::status(status));
+    } else if notify(&::sdnotify::ready_status(status)) {
         READY.store(true, Ordering::Relaxed);
     }
 }
@@ -79,11 +54,14 @@ pub fn watchdog_interval() -> Option<Duration> {
     (us > 0).then(|| Duration::from_micros(us / 2))
 }
 
-/// Start the liveness checker thread (once per second, `osd::liveness::Checker`): `READY=1` when core 0 runs, a stalled
-/// core makes the OSD unhealthy (heartbeat pings dropped) and past `osd_op_thread_suicide_timeout` aborts the process
-/// (crash report, restart by the service manager). `WATCHDOG=1` every WatchdogSec/2 while the checker runs: systemd's
+/// Start the liveness checker thread (once per second, `osd::liveness::Checker`) on `t0`, the clock origin the cores
+/// count from too (`KCore::new`, `Osd::start`): the phase entry times the cores publish and the checker's `now` are
+/// subtracted directly. `READY=1` when core 0 runs, a stalled core makes the OSD unhealthy (heartbeat pings dropped)
+/// and past `osd_op_thread_suicide_timeout` aborts the process
+/// (crash report, restart by the service manager); a fail-stop that wedged core 0 does not carry out aborts at
+/// `osd_op_thread_timeout`. `WATCHDOG=1` every WatchdogSec/2 while the checker runs: systemd's
 /// watchdog only catches a process whose checker itself is stuck (adr 0034).
-pub fn start_liveness() {
+pub fn start_liveness(t0: std::time::Instant) {
     let sd = watchdog_interval();
     crate::obs::spawn_helper(
         "liveness",
@@ -91,7 +69,6 @@ pub fn start_liveness() {
         move || {
             let live = &osd::liveness::LIVENESS;
             let mut chk = osd::liveness::Checker::default();
-            let t0 = std::time::Instant::now();
             let mut last_ping: Option<Duration> = None;
             loop {
                 let now = t0.elapsed();
@@ -99,7 +76,10 @@ pub fn start_liveness() {
                     publish();
                 }
                 let v = chk.check(live, now, |w| eprintln!("croit-flashstore-osd: {w}"));
-                if matches!(v, osd::liveness::Verdict::Suicide { .. }) {
+                if matches!(
+                    v,
+                    osd::liveness::Verdict::Suicide { .. } | osd::liveness::Verdict::Fatal { .. }
+                ) {
                     std::process::abort(); // the checker already printed the WARNING TIMEOUT line
                 }
                 if let Some(iv) = sd
@@ -118,7 +98,7 @@ pub fn start_liveness() {
 mod tests {
     use super::*;
     use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::SocketAddr;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
 
     /// Fill the receive queue of `to` (`net.unix.max_dgram_qlen`) until a fresh sender is refused. One sender alone
     /// runs into its own send buffer first (queued datagrams stay charged to it), so each sender sends until its
@@ -152,7 +132,7 @@ mod tests {
         let _fill = fill(&a);
         let (done, completed) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            done.send(notify_at(
+            done.send(::sdnotify::notify_at(
                 std::ffi::OsStr::new(&format!("@{name}")),
                 "WATCHDOG=1",
             ))

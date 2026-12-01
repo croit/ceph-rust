@@ -9,6 +9,7 @@
 //! object's covered entries when applied, so every entry left in the memtable is newer than every range tombstone
 //! of the memtable covering it (module invariant of [`crate::olsm`]).
 
+use crate::obj::keys::OmapId;
 use crate::olsm::mem::{ENTRY_RAM, MKey, Probe};
 use crate::olsm::{RangeT, Val, ranges_add, ranges_find};
 use bytes::Bytes;
@@ -26,6 +27,12 @@ pub struct ObjMem {
     /// Range tombstones of this object, sorted, disjoint.
     pub ranges: Vec<RangeT>,
     pub(crate) revision: (u64, u64),
+}
+
+impl ObjMem {
+    pub(crate) fn covering_range(&self, onode: u64, key: &[u8]) -> Option<&RangeT> {
+        ranges_find(&self.ranges, OmapId::from_parts(0, 0, onode), key)
+    }
 }
 
 type ObjectSlot = std::sync::Arc<ObjMem>;
@@ -187,7 +194,14 @@ impl Memtable {
             }
         }
         let before: usize = o.ranges.iter().map(range_ram).sum();
-        ranges_add(&mut o.ranges, RangeT { id, first, end });
+        ranges_add(
+            &mut o.ranges,
+            RangeT {
+                id: OmapId::from_parts(0, 0, id),
+                first,
+                end,
+            },
+        );
         let after: usize = o.ranges.iter().map(range_ram).sum();
         self.bytes = self.bytes + after - before - freed;
         self.entries -= gone;
@@ -201,7 +215,7 @@ impl Memtable {
         if let Some(v) = o.map.get(key) {
             return Probe::Hit(v.clone());
         }
-        if ranges_find(&o.ranges, id, key).is_some() {
+        if o.covering_range(id, key).is_some() {
             return Probe::Covered;
         }
         Probe::Pass
@@ -246,13 +260,18 @@ impl crate::olsm::wire::OOp {
     pub(crate) fn apply_rocks(&self, mem: &mut Memtable, lsn: u64) {
         use crate::olsm::wire::{DelIter, OOp, PutIter};
         match self {
-            OOp::Put { id, blob, .. } => mem.put_batch(lsn, *id, PutIter::new(blob)),
+            OOp::Put { .. } | OOp::CheckedPut(_) => {
+                let (id, _, blob) = self.put().expect("put fields");
+                mem.put_batch(lsn, id.onode, PutIter::new(blob));
+            }
             OOp::Del { id, blob } => {
                 for key in DelIter::new(blob) {
-                    mem.del(lsn, *id, key);
+                    mem.del(lsn, id.onode, key);
                 }
             }
-            OOp::Range { id, first, end } => mem.del_range(lsn, *id, first.clone(), end.clone()),
+            OOp::Range { id, first, end } => {
+                mem.del_range(lsn, id.onode, first.clone(), end.clone())
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Deterministic seeded model of the sans-IO RDMA protocol state (adr 0469): two cores, each with a grant pool over one
@@ -179,6 +179,8 @@ struct Destroy {
     slots: Vec<u32>,
     /// Receive credits reserved at detach (`Pool::remove`), given back after the destroy.
     credits: u32,
+    /// The session slot the detached QP held (`Release::session`).
+    session: Sid,
     leases: Vec<Bytes>,
     lease_ids: Vec<usize>,
     stage: Stage,
@@ -1176,6 +1178,7 @@ fn detach(w: &mut World, li: usize, side: usize) {
         side,
         slots,
         credits,
+        session: e.sid,
         leases,
         lease_ids: e.leases.iter().map(|x| x.0).collect(),
         stage: Stage::Err(at),
@@ -1218,7 +1221,7 @@ fn destroy_due(w: &mut World, force: bool) {
                         n.tx_owner[s as usize] = false;
                     }
                     n.tx.reclaim(&d.slots);
-                    n.pool.release(d.credits);
+                    n.pool.release(d.credits, Some(d.session));
                     w.stats.released += u64::from(d.credits);
                     for id in d.lease_ids {
                         w.leases[id].retired = true;
@@ -1353,7 +1356,7 @@ fn new_session(w: &mut World) {
         // no QP was attached: nothing can land, the credits are free at once
         let p = &mut w.nodes[node[0]].pool;
         let r = p.remove(a);
-        p.release(r);
+        p.release(r, Some(a));
         w.stats.admits_refused += 1;
         return;
     };
@@ -1967,6 +1970,218 @@ fn saturated_sessions_share_the_pool_fairly() {
     }
 }
 
+/// A two-ended session the way `Core` runs it, with both cores' pools, the busy sessions that keep the server under
+/// pressure and the two in-order wires.
+struct Pair {
+    server: Pool,
+    ssid: Sid,
+    client: Pool,
+    csid: Sid,
+    busy: Vec<Sid>,
+    /// Messages to the server: (immediate, carries stream bytes).
+    to_server: VecDeque<(u32, bool)>,
+    to_client: VecDeque<u32>,
+    /// Data SENDs the client still owes.
+    left: u32,
+    /// The server's upper layer cannot take input (`Osd::input_ready` false): its data slots are held, not re-posted
+    /// ([`Hold`], `Flow::Keep`), so no credit is owed for them (adr 0175 am. 1).
+    paused: bool,
+    hold: Hold,
+    /// Receive slot of the next held SEND.
+    slot: u32,
+}
+
+impl Pair {
+    fn new(depth: u32, ceiling: u32) -> Pair {
+        let cfg = GrantCfg {
+            depth,
+            max_window: ceiling,
+            max_sessions: 8,
+        };
+        let mut server = Pool::new(cfg);
+        let mut client = Pool::new(cfg);
+        // the session is admitted first, so it holds extras; the busy sessions then saturate the pool
+        let ssid = server.admit(100, MIN_WINDOW).unwrap();
+        let busy: Vec<Sid> = (0..3)
+            .map(|k| server.admit(k, MIN_WINDOW).unwrap())
+            .collect();
+        let csid = client.admit(101, MIN_WINDOW).unwrap();
+        Pair {
+            server,
+            ssid,
+            client,
+            csid,
+            busy,
+            to_server: VecDeque::new(),
+            to_client: VecDeque::new(),
+            left: 0,
+            paused: false,
+            hold: Hold::new(ceiling),
+            slot: 0,
+        }
+    }
+
+    /// One round: the client posts data while its credits allow and returns what it owes, the server receives
+    /// (`Pool::on_recv`, re-post, its own credit SEND), and both pools tick. What the server sends to the client is
+    /// dropped while the client's core has not attached (`drop_to_client`: the packet and the credits it carried are
+    /// lost). Returns the SENDs dropped.
+    fn exchange(&mut self, drop_to_client: bool) -> u32 {
+        for &b in &self.busy {
+            for _ in 0..4 {
+                self.server
+                    .on_recv(b, Imm::Credits(0).encode(), true)
+                    .unwrap();
+                self.server.on_reposted(b);
+                let _ = self.server.next_send(b);
+            }
+        }
+        while self.client.credits(self.csid).can_send_data() && self.left > 0 {
+            let imm = self.client.credits(self.csid).take_data();
+            self.to_server.push_back((imm, true));
+            self.left -= 1;
+        }
+        if let Some(imm) = self.client.next_send(self.csid) {
+            self.to_server.push_back((imm, false));
+        }
+        // input again: the held slots are delivered first and re-posted, their credits owed (Core::resume)
+        if !self.paused {
+            while self.hold.pop().is_some() {
+                self.server.on_reposted(self.ssid);
+            }
+        }
+        while let Some((imm, data)) = self.to_server.pop_front() {
+            self.server
+                .on_recv(self.ssid, imm, data)
+                .expect("valid immediate");
+            if data && self.paused {
+                self.slot += 1;
+                self.hold.push(self.slot, 1).expect("one window of slots");
+            } else {
+                self.server.on_reposted(self.ssid);
+            }
+            if let Some(imm) = self.server.next_send(self.ssid) {
+                self.to_client.push_back(imm);
+            }
+        }
+        let mut dropped = 0;
+        while let Some(imm) = self.to_client.pop_front() {
+            if drop_to_client {
+                dropped += 1; // no core adopted the QP: the SEND and its credits are gone
+                continue;
+            }
+            self.client
+                .on_recv(self.csid, imm, false)
+                .expect("valid immediate");
+            self.client.on_reposted(self.csid);
+        }
+        self.server.tick(|_| {});
+        self.client.tick(|_| {});
+        if let Some(imm) = self.server.next_send(self.ssid) {
+            self.to_client.push_back(imm);
+        }
+        if !drop_to_client && let Some(imm) = self.client.next_send(self.csid) {
+            self.to_server.push_back((imm, false));
+        }
+        dropped
+    }
+}
+
+/// A peer whose core has not attached its QP yet drops every SEND, and with it every credit that SEND returned. The
+/// session must send nothing before the peer's first SEND (the owed extras travel after it, adr 0469) and must not stall
+/// once both ends are live: a credit SEND that left too early would be a grant the peer never sees.
+#[test]
+fn unattached_peer_loses_no_credit_and_stalls_nothing() {
+    let mut pair = Pair::new(24, 8);
+    assert!(
+        pair.server.credits(pair.ssid).granted() > MIN_WINDOW,
+        "extras owed"
+    );
+    let mut dropped = 0u32;
+    // phase 1: the client's core did not attach, nothing of ours may leave
+    for _ in 0..3 * rdma::grant::IDLE_TICKS {
+        dropped += pair.exchange(true);
+    }
+    assert_eq!(
+        dropped, 0,
+        "a credit SEND left before the peer attached: its credits would be lost for good"
+    );
+    // phase 2: the peer attached; 512 data SENDs must flow completely, so no phantom grant stalled the session
+    pair.left = 512;
+    let mut rounds = 0;
+    while pair.left > 0 {
+        rounds += 1;
+        assert!(
+            rounds < 100_000,
+            "session stalled: {} of 512 data SENDs left, server credits {} of {}, client {} of {}",
+            pair.left,
+            pair.server.credits(pair.ssid).avail(),
+            pair.server.credits(pair.ssid).granted(),
+            pair.client.credits(pair.csid).avail(),
+            pair.client.credits(pair.csid).granted()
+        );
+        dropped += pair.exchange(false);
+    }
+    assert_eq!(dropped, 0, "the attached peer loses nothing");
+}
+
+/// A receiver whose upper layer cannot take input holds every slot it receives (`Flow::Keep`, adr 0175 am. 1): it
+/// re-posts nothing, owes no credit and sends nothing back. The sender's output then stays queued for as long as the
+/// receiver holds — legitimate backpressure, not a protocol disagreement, so it may last arbitrarily long: here 5x the
+/// 500-tick bound of the removed credit-stall timer. No slot, credit or byte may be lost meanwhile, and delivery must
+/// resume in order once the receiver takes input again.
+#[test]
+fn a_receiver_that_holds_its_window_is_no_stall() {
+    const OLD_BOUND_TICKS: u32 = 500;
+    const WINDOW: u32 = 8;
+    let mut pair = Pair::new(24, WINDOW);
+    pair.paused = true;
+    pair.left = 64;
+    // fill the receiver's window: every data slot is held, so the sender runs out of credits with output queued
+    let mut rounds = 0;
+    while pair.client.credits(pair.csid).can_send_data() && pair.left > 0 {
+        rounds += 1;
+        assert!(rounds < 64, "the sender never ran out of credits");
+        pair.exchange(false);
+    }
+    assert!(
+        !pair.client.credits(pair.csid).can_send_data() && pair.left > 0,
+        "output queued and no credit: {} of 64 SENDs left, {} credits",
+        pair.left,
+        pair.client.credits(pair.csid).avail()
+    );
+    let held = pair.hold.len();
+    assert!(
+        held > 0 && held <= WINDOW,
+        "{held} slots held of a window of {WINDOW}"
+    );
+    // far past the old bound: the sender stays blocked, nothing is lost, the pools stay consistent
+    for _ in 0..5 * OLD_BOUND_TICKS {
+        pair.exchange(false);
+        assert!(!pair.client.credits(pair.csid).can_send_data());
+        assert_eq!(pair.hold.len(), held, "a held slot was re-posted");
+        let total: u32 = pair.server.sessions_iter().map(|(_, g, _)| g).sum();
+        assert_eq!(total, pair.server.granted(), "pool sum drifted");
+        assert!(
+            pair.server.granted() <= 24,
+            "overcommit while holding: {}",
+            pair.server.granted()
+        );
+    }
+    // input again: the held slots are delivered and re-posted, the credits come back, the rest flows
+    pair.paused = false;
+    let mut rounds = 0;
+    while pair.left > 0 {
+        rounds += 1;
+        assert!(
+            rounds < 100_000,
+            "delivery did not resume: {} of 64 SENDs left",
+            pair.left
+        );
+        pair.exchange(false);
+    }
+    assert!(pair.hold.is_empty(), "every held slot was delivered");
+}
+
 static HOSTILE_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A hostile peer: arbitrary immediates (valid and invalid kinds, huge counts, unsolicited control) against a pool whose
@@ -1985,8 +2200,8 @@ fn hostile_immediates_never_panic_or_drift() {
         });
         // (sid, key, slots consumed and not re-posted yet)
         let mut sess: Vec<(Sid, u32, u32)> = Vec::new();
-        // credits of removed sessions whose QP is not destroyed yet
-        let mut reserved: Vec<u32> = Vec::new();
+        // credits and session slot of removed sessions whose QP is not destroyed yet
+        let mut reserved: Vec<(u32, Sid)> = Vec::new();
         let mut next_key = 0;
         for _ in 0..steps {
             match rng.below(10) {
@@ -1998,10 +2213,12 @@ fn hostile_immediates_never_panic_or_drift() {
                 }
                 1 if !sess.is_empty() => {
                     let (sid, ..) = sess.swap_remove(rng.below(sess.len() as u64) as usize);
-                    reserved.push(pool.remove(sid));
+                    reserved.push((pool.remove(sid), sid));
                 }
                 9 if !reserved.is_empty() => {
-                    pool.release(reserved.swap_remove(rng.below(reserved.len() as u64) as usize));
+                    let (credits, sid) =
+                        reserved.swap_remove(rng.below(reserved.len() as u64) as usize);
+                    pool.release(credits, Some(sid));
                 }
                 2..=5 if !sess.is_empty() => {
                     let i = rng.below(sess.len() as u64) as usize;
@@ -2027,7 +2244,7 @@ fn hostile_immediates_never_panic_or_drift() {
                         Err(_) => {
                             // a fault detaches the session
                             let (sid, ..) = sess.swap_remove(i);
-                            reserved.push(pool.remove(sid));
+                            reserved.push((pool.remove(sid), sid));
                         }
                     }
                 }
@@ -2048,7 +2265,10 @@ fn hostile_immediates_never_panic_or_drift() {
                 sum += g;
             }
             assert_eq!(sum + pool.reserved(), pool.granted());
-            assert_eq!(pool.reserved(), reserved.iter().sum::<u32>());
+            assert_eq!(
+                pool.reserved(),
+                reserved.iter().map(|(credits, _)| credits).sum::<u32>()
+            );
             assert!(
                 pool.granted() <= depth,
                 "overcommit {} > {depth}",
@@ -2163,7 +2383,7 @@ fn budget_sizing_fuzz() {
 /// Send-queue sequence numbers wrap at 2^32: slots, leases, signals and `retired` keep working across the wrap. Long
 /// (a few seconds in release): `cargo test --release -p rdma --test protocol_model -- --ignored`.
 #[test]
-#[ignore = "walks 2^32 work requests; run in release"]
+#[ignore = "T4: walks 2^32 work requests; run in release"]
 fn send_queue_sequence_wraparound() {
     use rdma::ring::SendQueue;
     let depth = 128u32;

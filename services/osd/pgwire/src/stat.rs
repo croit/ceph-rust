@@ -221,7 +221,7 @@ pub struct PgStat {
     pub scrub_ordinal_of_requested_replica: u8,
     pub scrub_num_to_reserve: u8,
     pub last_degraded: UTime,
-    /// Copy of `PgHistory::last_deep_scrub_start_stamp` (croit fork `wip-ifed-dedup`, v32, dedup-listing.md 5.2); encoded
+    /// Copy of `PgHistory::last_deep_scrub_start_stamp` (upstream reference `wip-ifed-dedup`, v32, dedup-listing.md 5.2); encoded
     /// (v32) only when set, so a PG without it keeps the upstream v31 bytes.
     pub last_deep_scrub_start_stamp: UTime,
 }

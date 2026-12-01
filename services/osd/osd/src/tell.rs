@@ -7,14 +7,16 @@
 use crate::asok::{AsokRx, CmdResult};
 use crate::backend::Backend;
 use crate::config::Level;
+use crate::config::store_debt_config;
 use crate::ctrsnap::Doc;
+use crate::loglevel::{Level as LogLevel, Subsys, dout};
 use crate::osd::{Osd, State};
 use crate::version;
 use crate::xcore::XMsg;
 use messages::{MCommand, MCommandReply, MMonCommand, MMonCommandAck};
 use peering::PgStoreOps as _;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
@@ -26,18 +28,25 @@ pub(crate) const EINVAL: i32 = -22;
 pub(crate) const EIO: i32 = -5;
 const ETIMEDOUT: i32 = -110;
 
-/// `(prefix words, [(arg name, type, required, n)], help)`.
-type Arg = (&'static str, &'static str, bool, bool);
-struct Cmd {
-    words: &'static [&'static str],
-    args: &'static [Arg],
-    help: &'static str,
-}
+/// One admin command: its prefix words, its typed arguments and its help text ([`asok::CmdDesc`]).
+type Cmd = asok::CmdDesc;
+/// `(arg name, type, required, n)` of a command ([`asok::CmdArg`]).
+type Arg = asok::CmdArg;
 
 const VAR: Arg = ("var", "CephString", true, false);
 const OVAR: Arg = ("var", "CephString", false, false);
 
 const CMDS: &[Cmd] = &[
+    Cmd {
+        words: &["wal", "tail", "loss", "status"],
+        args: &[],
+        help: "show unresolved WAL tail loss incidents and pending PGs",
+    },
+    Cmd {
+        words: &["wal", "tail", "loss", "acknowledge"],
+        args: &[("incident", "CephString", true, false)],
+        help: "acknowledge the size-1 PG entries of a WAL tail loss incident",
+    },
     Cmd {
         words: &["config", "diff"],
         args: &[],
@@ -119,9 +128,20 @@ const CMDS: &[Cmd] = &[
         help: "Dump osd heartbeat network ping times",
     },
     Cmd {
+        words: &["dump_peer_links"],
+        args: &[],
+        help: "per peer OSD: unsent cluster-link output bytes, replica repops in flight and the age of the oldest (--format plain|json|json-pretty)",
+    },
+    Cmd {
         words: &["dump_pgs"],
         args: &[],
         help: "dev: dump PG machine state of every hosted PG",
+    },
+    Cmd {
+        words: &["dump_net_cores"],
+        args: &[],
+        help: "per OSD core: connections, received/sent bytes and messages by kind (client, peer_osd, mon_mgr), \
+               accept-time placement, and peer-connection steering (--format plain|json|json-pretty)",
     },
     Cmd {
         words: &["dump_scrubs"],
@@ -157,6 +177,11 @@ const CMDS: &[Cmd] = &[
         words: &["help"],
         args: &[],
         help: "list available commands",
+    },
+    Cmd {
+        words: &["dedup", "listing", "status"],
+        args: &[],
+        help: "OSD-wide listing queue and work budget counters",
     },
     Cmd {
         words: &["injectargs"],
@@ -371,6 +396,17 @@ const CMDS: &[Cmd] = &[
         args: &[("count", "CephInt", false, false)],
         help: "TEST ONLY: set the next accepted WRITE's QP to ERR; count=0 queries pending, triggered and failed transitions",
     },
+    #[cfg(feature = "lab-object-blocks")]
+    Cmd {
+        words: &["object_blocks"],
+        args: &[
+            ("pool", "CephInt", true, false),
+            ("object", "CephString", true, false),
+            ("snap", "CephInt", false, false),
+            ("namespace", "CephString", false, false),
+        ],
+        help: "TEST ONLY (feature lab-object-blocks): device extents of this OSD's local copy of an object (pgid, core, object, size, per extent: device, lba, lbas, block crc; inline objects carry none), for NVMe media-fault injection (--format plain|json|json-pretty)",
+    },
     Cmd {
         words: &["cluster_log"],
         args: &[
@@ -381,8 +417,17 @@ const CMDS: &[Cmd] = &[
     },
     Cmd {
         words: &["compact"],
+        args: &[
+            ("scope", "CephString", false, false),
+            ("pool", "CephString", false, false),
+            ("pg", "CephString", false, false),
+        ],
+        help: "start asynchronous native OMAP LSM compaction over the whole keyspace or one pool=NAME or pg=ID",
+    },
+    Cmd {
+        words: &["compact", "status"],
         args: &[],
-        help: "compact object store's omap (no LSM in croit-flashstore-osd: no-op)",
+        help: "show the OSD's current or most recent manual OMAP compaction job",
     },
     Cmd {
         words: &["flush_journal"],
@@ -398,6 +443,11 @@ const CMDS: &[Cmd] = &[
         words: &["dump_blocked_ops_count"],
         args: &[],
         help: "show the count of blocked ops currently in flight",
+    },
+    Cmd {
+        words: &["dump_ec_subwrite_latency"],
+        args: &[],
+        help: "EC client sub-write round trips per peer OSD (count, sum_ns, max_ns, log2 us buckets), the in-flight entries and the lost-sample counters (--format plain|json|json-pretty)",
     },
     Cmd {
         words: &["dump_op_pq_state"],
@@ -506,6 +556,11 @@ const CMDS: &[Cmd] = &[
         help: "cleanup any existing osdmap from the store in the range of 0 up to the superblock's oldest_map",
     },
     Cmd {
+        words: &["olsm", "inventory"],
+        args: &[],
+        help: "resident native omap LSM runs, memtables, garbage estimates and read-only picker diagnostics",
+    },
+    Cmd {
         words: &["store", "census"],
         args: &[("request", "CephBool", false, false)],
         help: "extent census of the last complete idle sweep (objects, records, plain blocks, compressed chunks, windows, cut chunks) and idle recompaction counters; request=true walks every collection in the next idle sweep (census_seq grows by one per store shard)",
@@ -567,12 +622,12 @@ const CMDS: &[Cmd] = &[
     Cmd {
         words: &["debug", "kick_recovery_wq"],
         args: &[("delay", "CephInt", true, false)],
-        help: "set osd_recovery_delay_start to <val> (croit-flashstore-osd never delays recovery: only 0 is accepted)",
+        help: "kick the recovery work queue (croit-flashstore-osd: 0 only, a no-op; use set_recovery_delay to defer recovery)",
     },
     Cmd {
         words: &["set_recovery_delay"],
         args: &[("utime", "CephInt", false, false)],
-        help: "Delay osd recovery by specified seconds (croit-flashstore-osd never delays recovery: only 0 is accepted)",
+        help: "defer recovery and backfill starts by <utime> seconds from now (OSD-wide); 0 clears the deferral",
     },
     Cmd {
         words: &["reset_purged_snaps_last"],
@@ -636,37 +691,22 @@ const CMDS: &[Cmd] = &[
     },
 ];
 
-fn descriptions(store: crate::storeid::StoreIdentity) -> Value {
-    let mut m = serde_json::Map::new();
-    for (i, c) in CMDS.iter().enumerate() {
-        let mut sig: Vec<Value> = store
-            .external_words(c.words)
-            .iter()
-            .map(|w| json!(w))
-            .collect();
-        for (name, ty, req, n) in c.args {
-            let mut o = serde_json::Map::new();
-            o.insert("name".into(), json!(name));
-            if let Some(ch) = ty.strip_prefix("CephChoices:") {
-                o.insert("strings".into(), json!(ch));
-                o.insert("type".into(), json!("CephChoices"));
-            } else {
-                o.insert("type".into(), json!(ty));
-            }
-            if !req {
-                o.insert("req".into(), json!(false));
-            }
-            if *n {
-                o.insert("n".into(), json!("N"));
-            }
-            sig.push(Value::Object(o));
-        }
-        m.insert(
-            format!("cmd{i:03}"),
-            json!({"sig": sig, "help": store.help(c.help)}),
-        );
+/// The OSD's wording of its command table: the words and help texts of the store identity it advertises (`bluestore`
+/// becomes the configured store's name, its notes follow).
+struct StoreWording(crate::storeid::StoreIdentity);
+
+impl asok::CommandWording for StoreWording {
+    fn words(&self, words: &'static [&'static str]) -> Vec<String> {
+        self.0.external_words(words)
     }
-    Value::Object(m)
+    fn help(&self, help: &'static str) -> String {
+        self.0.help(help).into_owned()
+    }
+}
+
+/// The stock `get_command_descriptions` document of this OSD ([`asok::descriptions`]).
+fn descriptions(store: crate::storeid::StoreIdentity) -> Value {
+    asok::descriptions(CMDS, &StoreWording(store))
 }
 
 fn interval_str(s: &std::collections::BTreeMap<u32, u32>) -> String {
@@ -705,6 +745,8 @@ pub(crate) enum ReplyTo {
     DedupList { link: u64, tid: u64, now_ns: u64 },
     /// Started by the OSD itself (periodic purged-snaps scrub): the result is dropped.
     Internal,
+    /// Completion of the one admitted listing request (including administrative requests).
+    Listing { seq: u64, to: Box<ReplyTo> },
 }
 
 /// A command whose parts run on every core; the control core merges the answers.
@@ -721,10 +763,13 @@ pub(crate) struct Scatter {
     /// Per core, the time its beat counter last advanced (the start until it does).
     progress: Vec<Duration>,
     deadline: Duration,
-    /// The loud TIMEOUT line was logged (once per scatter).
-    warned: bool,
+    /// Per core, the part kind it still owes: `"PENDING"` (the core delivers the part later) or `"DEFERRED"` (its PG
+    /// answers with [`XMsg::CmdDone`]); `None` = no part reply yet.
+    kind: Vec<Option<&'static str>>,
     /// The deferred part's final `(r, rs)`.
     done: Option<(i32, String)>,
+    /// Migration round at the start of a WAL tail loss acknowledgement's read-only phase.
+    wal_tail_loss_round: Option<u64>,
 }
 
 /// Result of a scattered part that answers later ([`XMsg::CmdDone`] with the scatter id of
@@ -752,10 +797,11 @@ impl Scatter {
             wait,
             parts: Vec::new(),
             progress: vec![start; beats.len()],
+            kind: vec![None; beats.len()],
             beats,
             deadline: start + SCATTER_WAIT,
-            warned: false,
             done: None,
+            wal_tail_loss_round: None,
         }
     }
 }
@@ -766,6 +812,23 @@ struct Rendering {
     to: ReplyTo,
     r: i32,
     rs: String,
+}
+
+/// A `bluestore dedup stats` scan of one core (adr 0756 step 10): its state, the scatter part it answers and the store
+/// progress it last waited at (`None` = the next step runs at the next driver pass).
+pub(crate) struct DedupScanWait {
+    pub(crate) pool: i64,
+    pub(crate) scan: peering::store::DedupStats,
+    pub(crate) q: (usize, u64),
+    pub(crate) waits: Option<peering::store::StoreProgress>,
+}
+
+/// A `bluestore dedup clear` of one core (adr 0756 step 10): its store-side scan id and the scatter part it answers once
+/// its last del-range txn is durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DedupClearWait {
+    pub(crate) id: u64,
+    pub(crate) q: (usize, u64),
 }
 
 /// Command plumbing of the control core.
@@ -782,12 +845,22 @@ pub(crate) struct CmdState {
     /// `(control core, scatter id)` of the scattered part running on this core (`query_local`), for a part that
     /// answers [`DEFERRED`].
     pub(crate) cur_query: Option<(usize, u64)>,
+    pub(crate) wal_tail_loss_acks: Vec<crate::wal_tail_loss::AckWait>,
+    pub(crate) wal_tail_loss_logs: Vec<crate::wal_tail_loss::LogWait>,
     /// Scatter parts `(core, id)` of `scrub_purged_snaps` waiting for this core's running walk.
     pub(crate) purged_waiters: Vec<(usize, u64)>,
+    /// `bluestore dedup stats` scans of this core waiting for its index pages (adr 0756 step 10).
+    pub(crate) dedup_scans: Vec<DedupScanWait>,
+    /// `bluestore dedup clear` runs of this core waiting for their queued txns' durable ack.
+    pub(crate) dedup_clears: Vec<DedupClearWait>,
+    /// `object_blocks` parts of this core waiting for their object's metadata pages (TEST ONLY, adr 0787-lab-object-blocks).
+    #[cfg(feature = "lab-object-blocks")]
+    pub(crate) obj_block_waits: Vec<crate::objblocks::ObjectBlocksWait>,
     /// `mark_unfound_lost` waiting for its PG ([`peering::Action::LostMarked`]): `(spg, tid)` -> [`Self::cur_query`].
     pub(crate) lost_wait: HashMap<(denc::types::SpgT, u64), (usize, u64)>,
     /// `bench` in progress: one write per driver iteration.
     pub(crate) bench: Option<crate::tellx::Bench>,
+    pub(crate) manual_compaction: crate::manual_compact::ManualCompaction,
     /// Input blob of the tell being executed (`ceph tell ... -i FILE`).
     pub(crate) inbl: Vec<u8>,
     /// LAB: store completions are held back until this time.
@@ -911,8 +984,9 @@ fn validate_command(v: &mut Value) -> Result<(), &'static str> {
 const SCATTER_WAIT: Duration = Duration::from_secs(5);
 
 /// This store policy has an acknowledged all-core update path, unlike startup-only store tunables.
-fn range_threshold_option(var: &str) -> bool {
-    var.trim().replace([' ', '-'], "_") == "flashstore_omap_delete_range_threshold"
+fn runtime_store_option(var: &str) -> bool {
+    let name = var.trim().replace([' ', '-'], "_");
+    name == "flashstore_omap_delete_range_threshold" || name.starts_with("flashstore_olsm_debt_")
 }
 
 /// Command result: `(retval, status text, output)`.
@@ -981,12 +1055,12 @@ impl<B: Backend> Osd<B> {
         };
         if !self.tell_allowed(link) {
             let who = self.link_auth(link).map(|a| a.1).unwrap_or_default();
-            self.log(format!("tell from {who} denied (caps)"));
+            dout!(self, Subsys::Asok, 1, "tell from {who} denied (caps)");
             self.finish_cmd(to, (EACCES, "access denied".to_owned(), Out::default()));
         } else if c.fsid != self.id.cluster_fsid && c.fsid != Default::default() {
             self.finish_cmd(to, (EINVAL, "wrong fsid".to_owned(), Out::default()));
         } else {
-            self.cmds.inbl = c.data;
+            self.cmds.inbl = c.data.into();
             self.exec_command(c.cmd.first().map_or("{}", String::as_str), to);
             self.cmds.inbl = Vec::new();
         }
@@ -1028,9 +1102,18 @@ impl<B: Backend> Osd<B> {
                     ReplyTo::Tell { compact: c, .. } | ReplyTo::Legacy { compact: c, .. } => {
                         *c = compact;
                     }
-                    ReplyTo::Asok(_) | ReplyTo::DedupList { .. } | ReplyTo::Internal => {}
+                    ReplyTo::Asok(_)
+                    | ReplyTo::DedupList { .. }
+                    | ReplyTo::Listing { .. }
+                    | ReplyTo::Internal => {}
                 }
-                self.run_parsed(v, &to)
+                let v = crate::tellx::normalize(v);
+                if v["prefix"] == "bluestore dedup list" {
+                    self.listing_enqueue(v, to.clone());
+                    None
+                } else {
+                    self.run_parsed(v, &to)
+                }
             }
             Err(_) => Some(malformed_command()),
         };
@@ -1041,6 +1124,10 @@ impl<B: Backend> Osd<B> {
 
     pub(crate) fn finish_cmd(&mut self, to: ReplyTo, (r, rs, out): Res) {
         match to {
+            ReplyTo::Listing { seq, to } => {
+                self.finish_cmd(*to, (r, rs, out));
+                self.listing_finish(seq);
+            }
             ReplyTo::Tell { compact, .. } | ReplyTo::Legacy { compact, .. } => {
                 let out = match (out, &self.cmds.asok) {
                     (Out::Counters(req), Some(asok)) => {
@@ -1080,7 +1167,11 @@ impl<B: Backend> Osd<B> {
     fn send_cmd_reply(&mut self, to: ReplyTo, r: i32, rs: String, data: Vec<u8>) {
         match to {
             ReplyTo::Tell { link, tid, .. } => {
-                self.send_link_tid(link, tid, MCommandReply { r, rs, data });
+                self.send_link_tid(link, tid, MCommandReply {
+                    r,
+                    rs,
+                    data: data.into(),
+                });
             }
             ReplyTo::Legacy { link, tid, cmd, .. } => {
                 let m = MMonCommandAck {
@@ -1092,14 +1183,17 @@ impl<B: Backend> Osd<B> {
                 };
                 self.send_link_tid(link, tid, m);
             }
-            ReplyTo::Asok(_) | ReplyTo::DedupList { .. } | ReplyTo::Internal => {}
+            ReplyTo::Asok(_)
+            | ReplyTo::DedupList { .. }
+            | ReplyTo::Internal
+            | ReplyTo::Listing { .. } => {}
         }
     }
 
     // ------------------------------------------------------------------ admin socket (control core)
 
     /// Serve the admin socket requests arriving on `rx` (see [`crate::asok`]). Control core only.
-    pub fn attach_asok(&mut self, rx: AsokRx) {
+    pub(crate) fn attach_asok(&mut self, rx: AsokRx) {
         if let Some(w) = &self.cmds.waker {
             rx.set_waker(w.clone());
         }
@@ -1138,8 +1232,8 @@ impl<B: Backend> Osd<B> {
     }
 
     /// Work another thread queued for this core and pokes it for (admin socket requests, rendered `ceph tell` bodies,
-    /// store completions published by off-owner workers): the sleeper's re-check after it announced its sleep
-    /// (`rt::wake`).
+    /// store completions published by off-owner workers): part of the sleeper's re-check after it announced its sleep
+    /// ([`core_idle`](Self::core_idle), `rt::wake`).
     pub fn handed_work(&self) -> bool {
         self.cmds.asok.as_ref().is_some_and(AsokRx::waiting) || self.pg.store.handed_completion()
     }
@@ -1172,6 +1266,8 @@ impl<B: Backend> Osd<B> {
         let id = self.cmds.seq;
         let wait: BTreeSet<usize> = (0..self.cores()).collect();
         let me = self.core_id();
+        let wal_tail_loss_round =
+            (v["prefix"] == "wal tail loss acknowledge").then(|| self.mig_rounds());
         self.cmds.scatter.insert(
             id,
             Scatter {
@@ -1184,8 +1280,9 @@ impl<B: Backend> Osd<B> {
                     .map(|c| self.live.and_then(|l| l.beat_count(c)).unwrap_or(0))
                     .collect(),
                 deadline: self.now + SCATTER_WAIT,
-                warned: false,
+                kind: vec![None; self.cores()],
                 done: None,
+                wal_tail_loss_round,
             },
         );
         let cmd = v.to_string();
@@ -1208,9 +1305,14 @@ impl<B: Backend> Osd<B> {
     /// Any core: the part of a scattered command that runs against this core's state.
     pub(crate) fn on_query(&mut self, from: usize, id: u64, cmd: &str) {
         let v: Value = serde_json::from_str(cmd).unwrap_or(Value::Null);
+        let begin = std::time::Instant::now();
         self.cmds.cur_query = Some((from, id));
-        let (r, out) = self.query_local(&v);
+        let (r, mut out) = self.query_local(&v);
         self.cmds.cur_query = None;
+        if v["_listing_governed"] == true {
+            out = json!({"_listing_part_ns":begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                "_listing_part":out});
+        }
         self.xsend(
             from,
             XMsg::QueryReply {
@@ -1226,17 +1328,36 @@ impl<B: Backend> Osd<B> {
         self.scatter_try_finish(id);
     }
 
-    fn scatter_part(&mut self, from: usize, id: u64, r: i32, out: Value) {
+    fn scatter_part(&mut self, from: usize, id: u64, r: i32, mut out: Value) {
+        let governed = self.cmds.scatter.get(&id).is_some_and(|s| {
+            from != self.core_id()
+                && s.wait.contains(&from)
+                && matches!(s.to, ReplyTo::Listing { .. })
+        });
+        if governed {
+            self.listing_resume();
+            self.listing_part_work(out["_listing_part_ns"].as_u64().unwrap_or(0));
+            out = out
+                .get_mut("_listing_part")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
+        }
         let Some(s) = self.cmds.scatter.get_mut(&id) else {
             return;
         };
         // A part that answers PENDING (its core delivers it later) or DEFERRED (its PG answers with CmdDone) keeps its
         // core in `wait`: the answer is still expected and stays under the loud timeout.
         if r == PENDING || r == DEFERRED {
+            if let Some(kind) = s.kind.get_mut(from) {
+                *kind = Some(if r == PENDING { "PENDING" } else { "DEFERRED" });
+            }
             return;
         }
         if s.wait.remove(&from) {
             s.parts.push((r, out));
+        }
+        if governed {
+            self.listing_pause();
         }
     }
 
@@ -1273,6 +1394,11 @@ impl<B: Backend> Osd<B> {
             return None;
         }
         let s = self.cmds.scatter.remove(&id)?;
+        if let Some(round) = s.wal_tail_loss_round {
+            return self
+                .wal_tail_loss_ack_checked(s.cmd, &s.to, s.parts, round)
+                .map(|res| (s.to, res));
+        }
         let res = match s.done {
             Some((r, rs)) => (r, rs, Out::default()),
             None => self.merge_parts(&s.cmd, s.parts),
@@ -1280,11 +1406,12 @@ impl<B: Backend> Osd<B> {
         Some((s.to, res))
     }
 
-    /// Scattered commands never answer a subset (spec ops-observability 6.7): the loud timeout line is logged, but the
-    /// answer waits while the missing cores make progress. A core whose liveness beat has not advanced for
-    /// `osd_op_thread_timeout` is gone: the command answers an error instead of a well-formed subset. This covers a core that never replied, one whose part answers [`PENDING`] later and one whose
-    /// part answers [`DEFERRED`] to its PG: all of them keep their place in [`Scatter::wait`], so no owner can hang a
-    /// command without a loud line.
+    /// Scattered commands never answer a subset (spec ops-observability 6.7): the loud line is logged every
+    /// [`SCATTER_WAIT`] while a live core never answers, and the answer waits while the missing cores make progress. A
+    /// core whose liveness beat has not advanced for `osd_op_thread_timeout` is gone: the command answers an error
+    /// instead of a well-formed subset. This covers a core that never replied, one whose part answers [`PENDING`] later
+    /// and one whose part answers [`DEFERRED`] to its PG: all of them keep their place in [`Scatter::wait`], so no owner
+    /// can hang a command without a loud line.
     pub(crate) fn scatter_expire(&mut self) {
         if self.cmds.scatter.is_empty() {
             return;
@@ -1299,26 +1426,52 @@ impl<B: Backend> Osd<B> {
             .map(|(i, _)| *i)
             .collect();
         for id in due {
-            let Some((cmd, wait, warned)) = self
+            if self
                 .cmds
                 .scatter
                 .get(&id)
-                .map(|s| (s.cmd["prefix"].clone(), s.wait.clone(), s.warned))
-            else {
-                continue;
-            };
-            if !warned {
-                if let Some(s) = self.cmds.scatter.get_mut(&id) {
-                    s.warned = true;
-                }
-                self.logl(
-                    0,
-                    format!(
-                        "WARNING TIMEOUT scattered command exceeded {:.3}s (command {cmd}: cores {wait:?} did not answer yet, waiting)",
-                        SCATTER_WAIT.as_secs_f64()
+                .is_some_and(|s| matches!(s.to, ReplyTo::Listing { .. }))
+            {
+                let s = self.cmds.scatter.remove(&id).expect("checked above");
+                self.listing_resume();
+                self.logl(0, format!(
+                    "WARNING TIMEOUT scattered command exceeded {:.3}s (command {}: cores {:?} did not answer, failing listing)",
+                    SCATTER_WAIT.as_secs_f64(), s.cmd["prefix"], s.wait,
+                ));
+                self.finish_cmd(
+                    s.to,
+                    (
+                        -opwire::errno::ETIMEDOUT,
+                        "dedup listing missing worker parts".into(),
+                        Out::default(),
                     ),
                 );
+                continue;
             }
+            let Some((cmd, wait, kind)) = self.cmds.scatter.get(&id).map(|s| {
+                (
+                    s.cmd["prefix"].as_str().unwrap_or("?").to_owned(),
+                    s.wait.clone(),
+                    s.kind.clone(),
+                )
+            }) else {
+                continue;
+            };
+            let waiting: Vec<String> = wait
+                .iter()
+                .map(|c| match kind.get(*c).copied().flatten() {
+                    Some(kind) => format!("core {c} part {kind}"),
+                    None => format!("core {c} no part reply"),
+                })
+                .collect();
+            self.logl(
+                0,
+                format!(
+                    "WARNING TIMEOUT {cmd} exceeded {:.3}s (scatter: waiting for {})",
+                    SCATTER_WAIT.as_secs_f64(),
+                    waiting.join(", ")
+                ),
+            );
             if let (Some(l), Some(s)) = (self.live, self.cmds.scatter.get_mut(&id)) {
                 for c in 0..s.beats.len() {
                     if let Some(b) = l.beat_count(c).filter(|b| *b > s.beats[c]) {
@@ -1343,6 +1496,9 @@ impl<B: Backend> Osd<B> {
                 continue;
             }
             let s = self.cmds.scatter.remove(&id).expect("checked above");
+            if matches!(s.to, ReplyTo::Listing { .. }) {
+                self.listing_resume();
+            }
             self.logl(
                 0,
                 format!(
@@ -1397,20 +1553,47 @@ impl<B: Backend> Osd<B> {
             Value::Array(v.into_iter().map(|(k, o)| json!([k, o])).collect())
         };
         match prefix {
+            "wal tail loss status" => (0, self.wal_tail_loss_part()),
+            "wal tail loss acknowledge" => (0, self.wal_tail_loss_ack_check(v)),
+            "wal tail loss apply acknowledgement" => self.wal_tail_loss_ack_part(v),
+            // stock: `osd_recovery_delay_start = now + <secs>` for this core's PGs, no round starts before it; 0 (or a
+            // negative value) clears the deferral. The command is scattered, so every core applies its own deadline.
+            "set_recovery_delay" => {
+                let secs = v.get("utime").and_then(Value::as_i64).unwrap_or(0);
+                let at = if secs > 0 {
+                    let at = self
+                        .now
+                        .saturating_add(std::time::Duration::from_secs(secs as u64));
+                    u64::try_from(at.as_nanos()).unwrap_or(u64::MAX)
+                } else {
+                    0
+                };
+                self.pg
+                    .set
+                    .config()
+                    .rec_delay
+                    .store(at, std::sync::atomic::Ordering::Relaxed);
+                (0, Value::Null)
+            }
             "config set" | "config unset"
                 if v.get("var")
                     .and_then(Value::as_str)
-                    .is_some_and(range_threshold_option) =>
+                    .is_some_and(runtime_store_option) =>
             {
                 let var = v["var"].as_str().expect("matched threshold option");
+                let mut next = self.conf.clone();
                 if prefix == "config set" {
                     let val = str_list(v.get("val")).join(" ");
-                    if let Err(error) = self.conf.set(Level::Override, var, &val) {
+                    if let Err(error) = next.set(Level::Override, var, &val) {
                         return (EINVAL, Value::String(error));
                     }
                 } else {
-                    self.conf.unset(Level::Override, var);
+                    next.unset(Level::Override, var);
                 }
+                if let Err(error) = store_debt_config(&next) {
+                    return (EINVAL, Value::String(error));
+                }
+                self.conf = next;
                 // No publish here: the command itself is delivered once to every core, and the
                 // control core does not acknowledge it until every store has applied its part.
                 self.conf_changed();
@@ -1443,6 +1626,7 @@ impl<B: Backend> Osd<B> {
             }
             "dump_op_traces" | "trace_summary" | "trace_reset" => self.trace_query_local(prefix),
             "dump_pgs" => (0, self.pg_dump()),
+            "dump_net_cores" => (0, self.net_cores_part()),
             "dump_scrubs" => (0, self.scrubs_local()),
             "pg" if v
                 .get("cmd")
@@ -1492,10 +1676,12 @@ impl<B: Backend> Osd<B> {
         };
         let key = |x: &Value, i: usize| x.get(i).and_then(Value::as_u64).unwrap_or(0);
         match prefix {
+            "wal tail loss status" => Self::wal_tail_loss_status(v, arrays(&parts)),
+            "wal tail loss apply acknowledgement" => self.wal_tail_loss_ack_reply(v, parts),
             "config set" | "config unset"
                 if v.get("var")
                     .and_then(Value::as_str)
-                    .is_some_and(range_threshold_option) =>
+                    .is_some_and(runtime_store_option) =>
             {
                 if let Some((r, error)) = parts.iter().find(|(r, _)| *r != 0) {
                     (
@@ -1596,6 +1782,27 @@ impl<B: Backend> Osd<B> {
                     "counters": counters, "counters_by_core": by_core, "cores": self.cores()}))
             }
             "dump_scrubs" => Self::ok(Value::Array(arrays(&parts))),
+            "dump_net_cores" => {
+                let f = match Self::cmd_format(v, "dump_net_cores", false) {
+                    Ok(f) => f,
+                    Err(r) => return r,
+                };
+                let doc = crate::netct::net_cores_doc(
+                    &parts,
+                    self.cores(),
+                    self.cfg.net_steer_cpu,
+                    self.cfg.net_port_steer,
+                );
+                if f == outfmt::Format::Plain {
+                    (
+                        0,
+                        String::new(),
+                        crate::netct::net_cores_plain(&doc).into_bytes().into(),
+                    )
+                } else {
+                    Self::ok(doc)
+                }
+            }
             "pg" if v
                 .get("cmd")
                 .and_then(Value::as_str)
@@ -1646,14 +1853,15 @@ impl<B: Backend> Osd<B> {
                     "scrubbing": p.scrub_running(), "scrubs_done": done, "scrubs_aborted": aborted,
                     "requested": req.map(|r| json!({"deep": r.deep, "repair": r.repair})),
                     "scrub_errors": p.info().stats.stats.sum.num_scrub_errors,
-                    "inconsistent_objects": p.scrub_inconsistent().len()})
+                    "inconsistent_objects": p.scrub_inconsistent().len(),
+                    "inconsistent_objects_dropped": p.scrub_inconsistent_dropped()})
             })
             .collect();
         Value::Array(v)
     }
 
     /// The config observers of this daemon that every core runs on a config change, in pass order.
-    fn setup_observers() -> [Observer<B>; 10] {
+    fn setup_observers() -> [Observer<B>; 13] {
         [
             Observer {
                 keys: &[
@@ -1668,7 +1876,7 @@ impl<B: Backend> Osd<B> {
                 apply: Osd::obs_auth,
             },
             Observer {
-                keys: &["debug_osd"],
+                keys: &crate::loglevel::LEVEL_OPTIONS,
                 apply: Osd::obs_log,
             },
             Observer {
@@ -1712,13 +1920,34 @@ impl<B: Backend> Osd<B> {
             Observer {
                 keys: &[
                     "flashstore_omap_delete_range_threshold",
+                    "flashstore_olsm_debt_stall",
+                    "flashstore_olsm_debt_soft",
+                    "flashstore_olsm_debt_hard",
+                    "flashstore_olsm_debt_resume",
+                    "flashstore_olsm_debt_max_delay_ms",
                     "flashstore_prewrite",
                 ],
                 apply: Osd::obs_store,
             },
             Observer {
+                keys: &[
+                    "flashstore_dedup_link",
+                    "flashstore_dedup_link_max",
+                    "flashstore_dedup_tier",
+                ],
+                apply: Osd::obs_dedup,
+            },
+            Observer {
                 keys: &["osd_client_message_size_cap", "ms_crc_data"],
                 apply: Osd::obs_msgr,
+            },
+            Observer {
+                keys: &["ec_optimized_direct"],
+                apply: Osd::obs_ec_direct,
+            },
+            Observer {
+                keys: &["osd_recovery_delay_start"],
+                apply: Osd::obs_recovery_delay,
             },
             Observer {
                 keys: &["flashstore_trace_sample", "flashstore_trace_ring"],
@@ -1863,16 +2092,34 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    /// Debug level of this core (`N` of `N/M`), and the per-op EC trace it gates.
-    fn obs_log(&mut self) {
-        let lvl = self
-            .conf
-            .get("debug_osd")
-            .and_then(|s| s.split('/').next())
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .unwrap_or(1);
-        self.log_level = lvl;
+    /// Debug levels of this core: every `debug_<subsys>` option as `N/M` (`N` = written to the log, `M` = gathered
+    /// into the recent ring), and the per-op EC trace it gates.
+    pub(crate) fn obs_log(&mut self) {
+        let mut bad = Vec::new();
+        for sub in Subsys::ALL {
+            let lv = match self.conf.get(sub.config()) {
+                Some(v) => match LogLevel::parse(v) {
+                    Ok(l) => l,
+                    // `optval` refuses an invalid level before it enters the config, so this is a defect in a built-in
+                    // default: report it and keep the stock default, never a silent fallback
+                    Err(e) => {
+                        bad.push(format!(
+                            "WARNING CONFIG {}={v}: {e}; using {}",
+                            sub.config(),
+                            sub.default().text()
+                        ));
+                        sub.default()
+                    }
+                },
+                None => sub.default(),
+            };
+            self.levels.set(sub, lv);
+        }
+        for line in bad {
+            self.logl(0, line);
+        }
         // per-op EC trace (OQ 41 lab diagnostic): debug_osd >= 15
+        let lvl = self.levels.get(Subsys::Osd).log;
         if self.pg.set.set_ec_trace(lvl >= 15) {
             self.pg.set.push_cfg_to_pgs();
         }
@@ -1938,6 +2185,13 @@ impl<B: Backend> Osd<B> {
         };
     }
 
+    /// Dedup linking settings of this core (adr 0774-dedup-linking): master side settings and tier mapping; the PG set
+    /// and the store get the linked / tier pools of the current map again.
+    fn obs_dedup(&mut self) {
+        self.pg.dedup = crate::dedupmaster::DedupConf::from_conf(&self.conf);
+        self.pg_dedup_linked();
+    }
+
     /// Store settings of this core: omap range-delete threshold, pre-write.
     fn obs_store(&mut self) {
         let c = &self.conf;
@@ -1945,11 +2199,15 @@ impl<B: Backend> Osd<B> {
             &self.pg.store,
             c.u64("flashstore_omap_delete_range_threshold", 0),
         );
+        match store_debt_config(c) {
+            Ok(cfg) => B::set_olsm_debt(&self.pg.store, cfg),
+            Err(error) => eprintln!("invalid OMAP debt configuration: {error}"),
+        }
         let prewrite = c.bool("flashstore_prewrite", true);
         self.pre_configure(prewrite);
     }
 
-    /// Messenger settings of this core: public link message cap and msgr2 segment CRCs.
+    /// Messenger settings of this core: public link message cap, msgr2 segment CRCs and on-wire compression.
     fn obs_msgr(&mut self) {
         let c = &self.conf;
         // received client messages: `osd_client_message_size_cap` (classic: the OSD-wide byte throttle of the public
@@ -1957,22 +2215,93 @@ impl<B: Backend> Osd<B> {
         // msgr2.md 8.2); `osd_client_message_cap` (classic: OSD-wide count of client messages in flight) is not
         // enforced: the client pool's frame slots and bytes are the aggregate bound (adr 0175).
         let cap = client_message_size_cap(c);
+        // `ms_crc_data` (spec msgr2.md 4.3): connections read it at creation, so existing ones keep their value
+        let crc_data = c.bool("ms_crc_data", true);
+        // `ms_osd_compress_*` / `ms_compress_secure` (spec msgr2-compression.md 2): connections read them at creation,
+        // so a runtime change reaches the next connection only. The banner bit follows the mode (spec 1).
+        let (compress, warnings) = c.msgr_compress();
+        let raw_algorithms = c
+            .get("ms_osd_compression_algorithm")
+            .unwrap_or("snappy")
+            .to_owned();
+        let compression =
+            compress.mode != msgr2::compress::Mode::None && !compress.algorithms.is_empty();
         self.msgr[crate::osd::MsgrId::Public as usize]
             .cfg
             .max_message = cap;
-        // `ms_crc_data` (spec msgr2.md 4.3): connections read it at creation, so existing ones keep their value
-        let crc_data = c.bool("ms_crc_data", true);
-        for m in &mut self.msgr {
+        for m in self
+            .msgr
+            .iter_mut()
+            .chain(std::iter::once(&mut self.objecter))
+        {
             m.cfg.crc_data = crc_data;
+            m.cfg.compression = compression;
+            m.cfg.compress = compress.clone();
         }
         self.mc.set_crc_data(crc_data);
         self.crc_data_note(crc_data);
+        self.compress_note(&raw_algorithms, &warnings);
         for l in self
             .links
             .values_mut()
             .filter(|l| l.msgr == crate::osd::MsgrId::Public)
         {
             l.conn.set_frame_cap(cap);
+        }
+    }
+
+    /// The EC direct-read switch: the gate runs per client op, the config lookup does not (cached like
+    /// `flow_configure`'s repop-credit switch).
+    pub(crate) fn obs_ec_direct(&mut self) {
+        self.pg.ec_direct = self.conf.bool("ec_optimized_direct", false);
+    }
+
+    /// The deadline of the operator deferral of recovery and backfill starts from `secs` (`now + secs`); 0 or a
+    /// negative value arms nothing.
+    fn rec_delay_deadline(&self, secs: f64) -> u64 {
+        if secs > 0.0 {
+            let d = Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX);
+            u64::try_from(self.now.saturating_add(d).as_nanos()).unwrap_or(u64::MAX)
+        } else {
+            0
+        }
+    }
+
+    /// Arm the operator deferral from the effective `osd_recovery_delay_start` (the local layers win over the mon
+    /// config, which wins over the default): at start, and whenever the value moves (see [`Self::obs_recovery_delay`]).
+    pub(crate) fn arm_recovery_delay(&mut self) {
+        let secs = self.conf.f64("osd_recovery_delay_start", 0.0);
+        self.rec_delay_conf = secs;
+        let at = self.rec_delay_deadline(secs);
+        self.pg
+            .set
+            .config()
+            .rec_delay
+            .store(at, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `osd_recovery_delay_start` moved (the mon config lands after `start`, or a `config set`): re-arm the deadline
+    /// from the effective value while the deferral still runs. Stock reads the option at boot, so a change after the
+    /// deadline leaves it alone; an unchanged value never touches a `set_recovery_delay` deferral.
+    fn obs_recovery_delay(&mut self) {
+        let secs = self.conf.f64("osd_recovery_delay_start", 0.0);
+        if secs == self.rec_delay_conf {
+            return;
+        }
+        self.rec_delay_conf = secs;
+        let deadline = self
+            .pg
+            .set
+            .config()
+            .rec_delay
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if deadline == 0 || (self.now.as_nanos() as u64) < deadline {
+            let at = self.rec_delay_deadline(secs);
+            self.pg
+                .set
+                .config()
+                .rec_delay
+                .store(at, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1986,14 +2315,16 @@ impl<B: Backend> Osd<B> {
         );
     }
 
-    /// Once per value: the memory envelope is sized before the stores mount (adr 0175 am. 2).
+    /// Once per value: the memory envelope is sized before the stores mount (adr 0175 am. 2). An option set nowhere
+    /// (the built-in default level, possibly autotuned from the cgroup) is no configured value to note.
     fn obs_memory_note(&mut self) {
         let active = crate::memory::active().target;
-        if let Some(note) = crate::memory::restart_note(
-            self.conf.get("osd_memory_target"),
-            active,
-            &mut self.mem_noted,
-        ) {
+        let set = self
+            .conf
+            .get_with_level("osd_memory_target")
+            .filter(|(lv, _)| *lv != Level::Default as u8)
+            .map(|(_, v)| v);
+        if let Some(note) = crate::memory::restart_note(set, active, &mut self.mem_noted) {
             self.log(note);
         }
     }
@@ -2023,14 +2354,14 @@ impl<B: Backend> Osd<B> {
     }
 
     /// Once per value: a [`crate::config::NO_EFFECT`] option at a non-default value (local file, mon config db or
-    /// runtime) gets a loud line in the log and the cluster log; the option keeps being reported. Control core only.
+    /// runtime) gets one line in the daemon log, never a cluster-log entry: the option is meaningless here, not
+    /// dangerous, and classic accepts it silently (adr 0752). The option keeps being reported. Control core only.
     pub(crate) fn no_effect_guard(&mut self) {
         if !self.is_control() {
             return;
         }
         let mut seen = std::mem::take(&mut self.no_effect_seen);
         for w in self.conf.no_effect_warnings(&mut seen) {
-            self.clog(messages::clog::WARN, &w);
             self.logl(0, w);
         }
         self.no_effect_seen = seen;
@@ -2051,6 +2382,19 @@ impl<B: Backend> Osd<B> {
                  rests on TCP/NIC checksums only; set it true unless every daemon of the cluster also runs with it \
                  off (applies to connections created from now on)",
             );
+        }
+    }
+
+    /// Warn once per distinct `ms_osd_compression_algorithm` value that names an unknown or unimplemented algorithm
+    /// (spec msgr2-compression.md 2): the implemented methods of the list are what gets offered.
+    pub(crate) fn compress_note(&mut self, raw: &str, warnings: &[String]) {
+        if !self.is_control() || warnings.is_empty() || self.compress_noted.as_deref() == Some(raw)
+        {
+            return;
+        }
+        self.compress_noted = Some(raw.to_owned());
+        for w in warnings {
+            self.logl(0, w);
         }
     }
 
@@ -2100,6 +2444,7 @@ impl<B: Backend> Osd<B> {
                 | "dump_historic_ops_by_duration"
                 | "dump_historic_slow_ops"
                 | "dump_pgs"
+                | "dump_net_cores"
                 | "dump_scrubs"
                 | "dump_op_traces"
                 | "trace_summary"
@@ -2111,6 +2456,22 @@ impl<B: Backend> Osd<B> {
             return self.scatter(&v, to);
         }
         Some(match prefix.as_str() {
+            "dedup listing status" => {
+                let f = match Self::cmd_format(&v, "dedup listing status", false) {
+                    Ok(f) => f,
+                    Err(r) => return Some(r),
+                };
+                let d = self.listing.status(self.now);
+                if f == outfmt::Format::Plain {
+                    (
+                        0,
+                        String::new(),
+                        listing_status_plain(&d).into_bytes().into(),
+                    )
+                } else {
+                    Self::ok(d)
+                }
+            }
             "get_command_descriptions" => Self::ok(descriptions(self.store_id)),
             "help" => {
                 // two signatures may share their words (`pg`): the map keeps one help text, so a later empty one must
@@ -2133,18 +2494,47 @@ impl<B: Backend> Osd<B> {
             "objecter_requests" => Self::ok(json!({"ops": [], "linger_ops": [], "pool_ops": [],
                 "pool_stat_ops": [], "statfs_ops": [], "command_ops": []})),
             "status" => {
-                // valid Ceph options given with `--set` that croit-flashstore-osd does not use (adr 0021 am. 60)
-                let ignored_options: BTreeSet<String> = self
-                    .cfg
-                    .local_config
-                    .iter()
-                    .filter(|(k, _)| crate::config::classify(k) == crate::config::KeyClass::Ignored)
-                    .map(|(k, _)| k.trim().replace([' ', '-'], "_"))
-                    .collect();
+                // valid Ceph options given with `--set` that no consumer reads (adr 0021 am. 85): their audited class
+                // and reason, so an operator sees what the daemon does with the setting. A `not_applicable` option
+                // belongs here too: this OSD has no such concept, a fixed behaviour ignores the value.
+                let mut ignored_options: BTreeSet<String> = BTreeSet::new();
+                let mut option_class: BTreeMap<String, Value> = BTreeMap::new();
+                let mut option_reason: BTreeMap<String, Value> = BTreeMap::new();
+                for (k, v) in &self.cfg.local_config {
+                    let name = k.trim().replace([' ', '-'], "_");
+                    let unused = match crate::optclass::get(&name) {
+                        Some(e) => e.class.unused(),
+                        None => crate::config::classify(k) == crate::config::KeyClass::Unused,
+                    };
+                    // the value a fixed behaviour honours is the stock default: it is no setting at all
+                    if !unused
+                        || crate::schema::effective_default(&name).is_some_and(|d| d == v.trim())
+                    {
+                        continue;
+                    }
+                    if let Some(e) = crate::optclass::get(&name) {
+                        option_class.insert(name.clone(), json!(e.class.name()));
+                        option_reason.insert(name.clone(), json!(e.reason));
+                    }
+                    ignored_options.insert(name);
+                }
                 let (oldest, newest) = (
                     self.sb.mapc.keys().next().copied().unwrap_or(0),
                     self.sb.current_epoch,
                 );
+                // the map wait of the re-ask (adr 0022 am. 3): what is parked for a newer epoch than any core has,
+                // for how long, and the outstanding ask. All zero on a current OSD.
+                let map_wait = self.pg_map_wait_all();
+                let map_reask = json!({
+                    "newest_parked_epoch": map_wait.newest_parked,
+                    "parked_msgs": map_wait.parked_msgs,
+                    "parked_creates": map_wait.parked_creates,
+                    "parked_scrub_cmds": map_wait.parked_scrub_cmds,
+                    "parked_client_ops": map_wait.parked_client_ops,
+                    "oldest_parked_s": map_wait.oldest_parked_ns / 1_000_000_000,
+                    "latched_epoch": map_wait.latched,
+                    "reasks": self.pg.map_reasks,
+                });
                 Self::ok(json!({
                     "cluster_fsid": self.id.cluster_fsid.to_string(),
                     "osd_fsid": self.id.osd_fsid.to_string(),
@@ -2154,6 +2544,7 @@ impl<B: Backend> Osd<B> {
                     "oldest_map": oldest.to_string(),
                     "newest_map": newest.to_string(),
                     "cluster_osdmap_trim_lower_bound": self.sb.cluster_osdmap_trim_lower_bound,
+                    "map_reask": map_reask,
                     "num_pgs": self.pg_num_pgs(),
                     "passive_pools": self.pg_passive_pools(),
                     "ec_pools": self.pg_ec_pools(),
@@ -2164,6 +2555,8 @@ impl<B: Backend> Osd<B> {
                     "placement": self.cfg.sys_metadata.get("flashstore_placement"),
                     "ignored_options": ignored_options,
                     "ignored_options_count": ignored_options.len(),
+                    "option_class": option_class,
+                    "option_reason": option_reason,
                     "store": crate::nvmestore::store_feature_report(),
                 }))
             }
@@ -2193,8 +2586,11 @@ impl<B: Backend> Osd<B> {
                         Out::default(),
                     ));
                 }
-                if range_threshold_option(&var) {
-                    if self.conf.clone().set(Level::Override, &var, &val).is_err() {
+                if runtime_store_option(&var) {
+                    let mut next = self.conf.clone();
+                    if next.set(Level::Override, &var, &val).is_err()
+                        || store_debt_config(&next).is_err()
+                    {
                         return Some((
                             EINVAL,
                             format!("error setting '{var}' to '{val}': (22) Invalid argument"),
@@ -2228,7 +2624,25 @@ impl<B: Backend> Osd<B> {
                         ));
                     }
                 }
-                Self::ok(json!({"success": ""}))
+                // Stock accepts a set of an option whose value this daemon does not read; the setting is applied as
+                // before, and the reply says what the daemon does with it in the startup warning's own words
+                // (adr 0021 am. 85), like the log and the cluster log do.
+                let warning = crate::optclass::set_warning(
+                    &self.conf,
+                    &var,
+                    crate::schema::current(&self.conf, &var)
+                        .as_deref()
+                        .unwrap_or(&val),
+                );
+                if let Some(w) = &warning {
+                    self.logl(0, w.clone());
+                    self.clog(messages::clog::WARN, w);
+                }
+                let mut body = json!({"success": ""});
+                if let Some(w) = warning {
+                    body["warning"] = json!(w);
+                }
+                Self::ok(body)
             }
             "config unset" => {
                 let Some(var) = arg("var") else {
@@ -2242,7 +2656,12 @@ impl<B: Backend> Osd<B> {
                         Out::default(),
                     ));
                 }
-                if range_threshold_option(&var) {
+                if runtime_store_option(&var) {
+                    let mut next = self.conf.clone();
+                    next.unset(Level::Override, &var);
+                    if let Err(error) = store_debt_config(&next) {
+                        return Some((EINVAL, error, Out::default()));
+                    }
                     return self.scatter(&v, to);
                 }
                 // only a real override drop broadcasts; the observers run when that moves the effective value (classic
@@ -2260,8 +2679,21 @@ impl<B: Backend> Osd<B> {
             }
             "config show" => {
                 // every schema option with its effective value, meta-expanded, plus the daemon's name and cluster
-                // (spec ops-observability 6.6)
-                Self::ok(json!(crate::schema::show(&self.conf, &self.config_meta())))
+                // (spec ops-observability 6.6); `option_class` / `option_reason` say what the daemon does with each
+                // option (adr 0021 am. 60), so the value map keeps its classic shape
+                let mut m = serde_json::Map::new();
+                let mut classes = serde_json::Map::new();
+                let mut reasons = serde_json::Map::new();
+                for (k, v) in crate::schema::show(&self.conf, &self.config_meta()) {
+                    if let Some(e) = crate::optclass::get(&k) {
+                        classes.insert(k.clone(), json!(e.class.name()));
+                        reasons.insert(k.clone(), json!(e.reason));
+                    }
+                    m.insert(k, json!(v));
+                }
+                m.insert("option_class".into(), Value::Object(classes));
+                m.insert("option_reason".into(), Value::Object(reasons));
+                Self::ok(Value::Object(m))
             }
             "config diff" => {
                 Self::ok(json!({ "diff": crate::schema::diff(&self.conf, &self.config_meta()) }))
@@ -2285,7 +2717,36 @@ impl<B: Backend> Osd<B> {
                 let mut rc = 0;
                 let mut broadcast = false;
                 let mut effect = false;
+                let mut next = self.conf.clone();
+                let mut debt_error = None;
+                for (k, val) in &pairs {
+                    if k.starts_with("flashstore_olsm_debt_")
+                        && let Err(e) = next.set(Level::Override, k, val)
+                    {
+                        debt_error = Some(e);
+                    }
+                }
+                if debt_error.is_none() {
+                    debt_error = store_debt_config(&next).err();
+                }
+                // Disable is an unconditional escape hatch, including in a malformed batch.
+                let disable = pairs.iter().any(|(k, v)| {
+                    k == "flashstore_olsm_debt_stall"
+                        && crate::config::debt_stall_bool(v) == Ok(false)
+                });
+                if let Some(error) = &debt_error {
+                    rs.push_str(error);
+                    rc = EINVAL;
+                }
                 for (k, val) in pairs {
+                    if k.starts_with("flashstore_olsm_debt_")
+                        && debt_error.is_some()
+                        && !(disable
+                            && k == "flashstore_olsm_debt_stall"
+                            && crate::config::debt_stall_bool(&val) == Ok(false))
+                    {
+                        continue;
+                    }
                     match self.runtime_set(&k, &val) {
                         RuntimeSet::Effect => {
                             broadcast = true;
@@ -2334,7 +2795,8 @@ impl<B: Backend> Osd<B> {
             }
             "debug_up_thru" => {
                 // dev hook: exercises MOSDAlive end to end (peering will call queue_want_up_thru)
-                let e = v.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let e = u32::try_from(v.get("epoch").and_then(Value::as_u64).unwrap_or(0))
+                    .unwrap_or(u32::MAX);
                 self.want_up_thru_inner(e);
                 (0, String::new(), Out::default())
             }
@@ -2405,7 +2867,7 @@ impl<B: Backend> Osd<B> {
                         }
                     }
                 };
-                let now_s = self.wall().sec;
+                let now = self.wall();
                 let stale = self.conf.u64("osd_heartbeat_stale", 600) as u32;
                 let mut rows: Vec<crate::hb::PingRow> = self
                     .ping_dump_rows()
@@ -2428,7 +2890,8 @@ impl<B: Backend> Osd<B> {
                         let last_update = r.last_update;
                         json!({
                             "last update": crate::tellx::ctime_str(last_update),
-                            "stale": now_s.saturating_sub(last_update) > stale,
+                            "stale": now.sec.saturating_sub(i64::from(last_update))
+                                > i64::from(stale),
                             "from osd": self.id.whoami,
                             "to osd": osd,
                             "interface": if back { "back" } else { "front" },
@@ -2481,6 +2944,10 @@ impl<B: Backend> Osd<B> {
                 Self::ok(Value::Object(m))
             }
             "bench" => return self.start_bench(&v, to),
+            // answered once their meta write is durable (adr 0756 step 5)
+            "trim stale osdmaps" => return self.trim_stale_osdmaps(to),
+            "reset_purged_snaps_last" => return self.reset_purged_snaps_last(to),
+            "rotate-stored-key" => return self.rotate_stored_key(to),
             p => match self.run_ext(p, &v) {
                 Some(r) => r,
                 None => (
@@ -2535,7 +3002,9 @@ fn client_message_size_cap(c: &crate::config::ConfigDb) -> u64 {
 fn op_limits(c: &crate::config::ConfigDb) -> opexec::Limits {
     let d = opexec::Limits::default();
     let us = |k: &str, v: usize| c.u64(k, v as u64) as usize;
-    let secs = |k: &str, v: u32| c.u64(k, u64::from(v)).min(u64::from(u32::MAX)) as u32;
+    let secs = |k: &str, v: u32| {
+        u32::try_from(c.u64(k, u64::from(v)).min(u64::from(u32::MAX))).unwrap_or(u32::MAX)
+    };
     opexec::Limits {
         max_write_size: (c.u64("osd_max_write_size", (d.max_write_size >> 20) as u64) as usize)
             .saturating_mul(1 << 20),
@@ -2553,6 +3022,23 @@ fn op_limits(c: &crate::config::ConfigDb) -> opexec::Limits {
         backoff_on_degraded: c.bool("osd_backoff_on_degraded", d.backoff_on_degraded),
         backoff_on_unfound: c.bool("osd_backoff_on_unfound", d.backoff_on_unfound),
     }
+}
+
+/// `dedup listing status` in plain: one `key value` line per counter, fixed order.
+fn listing_status_plain(d: &Value) -> String {
+    let mut s = String::new();
+    for k in [
+        "queued",
+        "queued_bytes",
+        "active",
+        "completed_total",
+        "rejected_total",
+        "work_ns_total",
+        "next_eligible_in_ms",
+    ] {
+        s.push_str(&format!("{k} {}\n", d[k]));
+    }
+    s
 }
 
 /// `1,2` for replicas, `1(s0),3(s2)` for EC shards.

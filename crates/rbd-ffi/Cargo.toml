@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 croit GmbH
+# SPDX-FileContributor: Martin Verges, croit GmbH
+[package]
+name = "rbd-ffi"
+version.workspace = true
+edition.workspace = true
+license = "MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only"
+publish.workspace = true
+description = "Independent Ceph 21.2.0 librbd ABI adapter"
+
+[lib]
+name = "rbd"
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["experimental-aio", "experimental-write"]
+experimental-open = []
+experimental-aio = ["experimental-open"]
+experimental-write = ["experimental-open"]
+lab-diagnostics = []
+# Full librbd.hpp C++ ABI over the C core (doc/spec/rustyrbd/cxx-abi.md); panic=unwind only.
+librbd-cxx = ["dep:gnucxx", "rados-provider/cxx", "experimental-aio", "experimental-write"]
+
+[dependencies]
+arc-swap = "1.9.3"
+base64 = "0.23.1"
+cephconf = { version = "0.0.0", path = "../cephconf" }
+cephx = { version = "0.0.0", path = "../cephx" }
+denc = { version = "0.0.0", path = "../denc" }
+gnucxx = { version = "0.0.0", path = "../gnucxx", optional = true }
+libc = "0.2.191"
+opwire = { version = "0.0.0", path = "../opwire" }
+rados-provider = { version = "0.0.0", path = "../rados-provider" }
+rustyrados = { version = "0.0.0", path = "../rustyrados" }
+rustyrbd = { version = "0.0.0", path = "../rustyrbd" }
+serde_json = "1.0.154"
+zeroize = "1.9.1"
+
+[dev-dependencies]
+deadline = { path = "../deadline", features = ["testkit"] }
+libloading = "0.9.0"
+outfmt = { version = "0.0.0", path = "../outfmt" }
+serde_json = "1.0.151"
+sha2 = "0.11.1"
+# In-memory journal backend (S7 session tests) and migration store (ADR 0705 S4 resolution tests); testkit only.
+rustyrbd = { version = "0.0.0", path = "../rustyrbd", features = ["journal-testkit", "migration-testkit"] }
+
+[[example]]
+name = "watch-owner-gate"
+required-features = ["experimental-write"]
+
+[[example]]
+name = "header-lock-gate"
+required-features = ["experimental-write"]

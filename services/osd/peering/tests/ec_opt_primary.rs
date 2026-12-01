@@ -7,6 +7,7 @@
 //! partial writes (sparse logs on nonprimary shards, no sub-write for skipped shards), O shard layout, reads.
 mod common;
 use common::*;
+use denc::types::{PgT, ShardId, SpgT};
 use ecback::{Backend, Geo};
 use std::collections::BTreeMap;
 
@@ -140,7 +141,7 @@ fn model_apply(m: &mut Option<Vec<u8>>, ops: &[EcOp]) {
             }
             EcOp::Trunc(sz) => m.get_or_insert_with(Vec::new).resize(*sz as usize, 0),
             EcOp::Remove => *m = None,
-            EcOp::Attr(..) | EcOp::OmapSet(_) | EcOp::OmapRmRange(..) => {
+            EcOp::Attr(..) | EcOp::RmAttr(_) | EcOp::OmapSet(_) | EcOp::OmapRmRange(..) => {
                 m.get_or_insert_with(Vec::new);
             }
         }
@@ -194,7 +195,7 @@ fn read_ec(s: &mut Sim, name: &str, off: u64, len: u64) -> Result<Vec<u8>, i32> 
         s.call(osd, |set, now, store| {
             let (r, acts) = set
                 .with_pg(now, lead, store, |pg| {
-                    pg.ec_wait(&h, off, len, store).is_none()
+                    pg.ec_wait(&h, off, len, store) == Ok(None)
                 })
                 .expect("pg");
             ready = r;
@@ -206,7 +207,9 @@ fn read_ec(s: &mut Sim, name: &str, off: u64, len: u64) -> Result<Vec<u8>, i32> 
         s.run_for(2 * MS);
     }
     let pg = s.pg(osd, lead).unwrap();
-    let size = pg.ec_obj_size(&h, &s.nodes[&osd].store).unwrap().ok_or(2)?;
+    let size = shard_obj_size(pg, &h, &s.nodes[&osd].store)
+        .unwrap()
+        .ok_or(2)?;
     let r = pg.ec_cache_read(&h, off, len, size);
     s.ec_ops_ran(osd);
     r
@@ -896,9 +899,176 @@ fn ec_opt_primary_scrub_clean_after_partial_writes_and_repairs_size() {
     }
 }
 
-/// Deep scrub as mode O primary, CRC linearity (prim spec E.6): a flipped byte (size unchanged) on a data shard or the
-/// first parity shard is one deep error of the object; repair leaves it (object-level finding, no shard to blame);
-/// a flip on the second parity shard stays invisible to this check (upstream UI-9). Clean after the byte is restored.
+/// A lone, unverifiable object-info digest flag must not sacrifice the four healthy
+/// shards of k3m2. Repair the primary from those sources, then accept another write.
+#[test]
+fn ec_opt_primary_repairs_lone_corrupt_omap_digest_flag() {
+    let (k, m, chunk) = (3, 2, 4096);
+    let mut s = opt_cluster(79, &[0, 1, 2, 3, 4], k, m, chunk);
+    let be = backend(k, m, chunk);
+    let lead = s.lead_spg(POOL, 0);
+    let prim = s.primary_of(lead.pgid);
+    let mut model = BTreeMap::new();
+    step(
+        &mut s,
+        &be,
+        &mut model,
+        "digest-flag",
+        vec![
+            EcOp::Touch,
+            EcOp::Write(0, payload(31, 20000)),
+            EcOp::Attr(
+                "snapset",
+                denc::to_vec(&replwire::SnapSet::default()).unwrap(),
+            ),
+        ],
+    );
+    s.run_for(300 * MS);
+    let h = hobj(POOL, "digest-flag");
+    let obj = s
+        .nodes
+        .get_mut(&prim)
+        .unwrap()
+        .store
+        .pgs
+        .get_mut(&lead)
+        .unwrap()
+        .objects
+        .get_mut(&h)
+        .unwrap();
+    let original = obj.xattrs[b"_".as_slice()].clone();
+    let mut oi: replwire::ObjectInfo = denc::from_slice(&original).unwrap();
+    oi.flags ^= replwire::flag::OMAP_DIGEST;
+    obj.xattrs.insert(b"_".to_vec(), denc::to_vec(&oi).unwrap());
+    let scrub = |s: &mut Sim, repair| {
+        let before = s.pg(prim, lead).unwrap().scrub_counts().0;
+        s.call(prim, |set, now, st| {
+            set.request_scrub(now, lead, true, repair, st)
+        });
+        s.run_until(60_000 * MS, "digest flag scrub and recovery", |s| {
+            let p = s.pg(prim, lead).unwrap();
+            p.scrub_counts().0 > before && !p.scrub_running() && p.is_clean()
+        });
+    };
+    scrub(&mut s, false);
+    let report = &s.pg(prim, lead).unwrap().scrub_inconsistent()[0];
+    let primary_shard = i32::from(lead.shard.0);
+    assert_eq!(report.bad_shards(), vec![primary_shard]);
+    assert_ne!(report.auth, Some(primary_shard));
+    assert_eq!(5 - report.bad_shards().len(), 4); // >= k usable sources
+    scrub(&mut s, true);
+    s.run_for(500 * MS);
+    assert_eq!(
+        s.nodes[&prim].store.pgs[&lead].objects[&h].xattrs[b"_".as_slice()],
+        original
+    );
+    assert_o_shards(&s, &be, &model);
+    scrub(&mut s, false);
+    assert_eq!(
+        s.pg(prim, lead)
+            .unwrap()
+            .info()
+            .stats
+            .stats
+            .sum
+            .num_scrub_errors,
+        0
+    );
+    step(
+        &mut s,
+        &be,
+        &mut model,
+        "digest-flag",
+        vec![EcOp::Write(17, payload(32, 100))],
+    );
+}
+
+/// A metadata error on readable parity cannot locate the bad data in a failed XOR equation.
+#[test]
+fn ec_opt_primary_repair_preserves_parity_when_crc_disagrees() {
+    use peering::scrubcmp::{err, oerr};
+
+    let (k, m, chunk) = (2, 1, 4096);
+    let mut s = opt_cluster(89, &[0, 1, 2], k, m, chunk);
+    let lead = s.lead_spg(POOL, 0);
+    let prim = s.primary_of(lead.pgid);
+    let be = backend(k, m, chunk);
+    let mut model = BTreeMap::new();
+    step(
+        &mut s,
+        &be,
+        &mut model,
+        "parity-evidence",
+        vec![
+            EcOp::Touch,
+            EcOp::Write(0, payload(5, 16_384)),
+            EcOp::Attr(
+                "snapset",
+                denc::to_vec(&replwire::SnapSet::default()).unwrap(),
+            ),
+        ],
+    );
+
+    let acting = s.acting_of(lead.pgid);
+    let h = hobj(POOL, "parity-evidence");
+    let shard = |pos: usize| {
+        let osd = acting[pos];
+        (osd, s.spg_on(osd, POOL, 0))
+    };
+    let (data_osd, data_spg) = shard(0);
+    let (parity_osd, parity_spg) = shard(k as usize);
+    let nodes = &mut s.nodes;
+    nodes
+        .get_mut(&data_osd)
+        .unwrap()
+        .store
+        .pgs
+        .get_mut(&data_spg)
+        .unwrap()
+        .objects
+        .get_mut(&h)
+        .unwrap()
+        .data[100] ^= 0x40;
+    let parity = nodes
+        .get_mut(&parity_osd)
+        .unwrap()
+        .store
+        .pgs
+        .get_mut(&parity_spg)
+        .unwrap()
+        .objects
+        .get_mut(&h)
+        .unwrap();
+    let parity_bytes = parity.data.clone();
+    assert!(parity.xattrs.remove(b"_".as_slice()).is_some());
+
+    let before = s.pg(prim, lead).unwrap().scrub_counts().0;
+    s.call(prim, |set, now, st| {
+        set.request_scrub(now, lead, true, true, st)
+    });
+    s.run_until(60_000 * MS, "repair finished", |s| {
+        let p = s.pg(prim, lead).unwrap();
+        p.scrub_counts().0 > before && !p.scrub_running() && p.is_clean()
+    });
+    s.run_for(300 * MS);
+
+    let parity = &s.nodes[&parity_osd].store.pgs[&parity_spg].objects[&h];
+    assert_eq!(parity.data, parity_bytes);
+    assert!(!parity.xattrs.contains_key(b"_".as_slice()));
+    let p = s.pg(prim, lead).unwrap();
+    assert_eq!(p.info().stats.stats.sum.num_scrub_errors, 2);
+    let report = &p.scrub_inconsistent()[0];
+    assert_eq!(report.obj_errors, oerr::DATA_DIGESTS | oerr::NO_AUTH);
+    assert_eq!(report.auth, None);
+    assert_eq!(
+        report.shards,
+        BTreeMap::from([(k as i32, err::INFO_MISSING)])
+    );
+    assert!(report.bad_shards().is_empty());
+}
+
+/// The XOR row detects flips on data or first parity without locating the bad shard.
+/// The second parity row has a non-XOR coefficient, so the scrub reports incomplete coverage.
 #[test]
 fn ec_opt_primary_deep_scrub_crc_linearity() {
     let (k, m, chunk) = (3, 2, 4096);
@@ -922,15 +1092,23 @@ fn ec_opt_primary_deep_scrub_crc_linearity() {
         );
         s.run_for(300 * MS);
         let scrub = |s: &mut Sim, repair: bool| {
+            s.nodes.get_mut(&prim).unwrap().set.take_notices();
+            let before = s.pg(prim, lead).unwrap().scrub_counts().0;
             s.call(prim, |set, now, st| {
                 set.request_scrub(now, lead, true, repair, st)
             });
-            let before = s.pg(prim, lead).unwrap().scrub_counts().0;
             s.run_until(60_000 * MS, "scrub finished", move |s| {
                 let p = s.pg(prim, lead).unwrap();
                 p.scrub_counts().0 > before && !p.scrub_running() && p.is_clean()
             });
             s.run_for(300 * MS);
+            let notes = s.nodes.get_mut(&prim).unwrap().set.take_notices();
+            assert!(
+                notes
+                    .iter()
+                    .any(|line| line.contains("1 parity unverified")),
+                "{notes:?}"
+            );
         };
         let deep = |s: &Sim| {
             s.pg(prim, lead)
@@ -941,8 +1119,23 @@ fn ec_opt_primary_deep_scrub_crc_linearity() {
                 .sum
                 .num_deep_scrub_errors
         };
+        let clean_stamp = s
+            .pg(prim, lead)
+            .unwrap()
+            .info()
+            .history
+            .last_clean_scrub_stamp;
         scrub(&mut s, false);
         assert_eq!(deep(&s), 0, "pos {pos}: clean");
+        // unverified parity rows are no error: the clean stamp advances as classic
+        assert!(
+            s.pg(prim, lead)
+                .unwrap()
+                .info()
+                .history
+                .last_clean_scrub_stamp
+                > clean_stamp
+        );
         let osd = s.acting_of(lead.pgid)[pos];
         let sp = s.spg_on(osd, POOL, 0);
         let flip = |s: &mut Sim| {
@@ -1455,6 +1648,77 @@ fn ec_opt_primary_quick_kill_restart_cycles_always_reactivate() {
     }
 }
 
+/// A nonprimary shard the map once elected primary refuses to lead (REFUSE_NP_SHARD); when a later interval makes it a
+/// replica again the refusal must go with that role: a refused instance drops client ops (EC direct reads) unanswered,
+/// so a stale refusal on a replica hangs balanced reads until the OSD restarts (live EC-link qualification, run 5).
+#[test]
+fn ec_opt_primary_role_refusal_ends_with_the_primary_role() {
+    let (k, m, chunk) = (2, 1, 4096);
+    let osds = [0, 1, 2, 3];
+    let size = 2 * (k * chunk) as u64;
+    let mut refused_seen = false;
+    for seed in 0..24u64 {
+        let mut s = opt_cluster(5100 + seed, &osds, k, m, chunk);
+        let mut rng = Rng::new(seed);
+        let tid = s
+            .write_ops(
+                POOL,
+                0,
+                "r",
+                &[EcOp::Touch, EcOp::Write(0, payload(0, size as usize))],
+                Some(size),
+            )
+            .expect("accepted");
+        let l = s.lead_spg(POOL, 0);
+        s.wait_writes(&[tid], l);
+        for _ in 0..6 {
+            let v = osds[rng.range(0, osds.len() as u64 - 1) as usize];
+            s.kill(v);
+            s.run_for(rng.range(0, 400) * MS);
+            refused_seen |= s.map().pools[&POOL].pg_num > 0
+                && (0..s.map().pools[&POOL].pg_num).any(|seed| {
+                    let pg = PgT::new(POOL, seed);
+                    s.acting_of(pg).iter().enumerate().any(|(i, &o)| {
+                        o >= 0
+                            && s.pg(
+                                o,
+                                SpgT {
+                                    pgid: pg,
+                                    shard: ShardId(i as i8),
+                                },
+                            )
+                            .is_some_and(|p| p.refusal().is_some())
+                    })
+                });
+            s.restart(v);
+            s.run_for(rng.range(50, 600) * MS);
+        }
+        s.run_until(120_000 * MS, &format!("seed {seed}: clean"), |s| {
+            s.pool_clean(POOL)
+        });
+        let map = s.map();
+        for pseed in 0..map.pools[&POOL].pg_num {
+            let pg = PgT::new(POOL, pseed);
+            for (i, &o) in s.acting_of(pg).iter().enumerate() {
+                let spg = SpgT {
+                    pgid: pg,
+                    shard: ShardId(i as i8),
+                };
+                let Some(p) = s.pg(o, spg) else { continue };
+                assert!(
+                    p.is_primary() || p.refusal().is_none(),
+                    "seed {seed}: replica {spg} on osd.{o} still refused: {:?}",
+                    p.refusal()
+                );
+            }
+        }
+    }
+    assert!(
+        refused_seen,
+        "no seed elected a nonprimary shard: the test drives nothing"
+    );
+}
+
 /// [`live`] across interval changes: a write failed by a new interval (EAGAIN) is sent again, like a client does.
 fn live_retry(s: &mut Sim, model: &mut BTreeMap<String, Vec<u8>>, name: &str, ops: Vec<EcOp>) {
     let mut mm = model.get(name).cloned();
@@ -1852,7 +2116,7 @@ fn read_with_reply(
     s.call(prim, |set, now, store| {
         let (r, acts) = set
             .with_pg(now, lead, store, |pg| {
-                pg.ec_wait(&h, 0, len, store).is_none()
+                pg.ec_wait(&h, 0, len, store) == Ok(None)
             })
             .expect("pg");
         assert!(!r, "{name}: the read goes to the shards");

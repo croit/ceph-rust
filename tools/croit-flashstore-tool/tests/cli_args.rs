@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! CLI robustness (src/main.rs option helpers, src/raw.rs, src/bench*.rs, src/lifecycle.rs, src/ops.rs): a malformed or
+//! CLI robustness (src/main.rs option helpers and the CLI modules): a malformed or
 //! zero-valued option, a foreign crash ledger and an unreadable superblock end in a message and an exit code, never in a
 //! panic or a loop that never returns. The tool binary is run as a black box against a real `file:` device.
 #![cfg(feature = "lab")]
@@ -349,6 +349,25 @@ fn provisioning_refuses_unreadable_explicit_conf_before_device_creation() {
     }
 }
 
+/// A `mkfs` precondition refusal is exit 3 (the tool convention: 0 ok, 1 failure, 2 usage, 3 refused), and it leaves
+/// the device as it was - the same class the `--wipe` pre-flight guards (docs/reference/exit-codes.md).
+#[test]
+fn mkfs_reports_a_precondition_refusal_as_exit_3() {
+    let d = Dev::new("mkfs-refused", 8);
+    let spec = d.spec();
+    let foreign = vec![0xa5u8; 8192];
+    std::fs::write(&d.img, &foreign).unwrap();
+    let o = d.run(&["mkfs", "--dev", &spec]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(err.contains("refused: device is not empty"), "{err}");
+    assert_eq!(
+        std::fs::read(&d.img).unwrap(),
+        foreign,
+        "a refused mkfs wrote the device"
+    );
+}
+
 /// A value-taking option that ends the command line without its value is a usage error, never "option not given".
 #[test]
 fn trailing_rocksdb_dir_without_value_is_a_usage_error() {
@@ -416,6 +435,29 @@ fn prepare_refuses_a_foreign_osd_dir_before_touching_device_or_mon() {
     );
 }
 
+/// `b3sum` and `ecxor` are text-only: the usage line advertises `--format` only for the commands that have it (a
+/// consumer must not read `--format json` there and get exit 2), and asking them for JSON stays a usage error.
+#[test]
+fn text_only_commands_do_not_advertise_json() {
+    let d = Dev::new("text-only", 8);
+    let o = d.run(&["no-such-subcommand"]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    let usage = String::from_utf8_lossy(&o.stderr);
+    for cmd in ["b3sum", "ecxor"] {
+        let line = usage
+            .lines()
+            .find(|l| l.contains(cmd))
+            .unwrap_or_else(|| panic!("{cmd} missing from the usage: {usage}"));
+        assert!(!line.contains("--format"), "{cmd}: {line}");
+    }
+    for args in [
+        vec!["b3sum", "--format", "json", "-"],
+        vec!["ecxor", "--format", "json", "4096", "a", "b"],
+    ] {
+        assert_eq!(d.run(&args).status.code(), Some(2), "{args:?}");
+    }
+}
+
 /// `--dev=SPEC` is `--dev SPEC` for every subcommand (one `--opt=value` split in `main`): `inspect --dev=X --id N` used to
 /// inspect osd.N instead of the device X, `prepare`/`mkfs` reported "--dev required" for a given `--dev=`.
 #[test]
@@ -423,16 +465,415 @@ fn equals_form_device_selects_the_device_like_the_space_form() {
     let d = Dev::new("equals-dev", 8);
     let spec = d.spec();
     let eq = format!("--dev={spec}");
-    // inspect: the device is inspected although `--id` names another source
-    let o = d.run(&["inspect", &eq, "--id", "99", "--format", "json"]);
+    // inspect: the device is inspected (the spec is read, not reported missing); it carries no store
+    let o = d.run(&["inspect", &eq, "--format", "json"]);
     let v = json(&String::from_utf8_lossy(&o.stdout));
     assert_eq!(v["geometry"]["lba_size"], 4096, "{o:?}");
     assert_eq!(o.status.code(), Some(1), "{o:?}");
+    // a competing `--id` next to the device is never silently resolved to one of them: the OSD dir it names does not exist
+    // here, so inspect refuses instead of reporting the device as osd.N (adr 0034 am. 12)
+    let o = d.run(&["inspect", &eq, "--id", "99", "--format", "json"]);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("osd/ceph-99"),
+        "{o:?}"
+    );
     // prepare / mkfs: the device spec is read (and refused as a bad spec), not reported missing
     for cmd in ["prepare", "mkfs"] {
         let o = d.run(&[cmd, "--dev=bogus:x", "--no-host-checks"]);
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(!err.contains("--dev SPEC"), "{cmd}: {err}");
         assert!(err.contains("bogus"), "{cmd}: {err}");
+    }
+}
+
+/// `sed-lock` has no `--device` form: a missing or non-integer `--id` is a usage error (exit 2), and an Opal OSD with
+/// the `flashstore_sed_opal_enable` gate closed is refused (exit 3) before the mon is asked for the key. A missing
+/// marker is a refusal too, never "not encrypted" (locking needs the key).
+#[test]
+fn sed_lock_requires_an_id_and_the_gate() {
+    let d = Dev::new("sed-lock", 8);
+    for args in [
+        vec!["sed-lock"],
+        vec!["sed-lock", "--id"],
+        vec!["sed-lock", "--id", "abc"],
+        vec!["sed-lock", "--device", "0000:01:00.0"],
+    ] {
+        let o = d.run(&args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
+        assert!(err.contains("sed-lock --id N"), "{args:?}: {err}");
+    }
+    let conf = d.root.join("ceph.conf");
+    std::fs::write(&conf, "[global]\n").unwrap();
+    let conf = conf.display().to_string();
+    // No marker: refused (locking needs the key), never reported as "not encrypted".
+    let empty = d.root.join("osd.7");
+    std::fs::create_dir_all(&empty).unwrap();
+    let o = d.run(&[
+        "sed-lock",
+        "--id",
+        "7",
+        "--data-dir",
+        empty.to_str().unwrap(),
+        "--conf",
+        &conf,
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(
+        err.contains("no sed-opal marker") && err.contains("not encrypted"),
+        "{err}"
+    );
+    // Marker present, gate closed: refused before any mon or drive call.
+    std::fs::write(
+        empty.join("sed-opal"),
+        r#"{"encrypted":"opal","osd_fsid":"u","device":"kernel:/dev/nvme0n1","range":0,"serial":"S","model":"M","firmware":"F"}"#,
+    )
+    .unwrap();
+    let o = d.run(&[
+        "sed-lock",
+        "--id",
+        "7",
+        "--data-dir",
+        empty.to_str().unwrap(),
+        "--conf",
+        &conf,
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(err.contains("flashstore_sed_opal_enable"), "{err}");
+}
+
+/// `sed-hint` is a READ-ONLY INFO hint: a missing or non-integer `--id` is a usage error (exit 2), while a device the
+/// conf does not name (nothing to probe) and a drive that cannot be probed are no hint at all: exit 0, nothing on
+/// stdout in plain mode and `opal2_capable: null` in json, so the prep unit that calls it can never fail on it.
+#[test]
+fn sed_hint_is_read_only_and_never_fails() {
+    let d = Dev::new("sed-hint", 8);
+    for args in [
+        vec!["sed-hint"],
+        vec!["sed-hint", "--id"],
+        vec!["sed-hint", "--id", "abc"],
+    ] {
+        let o = d.run(&args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
+        assert!(err.contains("sed-hint --id N"), "{args:?}: {err}");
+    }
+    let conf = d.root.join("ceph.conf");
+    std::fs::write(&conf, "[global]\n").unwrap();
+    let conf = conf.display().to_string();
+    let dir = d.root.join("osd.7");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.to_str().unwrap();
+    let mut args = vec!["sed-hint", "--id", "7", "--data-dir", dir, "--conf", &conf];
+    // No flashstore_dev in the conf: nothing to probe, nothing printed.
+    let o = d.run(&args);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(o.stdout.is_empty(), "plain output: {o:?}");
+    args.extend(["--format", "json"]);
+    let o = d.run(&args);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let v = json(&String::from_utf8_lossy(&o.stdout));
+    assert_eq!(v["osd_id"], 7);
+    assert_eq!(v["marker"], false);
+    assert_eq!(v["opal2_capable"], serde_json::Value::Null);
+    assert_eq!(v["hint"], serde_json::Value::Null);
+    // An encrypted OSD (marker present) is no hint either, and its drive is not probed at all.
+    std::fs::write(
+        PathBuf::from(dir).join("sed-opal"),
+        r#"{"encrypted":"opal","osd_fsid":"u","device":"kernel:/dev/nvme0n1","range":0,"serial":"S","model":"M","firmware":"F"}"#,
+    )
+    .unwrap();
+    let o = d.run(&args);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let v = json(&String::from_utf8_lossy(&o.stdout));
+    assert_eq!(v["marker"], true);
+    assert_eq!(v["opal2_capable"], serde_json::Value::Null);
+    assert_eq!(v["hint"], serde_json::Value::Null);
+}
+
+/// adr 0763 point 4: the two superblock copies are the only plaintext of an encrypted store, so the OMAP engines that
+/// keep keys and values in their own files (RocksDB `--rocksdb-dir`, SplinterDB `--splinterdb-dir`) cannot be combined
+/// with `--encrypt`. `prepare` refuses with exit 3 before any database directory or device format exists.
+#[cfg(feature = "mon-std")]
+#[test]
+fn prepare_encrypt_refuses_omap_engines_outside_the_device() {
+    let d = Dev::new("enc-engine", 64);
+    let spec = d.spec();
+    let conf = d.root.join("ceph.conf");
+    std::fs::write(&conf, "[global]\n").unwrap();
+    let conf = conf.display().to_string();
+    let db = d.root.join("rocksdb").display().to_string();
+    let sdb = d.root.join("splinterdb");
+    std::fs::create_dir(&sdb).unwrap();
+    let sdb = sdb.display().to_string();
+    let refused = |args: &[&str]| {
+        let o = d.run(args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(3), "{args:?}\nstderr: {err}");
+        assert!(
+            err.contains("outside the encrypted device"),
+            "{args:?}: {err}"
+        );
+    };
+    refused(&[
+        "prepare",
+        "--dev",
+        &spec,
+        "--id",
+        "3",
+        "--encrypt",
+        "--conf",
+        &conf,
+        "--omap-engine",
+        "splinterdb",
+        "--splinterdb-dir",
+        &sdb,
+        "--splinterdb-capacity",
+        "134217728",
+    ]);
+    assert_eq!(
+        std::fs::read_dir(&sdb).unwrap().count(),
+        0,
+        "a SplinterDB file was created"
+    );
+    // A build without the RocksDB feature refuses `--rocksdb-dir` before `prepare` runs (exit 2), so only that build
+    // can be asked for the database directory.
+    let mut args = vec![
+        "prepare",
+        "--dev",
+        &spec,
+        "--id",
+        "3",
+        "--encrypt",
+        "--conf",
+        &conf,
+        "--omap-engine",
+        "rocksdb",
+    ];
+    if cfg!(feature = "rocksdb") {
+        args.extend(["--rocksdb-dir", &db]);
+    }
+    refused(&args);
+    assert!(
+        !std::path::Path::new(&db).exists(),
+        "a RocksDB database was created"
+    );
+    // The conf key selects the engine too (`prepare` forwards `flashstore_omap_engine`): the same refusal.
+    let conf_engine = d.root.join("ceph-omap.conf");
+    std::fs::write(&conf_engine, "[osd]\nflashstore omap-engine = splinterdb\n").unwrap();
+    let conf_engine = conf_engine.display().to_string();
+    refused(&[
+        "prepare",
+        "--dev",
+        &spec,
+        "--id",
+        "3",
+        "--encrypt",
+        "--conf",
+        &conf_engine,
+        "--splinterdb-dir",
+        &sdb,
+        "--splinterdb-capacity",
+        "134217728",
+    ]);
+    assert_eq!(std::fs::read_dir(&sdb).unwrap().count(), 0);
+}
+
+/// Regression (adr 0758 am. 6): the rootfs marker lives in the daemon-writable OSD dir, so `encrypted` is decided
+/// strictly. An edited marker (`encrypted=""` or an undefined layer such as `bogus`) used to make `sed-unlock` report
+/// `opal-not-encrypted` and exit 0 without probing the drive; `sed-unlock`, `sed-lock` and `sed-reset --id` now refuse
+/// it (exit 3). A valid store-only (`xts`) marker is still accepted by `sed-unlock` while the drive's Locking SP is not
+/// provably active.
+#[test]
+fn sed_commands_refuse_a_marker_with_an_undefined_layer_set() {
+    let d = Dev::new("sed-layers", 8);
+    let conf = d.root.join("ceph.conf");
+    // an unresolvable device: the store-only branch probes it and cannot reach a LockingEnabled answer
+    std::fs::write(
+        &conf,
+        "[global]\nmon_host = 127.0.0.1\nflashstore_dev = kernel:/dev/nvme99n99\n\
+         flashstore_sed_opal_enable = true\n",
+    )
+    .unwrap();
+    let conf = conf.display().to_string();
+    let dir = d.root.join("osd.7");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dirs = dir.display().to_string();
+    let marker = |enc: &str| {
+        std::fs::write(
+            dir.join("sed-opal"),
+            format!(
+                r#"{{"encrypted":"{enc}","osd_fsid":"u","device":"kernel:/dev/nvme0n1","range":0,"serial":"S","model":"M","firmware":"F"}}"#
+            ),
+        )
+        .unwrap();
+    };
+    for enc in ["", "bogus", "OPAL", "opal+"] {
+        marker(enc);
+        for cmd in ["sed-unlock", "sed-lock"] {
+            let o = d.run(&[cmd, "--id", "7", "--data-dir", &dirs, "--conf", &conf]);
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(3), "{cmd} {enc:?}: {o:?}");
+            assert!(err.contains("encryption layers"), "{cmd} {enc:?}: {err}");
+            assert!(
+                !err.contains("not encrypted"),
+                "{cmd} {enc:?}: an edited marker is never `not encrypted`: {err}"
+            );
+        }
+        let o = d.run(&[
+            "sed-reset",
+            "--id",
+            "7",
+            "--data-dir",
+            &dirs,
+            "--conf",
+            &conf,
+            "--yes-destroy-all-data",
+        ]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(3), "sed-reset {enc:?}: {o:?}");
+        assert!(
+            err.contains("encryption layers"),
+            "sed-reset {enc:?}: {err}"
+        );
+    }
+    // a valid store-only marker: nothing to unlock on a drive whose Locking SP is not provably active
+    marker("xts");
+    let o = d.run(&[
+        "sed-unlock",
+        "--id",
+        "7",
+        "--data-dir",
+        &dirs,
+        "--conf",
+        &conf,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let v = json(&String::from_utf8_lossy(&o.stdout));
+    assert_eq!(v["status"], "opal-not-encrypted");
+}
+
+/// Regression (adr 0758 point 5, "never silently unencrypted"): `mkfs --dev SPEC --sed-opal` accepted the flag and
+/// ignored it, so the store was created unencrypted while the operator asked for at-rest encryption. Only `prepare`
+/// provisions an Opal OSD (it needs the rootfs OSD dir and the mon lockbox custody); `mkfs` refuses before it opens the
+/// device, so nothing is written.
+#[test]
+fn mkfs_refuses_sed_opal_and_writes_nothing() {
+    let d = Dev::new("mkfs-sedopal", 64);
+    let spec = d.spec();
+    let head = |p: &PathBuf| {
+        use std::io::Read as _;
+        let mut b = vec![0u8; 4096];
+        std::fs::File::open(p).unwrap().read_exact(&mut b).unwrap();
+        b
+    };
+    let before = head(&d.img);
+    let o = d.run(&["mkfs", "--dev", &spec, "--sed-opal"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "stderr: {err}");
+    assert!(
+        err.contains("prepare --dev SPEC --id N --sed-opal"),
+        "{err}"
+    );
+    assert_eq!(head(&d.img), before, "the device was written");
+}
+
+/// `zap` destroys a disk only on the explicit flag (the `ceph-volume lvm zap` equivalent): without
+/// `--yes-destroy-all-data` it is a usage error (exit 2) that names the flag and writes nothing. `--format` is parsed
+/// like every other subcommand's.
+#[test]
+fn zap_requires_the_destroy_flag() {
+    let d = Dev::new("zap", 64);
+    let spec = d.spec();
+    let head = |p: &PathBuf| {
+        use std::io::Read as _;
+        let mut b = vec![0u8; 4096];
+        std::fs::File::open(p).unwrap().read_exact(&mut b).unwrap();
+        b
+    };
+    d.mkfs();
+    let before = head(&d.img);
+    for args in [
+        vec!["zap", "--dev", spec.as_str()],
+        vec!["zap", "--dev", spec.as_str(), "--format", "json"],
+        vec![
+            "zap",
+            "--dev",
+            spec.as_str(),
+            "--format-lba4k",
+            "--format",
+            "json-pretty",
+        ],
+    ] {
+        let o = d.run(&args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
+        assert!(err.contains("--yes-destroy-all-data"), "{args:?}: {err}");
+        assert_eq!(head(&d.img), before, "{args:?}: the device was written");
+    }
+}
+
+/// Both zap's command usage and the top-level help advertise opt-in SPDK formatting and all output formats.
+#[test]
+fn zap_help_advertises_format_lba4k() {
+    let d = Dev::new("zap-help", 8);
+    for args in [vec!["zap"], vec!["no-such-subcommand"]] {
+        let o = d.run(&args);
+        assert_eq!(o.status.code(), Some(2), "{o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        let line = err
+            .lines()
+            .find(|l| l.contains("zap --dev"))
+            .expect("zap usage");
+        assert!(line.contains("[--format-lba4k]"), "{err}");
+        assert!(line.contains("plain|json|json-pretty"), "{err}");
+        assert!(
+            err.contains("4096+0") && err.contains("DESTROYS data"),
+            "{err}"
+        );
+    }
+}
+
+/// `file:` needs no Format NVM, including with the flag. Plain, JSON and pretty JSON retain their zap summaries;
+/// JSON always includes `formatted_from`, null when the namespace format was unchanged.
+#[test]
+fn zap_reports_unchanged_format_in_all_output_formats() {
+    let d = Dev::new("zap-formats", 8);
+    let spec = d.spec();
+    for format in ["plain", "json", "json-pretty"] {
+        for format_lba4k in [false, true] {
+            let mut args = vec![
+                "zap",
+                "--dev",
+                &spec,
+                "--yes-destroy-all-data",
+                "--format",
+                format,
+            ];
+            if format_lba4k {
+                args.push("--format-lba4k");
+            }
+            let o = d.run(&args);
+            assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+            let out = String::from_utf8(o.stdout).unwrap();
+            if format == "plain" {
+                assert!(
+                    out.contains("zapped ") && out.contains("verified blank"),
+                    "{out}"
+                );
+            } else {
+                let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(doc["device"], spec);
+                assert_eq!(doc["status"], "zapped");
+                assert!(doc["deallocated"].is_boolean());
+                assert_eq!(doc["zeroed_bytes"], 2 * MIB);
+                assert_eq!(doc.get("formatted_from"), Some(&serde_json::Value::Null));
+            }
+        }
     }
 }

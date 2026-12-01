@@ -195,7 +195,7 @@ cannot serve stock librbd (open). Stock librbd loads on our librados but image I
 ## Amendment (2026-11-07): client packages renamed librustyrados / librustyrbd (am. 4)
 Decision: the client library packages are `librustyrados`, `librustyrbd`, `librustyrados-dev`, `librustyrbd-dev` (were `croit-flashstore-librados[-dev]` / `croit-flashstore-librbd[-dev]`). `croit-flashstore-osd`, the tool `croit-flashstore-lib-ctl` (shipped in `librustyrados`), SONAMEs and crate names are unchanged. Reason: user naming decision 2026-11-06, client libs carry no croit/flashstore prefix (FlashStore = the object store only). The new packages replace the old ones: deb `Replaces:`+`Breaks:`, rpm `Obsoletes:`+`Provides:` on the old name (versionless, same version scheme).
 
-## Amendment (2026-11-09): rdma.h C API in the client package, NIXL plugin package (am. 5)
+## Amendment (2026-11-09): rdma.h C API in the client package (am. 5)
 Decision: the one `librustyrados` package carries the `rdma.h` extension C API. `lab/rados-client/package-elf.sh`
 builds with `rados-ffi --features rdma,gpu` whenever RDMA is on (the default; `gpu` = `rdma` + `rados-rt/gpu`, verbs and
 libc only, no CUDA) and exports exactly the `rdma.h` entry points (`rustyrados_rdma_provider_*`, `rustyrados_host_*`,
@@ -203,15 +203,5 @@ libc only, no CUDA) and exports exactly the `rdma.h` entry points (`rustyrados_r
 They are not librados ABI: the export set is the explicit list in `package-elf.sh`, verified against the ELF, and the
 frozen librados inventories keep their counts. Rationale: `librustyrados-dev` ships `rustyrados/rdma.h` and the
 packaged library must implement the header it advertises; the GPU path has no separate package variant.
-New package `croit-flashstore-nixl` (Apache-2.0, `contrib/nixl`): `libplugin_croit_flashstore.so` into
-`$libdir/croit-flashstore-osd/nixl` (NIXL loads `<NIXL_PLUGIN_DIR>/libplugin_<name>.so`; not on the linker path),
-`Requires`/`Depends` `librustyrados` of the same version. It is an optional artifact: `scripts/package.sh` builds the
-package only when the artifact is present (loud note otherwise) and never builds it. `scripts/package.sh` gates the
-plugin's `DT_NEEDED` set (C++ runtime + our own `librados.so.2`; no third-party component is linked; the plugin
-references no abseil symbol, gated, so it loads into a NIXL built with any abseil), so the plugin needs no third-party inventory. The artifact is produced by the libs bake in a
-stage of the pinned Alma 9 image (the package glibc/GLIBCXX floor) against the `librados.so.2` just built;
-`lab/package-check.sh` builds the same artifact in the same image.
-Consequences: the glibc-only `--all-static` mode rejects the plugin like the C++ client library (shared
-`libstdc++`); the packaged extension API is versioned separately from `LIBRADOS_*`, so stock Ceph consumers never bind
-it. Siblings: an aarch64 package has no C++ ABI but the same extension exports; `RUSTYRADOS_RDMA=0` keeps every
+The packaged extension API has its own symbol version. Siblings: an aarch64 package has no C++ ABI but the same extension exports; `RUSTYRADOS_RDMA=0` keeps every
 `rdma.h` entry point internal.

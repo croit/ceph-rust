@@ -24,7 +24,7 @@
 //! |---|---|---|
 //! | Idle | arrive m: m runs | Idle |
 //! | Idle | arrive m: m waits on w | Busy { m, Wait { w, load wait if w is one } } |
-//! | Busy | arrive m, `behind` | m kicked and queued behind; over `REPOP_WAIT_*`: forced replay |
+//! | Busy | arrive m, `behind` | m kicked and queued behind; over `REPOP_WAIT_*`: forced replay, unless the head waits on `Reads` |
 //! | Busy | arrive m, not `behind` | m runs (peering control of a new interval, read leases) |
 //! | Idle | release m | Busy { m, Due } |
 //! | Busy | release m | m queued behind (no bound: the release batch is bounded) |
@@ -37,14 +37,20 @@
 //! Invariants: a `behind` message never runs before an older one that has not run; only the head is evaluated (a kick
 //! only starts store loads: nothing runs, applies, answers, waits or takes a lease); a load wait belongs to its head
 //! and ends exactly when that head leaves (never carried over to the next head); a forced replay forces exactly the
-//! first message that reaches its load verdict (never an admission or space wait); one replay runs at most one message
-//! that persists; nothing applies or answers because time passed (the clock only reports).
+//! first write that reaches its load verdict (never an admission or space wait, never a read: OQ 208); one replay runs
+//! at most one message that persists; nothing applies or answers because time passed (the clock only reports).
+//!
+//! Past `REPOP_WAIT_*` with a read head (OQ 208): every held message keeps its ingress lease (`pg::Inbound`), so what a
+//! PG holds counts against the messenger's peer input pool, and a full pool stops reading peer frames (transport
+//! back-pressure, adr 0084 am. 2). A held head waits only for local store progress, never for a peer: two OSDs holding
+//! each other's sub-reads both drain on their own device progress.
 
 use crate::pg::HeldComplaint;
 use crate::types::Mono;
 use std::collections::VecDeque;
 
-/// Messages / payload bytes held per PG; beyond that the head is forced: it applies at once (blocking count).
+/// Messages / payload bytes held per PG; beyond that a write head is forced: it applies at once (its txn queues in the
+/// store). Never a read head (OQ 208).
 pub(crate) const REPOP_WAIT_MSGS: usize = 64;
 pub(crate) const REPOP_WAIT_BYTES: usize = 64 << 20;
 
@@ -58,12 +64,15 @@ pub(crate) enum WaitOn {
     Space,
     /// Cold pages / blocks its apply or read touches (`warm*` probes): their loads complete.
     Loads,
+    /// A form R run of its store reads was refused or its blocks are cold (adr 0756 steps 3, 8: a pull, scan, push read
+    /// or EC sub-read): it runs again once its loads complete. Never forced: a forced read waits for the device (OQ 208).
+    Reads,
 }
 
 impl WaitOn {
     /// A wait for store loads: it has a slow-op clock and a residency lease.
     fn is_load(&self) -> bool {
-        matches!(self, WaitOn::Loads)
+        matches!(self, WaitOn::Loads | WaitOn::Reads)
     }
 }
 
@@ -107,7 +116,8 @@ pub(crate) struct Queued<M> {
 /// One evaluation of a holdable message: what its previous wait left and whether a forced replay applies it.
 #[derive(Debug, Default)]
 pub(crate) struct Probe {
-    /// Forced replay: the first message that reaches its load verdict applies without waiting for loads (it takes it).
+    /// Forced replay: the first write that reaches its load verdict applies without waiting for loads (it takes it; a
+    /// read never does, OQ 208).
     pub force: bool,
     /// The residency lease its probes run under (0: none yet).
     pub lease: u64,
@@ -147,8 +157,9 @@ impl<M: HeldMsg> Held<M> {
             let kicked = step.kick(&m);
             *bytes += m.held_bytes();
             behind.push_back(Queued { m, kicked });
-            if self.full() {
-                self.replay(true, step); // backpressure: the head applies now (blocking count)
+            // backpressure: a write head applies now (its txn queues in the store); a read head is never forced (OQ 208)
+            if self.full() && !self.head_reads() {
+                self.replay(true, step);
             }
             return;
         }
@@ -272,6 +283,15 @@ impl<M: HeldMsg> Held<M> {
         n
     }
 
+    pub(crate) fn messages(&self) -> impl Iterator<Item = &M> {
+        let busy = match self {
+            Held::Idle => None,
+            Held::Busy { head, behind, .. } => Some((head, behind)),
+        };
+        busy.into_iter()
+            .flat_map(|(head, behind)| std::iter::once(head).chain(behind.iter().map(|q| &q.m)))
+    }
+
     /// Every lease of the PG was released at the store (`Pg::release_leases`): the head's lease id is gone with them.
     pub(crate) fn forget_lease(&mut self) {
         if let Some(l) = self.loads_mut() {
@@ -349,6 +369,20 @@ impl<M: HeldMsg> Held<M> {
             } => Some(l),
             _ => None,
         }
+    }
+
+    /// The head waits for its refused reads ([`WaitOn::Reads`]).
+    fn head_reads(&self) -> bool {
+        matches!(
+            self,
+            Held::Busy {
+                state: HeadState::Wait {
+                    on: WaitOn::Reads,
+                    ..
+                },
+                ..
+            }
+        )
     }
 
     fn full(&self) -> bool {
@@ -784,6 +818,35 @@ mod tests {
         assert!(m.seen[1].1 && !m.seen[2].1);
         assert_eq!(head_state(&h), Some((2, Some(WaitOn::Loads), Some(2))));
         assert_eq!(m.released, [1]);
+    }
+
+    /// OQ 208: past both bounds a head that waits on `Reads` is never forced, not even run again (it runs at the store
+    /// wake); it keeps its lease; once it is answered everything behind it runs in order.
+    #[test]
+    fn a_full_queue_never_forces_a_read_head() {
+        let mut m = Mock::default();
+        let mut h = Held::Idle;
+        m.plan(1, vec![Out::Wait(WaitOn::Reads), Out::Run(false)]);
+        h.arrive(t(1), &mut m);
+        assert_eq!(
+            head_state(&h),
+            Some((1, Some(WaitOn::Reads), Some(1))),
+            "a read wait is a load wait"
+        );
+        let last = 2 * REPOP_WAIT_MSGS as u32;
+        for id in 2..=last {
+            h.arrive(t(id), &mut m);
+        }
+        h.arrive(T(last + 1, true, REPOP_WAIT_BYTES), &mut m);
+        assert_eq!(m.ids(), [1], "the read head is not run again");
+        assert_eq!(h.len(), last as usize + 1);
+        assert!(m.released.is_empty(), "its lease stays");
+        h.replay(false, &mut m);
+        assert!(h.is_idle());
+        assert_eq!(m.released, [1]);
+        let want: Vec<u32> = [1].into_iter().chain(1..=last + 1).collect();
+        assert_eq!(m.ids(), want);
+        assert!(m.seen.iter().all(|s| !s.1), "nothing was forced");
     }
 
     #[test]

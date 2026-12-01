@@ -9,7 +9,7 @@ use cls::ctx::{ClsCtx, OmapMap, Origin, Stat, Watcher};
 use cls::errno::*;
 use cls::mem::{MemCtx, MemStore};
 use cls::rbd::header;
-use denc::types::UTime;
+use denc::types::Time;
 use std::collections::BTreeMap;
 
 const HDR: &str = "rbd_header.prefix-test";
@@ -31,7 +31,7 @@ impl ClsCtx for EioPrefix {
     fn origin(&self) -> Origin {
         self.0.origin()
     }
-    fn now(&self) -> UTime {
+    fn now(&self) -> Time {
         self.0.now()
     }
     fn client_features(&self) -> u64 {

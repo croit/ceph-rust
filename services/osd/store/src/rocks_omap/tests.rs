@@ -435,6 +435,7 @@ fn tuning_defaults_are_bounded_and_tuned_databases_open() {
         write_buffers: 4,
         l0_slowdown: 8,
         l0_stop: 16,
+        wal: true,
     };
     assert!(tuned.validate().is_ok());
     // A tuned database opens and serves the same data (limits only).
@@ -510,13 +511,18 @@ fn profiled_materialization_keeps_synced_restart_and_samples_real_database_count
     assert!(!cfg.profile, "profiling is opt-in");
     let metrics = Arc::new(metrics::Metrics::new_profiled(true));
     let path = cfg.path(&sb, 0).unwrap();
-    let mut d = Database::open_profiled(
+    // Synced RocksDB WAL mode: its WAL counters are the subject here.
+    let mut d = Database::open_tuned(
         &path,
         &identity(&sb, 0),
         MEM,
         false,
         Some(metrics.clone()),
         1,
+        &Tuning {
+            wal: true,
+            ..Tuning::default()
+        },
     )
     .unwrap();
     let mut m = Memtable::new();
@@ -729,7 +735,8 @@ fn rapid_materialization_does_not_resample_diagnostics_per_batch() {
             Bytes::from_static(b"value"),
         );
         client.flush(Arc::new(m)).unwrap();
-        while client.flushed != Some(lsn) {
+        // Applied (readable) is the per-batch completion; persistence follows later.
+        while client.watermark != lsn {
             client.poll();
             assert!(client.failure.is_none(), "{:?}", client.failure);
             assert!(
@@ -1815,17 +1822,15 @@ fn reservation_is_owned_until_worker_lease_ends() {
     assert_eq!(s.users.load(Ordering::Acquire), 0);
 }
 
-#[test]
-fn synced_wal_survives_process_exit_without_database_drop() {
-    let (_temp, cfg, sb) = fixture();
-    let expected: String = identity(&sb, 0)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+/// Run [`abrupt_db_child`] in `mode` against this fixture's DB; it exits the
+/// process without closing the DB (no destructor, no shutdown flush).
+fn abrupt_child(cfg: &Config, sb: &Superblock, mode: &str) {
+    let expected: String = identity(sb, 0).iter().map(|b| format!("{b:02x}")).collect();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "rocks_omap::tests::abrupt_db_child"])
-        .env("FLASHSTORE_TEST_ROCKS_PATH", cfg.path(&sb, 0).unwrap())
+        .env("FLASHSTORE_TEST_ROCKS_PATH", cfg.path(sb, 0).unwrap())
         .env("FLASHSTORE_TEST_ROCKS_ID", expected)
+        .env("FLASHSTORE_TEST_ROCKS_MODE", mode)
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -1841,14 +1846,48 @@ fn synced_wal_survives_process_exit_without_database_drop() {
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    assert_eq!(status.code(), Some(71));
+    assert_eq!(status.code(), Some(71), "{mode}");
+}
+
+/// Also the upgrade path: a store whose last batch lives only in an old synced
+/// RocksDB WAL reopens in the default (native WAL only) mode with that batch.
+#[test]
+fn synced_wal_survives_process_exit_without_database_drop() {
+    let (_temp, cfg, sb) = fixture();
+    abrupt_child(&cfg, &sb, "wal");
     let d = db(&cfg, &sb, false);
+    assert!(!d.wal, "default mode reopens the synced-WAL store");
     assert_eq!(d.watermark, 7);
+    assert_eq!(d.persisted, 7);
     assert_eq!(get(&d, 42, b"abrupt"), Some(Bytes::from_static(b"synced")));
 }
 
+/// Native WAL only: an applied, unpersisted batch is gone after a crash and the
+/// watermark says so; the native WAL (kept by the owner's floor) replays it.
 #[test]
-#[ignore = "subprocess entry point; exercised by synced_wal_survives_process_exit_without_database_drop"]
+fn applied_batch_without_rocks_wal_is_lost_on_process_exit_with_its_watermark() {
+    let (_temp, cfg, sb) = fixture();
+    abrupt_child(&cfg, &sb, "applied");
+    let d = db(&cfg, &sb, false);
+    assert_eq!(d.watermark, 0);
+    assert_eq!(get(&d, 42, b"abrupt"), None);
+}
+
+/// A persisted batch survives a crash; a later unpersisted one is dropped as a
+/// whole with its watermark: the DB recovers a prefix of whole batches.
+#[test]
+fn persisted_batch_survives_process_exit_and_later_batch_is_a_clean_suffix_loss() {
+    let (_temp, cfg, sb) = fixture();
+    abrupt_child(&cfg, &sb, "persisted");
+    let d = db(&cfg, &sb, false);
+    assert_eq!(d.watermark, 7);
+    assert_eq!(get(&d, 42, b"abrupt"), Some(Bytes::from_static(b"synced")));
+    assert_eq!(get(&d, 42, b"later"), None);
+    assert_eq!(get(&d, 43, b"later"), None);
+}
+
+#[test]
+#[ignore = "T4: helper entry point for the abrupt_child process-exit tests"]
 fn abrupt_db_child() {
     let Ok(path) = std::env::var("FLASHSTORE_TEST_ROCKS_PATH") else {
         return;
@@ -1861,7 +1900,12 @@ fn abrupt_db_child() {
         .iter()
         .map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap())
         .collect();
-    let mut d = Database::open(Path::new(&path), &id, MEM, false).unwrap();
+    let mode = std::env::var("FLASHSTORE_TEST_ROCKS_MODE").unwrap();
+    let tuning = Tuning {
+        wal: mode == "wal",
+        ..Tuning::default()
+    };
+    let mut d = Database::open_tuned(Path::new(&path), &id, MEM, false, None, 1, &tuning).unwrap();
     let mut m = Memtable::new();
     m.put(
         7,
@@ -1870,6 +1914,31 @@ fn abrupt_db_child() {
         Bytes::from_static(b"synced"),
     );
     d.flush(&m).unwrap();
+    if mode == "persisted" {
+        d.persist_start().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while d.persist_poll().unwrap() != Some(7) {
+            assert!(Instant::now() < deadline, "persist timeout");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!d.unpersisted());
+        // A later batch over two objects, applied but never persisted.
+        let mut m = Memtable::new();
+        m.put(
+            8,
+            42,
+            Bytes::from_static(b"later"),
+            Bytes::from_static(b"x"),
+        );
+        m.put(
+            9,
+            43,
+            Bytes::from_static(b"later"),
+            Bytes::from_static(b"y"),
+        );
+        d.flush(&m).unwrap();
+        assert!(d.unpersisted());
+    }
     std::process::exit(71); // no Rust/C++ DB stack destructor or graceful close
 }
 
@@ -2095,4 +2164,186 @@ fn multiget_stops_before_copying_the_whole_oversized_answer() {
         }
         assert!(Instant::now() < until);
     }
+}
+
+#[track_caller]
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "RocksDB worker/reader timeout");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[track_caller]
+fn point(client: &mut Client, id: u64, k: &'static [u8]) -> Option<Bytes> {
+    let q = || Query::Keys {
+        id,
+        keys: vec![Bytes::from_static(k)],
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match client.query(q()) {
+            Ok(a) => {
+                let Answer::Entries(v, _) = &*a else {
+                    panic!("entries")
+                };
+                return v.first().map(|(_, v)| v.clone());
+            }
+            Err(StoreError::Miss) => {
+                client.poll();
+                assert!(client.failure.is_none(), "{:?}", client.failure);
+                assert!(Instant::now() < deadline, "point read timeout");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+/// ADR 0748: reads run on their own thread and complete while a batch write is
+/// held on the worker; the write still lands afterwards.
+#[test]
+fn point_reads_complete_while_batch_writes_are_held() {
+    let (_temp, cfg, sb) = fixture();
+    let mut client = Client::open(&cfg, &sb, 0, MEM, 0, 0).unwrap();
+    let mut m = Memtable::new();
+    m.put(1, 5, Bytes::from_static(b"k"), Bytes::from_static(b"one"));
+    client.flush(Arc::new(m)).unwrap();
+    wait_until(|| {
+        client.poll();
+        client.watermark == 1
+    });
+    client.test_hold_writer(true);
+    let mut m = Memtable::new();
+    m.put(2, 5, Bytes::from_static(b"k"), Bytes::from_static(b"two"));
+    client.flush(Arc::new(m)).unwrap();
+    // The write is queued behind the hold; the read does not wait for it.
+    assert_eq!(
+        point(&mut client, 5, b"k"),
+        Some(Bytes::from_static(b"one"))
+    );
+    assert_eq!(client.watermark, 1);
+    client.test_hold_writer(false);
+    wait_until(|| {
+        client.poll();
+        client.watermark == 2
+    });
+    assert_eq!(
+        point(&mut client, 5, b"k"),
+        Some(Bytes::from_static(b"two"))
+    );
+}
+
+/// A read executed before a batch of its object became readable, but consumed
+/// after that batch's completion, may hold the older value: it is discarded and
+/// the retry reads the new one. (One FIFO thread used to order this.)
+#[test]
+fn read_answer_overtaken_by_an_applied_batch_is_discarded_and_reread() {
+    let (_temp, cfg, sb) = fixture();
+    let mut client = Client::open(&cfg, &sb, 0, MEM, 0, 0).unwrap();
+    let mut m = Memtable::new();
+    m.put(1, 5, Bytes::from_static(b"k"), Bytes::from_static(b"old"));
+    client.flush(Arc::new(m)).unwrap();
+    wait_until(|| {
+        client.poll();
+        client.watermark == 1
+    });
+    let q = Query::Keys {
+        id: 5,
+        keys: vec![Bytes::from_static(b"k")],
+    };
+    // Read executes now (old value) but is not consumed yet.
+    assert!(matches!(client.query(q.clone()), Err(StoreError::Miss)));
+    wait_until(|| !client.rrx.is_empty());
+    // Then a batch of the same object is applied and published.
+    let mut m = Memtable::new();
+    m.put(2, 5, Bytes::from_static(b"k"), Bytes::from_static(b"new"));
+    client.flush(Arc::new(m)).unwrap();
+    wait_until(|| !client.rx.is_empty());
+    client.poll();
+    assert_eq!(client.watermark, 2);
+    assert_eq!(client.overtaken_reads, 1, "older answer discarded");
+    assert_eq!(
+        point(&mut client, 5, b"k"),
+        Some(Bytes::from_static(b"new"))
+    );
+    // A batch of another object does not discard reads of this one.
+    assert!(matches!(
+        client.query(Query::Keys {
+            id: 5,
+            keys: vec![Bytes::from_static(b"absent")],
+        }),
+        Err(StoreError::Miss)
+    ));
+    wait_until(|| !client.rrx.is_empty());
+    let mut m = Memtable::new();
+    m.put(3, 6, Bytes::from_static(b"k"), Bytes::from_static(b"other"));
+    client.flush(Arc::new(m)).unwrap();
+    wait_until(|| !client.rx.is_empty());
+    client.poll();
+    assert_eq!(client.overtaken_reads, 1);
+}
+
+/// Batched lookups across chunk boundaries keep request order, skip absent keys
+/// and return the same answer as single lookups.
+#[test]
+fn batched_point_lookup_spans_chunks_in_request_order() {
+    let (_temp, cfg, sb) = fixture();
+    let mut d = db(&cfg, &sb, false);
+    let mut m = Memtable::new();
+    let n = 3 * MULTI_GET + 5;
+    for i in (0..n).filter(|i| i % 3 != 1) {
+        m.put(
+            1,
+            8,
+            Bytes::from(format!("k{i:04}")),
+            Bytes::from(format!("v{i}")),
+        );
+    }
+    d.flush(&m).unwrap();
+    // Reverse order: the answer follows the request, not the key order.
+    let keys: Vec<Bytes> = (0..n)
+        .rev()
+        .map(|i| Bytes::from(format!("k{i:04}")))
+        .collect();
+    let Answer::Entries(got, false) = d
+        .read(&Query::Keys {
+            id: 8,
+            keys: keys.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("entries")
+    };
+    let want: Vec<(Bytes, Bytes)> = (0..n)
+        .rev()
+        .filter(|i| i % 3 != 1)
+        .map(|i| {
+            (
+                Bytes::from(format!("k{i:04}")),
+                Bytes::from(format!("v{i}")),
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
+    for k in keys.iter().step_by(7) {
+        assert_eq!(
+            get(&d, 8, k),
+            want.iter().find(|(w, _)| w == k).map(|(_, v)| v.clone())
+        );
+    }
+}
+
+/// A reader thread stopped for good fails the client like the worker would.
+#[test]
+fn reader_exit_fails_the_client() {
+    let (_temp, cfg, sb) = fixture();
+    let mut client = Client::open(&cfg, &sb, 0, MEM, 0, 0).unwrap();
+    client.test_hold_reader(true);
+    client.test_stop_worker();
+    wait_until(|| {
+        client.poll();
+        client.failure.is_some()
+    });
 }

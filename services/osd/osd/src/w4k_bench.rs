@@ -8,7 +8,7 @@
 //! time of the calls into the OSDs is pure CPU. Stage times come from `wprof` spans (exclusive, test builds only);
 //! msgr2 framing (crc mode, rev 2.1) of every moved frame runs through the real encoder/decoder and is timed apart.
 //! `cargo test --release -p osd --lib w4k_bench -- --ignored --nocapture`
-//! NV_W4K_LIVE=1 (with `lab/w4k-alloc-sites.sh`, LIVE=1): bytes each allocation site still holds after the measured writes (what the run retains; ~36 KB per write: simulated media of blocks the store never reuses, msgr2 session replay queues the hand-moved frames never ack, see doc/perf/w4k-cpu.md).
+//! NV_W4K_LIVE=1 (with `internal/w4k-alloc-sites.sh`, LIVE=1): bytes each allocation site still holds after the measured writes (what the run retains; ~36 KB per write: simulated media of blocks the store never reuses, msgr2 session replay queues the hand-moved frames never ack, see doc/perf/w4k-cpu.md).
 //! env: NV_W4K_OPS (measured writes, 4000), NV_W4K_WARM (12000), NV_W4K_OBJS (objects, 512), NV_W4K_CORES (2),
 //! NV_W4K_SIZE (4096), NV_W4K_READ (0; 1 = measured ops are reads), NV_W4K_QD (1), NV_W4K_ROUNDS (1), NV_W4K_PGS (8), NV_W4K_FRAMING (1: msgr2 framing of moved frames), NV_W4K_TRACKER (1; 0 = osd_enable_op_tracker=false). NV_W4K_TRACE (op-trace sampling 1 of N ops, flashstore_trace_sample; unset = off). NV_W4K_CONF ("key=val ..." runtime config of every OSD, e.g. flashstore_obj_cache=false).
 use super::*;
@@ -975,7 +975,7 @@ impl Cl {
 }
 
 #[test]
-#[ignore]
+#[ignore = "T4: 4 KiB write workload measurement, needs the wprof feature"]
 fn w4k_bench() {
     if !wprof::ENABLED {
         panic!("run as a test of the osd crate (wprof feature on)");
@@ -1659,23 +1659,30 @@ fn ec_client_read_roundtrip() {
     }
 }
 
+/// Enable/disable `ec_optimized_direct` on every core of every simulated OSD, as `config set` does: the observer pass
+/// caches the switch in the PG host (the direct-read gate runs per op).
+fn ec_direct(c: &mut Cl, on: bool) {
+    for node in &mut c.n {
+        for o in &mut node.osds {
+            o.conf
+                .set(
+                    crate::config::Level::Override,
+                    "ec_optimized_direct",
+                    if on { "true" } else { "false" },
+                )
+                .unwrap();
+            o.refresh_obs_conf();
+        }
+    }
+}
+
 #[test]
 fn write_ordered_direct_reads_are_rejected_before_role_dispatch() {
     for ec in [false, true] {
         let mut c = Cl::new(2, true, 4, if ec { 2 } else { 0 });
         c.up();
         for enabled in [false, true] {
-            for node in &mut c.n {
-                for o in &mut node.osds {
-                    o.conf
-                        .set(
-                            crate::config::Level::Override,
-                            "ec_optimized_direct",
-                            if enabled { "true" } else { "false" },
-                        )
-                        .unwrap();
-                }
-            }
+            ec_direct(&mut c, enabled);
             for flag in [
                 opwire::flag::EC_DIRECT_READ,
                 opwire::flag::BALANCE_READS,
@@ -1711,17 +1718,7 @@ fn write_ordered_direct_reads_are_rejected_before_role_dispatch() {
 fn ec_direct_read_reply_carries_every_op_on_the_wire() {
     let mut c = Cl::new(2, true, 4, 2);
     c.up();
-    for node in &mut c.n {
-        for o in &mut node.osds {
-            o.conf
-                .set(
-                    crate::config::Level::Override,
-                    "ec_optimized_direct",
-                    "true",
-                )
-                .unwrap();
-        }
-    }
+    ec_direct(&mut c, true);
     let oid = (0..100)
         .map(|i| format!("dr-{i}"))
         .find(|name| {
@@ -1796,17 +1793,7 @@ fn ec_direct_read_is_refused_for_a_blocklisted_client() {
     const EBLOCKLISTED: i32 = -108;
     let mut c = Cl::new(2, true, 4, 2);
     c.up();
-    for node in &mut c.n {
-        for o in &mut node.osds {
-            o.conf
-                .set(
-                    crate::config::Level::Override,
-                    "ec_optimized_direct",
-                    "true",
-                )
-                .unwrap();
-        }
-    }
+    ec_direct(&mut c, true);
     let oid = (0..100)
         .map(|i| format!("bl-{i}"))
         .find(|name| {
@@ -1877,17 +1864,7 @@ fn capability_network_uses_socket_peer_across_cores() {
             c.dec.set_secure(&secret, msgr2::Role::Server).unwrap();
         }
         c.up();
-        for node in &mut c.n {
-            for o in &mut node.osds {
-                o.conf
-                    .set(
-                        crate::config::Level::Override,
-                        "ec_optimized_direct",
-                        "true",
-                    )
-                    .unwrap();
-            }
-        }
+        ec_direct(&mut c, true);
         let oid = (0..100)
             .map(|i| format!("cidr-{i}"))
             .find(|name| {
@@ -1977,17 +1954,7 @@ fn eio_pool_fences_normal_and_direct_object_requests() {
     for ec in [0, 2] {
         let mut c = Cl::new(2, true, 4, ec);
         c.up();
-        for node in &mut c.n {
-            for o in &mut node.osds {
-                o.conf
-                    .set(
-                        crate::config::Level::Override,
-                        "ec_optimized_direct",
-                        "true",
-                    )
-                    .unwrap();
-            }
-        }
+        ec_direct(&mut c, true);
         let oid = (0..100)
             .map(|i| format!("eio-{i}"))
             .find(|name| {

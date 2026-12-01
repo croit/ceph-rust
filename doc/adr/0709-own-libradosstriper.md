@@ -79,7 +79,7 @@ Status: S0, S1, S2, S3a, S3b, S4, S5, S6, S6a and S6b implemented. S7, S8 pendin
 - O2, keep stock libradosstriper and emulate `IoCtxImpl`/`AioCompletionImpl`/`Objecter` layouts in our librados: large, fragile against any stock rebuild, contradicts one engine (striper-consumer.md section 5).
 - O3, LD_PRELOAD or needed-order tricks so our symbols win: depends on process start-up; not a conformance mechanism.
 - rlib dependency on rados-ffi: binds the striper to our librados instance and breaks under a foreign librados; rejected per adr 0526.
-- A C++ shim compiled with g++: C++ is limited to contrib/nixl; the Rust export technique of adr 0704 already exists.
+- A C++ shim compiled with g++: the Rust export technique of ADR 0704 already exists.
 - A u64 cmpxattr size update through the C++ `ObjectWriteOperation::cmpxattr(u64)`: adds a C++ provider dependency for one op, and keeps the stock append race.
 - Separate package `librustyradosstriper`: allows our librados plus the stock striper, which aborts; rejected.
 

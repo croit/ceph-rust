@@ -8,6 +8,20 @@ Commands are run with `croit-flashstore-tool`. Each command takes one device sel
 - `--dev <spec>`: the device, for example `spdk:<pci>`.
 - `--data-path <dir>`: the OSD data directory.
 
+`--dev` may be combined with `--id`/`--data-path` to name a device and the OSD that owns it (for example a moved device
+path). Both must then name the same store: the tool compares the device's superblock with the OSD directory (OSD UUID,
+OSD id and cluster fsid) and refuses with exit 2, naming both selectors, when they disagree. Nothing is written in that
+case, and the OSD's own admin socket is still checked, so a running OSD is refused (exit 3). A bare `--dev` carries no
+expected identity: it is checked by exclusive device admission only.
+
+These commands act on a store only if the tool is the same build as the OSD that wrote it. The OSD records its build
+id in the OSD data dir (`<data dir>/flashstore_build`) at mkfs and at every writable mount; a command that names that
+directory (`--id <n>` or `--data-path`) compares it with the tool's own build. A different one, or none (a store written
+before the record existed), stops the command with exit code `6` and a line naming the store's build and the tool's. Run
+the tool from the same release as the OSD. `--ignore-version-mismatch` proceeds anyway after a `WARNING` naming both
+builds. `inspect` and `list` never stop and always name both builds. A store opened through a bare `--dev` (`dump`, the
+lab bench commands) has no data directory and is not checked.
+
 ## Before you start
 
 1. Stop the OSD with your service manager (for systemd: `systemctl stop croit-flashstore-osd@<id>`).
@@ -28,7 +42,7 @@ croit-flashstore-tool fsck --id 0 --deep
 
 `--deep` also verifies the checksum of every block. It reads the whole device and takes longer.
 
-Output: `fsck success` or `fsck found <n> error(s)`. The problems are printed to stderr. Exit code `0` means no problem, `1` means problems were found or an error occurred, `3` means refused.
+Output: `fsck success` or `fsck found <n> error(s)`. The problems are printed to stderr. Exit code `0` means no problem, `1` means problems were found or an error occurred, `3` means refused, `6` means the store was written by another build.
 
 `fsck` never writes to the device. Unlike `repair`, it does not make the replayed state durable and does not heal a superblock copy. Run `repair` for that.
 
@@ -136,6 +150,9 @@ croit-flashstore-tool free --id 0 --extents
 The OSD answers the same request online with `store free`. See [admin commands](../reference/admin-commands.md).
 
 ## Upgrade the store format: `upgrade`
+
+Store format 3 changes the native B-tree and LSM omap keys. Redeploy earlier stores on the new format using the
+normal OSD replacement procedure. The `upgrade --omap-lsm` conversion applies within the current store version.
 
 A new croit-flashstore-osd version can need a newer store format. When the format needs a conversion that takes longer than a start
 should, the OSD refuses to start, exits with code 78 and prints the command to run, for example:

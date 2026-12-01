@@ -10,6 +10,7 @@ use crate::types::ObjState;
 use crate::view::ObjView;
 use denc::types::{Hobject, SnapId, SpgT};
 use opwire::{NOSNAP, SNAPDIR, flag as mflag};
+use peering::snaps::Ivs;
 use replwire::ObjectInfo;
 
 /// Which object a snapid read/rollback addresses.
@@ -24,11 +25,46 @@ pub enum Target {
     Damaged(Hobject),
 }
 
-pub fn is_removed(removed: &[(u64, u64)], snap: u64) -> bool {
-    // `osdmap` intervals are peer data: an interval running past u64::MAX keeps its upper end (never wraps).
-    removed
-        .iter()
-        .any(|(s, l)| snap >= *s && snap < s.saturating_add(*l))
+/// Snaps a pool removed, borrowed from the osdmap they live in: the pre-octopus pool field and the map's queue of
+/// intervals not yet pruned (a pool without a map has neither).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RemovedSnaps<'a> {
+    /// The pool's two interval lists: `(pool.removed_snaps, removed_snaps_queue[pool])`.
+    lists: [Option<&'a Ivs>; 2],
+}
+
+impl<'a> RemovedSnaps<'a> {
+    /// Nothing removed (a message that does not read the lists).
+    pub const fn empty() -> Self {
+        RemovedSnaps {
+            lists: [None, None],
+        }
+    }
+
+    /// The pool's removed snaps as the map holds them: the pool field and the queue.
+    pub const fn of(pool: Option<&'a Ivs>, queue: Option<&'a Ivs>) -> Self {
+        RemovedSnaps {
+            lists: [pool, queue],
+        }
+    }
+
+    /// Is `snap` removed? An ANY-match over both lists (a union needs no merge for containment).
+    pub fn contains(&self, snap: u64) -> bool {
+        // `osdmap` intervals are peer data: an interval running past u64::MAX keeps its upper end (never wraps).
+        self.lists
+            .iter()
+            .flatten()
+            .any(|s| peering::snaps::iv_contains(s, snap))
+    }
+
+    /// Both lists as one interval set (the trimmer plans a step against the union).
+    pub fn union(&self) -> Ivs {
+        let mut u = Ivs::new();
+        for (s, l) in self.lists.iter().flatten().flat_map(|s| s.iter()) {
+            peering::snaps::iv_insert(&mut u, *s, *l);
+        }
+        u
+    }
 }
 
 /// `Err` = EIO (positive errno).
@@ -39,7 +75,7 @@ pub fn resolve_snap<V: ObjView>(
     pre: &ObjState,
     snapid: u64,
     flags: u32,
-    removed: &[(u64, u64)],
+    removed: &RemovedSnaps<'_>,
 ) -> Result<Target, i32> {
     if snapid == NOSNAP || snapid == SNAPDIR {
         return Ok(Target::Head);
@@ -67,7 +103,7 @@ pub fn resolve_snap<V: ObjView>(
         .clone_snaps
         .get(c)
         .is_some_and(|v| v.iter().any(|s| s.0 == snapid))
-        || is_removed(removed, snapid)
+        || removed.contains(snapid)
     {
         return Ok(Target::None);
     }
@@ -87,15 +123,26 @@ fn load_clone<V: ObjView>(v: &V, spg: SpgT, head: &Hobject, c: SnapId) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::is_removed;
+    use super::{Ivs, RemovedSnaps};
 
     #[test]
     fn removed_interval_past_the_end_does_not_wrap() {
         // A hostile / corrupt `snap_trim_queue` interval that runs past u64::MAX keeps its upper end (saturating, like
         // `peering::snaps::iv_contains`) instead of wrapping to a low range.
-        assert!(!is_removed(&[(u64::MAX - 1, 8)], 5));
-        assert!(is_removed(&[(u64::MAX - 1, 8)], u64::MAX - 1));
+        let (tail_iv, all_iv) = (
+            Ivs::from([(u64::MAX - 1, 8)]),
+            Ivs::from([(u64::MAX, u64::MAX)]),
+        );
+        let tail = RemovedSnaps::of(Some(&tail_iv), None);
+        assert!(!tail.contains(5));
+        assert!(tail.contains(u64::MAX - 1));
         // Overflowing length never makes a low snap look removed.
-        assert!(!is_removed(&[(u64::MAX, u64::MAX)], 3));
+        let all = RemovedSnaps::of(None, Some(&all_iv));
+        assert!(!all.contains(3));
+        // An ANY-match over both lists: the queue alone answers for a snap the pool field lacks.
+        let (pool_iv, queue_iv) = (Ivs::from([(2, 1)]), Ivs::from([(7, 2)]));
+        let both = RemovedSnaps::of(Some(&pool_iv), Some(&queue_iv));
+        assert!(both.contains(2) && both.contains(8) && !both.contains(3));
+        assert!(!RemovedSnaps::empty().contains(2));
     }
 }

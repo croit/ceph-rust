@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Teardown and fault paths of [`Core`] on a real verbs device (soft-RoCE in lab/rdma-spike/rxe-teardown-test.sh,
+//! Teardown and fault paths of [`Core`] on a real verbs device (soft-RoCE in internal/rdma-spike/rxe-teardown-test.sh,
 //! `#[ignore]`d; FLASHSTORE_TEST_RDMA_ADDR = local IP of a RoCEv2 device). Fault injection uses the core's test-only hooks.
 use super::*;
 
@@ -50,28 +50,6 @@ fn device() -> Arc<Device> {
     Device::open(crate::gid_of(ip)).expect("device")
 }
 
-#[cfg(feature = "memory-windows")]
-#[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
-fn rxe_read_window_arena_registration_checks_ranges() {
-    // RXE may require writable host pages for pinning even when the MR grants
-    // no local writes. Leak this initialized fixture to meet the permanent
-    // mapping contract, including if provider deregistration fails.
-    let arena = Box::leak(vec![0x42u8; 8192].into_boxed_slice());
-    let dev = device();
-    let start = arena.as_ptr() as u64;
-    // SAFETY: this initialized allocation is mapped until process exit.
-    let registration = unsafe { ZcMem::register_read_windows(&dev, &[(start, 8192)]) }.unwrap();
-    assert_eq!(registration.bytes(), 8192);
-    assert_eq!(registration.regions(), 1);
-    assert!(registration.lkey(start + 4096, 4096).is_some());
-    assert!(registration.lkey(start + 4096, 4097).is_none());
-    // SAFETY: both ranges are in the same permanent allocation.
-    assert!(
-        unsafe { ZcMem::register_read_windows(&dev, &[(start, 4096), (start + 1, 4096)]) }.is_err()
-    );
-}
-
 fn cfg() -> CoreCfg {
     CoreCfg {
         srq_depth: 64,
@@ -81,27 +59,294 @@ fn cfg() -> CoreCfg {
     }
 }
 
-/// SQ capacity, not a grant-policy timer or fresh receive, resumes an owed
-/// credit SEND. Synthetic ordinary CQ retirement makes the ordering exact.
+/// A provider that fails without naming the failing WR may still have taken a prefix: every staged SEND counts as
+/// possibly posted (its zero-copy lease then holds the memory until the faulted QP is retired), never as lost.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+fn unknown_post_prefix_counts_every_staged_send_as_posted() {
+    let mut stats = Stats::default();
+    let mut wrs = vec![ffi::SendWr::default(); 3];
+    let mut lens = vec![100u32, 200, 300];
+    // SAFETY: the injected answer is taken without dereferencing the QP.
+    let lost = post_staged(
+        std::ptr::null_mut(),
+        &mut wrs,
+        &mut lens,
+        &mut stats,
+        Some((-5, -1)),
+    );
+    assert!(lost.failed, "the connection faults");
+    assert_eq!(
+        (lost.wrs, lost.bytes),
+        (0, 0),
+        "an unknown prefix counts as taken"
+    );
+    assert!(wrs.is_empty() && lens.is_empty(), "the list is consumed");
+    // a named prefix is exact
+    let mut wrs = vec![ffi::SendWr::default(); 3];
+    let mut lens = vec![100u32, 200, 300];
+    let lost = post_staged(
+        std::ptr::null_mut(),
+        &mut wrs,
+        &mut lens,
+        &mut stats,
+        Some((-5, 1)),
+    );
+    assert!(lost.failed);
+    assert_eq!((lost.wrs, lost.bytes), (2, 500));
+    // a full post loses nothing
+    let mut wrs = vec![ffi::SendWr::default(); 2];
+    let mut lens = vec![7u32, 8];
+    let lost = post_staged(
+        std::ptr::null_mut(),
+        &mut wrs,
+        &mut lens,
+        &mut stats,
+        Some((0, 0)),
+    );
+    assert_eq!((lost.wrs, lost.bytes, lost.failed), (0, 0, false));
+    assert_eq!(stats.tx_doorbells, 3);
+}
+
+/// A receiver that holds its whole window longer than the old credit-stall bound is legitimate backpressure (adr 0175
+/// am. 1): the OSD's upper layer cannot take input, so it re-posts nothing, owes no credit and sends nothing. The
+/// sender's session must not fault on that, however long it lasts, and delivery must resume once the receiver takes
+/// input again. The hold spans the grant policy's idle decay (`Pool::tick`): the window it granted shrinks in stages
+/// while the receiver holds, and no credit may leave for either a held slot or a shrunken window. A real stall is not a
+/// credit timer's job: a peer that is gone is caught by the provider (retry-exceeded flush, failed post), which faults
+/// the session at once.
+#[test]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+fn rxe_a_receiver_holding_its_window_past_the_old_bound_is_no_fault() {
+    /// Ticks the removed credit-stall timer faulted after (`CREDIT_STALL_TICKS` at the 10 ms grant tick).
+    const OLD_BOUND_TICKS: u32 = 500;
+    let dev = device();
+    let (mut sc, mut rc, qs, qr) = linked(&dev);
+    let data = vec![7u8; 4096];
+    let mut now = 0;
+    // the receiver's upper layer takes no input: every data slot is held (`Flow::Keep`), nothing is re-posted
+    let step = |sc: &mut Core, rc: &mut Core, now: &mut u64, hold: bool| -> Vec<(u32, String)> {
+        let mut f = Vec::new();
+        *now += TICK.as_nanos() as u64;
+        sc.tick(*now);
+        rc.tick(*now);
+        sc.poll(|q, e| {
+            if let Event::Fault(w) = e {
+                f.push((q, w));
+            }
+        });
+        rc.poll_flow(|q, e| match e {
+            Event::Fault(w) => {
+                f.push((q, w));
+                Flow::Go
+            }
+            Event::Data(_) if hold => Flow::Keep,
+            _ => Flow::Go,
+        });
+        f
+    };
+    // fill the window: every credit of it ends up held and the sender blocks with output queued
+    let mut sent = 0;
+    let mut faults = Vec::new();
+    loop {
+        let n = sc.send(qs, &data);
+        if n == 0 {
+            break;
+        }
+        sent += n;
+    }
+    // Delivery is asynchronous and the first packets of a fresh pair may still wait for a retransmit: wait, bounded,
+    // until what was posted arrived and is held. Only a few ticks pass, so the receiver's idle decay runs inside the
+    // hold below, not before it.
+    let t = std::time::Instant::now();
+    while rc.held(qr) == 0 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "WARNING TIMEOUT rxe held data exceeded 10s (sent {sent}, faults {faults:?})"
+        );
+        faults.extend(step(&mut sc, &mut rc, &mut now, true));
+    }
+    assert!(sent > 0 && rc.held(qr) > 0, "held {} slots", rc.held(qr));
+    assert_eq!(
+        sc.send(qs, &data),
+        0,
+        "the whole window is held: no credit left"
+    );
+    assert!(
+        sc.conns[&qs].credit_since.is_some(),
+        "output queued, refused for lack of credits"
+    );
+    // 5x the old bound with the sender blocked and the receiver holding: still no fault
+    for _ in 0..5 * OLD_BOUND_TICKS {
+        assert_eq!(sc.send(qs, &data), 0, "a held slot returned a credit");
+        faults.extend(step(&mut sc, &mut rc, &mut now, true));
+    }
+    assert!(
+        faults.is_empty(),
+        "a holding receiver was faulted as a credit stall: {faults:?}"
+    );
+    assert!(
+        sc.conns[&qs].credit_since.is_some(),
+        "still blocked after the old bound"
+    );
+    // input again: the held slots are delivered and re-posted, the credits come back and output flows
+    rc.resume(qr, |_, _| Flow::Go);
+    let t = std::time::Instant::now();
+    while sc.send(qs, &data) == 0 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "WARNING TIMEOUT rxe credit return after resume exceeded 10s (held {})",
+            rc.held(qr)
+        );
+        faults.extend(step(&mut sc, &mut rc, &mut now, false));
+    }
+    assert!(faults.is_empty(), "faults after resume: {faults:?}");
+    assert!(
+        sc.conns[&qs].credit_since.is_none(),
+        "the credit stall interval ended"
+    );
+    // a real stall is not a credit timer's job: when the peer is gone the provider's own error ends the session
+    // (retry-exceeded flush / failed post, the same fault path), so nothing waits on elapsed credit time. The hold left
+    // the peer's window at its minimum: wait for its returns to the sends above before the failing post.
+    let sid = sc.conns[&qs].sid;
+    let t = std::time::Instant::now();
+    while !sc.pool.credits(sid).can_send_data() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "WARNING TIMEOUT rxe credit for the failing post exceeded 10s ({} credits left)",
+            sc.pool.credits(sid).avail()
+        );
+        faults.extend(step(&mut sc, &mut rc, &mut now, false));
+    }
+    assert!(
+        faults.is_empty(),
+        "faults before the failing post: {faults:?}"
+    );
+    // a provider that fails without naming the failing WR may have taken the chunk: every staged SEND counts as taken
+    sc.inject_post_list_error(-5, -1);
+    assert!(sc.send(qs, &data) > 0, "the failing post takes the chunk");
+    let mut why = None;
+    sc.poll(|q, e| {
+        if q == qs
+            && let Event::Fault(w) = e
+        {
+            why = Some(w);
+        }
+    });
+    assert!(
+        why.is_some_and(|w| w.contains("post send failed")),
+        "a failed post with output queued must fault the session"
+    );
+    drop(sc.detach(qs));
+    drop(rc.detach(qr));
+}
+
+/// The QP's retained set is sized at creation for one full send queue: a failed completion deposits its owner there
+/// from the poll thread, which must never allocate.
+#[cfg(feature = "memory-windows")]
+#[test]
+fn retained_set_is_sized_for_a_full_send_queue() {
+    let r = Retained::with_sq(64);
+    assert!(
+        r.leases.capacity() >= 64,
+        "leases capacity {}",
+        r.leases.capacity()
+    );
+    assert!(
+        r.writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capacity()
+            >= 64,
+        "retained WRITE owners have no room for a full send queue"
+    );
+}
+
+/// The CQ is sized for the sessions it admits, detached QPs in teardown included: a QP in ERR flushes one full SQ into
+/// the CQ, so a detached session keeps its slot until its destroy is proven.
+#[test]
+fn detached_sessions_stay_inside_the_cq_budget() {
+    use crate::grant::{GrantCfg, Pool};
+    let cfg = CoreCfg {
+        srq_depth: 8,
+        max_window: 4,
+        sq_depth: 32,
+        ..CoreCfg::default()
+    };
+    // a provider whose max_cqe binds: the receive arena plus two sessions of SQ completions
+    let max_cqe = 8 + 2 * cfg.sq_depth;
+    let fitted = fit_cq_sessions(cfg, max_cqe).unwrap();
+    assert_eq!(fitted.max_sessions(), 2);
+    let depth = cq_depth(fitted).unwrap() as u32;
+    assert_eq!(depth, max_cqe, "the CQ holds exactly the fitted sessions");
+    let mut pool = Pool::new(GrantCfg {
+        depth: fitted.srq_depth,
+        max_window: fitted.max_window,
+        max_sessions: fitted.max_sessions(),
+    });
+    let a = pool.admit(1, crate::credit::MIN_WINDOW).unwrap();
+    let b = pool.admit(2, crate::credit::MIN_WINDOW).unwrap();
+    // churn: both QPs go to teardown, their flush completions may still arrive
+    let ra = pool.remove(a);
+    assert_eq!(
+        pool.admit(3, crate::credit::MIN_WINDOW),
+        None,
+        "a detached QP still flushes into the CQ"
+    );
+    let rb = pool.remove(b);
+    assert_eq!(pool.admit(4, crate::credit::MIN_WINDOW), None);
+    assert_eq!(
+        (pool.sessions(), pool.detached()),
+        (0, 2),
+        "both slots are held by the teardown"
+    );
+    pool.release(ra, Some(a));
+    let _c = pool
+        .admit(5, crate::credit::MIN_WINDOW)
+        .expect("room after the destroy was proven");
+    let worst = fitted.srq_depth + (pool.sessions() as u32 + pool.detached()) * cfg.sq_depth;
+    assert!(
+        worst <= depth,
+        "worst-case outstanding CQEs {worst} exceed the CQ depth {depth} (released {rb})"
+    );
+}
+
+/// SQ capacity, not a grant-policy timer or fresh receive, resumes an owed credit SEND. Synthetic ordinary CQ
+/// retirement makes the ordering exact. The peer's first SEND is part of the setup: until it arrived nothing of ours
+/// may leave (`crate::credit`, the peer's end may still be in INIT).
+#[test]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_sq_retirement_resumes_deferred_credit_return() {
     let dev = device();
-    let (mut sender, _receiver, qs, _) = linked(&dev);
-    let c = sender.conns.get_mut(&qs).unwrap();
-    let sid = c.sid;
-    // Admission extras are already owed; no application output is pending.
-    assert!(sender.pool.due(sid));
+    let (mut sender, mut receiver, qs, qr) = linked(&dev);
+    // A full send queue of application output: a credit SEND that becomes due cannot be posted behind it.
     let mut last = 0;
-    while !c.tx.sq.full() {
-        last = c.tx.sq.push_signaled(crate::ring::NO_SLOT);
+    let (sid, epoch) = {
+        let c = sender.conns.get_mut(&qs).expect("attached");
+        while !c.tx.sq.full() {
+            last = c.tx.sq.push_signaled(crate::ring::NO_SLOT);
+        }
+        (c.sid, c.epoch)
+    };
+    // Nothing of ours leaves before the peer's first SEND: the admission extras are owed, no credit SEND is due.
+    assert!(!sender.pool.due(sid));
+    // The peer's first SEND makes the session heard and owes one more credit for its re-posted slot: the return is due
+    // now and the full send queue defers it.
+    let first = b"the peer's first SEND";
+    assert_eq!(receiver.send(qr, first), first.len());
+    let t = std::time::Instant::now();
+    while sender.stats.rx_sends == 0 {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "WARNING TIMEOUT rxe first SEND exceeded 10s"
+        );
+        sender.poll(|_, e| assert!(!matches!(e, Event::Fault(_)), "sender: {e:?}"));
+        receiver.poll(|q, e| assert!(!matches!(e, Event::Fault(_)), "receiver {q}: {e:?}"));
     }
-    let epoch = c.epoch;
-    c.touched = true;
-    sender.touched.push(qs);
-    sender.flush_credits();
-    assert!(sender.pool.due(sid));
-    assert!(sender.touched.is_empty());
+    assert!(sender.pool.due(sid), "the credit return is due");
+    assert!(
+        sender.touched.is_empty(),
+        "deferred by the pass, not queued"
+    );
     assert!(!sender.conns[&qs].tx.blocked);
 
     // No real WR was posted for the synthetic occupied positions, so the CQ
@@ -120,7 +365,7 @@ fn rxe_sq_retirement_resumes_deferred_credit_return() {
 
 /// A repeated connect must not erase the prior RTR/SRQ ownership proof.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_setup_default_stays_send_only_and_reconnect_preserves_rtr() {
     let dev = device();
     let before = (leaked_cores(), teardown_failures());
@@ -168,7 +413,7 @@ fn rxe_read_setup_default_stays_send_only_and_reconnect_preserves_rtr() {
 /// outgoing READ resources, and the reader cannot request more than its SQ.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_read_setup_programs_asymmetric_depths_bounded_by_sq() {
     let dev = device();
     let before = (leaked_cores(), teardown_failures());
@@ -235,7 +480,7 @@ fn rxe_read_setup_programs_asymmetric_depths_bounded_by_sq() {
 /// A core whose owner could not confirm the retire (control thread hung) is leaked: a QP the control thread still holds
 /// on its CQ/SRQ is destroyed later without touching freed memory, and nothing counts as a refused destroy.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_leaked_core_outlives_a_qp_of_the_control_thread() {
     let dev = device();
     let core = Core::new(&dev, cfg()).expect("core");
@@ -286,9 +531,56 @@ impl Drop for ShutdownLease {
     }
 }
 
+/// A list post that fails without naming a prefix may still have been taken by the provider: every offered zero-copy
+/// chunk stays leased, so the caller dropping its chunks cannot hand the memory back before the failed QP is destroyed.
+#[cfg(feature = "memory-windows")]
+#[test]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+fn rxe_unknown_post_prefix_leases_every_offered_chunk() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let dev = device();
+    let (mut sender, mut receiver, qs, qr) = linked(&dev);
+    let data = Bytes::from(vec![0x5c; 8192]);
+    sender
+        .set_zero_copy(ZcMem::register_owned(&dev, data.clone()).unwrap(), 4096)
+        .unwrap();
+    let released: Vec<_> = (0..2).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    let mut chunks: VecDeque<Bytes> = (0..2)
+        .map(|i| {
+            Bytes::from_owner(ShutdownLease {
+                bytes: data.slice(i * 4096..(i + 1) * 4096),
+                released: released[i].clone(),
+            })
+        })
+        .collect();
+    let freed = || released.iter().map(|r| r.load(Relaxed)).sum::<usize>();
+    // -1: the provider failed without naming the failing WR
+    sender.inject_post_list_error(-5, -1);
+    let taken = sender.send_chunks(qs, &mut chunks);
+    assert_eq!(taken, 8192, "an unknown prefix counts every chunk as taken");
+    assert!(chunks.is_empty(), "the offered chunks went into SQ leases");
+    let mut faulted = false;
+    sender.poll(|q, e| {
+        if q == qs && matches!(e, Event::Fault(_)) {
+            faulted = true;
+        }
+    });
+    assert!(faulted, "a post that fails faults the session");
+    assert_eq!(freed(), 0, "the HCA may still read the payloads");
+    let detached = sender.detach(qs).expect("detach");
+    assert_eq!(freed(), 0, "not before the QP is destroyed");
+    drop(detached);
+    assert_eq!(
+        freed(),
+        2,
+        "released once the destroy proved the NIC is done"
+    );
+    drop(receiver.detach(qr));
+}
+
 /// Both direct shutdown and explicit core retention must hand SEND owners to the QP before dropping the SQ.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_shutdown_retains_send_owners_when_qp_destroy_is_uncertain() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let dev = device();
@@ -328,7 +620,7 @@ fn rxe_shutdown_retains_send_owners_when_qp_destroy_is_uncertain() {
 
 /// Real provider refusal: a control QP still references the core's CQ/SRQ. Its arenas must outlive the core object.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_shutdown_preserves_arenas_used_by_a_control_qp() {
     let dev = device();
     let core = Core::new(&dev, cfg()).expect("core");
@@ -352,7 +644,7 @@ fn rxe_shutdown_preserves_arenas_used_by_a_control_qp() {
 
 /// Inject only the returned deregistration error after actual provider cleanup, then check that ownership is retained.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_shutdown_retains_arena_backing_on_uncertain_deregistration() {
     let dev = device();
     for fail in [false, true] {
@@ -391,7 +683,7 @@ fn refuses_attach_and_detach(dev: &Arc<Device>, mut core: Core, qpns: Vec<u32>, 
 /// Receive slots lost to the SRQ (a failed post) fault every connection of the core once, loudly and counted; the core
 /// attaches no new connection (its credits would not be backed).
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_lost_receive_slots_fault_every_connection() {
     let dev = device();
     let (mut core, qpns, peer) = core_with(&dev, 3);
@@ -410,7 +702,7 @@ fn rxe_lost_receive_slots_fault_every_connection() {
 /// A fatal CQ/SRQ/device async event of the device: every connection of the core faults once, the CQ is not polled
 /// any more, no new attach.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_fatal_device_event_faults_every_connection() {
     let dev = device();
     let (mut core, qpns, peer) = core_with(&dev, 2);
@@ -424,7 +716,7 @@ fn rxe_fatal_device_event_faults_every_connection() {
 
 /// A CQ poll error loses completions: every connection of the core faults once, counted, no new attach.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_cq_poll_error_faults_every_connection() {
     let dev = device();
     let (mut core, qpns, peer) = core_with(&dev, 2);
@@ -528,7 +820,7 @@ fn held_and_lent(sc: &mut Core, rc: &mut Core, qs: u32, qr: u32, n: usize) -> us
 /// The owner ends the lend once its borrower is done, then detaches: every held slot goes back to the SRQ, the core
 /// stays usable.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_detach_after_unlend_returns_every_slot() {
     let dev = device();
     let (mut sc, mut rc, qs, qr) = linked(&dev);
@@ -543,7 +835,7 @@ fn rxe_detach_after_unlend_returns_every_slot() {
 /// Detach with a lend still open (owner bug): debug builds stop at the assertion; release builds never re-post the lent
 /// slots (a borrower may still read them) and break the core loudly.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 #[cfg_attr(debug_assertions, should_panic(expected = "lent bytes"))]
 fn rxe_detach_with_an_open_lend_never_reposts_the_lent_slots() {
     let dev = device();
@@ -631,9 +923,11 @@ fn settle(sc: &mut Core, rc: &mut Core, now: &mut u64) -> Vec<(u32, String)> {
 /// Teardown under load: the receiver detaches session B while B's peer still holds a large window and keeps sending
 /// into the shared SRQ (B's QP is not destroyed yet). B's credits stay reserved: the pool does not lend them to session
 /// A, so A's peer and B's peer together never find the SRQ empty (no RNR NAK on the device, no fault). After the
-/// destroy and a CQ drain they are released.
+/// destroy and a CQ drain they are released. Session A joins after B holds the pool: a session admitted into a pool
+/// whose window is unsent keeps it (`crate::grant`, `Pool::tick`: nothing of ours may leave before the peer's first
+/// SEND), so a first session cannot be made to give its window back for a second one.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_detached_session_credits_stay_reserved_until_its_qp_is_destroyed() {
     const DEPTH: u32 = 48;
     let dev = device();
@@ -668,8 +962,7 @@ fn rxe_detached_session_credits_stay_reserved_until_its_qp_is_destroyed() {
         || {},
     )
     .expect("async events");
-    let (sa, ra) = connect_pair(&dev, &mut sc, &mut rc, 1);
-    let (sb, rb) = connect_pair(&dev, &mut sc, &mut rc, 3);
+    let (sb, rb) = connect_pair(&dev, &mut sc, &mut rc, 1);
     let data = vec![5u8; 1 << 20];
     let mut now = 0;
     let mut faults = Vec::new();
@@ -691,6 +984,8 @@ fn rxe_detached_session_credits_stay_reserved_until_its_qp_is_destroyed() {
         faults.extend(pump(&mut sc, &mut rc, &mut now, false));
     }
     let b_window = avail(&mut sc, sb);
+    // A joins the pool B holds: the receiver lends it the free slots only (the headroom)
+    let (sa, ra) = connect_pair(&dev, &mut sc, &mut rc, 3);
     // 2. the receiver detaches B; its QP lives on (destroy pending on the control thread)
     let det = rc.detach(rb).expect("attached");
     assert_eq!(det.held.credits, rc.pool.reserved());
@@ -764,9 +1059,9 @@ fn rxe_detached_session_credits_stay_reserved_until_its_qp_is_destroyed() {
 }
 
 /// The device reports the port's active MTU in bytes (`FLASHSTORE_TEST_RDMA_MTU`: expected value, set by
-/// lab/rdma-spike/rxe-teardown-test.sh per netdev MTU); the QP pair connects at it, a peer record without MTU only at 4096.
+/// internal/rdma-spike/rxe-teardown-test.sh per netdev MTU); the QP pair connects at it, a peer record without MTU only at 4096.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR, FLASHSTORE_TEST_RDMA_MTU"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR, FLASHSTORE_TEST_RDMA_MTU"]
 fn rxe_active_mtu_matches_the_netdev() {
     let want: u32 = std::env::var("FLASHSTORE_TEST_RDMA_MTU")
         .expect("FLASHSTORE_TEST_RDMA_MTU")
@@ -794,7 +1089,7 @@ fn rxe_active_mtu_matches_the_netdev() {
     }
 }
 
-/// `ip addr <op> <addr>/32 dev <netdev>` (root; the test netdev of lab/rdma-spike/rxe-teardown-test.sh).
+/// `ip addr <op> <addr>/32 dev <netdev>` (root; the test netdev of internal/rdma-spike/rxe-teardown-test.sh).
 fn ip_addr(op: &str, addr: std::net::IpAddr, netdev: &str) {
     let st = std::process::Command::new("ip")
         .args(["addr", op, &format!("{addr}/32"), "dev", netdev])
@@ -845,7 +1140,7 @@ fn placeholder_gid_index(b: std::net::IpAddr) -> u32 {
 /// sees the GID gone while the address is away (connects refused: `AddrNotAvailable`) and connects new QPs again
 /// afterwards, at the new index; data flows. Needs root and FLASHSTORE_TEST_RDMA_DEV (the netdev of the address).
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR, FLASHSTORE_TEST_RDMA_DEV (root)"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR, FLASHSTORE_TEST_RDMA_DEV (root)"]
 fn rxe_gid_change_is_followed() {
     let netdev = std::env::var("FLASHSTORE_TEST_RDMA_DEV").expect("FLASHSTORE_TEST_RDMA_DEV");
     let a: std::net::IpAddr = std::env::var("FLASHSTORE_TEST_RDMA_ADDR")
@@ -891,6 +1186,10 @@ fn rxe_gid_change_is_followed() {
     // index: on a device reused by an earlier run, lower slots may be free too, and A would get its old index back
     for k in 0..16u8 {
         let b = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 98 - k, o[2], o[3]));
+        if b == a {
+            // k=0 is A itself: it is away right now, but adding it here would also make the Restore drop remove it.
+            continue;
+        }
         ip_addr("add", b, &netdev);
         restore.1.push(b);
         if placeholder_gid_index(b) >= before {
@@ -945,7 +1244,7 @@ fn wait_last_wqe(rx: &std::sync::mpsc::Receiver<u32>, qpn: u32) {
 /// completion of the QP is in the CQ by then and a poll pass that empties the CQ drains them (slots posted again, counted
 /// as orphans) before `Core::drained` hands the QP out for its destroy; nothing of it arrives afterwards.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_teardown_last_wqe_event_then_cq_drain_then_destroy() {
     let dev = device();
     let (events, last_wqe) = std::sync::mpsc::channel();
@@ -1014,7 +1313,7 @@ fn rxe_teardown_last_wqe_event_then_cq_drain_then_destroy() {
 /// number belong to an older generation of the work-request id: ignored and counted, never applied to the new
 /// connection (no fault, no retired WR of its fresh send queue).
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_completions_of_an_old_qp_never_reach_a_new_one_with_its_number() {
     let dev = device();
     let (mut sc, mut rc, qs, qr) = linked(&dev);
@@ -1130,7 +1429,7 @@ fn retire_written_grant(
 /// The test controls both QPs and receives the ordered end marker; the sender posts no later WRs.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_advertised_window_requires_peer_proof_and_local_cqe() {
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1217,7 +1516,7 @@ fn rxe_advertised_window_requires_peer_proof_and_local_cqe() {
 /// omits WITH_INV. A plain zero-byte SEND is never accepted as a retirement receipt.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_send_with_invalidate_reports_key_or_faults_closed() {
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1271,17 +1570,27 @@ fn rxe_send_with_invalidate_reports_key_or_faults_closed() {
     assert_eq!(keys, vec![local.test_rkey()]);
     // The peer QP is retired before local invalidation/reuse; an invalidation event alone
     // would not establish that no later peer posts can reach a recycled key.
-    drop(sender.detach(sqpn));
+    sender
+        .detach(sqpn)
+        .expect("attached sender")
+        .qp
+        .destroy()
+        .expect("sender QP destroyed");
     local.invalidate(&mut receiver).expect("local retirement");
     wait_window(&mut receiver, &local, WindowState::Retired);
     drop(local.into_unbound().expect("retired window"));
-    drop(receiver.detach(rqpn));
+    receiver
+        .detach(rqpn)
+        .expect("attached receiver")
+        .qp
+        .destroy()
+        .expect("receiver QP destroyed after retiring its window");
 }
 
 /// Actual WRITE reads only the checked source subrange and changes only the bound destination subrange.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_owned_write_source_retained_through_cqe_and_same_qp_send() {
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1352,7 +1661,7 @@ fn rxe_owned_write_source_retained_through_cqe_and_same_qp_send() {
 /// WITH_INV completion is qualified separately and cannot activate production placement.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_owned_write_into_advertised_window_verifies_exact_bytes() {
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1448,7 +1757,7 @@ fn rxe_owned_write_into_advertised_window_verifies_exact_bytes() {
 /// exactly the source bytes. This is the primitive the croit-flashstore-osd PUT uses.
 #[cfg(all(feature = "gpu", feature = "memory-windows"))]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_source_pull_read_delivers_the_source_bytes() {
     let dev = device();
     // `client` holds the READ-only source, `server` is the OSD that reads it.
@@ -1521,7 +1830,7 @@ fn rxe_source_pull_read_delivers_the_source_bytes() {
 
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_placed_read_success_reply_retires_window() {
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1636,11 +1945,12 @@ fn rxe_placed_read_success_reply_retires_window() {
     drop(receiver.detach(rqpn));
 }
 
-/// Abandoning a pending handle must not deregister its last MR reference in CQ progress.
+/// Abandoning a pending handle hands its payload owner to the CQ marker: the source is released by the completion (or by
+/// the QP's destroy), never forgotten and never freed while the HCA may still read it.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
-fn rxe_owned_write_abandoned_handle_retains_source_after_cqe() {
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+fn rxe_owned_write_abandoned_handle_releases_source_with_the_completion() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1660,7 +1970,11 @@ fn rxe_owned_write_abandoned_handle_retains_source_after_cqe() {
         .unwrap();
     assert_eq!(handle.state(), WriteState::Pending);
     drop(handle);
-    assert_eq!(quarantined_write_sources(), before + 1);
+    assert_eq!(
+        quarantined_write_sources(),
+        before,
+        "nothing is forgotten: the CQE still decides"
+    );
     let start = std::time::Instant::now();
     while sender.conns[&sqpn].tx.sq.outstanding() != 0 {
         assert!(
@@ -1669,21 +1983,24 @@ fn rxe_owned_write_abandoned_handle_retains_source_after_cqe() {
         );
         sender.poll(|q, e| assert!(!matches!(e, Event::Fault(_)), "sender {q}: {e:?}"));
     }
-    assert_eq!(quarantined_write_sources(), before + 1);
-    assert_eq!(released.load(Relaxed), 0, "CQ progress retained the source");
+    assert_eq!(
+        released.load(Relaxed),
+        1,
+        "the successful CQE proved the HCA is done with the payload"
+    );
     local.invalidate(&mut receiver).unwrap();
     wait_window(&mut receiver, &local, WindowState::Retired);
     drop(local.into_unbound().unwrap());
     drop(sender);
     drop(receiver);
-    assert_eq!(released.load(Relaxed), 0, "the source stays quarantined");
+    assert_eq!(released.load(Relaxed), 1, "released exactly once");
 }
 
-/// Losing the WRITE CQE cannot return the source or free its registered backing.
+/// Losing the WRITE CQE keeps the source in the QP's retained set: it is released only when that QP's destroy is proven.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
-fn rxe_owned_write_source_is_quarantined_after_cq_loss() {
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+fn rxe_owned_write_source_survives_cq_loss_until_the_destroy() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1705,25 +2022,33 @@ fn rxe_owned_write_source_is_quarantined_after_cq_loss() {
     sender.poll(|_, _| {});
     assert_eq!(handle.state(), WriteState::Failed);
     assert!(handle.into_source().is_err());
-    assert_eq!(quarantined_write_sources(), before + 1);
+    assert_eq!(
+        quarantined_write_sources(),
+        before,
+        "a lost CQE retains the source, it does not quarantine it"
+    );
     assert_eq!(
         released.load(Relaxed),
         0,
         "the lost CQE cannot free DMA backing"
     );
-    // With the sender CQE lost, retire its QP before releasing the remote grant.
+    // With the sender CQE lost, retire its QP before releasing the remote grant: the destroy frees the source.
     let failures = teardown_failures();
     drop(sender);
     assert_eq!(teardown_failures(), failures);
+    assert_eq!(
+        released.load(Relaxed),
+        1,
+        "the proven destroy released the payload"
+    );
     local.invalidate(&mut receiver).unwrap();
     wait_window(&mut receiver, &local, WindowState::Retired);
     drop(local.into_unbound().unwrap());
     drop(receiver);
-    assert_eq!(released.load(Relaxed), 0, "the source remains quarantined");
 }
 
-/// A permanent heap registration keeps mappings alive, not the allocator's
-/// individual payload lease. Both must survive a failed, uncertain WRITE.
+/// A permanent heap registration keeps mappings alive, not the allocator's individual payload lease: both survive a
+/// failed WRITE until the QP's destroy, and a successful one releases the lease with its CQE.
 #[cfg(feature = "memory-windows")]
 fn arena_write_lease(cq_loss: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -1785,16 +2110,20 @@ fn arena_write_lease(cq_loss: bool) {
         assert!(buffer[offset..offset + 4096].iter().all(|b| *b == 0x83));
     }
     drop(receiver);
-    assert_eq!(quarantined_write_sources(), before + u64::from(cq_loss));
+    assert_eq!(
+        quarantined_write_sources(),
+        before,
+        "a retention until the destroy is not a quarantine"
+    );
     if cq_loss {
         assert_eq!(
             released_after_drop, 0,
-            "a failed WRITE must retain its arena extent lease"
+            "a failed WRITE keeps its arena extent lease until the destroy"
         );
         assert_eq!(
             released.load(Relaxed),
-            0,
-            "the uncertain source stays quarantined"
+            1,
+            "the proven destroy released the payload owner"
         );
     } else {
         assert_eq!(
@@ -1807,14 +2136,14 @@ fn arena_write_lease(cq_loss: bool) {
 
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_arena_write_lease_cq_loss_keeps_payload_owner() {
     arena_write_lease(true);
 }
 
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_arena_write_lease_success_releases_payload_owner() {
     arena_write_lease(false);
 }
@@ -1822,7 +2151,7 @@ fn rxe_arena_write_lease_success_releases_payload_owner() {
 /// Rejected WRITE admission returns the exact source; neither wrong bounds nor another PD reaches verbs.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_owned_write_rejects_bounds_and_pd_without_losing_source() {
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -1879,7 +2208,7 @@ fn rxe_owned_write_rejects_bounds_and_pd_without_losing_source() {
 /// Real BIND/LOCAL_INV and byte-exact ordinary SENDs share the same RC SQ; a window stays private across key wrap.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_local_windows_share_send_order_and_recover_original_storage() {
     let dev = device();
     let (mut sc, mut rc, qs, qr) = linked(&dev);
@@ -1930,7 +2259,7 @@ fn rxe_local_windows_share_send_order_and_recover_original_storage() {
 /// Same-PD/exact-range admission preserves original ownership; SQ occupancy is real accepted provider WRs.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_local_windows_validate_pd_bounds_and_queue_room_without_send_credits() {
     let dev = device();
     let (mut sc, mut rc) = (
@@ -2041,7 +2370,7 @@ fn rxe_local_windows_validate_pd_bounds_and_queue_room_without_send_credits() {
 /// Lost CQEs and SQ drain never grant ownership return; abandoning a bound handle retains its registration.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_local_windows_quarantine_after_lost_completion_and_qp_detach() {
     for lose_cqe in [true, false] {
         let dev = device();
@@ -2080,7 +2409,7 @@ fn rxe_local_windows_quarantine_after_lost_completion_and_qp_detach() {
 
 /// Even without a source MR, an uncertain QP destroy retains the device/PD whose provider QP may still exist.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_qp_uncertain_destroy_retains_device_without_send_sources() {
     let dev = device();
     let core = Core::new(&dev, cfg()).unwrap();
@@ -2149,7 +2478,7 @@ fn cq_capacity_covers_every_session_sq_and_rejects_overflow() {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_core_fits_actual_provider_cq_capacity() {
     let dev = device();
     let cfg = CoreCfg {
@@ -2174,7 +2503,7 @@ fn rxe_core_fits_actual_provider_cq_capacity() {
 /// record; the link must report `placement_fault` (the client retains its window).
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_placed_readwrite_qp_loss_faults_without_terminal_record() {
     let dev = device();
     let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
@@ -2222,16 +2551,28 @@ fn rxe_placed_readwrite_qp_loss_faults_without_terminal_record() {
         owner.finish_cancel().is_err(),
         "a failed CQE cannot prove peer retirement"
     );
-    drop(sender.detach(sqpn));
-    drop(receiver.detach(rqpn));
+    sender
+        .detach(sqpn)
+        .expect("attached sender")
+        .qp
+        .destroy()
+        .expect("sender QP destroyed after the lost CQ");
+    receiver.abandon_published_window(grant, None);
+    receiver
+        .detach(rqpn)
+        .expect("attached receiver")
+        .qp
+        .destroy()
+        .expect("receiver QP destroyed after retiring its window");
 }
 
 /// The targeted lab fault cannot fire on rejected admission. Its successful
 /// transition proves an accepted WRITE on the affected QP, and that WRITE's
-/// ownership remains failed/retained rather than producing a success receipt.
+/// ownership remains failed/retained (released by the proven destroy) rather than
+/// producing a success receipt.
 #[cfg(all(feature = "memory-windows", feature = "fault-inject"))]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_accepted_write_fault_preserves_source_and_counts_exact_qp_transition() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let dev = device();
@@ -2280,14 +2621,14 @@ fn rxe_accepted_write_fault_preserves_source_and_counts_exact_qp_transition() {
         (0, before.1 + 1, before.2)
     );
     assert_eq!(handle.state(), WriteState::Failed);
-    assert_eq!(quarantined_write_sources(), retained + 1);
-    let handle = handle.into_source().unwrap_err();
-    drop(handle);
     assert_eq!(
         quarantined_write_sources(),
-        retained + 1,
-        "failure and drop share one quarantine mark"
+        retained,
+        "the failed source waits for its QP, it is not quarantined"
     );
+    let handle = handle.into_source().unwrap_err();
+    drop(handle);
+    assert_eq!(quarantined_write_sources(), retained);
     assert_eq!(
         released.load(Relaxed),
         0,
@@ -2300,15 +2641,132 @@ fn rxe_accepted_write_fault_preserves_source_and_counts_exact_qp_transition() {
         }
     });
     assert!(faulted, "accepted-WR fault must reach the owning link");
-    // No destination CPU access or reuse follows this uncertain peer failure.
-    drop(sender.detach(sqpn));
-    drop(receiver.detach(rqpn));
-    drop(grant);
+    // No destination CPU access or reuse follows this uncertain peer failure; the proven QP destroy releases the source.
+    sender
+        .detach(sqpn)
+        .expect("attached sender")
+        .qp
+        .destroy()
+        .expect("sender QP destroyed; it released the failed source");
     assert_eq!(
         released.load(Relaxed),
-        0,
-        "QP teardown cannot release the uncertain source"
+        1,
+        "the proven destroy released the failed source"
     );
+    receiver.abandon_published_window(grant, None);
+    receiver
+        .detach(rqpn)
+        .expect("attached receiver")
+        .qp
+        .destroy()
+        .expect("receiver QP destroyed after retiring its window");
+    assert_eq!(quarantined_write_sources(), retained);
+}
+
+/// A faulted placement WRITE keeps its payload in the QP's retained set: the owner going away does not free it, the
+/// proven destroy does. An uncertain teardown (test hook: the destroy reports a failure) keeps it for good instead, and
+/// counts it as quarantined.
+#[cfg(all(feature = "memory-windows", feature = "fault-inject"))]
+fn placement_write_fault_retains_source_until_destroy(uncertain: bool) {
+    struct ArcLease(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for ArcLease {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let dev = device();
+    let (mut sender, mut receiver, sqpn, rqpn) = linked(&dev);
+    let (window, range) = window(&dev);
+    let local = receiver.bind_window(rqpn, window, range).unwrap();
+    wait_window(&mut receiver, &local, WindowState::Bound);
+    let grant = local
+        .advertise(
+            &receiver,
+            WindowAttempt {
+                connection: 5,
+                tid: 6,
+                retry: 0,
+            },
+        )
+        .unwrap();
+    // SAFETY: the test retains the authenticated peer's exact grant on this QP.
+    let target = unsafe {
+        RemoteWriteTarget::from_raw_parts(range.address(), range.length(), grant.descriptor().rkey)
+    }
+    .unwrap();
+    let payload = Arc::new(vec![0xa5u8; 4096]);
+    let weak = Arc::downgrade(&payload);
+    let source = WriteSource::register(&dev, Bytes::from_owner(ArcLease(payload.clone()))).unwrap();
+    drop(payload);
+    let source_range = source.range();
+    let before = quarantined_write_sources();
+    crate::fault::arm_write_qp_err(1);
+    let handle = sender.write(sqpn, source, source_range, target).unwrap();
+    assert_eq!(handle.state(), WriteState::Failed);
+    let handle = handle.into_source().unwrap_err();
+    drop(handle);
+    assert!(
+        weak.upgrade().is_some(),
+        "the failed WRITE keeps the payload"
+    );
+    assert_eq!(
+        quarantined_write_sources(),
+        before,
+        "a retention until the destroy is not a quarantine"
+    );
+    let mut faulted = false;
+    sender.poll(|q, e| {
+        if q == sqpn && matches!(e, Event::Fault(_)) {
+            faulted = true;
+        }
+    });
+    assert!(faulted, "the fault reaches the owning link");
+    let mut detached = sender.detach(sqpn).expect("detach");
+    if uncertain {
+        // test hook: the destroy reports a failure, its ownership proof is uncertain
+        detached.qp.destroy_error = Some(5);
+        assert_eq!(
+            detached.qp.destroy().unwrap_err().raw_os_error(),
+            Some(5),
+            "an uncertain destroy is returned, not printed from Drop"
+        );
+    } else {
+        detached.qp.destroy().expect("proven destroy");
+    }
+    if uncertain {
+        assert!(
+            weak.upgrade().is_some(),
+            "an uncertain teardown keeps the source for good"
+        );
+        assert_eq!(quarantined_write_sources(), before + 1);
+    } else {
+        assert!(
+            weak.upgrade().is_none(),
+            "the proven destroy released the payload owner"
+        );
+        assert_eq!(quarantined_write_sources(), before);
+    }
+    receiver.abandon_published_window(grant, None);
+    receiver
+        .detach(rqpn)
+        .expect("attached receiver")
+        .qp
+        .destroy()
+        .expect("receiver QP destroyed after retiring its window");
+}
+
+#[cfg(all(feature = "memory-windows", feature = "fault-inject"))]
+#[test]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+fn rxe_placement_write_fault_releases_source_after_the_destroy() {
+    placement_write_fault_retains_source_until_destroy(false);
+}
+
+#[cfg(all(feature = "memory-windows", feature = "fault-inject"))]
+#[test]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+fn rxe_placement_write_fault_quarantines_source_on_uncertain_teardown() {
+    placement_write_fault_retains_source_until_destroy(true);
 }
 
 /// SQ backpressure: a queue-full admission pauses the attempt; the rejected piece
@@ -2316,7 +2774,7 @@ fn rxe_accepted_write_fault_preserves_source_and_counts_exact_qp_transition() {
 /// resumes and completes once the CQEs free SQ room.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_placed_readwrite_sq_backpressure_keeps_every_source() {
     let before = (quarantined_windows(), teardown_failures(), leaked_cores());
     let dev = device();
@@ -2452,7 +2910,7 @@ fn rxe_placed_readwrite_sq_backpressure_keeps_every_source() {
 /// independently; neither overwrites the other's terminal state.
 #[cfg(feature = "memory-windows")]
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn rxe_placed_readwrite_parallel_attempts_complete_independently() {
     let before = (quarantined_windows(), teardown_failures(), leaked_cores());
     let dev = device();

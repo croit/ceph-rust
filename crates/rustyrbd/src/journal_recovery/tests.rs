@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Journal recovery tests and the crash matrix (journaling S5) over
@@ -27,8 +27,8 @@ impl JournalClock for FixedClock {
         Duration::ZERO
     }
 
-    fn timestamp(&self) -> (u32, u32) {
-        (1, 2)
+    fn timestamp(&self) -> denc::types::Time {
+        denc::types::Time::new(1, 2)
     }
 }
 
@@ -687,21 +687,21 @@ fn scenarios() -> Vec<Scenario> {
             ..base.clone()
         },
         Scenario {
-            // A CAW event larger than the maximum append size: split into
-            // sub-range records that each fit the object.
-            name: "CAW over max append",
+            // A CAW record larger than the maximum payload: one record that
+            // fits the 4 KiB journal object (81 + 2 * 2000 bytes).
+            name: "CAW over max payload",
             order: 12,
             width: 2,
             max_payload: 1024,
             requests: vec![
                 Req::Write {
                     offset: 0,
-                    data: pattern(20, 3000),
+                    data: pattern(20, 2000),
                 },
                 Req::Caw {
                     offset: 0,
-                    compare: pattern(20, 3000),
-                    data: pattern(21, 3000),
+                    compare: pattern(20, 2000),
+                    data: pattern(21, 2000),
                 },
                 Req::Write {
                     offset: 1000,
@@ -1108,10 +1108,11 @@ fn write_events_bound_event_payloads() {
 }
 
 #[test]
-fn caw_larger_than_max_append_splits_and_replays_in_order() {
-    // 4 KiB objects, 1 KiB maximum append: a 3000-byte CAW becomes 7
-    // sub-range entries of at most (1024 - 60) / 2 = 482 bytes each.
-    let mut backend = fresh_backend(12, 2, 8);
+fn compare_and_write_beyond_max_payload_is_one_record_and_replays() {
+    // 16 KiB journal objects, 1 KiB maximum append: the 3000-byte
+    // compare-and-write is one record (6081 bytes) even though it exceeds the
+    // payload bound, which splits plain writes only.
+    let mut backend = fresh_backend(14, 2, 8);
     let mut image = MemImage::new(8192);
     let mut writer = recover(
         &mut backend,
@@ -1120,8 +1121,6 @@ fn caw_larger_than_max_append_splits_and_replays_in_order() {
         FixedClock,
     )
     .unwrap();
-    let chunk = writer.compare_and_write_chunk_len() as usize;
-    assert_eq!(chunk, 482);
     assert!(writer.max_append_size() < 3000);
     let zeros = vec![0u8; 3000];
     let data = pattern(1, 3000);
@@ -1133,10 +1132,9 @@ fn caw_larger_than_max_append_splits_and_replays_in_order() {
             replacement,
         }
     }
-    // Appended, crash before the data write: replay applies every sub-range
-    // in order.
+    // Appended, crash before the data write: replay applies the one record.
     let _ticket = writer.append(&backend, &[caw(&zeros, &data)]).unwrap();
-    assert_eq!(writer.next_tid(), 7, "seven sub-range records");
+    assert_eq!(writer.next_tid(), 1, "one record");
     drop(writer);
     let mut writer = recover(
         &mut backend,
@@ -1146,14 +1144,13 @@ fn caw_larger_than_max_append_splits_and_replays_in_order() {
     )
     .unwrap();
     assert_eq!(image.read(100, 3000), data);
-    assert_eq!(writer.next_tid(), 7);
-    // The first three sub-ranges match and are replaced; the fourth starts
-    // in the matching half and continues into the mismatching zeros, so it
-    // and every later sub-range stay unchanged.
+    assert_eq!(writer.next_tid(), 1);
+    // The comparison matches the first 1500 bytes and not the rest: the one
+    // record's comparison fails, so no byte is replaced.
     let half = [&data[..1500], &zeros[..1500]].concat();
     let other = pattern(2, 3000);
     let _ticket = writer.append(&backend, &[caw(&half, &other)]).unwrap();
-    assert_eq!(writer.next_tid(), 14, "seven more sub-range records");
+    assert_eq!(writer.next_tid(), 2, "one more record");
     drop(writer);
     let mut writer = recover(
         &mut backend,
@@ -1162,10 +1159,8 @@ fn caw_larger_than_max_append_splits_and_replays_in_order() {
         FixedClock,
     )
     .unwrap();
-    let mut expected = other[..3 * chunk].to_vec();
-    expected.extend_from_slice(&data[3 * chunk..]);
-    assert_eq!(image.read(100, 3000), expected);
-    assert_eq!(writer.next_tid(), 14);
+    assert_eq!(image.read(100, 3000), data);
+    assert_eq!(writer.next_tid(), 2);
     // An inconsistent compare-and-write is refused before anything is
     // assigned.
     let short = &other[..2999];
@@ -1173,7 +1168,113 @@ fn caw_larger_than_max_append_splits_and_replays_in_order() {
         writer.append(&backend, &[caw(&other, short)]).err(),
         Some(EINVAL)
     );
-    assert_eq!(writer.next_tid(), 14);
+    assert_eq!(writer.next_tid(), 2);
+}
+
+#[test]
+fn compare_and_write_writes_nothing_when_its_final_chunk_mismatches() {
+    // The default journal geometry (16 MiB objects, 16 KiB payload): a 16 KiB
+    // compare-and-write is one record and its comparison is decided once.
+    let mut backend = fresh_backend(24, 2, 8);
+    let mut image = MemImage::new(64 * 1024);
+    let mut writer = recover(
+        &mut backend,
+        &mut image,
+        config(Duration::from_secs(3600), 16384),
+        FixedClock,
+    )
+    .unwrap();
+    let original = pattern(1, 16 * 1024);
+    image.write(4096, &original).unwrap();
+    // The comparison matches every chunk but the last one.
+    let mut compare = original.clone();
+    *compare.last_mut().unwrap() ^= 0xff;
+    let replacement = pattern(2, 16 * 1024);
+    let _ticket = writer
+        .append(
+            &backend,
+            &[JournalEvent::CompareAndWrite {
+                offset: 4096,
+                length: 16 * 1024,
+                compare: &compare,
+                replacement: &replacement,
+            }],
+        )
+        .unwrap();
+    drop(writer);
+    // Crash between the journal append and the data dispatch: replay must
+    // apply nothing, not even the chunks that matched.
+    let writer = recover(
+        &mut backend,
+        &mut image,
+        config(Duration::from_secs(3600), 16384),
+        FixedClock,
+    )
+    .unwrap();
+    assert_eq!(image.read(4096, 16 * 1024), original);
+    assert_eq!(writer.next_tid(), 1, "one record");
+}
+
+#[test]
+fn back_to_back_compare_and_writes_replay_independently() {
+    // 16324 bytes is the largest compare-and-write the old single-record
+    // limit allowed (16384 - 60), so it used to end exactly on a full chunk.
+    // The second request is contiguous with it: each record keeps its own
+    // comparison, so the matching second request is applied while the
+    // mismatching first one writes nothing.
+    let mut backend = fresh_backend(24, 2, 8);
+    let mut image = MemImage::new(64 * 1024);
+    let mut writer = recover(
+        &mut backend,
+        &mut image,
+        config(Duration::from_secs(3600), 16384),
+        FixedClock,
+    )
+    .unwrap();
+    let first_len = 16324usize;
+    let second_len = 8162usize;
+    let original = pattern(1, first_len + second_len);
+    image.write(0, &original).unwrap();
+    let mut compare = original[..first_len].to_vec();
+    *compare.last_mut().unwrap() ^= 0xff;
+    let first_replacement = pattern(2, first_len);
+    let second_compare = original[first_len..].to_vec();
+    let second_replacement = pattern(3, second_len);
+    let _first = writer
+        .append(
+            &backend,
+            &[JournalEvent::CompareAndWrite {
+                offset: 0,
+                length: first_len as u64,
+                compare: &compare,
+                replacement: &first_replacement,
+            }],
+        )
+        .unwrap();
+    let _second = writer
+        .append(
+            &backend,
+            &[JournalEvent::CompareAndWrite {
+                offset: first_len as u64,
+                length: second_len as u64,
+                compare: &second_compare,
+                replacement: &second_replacement,
+            }],
+        )
+        .unwrap();
+    assert_eq!(writer.next_tid(), 2, "one record each");
+    drop(writer);
+    let writer = recover(
+        &mut backend,
+        &mut image,
+        config(Duration::from_secs(3600), 16384),
+        FixedClock,
+    )
+    .unwrap();
+    let mut expected = original[..first_len].to_vec();
+    expected.extend_from_slice(&second_replacement);
+    assert_eq!(image.read(0, (first_len + second_len) as u64), expected);
+    assert_eq!(writer.next_tid(), 2);
 }
 
 #[test]

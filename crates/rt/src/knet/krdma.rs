@@ -443,6 +443,23 @@ pub unsafe fn start(
     zero_copy: Option<&[(u64, u64)]>,
     source_pull: bool,
 ) -> Result<(Hub, Vec<Option<KRdma>>), String> {
+    // adr 0809: no artifact links rdma-core; the host's libibverbs.so.1 is resolved at the first device use. Without it
+    // (or below the table's floor) no device is usable: one line with the install fix, then every connection stays TCP,
+    // exactly as on a host without a RoCE port. Never a start failure.
+    if let Some(reason) = ::rdma::library::failure() {
+        eprintln!("{}", ::rdma::library::off_line(&reason));
+        return Ok((
+            Hub {
+                _controls: Vec::new(),
+                setup: Setup {
+                    max_sessions,
+                    unusable: Vec::new(),
+                    reads: false,
+                },
+            },
+            (0..cores).map(|_| None).collect(),
+        ));
+    }
     let mut seen: Vec<Ipv4Addr> = Vec::new();
     for &ip in addrs {
         if !seen.contains(&ip) {
@@ -667,25 +684,29 @@ impl<const N: usize> KNet<N> {
     /// and the peer is another host. A peer on this host stays TCP: its RDMA traffic would loop through the NIC (a QP pair
     /// on one device), where it takes receive buffers and PCIe bandwidth of the port from the real inbound traffic and
     /// makes the NIC drop that (doc/perf/rdma-size3-20261021.md), while the kernel's loopback TCP is a memory copy.
-    pub(super) fn rdma_candidate(&self, conn: u64) -> Option<(u32, &super::Conn)> {
+    pub(super) fn rdma_candidate(&mut self, conn: u64) -> Option<u32> {
         let &slot = self.by_id.get(&conn)?;
         let c = self.slots[slot as usize].as_ref()?;
-        let eligible = !(c.dying
+        let plain = !(c.dying
             || c.dialing
             || !c.rdma.carrier.is_tcp()
             || c.rdma.plane.is_some()
-            || c.local_peer
             // the zcrx receive delivers this stream (adr 0464): no carrier switch
             || c.zrx);
-        eligible.then_some((slot, c))
+        if !plain {
+            return None;
+        }
+        // the peer's locality (an interface dump until resolved) is read only once an upgrade is otherwise possible
+        (!self.local_peer(slot)).then_some(slot)
     }
 
     /// The connection a command can start an upgrade on ([`KNet::rdma_candidate`]) with its plane and TCP peer address.
-    fn rdma_target(&self, r: &KRdma, conn: u64) -> Option<(u32, usize, Ipv4Addr)> {
-        let (slot, c) = self.rdma_candidate(conn)?;
-        let pi = r.plane_of(local_v4(c.fd)?)?;
+    fn rdma_target(&mut self, r: &KRdma, conn: u64) -> Option<(u32, usize, Ipv4Addr)> {
+        let slot = self.rdma_candidate(conn)?;
+        let fd = self.slots[slot as usize].as_ref()?.fd;
+        let pi = r.plane_of(local_v4(fd)?)?;
         // RDMA upgrades stay IPv4 (adr 0659-ip-address-families open question: GID by peer family)
-        let ip = peer_v4(c.fd)?;
+        let ip = peer_v4(fd)?;
         Some((slot, pi, ip))
     }
 
@@ -991,15 +1012,16 @@ impl<const N: usize> KNet<N> {
             owner.recycle().expect("new owner has no posted WRITEs");
             (owner, VecDeque::new())
         });
-        // Unbounded poll_output_chunks prepares and drains all currently eligible
+        // Unbounded poll_output_into prepares and drains all currently eligible
         // older output. The messenger holds later ordinary messages for placement.
         // Freeze the prefix now; subsequent output must not extend this boundary.
         prefix.append(&mut c.out);
-        prefix.extend(d.poll_output_chunks(conn));
+        d.poll_output_into(conn, &mut prefix);
         match owner.prepare(&p.core, grant, qpn, pieces, len) {
             Err(error) => {
-                // The reply cannot be placed (source pieces outside the registered arena, a length that does not
-                // match, or an owner that is not reusable): say why, then retire the grant with an error reply.
+                // The reply cannot be placed (a piece list or length that does not match the descriptor, or an
+                // owner that is not reusable): say why, then retire the grant with an error reply. A piece outside
+                // the registered arena is not a refusal: the WRITE stages it through the send arena.
                 eprintln!(
                     "knet: rdma: conn {conn:#x}: placement preflight refused: {}",
                     error.error
@@ -1481,7 +1503,7 @@ impl<const N: usize> KNet<N> {
         if !c.rdma.fencing {
             loop {
                 if c.out.is_empty() {
-                    c.out.extend(d.poll_output_chunks(c.id));
+                    d.poll_output_into(c.id, &mut c.out);
                     if c.out.is_empty() {
                         break;
                     }
@@ -1621,7 +1643,7 @@ mod tests {
     /// The early fatal startup error of the multi-core launcher: the planes were started, no core ever polled them, and
     /// everything is dropped (planes first, then the hub).
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn started_planes_drop_unused() {
         let before = ::rdma::verbs::teardown_failures();
         let leaked = ::rdma::verbs::leaked_cores();
@@ -1646,7 +1668,7 @@ mod tests {
     /// A core that ends before it ever polled (its mount failed): each plane is dropped on its own thread while the control
     /// thread is still filling the QP pools, the hub afterwards.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn started_planes_drop_on_their_threads() {
         let before = ::rdma::verbs::teardown_failures();
         let leaked = ::rdma::verbs::leaked_cores();

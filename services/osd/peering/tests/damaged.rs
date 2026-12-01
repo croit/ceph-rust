@@ -4,11 +4,13 @@
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! A damaged local object is "missing locally" (adr 0065, oq 10): the primary pulls it from a healthy peer, a replica
-//! marks it missing and the primary pushes it after the next peering, all copies damaged = unfound (no data is
-//! invented), classic stand-in peers see nothing they would abort on.
+//! marks it missing and the primary pushes the recovered version back in the same interval (a replica that answers the
+//! pull blank), all copies damaged = unfound (no data is invented), classic stand-in peers see nothing they would abort on.
 mod common;
 use common::*;
 use denc::types::Eversion;
+use peering::Body;
+use replwire::ReplMsg;
 
 const POOL: u64 = 1;
 
@@ -158,8 +160,9 @@ fn damage_of_an_object_older_than_the_log_uses_the_peers_version() {
     );
 }
 
-/// The replica we pull from is damaged too: it answers "not here", marks the object missing itself, the primary
-/// takes the third copy; after the next peering the primary pushes the object to the damaged replica.
+/// The replica we pull from is damaged too: it answers "not here", marks the object missing itself, and the primary
+/// takes the third copy and pushes the recovered version back to the damaged replica (adr 0065 am. 3). The repair and
+/// the cleared mark are durable: a restart of the replica changes nothing.
 #[test]
 fn damaged_replica_is_pushed_by_the_primary() {
     let (mut s, prim, reps) = setup(203, false);
@@ -168,22 +171,69 @@ fn damaged_replica_is_pushed_by_the_primary() {
     damage(&mut s, prim, "x");
     damage(&mut s, b, "x");
     assert!(hit(&mut s, prim, "x", None));
-    s.run_until(60_000 * MS, "primary repaired", |s| {
-        healthy(s, prim, "x", b"payload-x")
+    s.run_until(60_000 * MS, "both copies repaired", |s| {
+        healthy(s, prim, "x", b"payload-x") && healthy(s, b, "x", b"payload-x")
     });
     s.run_for(2_000 * MS);
-    assert!(
-        s.pg(b, pg).unwrap().missing().contains(&hobj(POOL, "x")),
-        "the damaged replica remembers it as missing"
-    );
-    // the primary learns of the replica's missing set at the next peering and pushes
+    assert_eq!(s.pg(b, pg).unwrap().shards_repaired(), 1, "pushed back");
     s.kill(b);
     s.run_for(1_000 * MS);
     s.restart(b);
-    s.run_until(120_000 * MS, "replica repaired", |s| {
+    s.run_until(120_000 * MS, "replica repaired after the restart", |s| {
         healthy(s, b, "x", b"payload-x") && s.pool_clean(POOL)
     });
     assert!(s.pg(b, pg).unwrap().missing().is_empty());
+    s.assert_persisted_consistent();
+}
+
+/// The primary's and one replica's copy are damaged, the replica cannot serve the pull (blank answer): the primary
+/// repairs its own copy from the third one and pushes the recovered version to that replica in the same interval. No
+/// map change and no second peering (adr 0065 am. 3).
+#[test]
+fn damaged_primary_and_replica_are_both_restored_in_one_interval() {
+    let (mut s, prim, reps) = setup(213, false);
+    let pg = spg(POOL, 0);
+    let b = reps[0]; // first pull source: it answers "not here"
+    damage(&mut s, prim, "x");
+    damage(&mut s, b, "x");
+    let epoch = s.epoch();
+    let interval = (
+        s.pg(prim, pg).unwrap().last_peering_reset(),
+        s.pg(b, pg).unwrap().last_peering_reset(),
+    );
+    assert!(hit(&mut s, prim, "x", None), "op must wait for the repair");
+    s.run_until(60_000 * MS, "both damaged copies repaired", |s| {
+        healthy(s, prim, "x", b"payload-x")
+            && healthy(s, b, "x", b"payload-x")
+            && s.pg(b, pg).is_some_and(|p| p.missing().is_empty())
+            && s.pool_clean(POOL)
+    });
+    // the repair ran in the interval it started in: no map change, no new peering
+    assert_eq!(s.epoch(), epoch, "no map change");
+    assert_eq!(
+        s.pg(prim, pg).unwrap().last_peering_reset(),
+        interval.0,
+        "no new peering on the primary"
+    );
+    assert_eq!(
+        s.pg(b, pg).unwrap().last_peering_reset(),
+        interval.1,
+        "no new peering on the replica"
+    );
+    let p = s.pg(prim, pg).unwrap();
+    assert!(p.missing().is_empty());
+    assert!(!p.read_blocked(&hobj(POOL, "x")));
+    assert_eq!(p.shards_repaired(), 1);
+    assert!(
+        healthy(&s, reps[1], "x", b"payload-x"),
+        "third copy untouched"
+    );
+    assert!(healthy(&s, prim, "y", b"payload-y"));
+    assert!(
+        s.classic_violations().is_empty(),
+        "{:?}",
+        s.classic_violations()
+    );
     s.assert_persisted_consistent();
 }
 
@@ -259,6 +309,110 @@ fn damage_during_backfill_is_repaired_first() {
     s.assert_persisted_consistent();
 }
 
+/// A media failure on the NEXT chunk of an object the backfill is pushing is a damaged local copy too (adr 0065): the
+/// batch is cancelled, our copy is pulled from a healthy peer and the backfill completes behind that repair — never
+/// by waiting for `osd_backfill_retry_interval`.
+#[test]
+fn backfill_push_continuation_media_failure_repairs_and_resumes() {
+    let mut s = cluster_cfg(208, &[0, 1, 2], POOL, 3, 2, 1, |c| {
+        small_logs(c);
+        c.recovery_max_chunk = 4096; // the victim takes three payload chunks
+    });
+    let pg = spg(POOL, 0);
+    let data = vec![0x5a; 3 * 4096];
+    let oid = hobj(POOL, "chunked");
+    let mut t = vec![];
+    for i in 0..8 {
+        t.push(s.write_obj(POOL, 0, &format!("a{i}"), b"a").unwrap());
+    }
+    s.wait_writes(&t, pg);
+    s.run_for(1_000 * MS);
+    let prim = s.primary_of(pg.pgid);
+    let target = *s.acting_of(pg.pgid).last().unwrap();
+    s.kill(target);
+    s.run_for(300 * MS);
+    // The target must lack the victim. Writing it before killing the target leaves equal-version copies that the
+    // digest comparison correctly skips, so no push continuation (and no damage repair) would ever run.
+    let mut t = vec![s.write_obj(POOL, 0, "chunked", &data).unwrap()];
+    for i in 0..40 {
+        t.push(s.write_obj(POOL, 0, &format!("b{i}"), b"b").unwrap());
+        s.run_for(MS / 2);
+    }
+    s.wait_writes(&t, pg);
+    assert!(!s.nodes[&target].store.objects(pg).contains_key(&oid));
+    assert!(
+        s.pg(prim, pg).unwrap().log().entry_for(&oid).is_none(),
+        "the victim must be older than the log so the target needs backfill"
+    );
+    s.nodes.get_mut(&prim).unwrap().set.take_notices();
+    // the second chunk of the victim's push fails like a media error
+    *s.nodes
+        .get_mut(&prim)
+        .unwrap()
+        .store
+        .push_continue_error
+        .borrow_mut() = Some((hobj(POOL, "chunked"), peering::StoreReadError::Corrupt));
+    s.capture = true;
+    s.restart(target);
+    s.run_until(240_000 * MS, "continuation media failure reached", |s| {
+        s.nodes[&prim].store.push_continue_error.borrow().is_none()
+    });
+    let p = s.pg(prim, pg).unwrap();
+    assert!(p.missing().contains(&oid), "the failed chunk starts a pull");
+    assert!(
+        p.damaged().any(|o| *o == oid),
+        "the repair is damage repair"
+    );
+    assert_eq!(p.shards_repaired(), 0, "the pull has not completed yet");
+    s.run_until(240_000 * MS, "repaired and backfilled", |s| {
+        healthy(s, prim, "chunked", &data)
+            && healthy(s, target, "chunked", &data)
+            && s.pool_clean(POOL)
+    });
+    let p = s.pg(prim, pg).unwrap();
+    assert!(p.missing().is_empty());
+    assert!(
+        !p.state_string().contains("backfill_unfound"),
+        "{}",
+        p.state_string()
+    );
+    assert_eq!(p.shards_repaired(), 1, "found while pushing the next chunk");
+    let notes = s
+        .nodes
+        .get_mut(&prim)
+        .unwrap()
+        .set
+        .take_notices()
+        .join("\n");
+    assert!(!notes.contains("retry in"), "{notes}");
+    assert!(!notes.contains("continuation failed"), "{notes}");
+    // the victim went to the backfill target, whose push continuation then failed
+    let pushed_to_target = s.captured.iter().any(|(from, to, b)| {
+        *from == prim
+            && *to == target
+            && matches!(b, Body::Repl(ReplMsg::Push(m))
+                if m.pushes.iter().any(|p| p.soid == hobj(POOL, "chunked")))
+    });
+    assert!(
+        pushed_to_target,
+        "the victim was never pushed to the backfill target"
+    );
+    // the repair pulled our copy from the healthy replica instead of retrying the broken chunk
+    let pulled = s.captured.iter().any(|(from, to, b)| {
+        *from == prim
+            && *to != prim
+            && *to != target
+            && matches!(b, Body::Repl(ReplMsg::Pull(m))
+                if m.pulls.iter().any(|p| p.soid == hobj(POOL, "chunked")))
+    });
+    assert!(pulled, "no repair pull of the victim");
+    assert!(
+        s.nodes[&prim].store.push_continue_error.borrow().is_none(),
+        "the failing continuation chunk was never built"
+    );
+    s.assert_persisted_consistent();
+}
+
 /// The scrub's SnapMapper check no longer degrades silently when it cannot read: error counter + operator note.
 #[test]
 fn snapmap_check_read_failure_is_counted() {
@@ -319,7 +473,7 @@ fn crash_after_the_mark_still_repairs() {
 }
 
 /// A damaged replica copy of an object older than the log (need 0'1 in the replica's missing set) is pushed by the
-/// primary after the next peering.
+/// primary with its current version in the same interval (adr 0065 am. 3).
 #[test]
 fn damaged_replica_older_than_the_log_is_pushed() {
     let (mut s, prim, reps) = setup(210, true);
@@ -328,15 +482,15 @@ fn damaged_replica_older_than_the_log_is_pushed() {
     damage(&mut s, prim, "x");
     damage(&mut s, b, "x");
     assert!(hit(&mut s, prim, "x", None));
-    s.run_until(60_000 * MS, "primary repaired", |s| {
-        healthy(s, prim, "x", b"payload-x")
+    s.run_until(60_000 * MS, "both copies repaired", |s| {
+        healthy(s, prim, "x", b"payload-x") && healthy(s, b, "x", b"payload-x")
     });
+    assert!(s.pg(b, pg).unwrap().missing().is_empty());
     s.run_for(2_000 * MS);
-    assert!(s.pg(b, pg).unwrap().missing().contains(&hobj(POOL, "x")));
     s.kill(b);
     s.run_for(1_000 * MS);
     s.restart(b);
-    s.run_until(120_000 * MS, "replica repaired", |s| {
+    s.run_until(120_000 * MS, "replica repaired after the restart", |s| {
         healthy(s, b, "x", b"payload-x") && s.pool_clean(POOL)
     });
     s.assert_persisted_consistent();

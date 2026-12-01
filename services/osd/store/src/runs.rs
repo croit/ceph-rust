@@ -23,7 +23,9 @@
 //! the run stays (ring liveness when merges cannot keep up).
 
 use crate::fx::FxHasher;
-use crate::obj::keys::{S_OMAP, T_OMAP, onode_id_of};
+use crate::obj::keys::{
+    OMAP_PREFIX_LEN as OPFX, OmapId, T_OMAP, omap_key_arr as key_lo, parse_omap_key,
+};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hasher;
@@ -32,8 +34,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Entry header: key length u16, value length u32.
 const EHDR: usize = 6;
-/// WAL op header of a run: tag u8, order lsn u64, id u64, entries u32, bytes u32.
-pub const RUN_OP_HDR: usize = 25;
+/// WAL op header of a run: tag u8, order lsn u64, id [u8; 20], entries u32, bytes u32.
+pub const RUN_OP_HDR: usize = 1 + 8 + OmapId::LEN + 4 + 4;
 /// Largest entry buffer of a run: entries are addressed by u32 offsets and the WAL op logs the byte count as u32
 /// (review 2026-11-03 #9). Admission keeps every run within it: a larger client batch takes the tree path (stage
 /// `run_ok`), a compaction whose inputs sum above it is not planned (its output is at most their bytes), a re-log is a
@@ -57,23 +59,9 @@ const BLOOM_K: u32 = 7;
 
 /// Object id of an omap tree key (`None`: not an omap key).
 #[inline]
-pub fn omap_id(k: &[u8]) -> Option<u64> {
-    (k.len() >= OPFX && k[0] == T_OMAP && k[OPFX - 1] == S_OMAP)
-        .then(|| onode_id_of(k))
-        .flatten()
+pub fn omap_id(k: &[u8]) -> Option<OmapId> {
+    parse_omap_key(k).map(|(id, _)| id)
 }
-
-/// Smallest omap tree key of object `id`: `obj::keys::omap_key(id, b"")` as an array (no allocation).
-fn key_lo(id: u64) -> [u8; OPFX] {
-    let mut k = [0u8; OPFX];
-    k[0] = T_OMAP;
-    k[1..9].copy_from_slice(&id.to_be_bytes());
-    k[9] = S_OMAP;
-    k
-}
-
-/// Bytes every omap tree key of one object starts with: tag, object id, sub-tag ([`key_lo`]).
-const OPFX: usize = 10;
 
 /// Hash of a run key for the bloom of its run: the keys of a run share the object prefix, so only the rest is hashed.
 #[inline]
@@ -153,7 +141,7 @@ impl Bloom {
 /// bloom are derived (built once by the stage or the WAL decoder) and shared by clones.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RunBlob {
-    id: u64,
+    id: OmapId,
     /// Order lsn of a re-logged run; 0: a new run (its order is its record's lsn).
     ord: u64,
     buf: Bytes,
@@ -212,7 +200,7 @@ impl std::fmt::Debug for RunBlob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RunBlob(id {}, ord {}, {} entries, {} B)",
+            "RunBlob(id {:?}, ord {}, {} entries, {} B)",
             self.id,
             self.ord,
             self.len(),
@@ -407,7 +395,7 @@ impl RunBuilder {
     }
     /// The run of object `id` (keys must be its omap keys, strictly ascending: checked in debug builds); `None` when
     /// every entry was removed.
-    pub fn finish(self, id: u64) -> Option<RunBlob> {
+    pub fn finish(self, id: OmapId) -> Option<RunBlob> {
         if self.is_empty() {
             return None;
         }
@@ -428,11 +416,11 @@ impl RunBuilder {
         Some(me.seal(id, bloom))
     }
     /// The run with `bloom` already holding every key (built while the entries were pushed); no entry removed.
-    fn seal(self, id: u64, bloom: Bloom) -> RunBlob {
+    fn seal(self, id: OmapId, bloom: Bloom) -> RunBlob {
         debug_assert_eq!(self.gone.len(), 0);
         assert!(
             run_fits(self.buf.len()),
-            "run of {id}: {} entry bytes exceed the u32 offset space ({RUN_BYTES_MAX}): admission missed it",
+            "run of {id:?}: {} entry bytes exceed the u32 offset space ({RUN_BYTES_MAX}): admission missed it",
             self.buf.len()
         );
         let ix = Arc::new(match self.ix {
@@ -444,7 +432,7 @@ impl RunBuilder {
                             k.get(..lcp) == ent(&self.buf, self.offs[0]).0.get(..lcp)
                                 && px_at(k, lcp) == p
                         }),
-                    "incremental key index of run {id}"
+                    "incremental key index of run {id:?}"
                 );
                 KeyIx { lcp, px }
             }
@@ -461,7 +449,7 @@ impl RunBuilder {
         };
         debug_assert!(
             r.valid(),
-            "run of {id} not strictly ascending in its key space"
+            "run of {id:?} not strictly ascending in its key space"
         );
         r
     }
@@ -512,8 +500,8 @@ fn ent(buf: &[u8], o: u32) -> (&[u8], &[u8]) {
 impl RunBlob {
     /// Validate a logged run (`n` entries in `buf`) and build its index and bloom. `None`: malformed, unsorted, or a key
     /// outside object `id`'s omap space.
-    pub fn decode(id: u64, n: usize, buf: Bytes) -> Option<RunBlob> {
-        if n == 0 || n > buf.len() / (EHDR + 10) {
+    pub fn decode(id: OmapId, n: usize, buf: Bytes) -> Option<RunBlob> {
+        if n == 0 || n > buf.len() / (EHDR + OPFX) {
             return None;
         }
         let mut offs = Vec::with_capacity(n);
@@ -565,7 +553,7 @@ impl RunBlob {
         })
     }
 
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> OmapId {
         self.id
     }
     /// Order lsn of a re-logged run (0: a new run).
@@ -852,10 +840,10 @@ pub enum Hit<'a> {
 /// All runs of a shard (part of `State`).
 #[derive(Debug, Default)]
 pub struct RunSet {
-    objs: BTreeMap<u64, ObjRuns>,
+    objs: BTreeMap<OmapId, ObjRuns>,
     /// Parts with live entries by (record lsn, object, order lsn): the floor is the first. One record may hold runs of
     /// several objects.
-    lsns: BTreeSet<(u64, u64, u64)>,
+    lsns: BTreeSet<(u64, OmapId, u64)>,
     /// WAL op bytes of those parts per record, and how many records hold each sum (the largest re-log of one record).
     recs: BTreeMap<u64, usize>,
     rec_sizes: BTreeMap<usize, u32>,
@@ -868,14 +856,17 @@ pub struct RunSet {
     /// Entries of the new runs inserted since creation (merge pacing; re-logs do not count).
     admitted: u64,
     /// Objects by (`ObjRuns::last_ins`, id): the first is the one longest without a new run (idle merges).
-    by_ins: BTreeSet<(u64, u64)>,
+    by_ins: BTreeSet<(u64, OmapId)>,
     /// Objects that received a run since their last compaction check (LIFO, each once: `queued` holds the members).
-    cand: Vec<u64>,
-    queued: crate::fx::FxSet<u64>,
+    cand: Vec<OmapId>,
+    queued: crate::fx::FxSet<OmapId>,
     /// Re-logs of a compacted run's part (the part moved to the re-log's record).
     part_moves: u64,
     /// Changes (merge positions of an older version are stale).
     ver: u64,
+    /// Entries that left other than by a new run or a compaction (kills, drops, a replaced run): a spill built over
+    /// several polls is stale once it moved (adr 0815 am. 10).
+    cuts: u64,
     kb: KillBuf,
 }
 
@@ -924,7 +915,7 @@ impl RunSet {
         self.lsns.first().map(|x| x.0)
     }
     /// Object of the oldest live run (by record).
-    pub fn oldest_obj(&self) -> Option<u64> {
+    pub fn oldest_obj(&self) -> Option<OmapId> {
         self.lsns.first().map(|x| x.1)
     }
     /// WAL op bytes of the live runs of the record holding the most (the largest re-log of one record).
@@ -934,7 +925,10 @@ impl RunSet {
     /// Re-logs of the parts whose records lie in `[lo, hi]` (record lsns), oldest record first.
     pub fn relog_range(&self, lo: u64, hi: u64) -> Vec<RunBlob> {
         self.lsns
-            .range((lo, 0, 0)..=(hi, u64::MAX, u64::MAX))
+            .range(
+                (lo, OmapId::MIN, 0)
+                    ..=(hi, OmapId::from_be_bytes([u8::MAX; OmapId::LEN]), u64::MAX),
+            )
             .filter_map(|&(_, id, ord)| {
                 let (ri, pi) = self.find_part(id, ord)?;
                 self.objs[&id].runs[ri].relog(pi)
@@ -943,7 +937,7 @@ impl RunSet {
     }
     /// Run index and part index of object `id`'s part with order lsn `ord` (the parts of the runs are disjoint,
     /// ascending ranges of order lsns).
-    fn find_part(&self, id: u64, ord: u64) -> Option<(usize, usize)> {
+    fn find_part(&self, id: OmapId, ord: u64) -> Option<(usize, usize)> {
         let runs = &self.objs.get(&id)?.runs;
         let ri = runs.partition_point(|r| r.lsn < ord);
         let pi = runs
@@ -970,22 +964,22 @@ impl RunSet {
             self.recs.remove(&rec);
         }
     }
-    fn link(&mut self, id: u64, p: &Part) {
+    fn link(&mut self, id: OmapId, p: &Part) {
         self.lsns.insert((p.rec, id, p.ord));
         self.rec_size(p.rec, p.wal, true);
     }
-    fn unlink_part(&mut self, id: u64, p: &Part) {
+    fn unlink_part(&mut self, id: OmapId, p: &Part) {
         self.lsns.remove(&(p.rec, id, p.ord));
         self.rec_size(p.rec, p.wal, false);
     }
-    pub fn obj(&self, id: u64) -> Option<&ObjRuns> {
+    pub fn obj(&self, id: OmapId) -> Option<&ObjRuns> {
         self.objs.get(&id)
     }
-    pub fn has_obj(&self, id: u64) -> bool {
+    pub fn has_obj(&self, id: OmapId) -> bool {
         self.objs.contains_key(&id)
     }
     /// Objects with runs, ascending.
-    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+    pub fn ids(&self) -> impl Iterator<Item = OmapId> + '_ {
         self.objs.keys().copied()
     }
 
@@ -1062,10 +1056,11 @@ impl RunSet {
     }
 
     /// Remove the run of `id` holding order lsn `ord` alone (if live).
-    fn remove(&mut self, id: u64, ord: u64) {
+    fn remove(&mut self, id: OmapId, ord: u64) {
         let Some((ri, _)) = self.find_part(id, ord) else {
             return;
         };
+        self.cuts += 1;
         let o = self.objs.get_mut(&id).unwrap();
         debug_assert_eq!(o.runs[ri].parts.len(), 1, "replaced run is one part");
         let r = o.runs.remove(ri);
@@ -1083,8 +1078,9 @@ impl RunSet {
     }
 
     /// Drop the runs of `id` whose entries are all killed (they would hold the floor for nothing).
-    fn drop_dead(&mut self, id: u64) {
+    fn drop_dead(&mut self, id: OmapId) {
         self.ver += 1;
+        self.cuts += 1;
         let Some(o) = self.objs.get_mut(&id) else {
             return;
         };
@@ -1107,11 +1103,12 @@ impl RunSet {
     /// run has no live entry left.
     /// [`RunSet::kill_at`] of every entry in `[i0, i1)` of run `ri` of `id`, one object lookup and dead bits set by
     /// words: true when an entry died and the run has none live left.
-    fn kill_span(&mut self, id: u64, ri: usize, i0: usize, i1: usize) -> bool {
+    fn kill_span(&mut self, id: OmapId, ri: usize, i0: usize, i1: usize) -> bool {
         if i0 >= i1 {
             return false;
         }
         self.ver += 1;
+        self.cuts += 1;
         let r = &mut self.objs.get_mut(&id).unwrap().runs[ri];
         let (before, mut gone) = (r.live(), Vec::new());
         r.kill_span(i0, i1, &mut gone);
@@ -1122,8 +1119,9 @@ impl RunSet {
         empty
     }
 
-    fn kill_at(&mut self, id: u64, ri: usize, i: usize) -> bool {
+    fn kill_at(&mut self, id: OmapId, ri: usize, i: usize) -> bool {
         self.ver += 1;
+        self.cuts += 1;
         let r = &mut self.objs.get_mut(&id).unwrap().runs[ri];
         let Some(p) = r.kill(i) else {
             return false;
@@ -1182,7 +1180,7 @@ impl RunSet {
     }
 
     /// [`RunSet::kill_keys`] of keys of object `id`.
-    fn kill_keys_obj<T>(&mut self, id: u64, ops: &[T], key: &impl Fn(&T) -> Option<&[u8]>) {
+    fn kill_keys_obj<T>(&mut self, id: OmapId, ops: &[T], key: &impl Fn(&T) -> Option<&[u8]>) {
         let Some(o) = self.objs.get(&id) else {
             return;
         };
@@ -1257,7 +1255,7 @@ impl RunSet {
         if self.objs.is_empty() {
             return;
         }
-        let ids: Vec<u64> = self.ids_in(a, b).collect();
+        let ids: Vec<OmapId> = self.ids_in(a, b).collect();
         for id in ids {
             for ri in 0..self.objs[&id].runs.len() {
                 let r = &self.objs[&id].runs[ri];
@@ -1279,16 +1277,16 @@ impl RunSet {
     }
 
     /// Objects whose omap key space intersects `[a, b)` (a superset at the low end: callers bound by key).
-    fn ids_in<'s>(&'s self, a: &[u8], b: &'s [u8]) -> impl Iterator<Item = u64> + 's {
+    fn ids_in<'s>(&'s self, a: &[u8], b: &'s [u8]) -> impl Iterator<Item = OmapId> + 's {
         let lo = match a.first() {
             Some(&t) if t > T_OMAP => None,
             Some(&T_OMAP) => {
-                let mut x = [0u8; 8];
-                let n = (a.len() - 1).min(8);
+                let mut x = [0u8; OmapId::LEN];
+                let n = (a.len() - 1).min(x.len());
                 x[..n].copy_from_slice(&a[1..1 + n]);
-                Some(u64::from_be_bytes(x))
+                Some(OmapId::from_be_bytes(x))
             }
-            _ => Some(0),
+            _ => Some(OmapId::MIN),
         };
         lo.into_iter()
             .flat_map(move |lo| self.objs.range(lo..).map(|(&id, _)| id))
@@ -1310,7 +1308,7 @@ impl RunSet {
         &'s self,
         a: &'s [u8],
         b: &'s [u8],
-        skip: &'s [u64],
+        skip: &'s [OmapId],
     ) -> impl Iterator<Item = (&'s [u8], &'s [u8])> + 's {
         self.ids_in(a, b)
             .filter(move |id| !skip.contains(id))
@@ -1324,7 +1322,7 @@ impl RunSet {
     /// included), as (run index of the object, entry index) in key order; valid while [`RunSet::ver`] is unchanged.
     pub fn merge_ix<'s>(
         &'s self,
-        id: u64,
+        id: OmapId,
         upto: u64,
         a: &'s [u8],
         b: &'s [u8],
@@ -1343,9 +1341,16 @@ impl RunSet {
         self.ver
     }
 
+    /// Kills and drops so far (not new runs or compactions, which keep every entry the merged view shows): a build over
+    /// several polls (the sliced spill, adr 0815 am. 10) is stale once it moved.
+    pub fn cuts(&self) -> u64 {
+        self.cuts
+    }
+
     /// Drop the runs of `id` with order lsn <= `upto` (merged into the tree).
-    pub fn drop_upto(&mut self, id: u64, upto: u64) {
+    pub fn drop_upto(&mut self, id: OmapId, upto: u64) {
         self.ver += 1;
+        self.cuts += 1;
         let Some(o) = self.objs.get_mut(&id) else {
             return;
         };
@@ -1368,7 +1373,7 @@ impl RunSet {
     /// memory of the inputs returns at the last slice: rebuilding a half-dead run copies its live half in one step on the
     /// owner core (lab: commit max x2-4, doc/perf/omap-run-overlay-20261025.md). Runs newer than `upto` keep theirs (they
     /// shadow the merged values).
-    pub fn retire(&mut self, id: u64, upto: u64, a: &[u8], b: &[u8]) {
+    pub fn retire(&mut self, id: OmapId, upto: u64, a: &[u8], b: &[u8]) {
         let Some(o) = self.objs.get(&id) else {
             return;
         };
@@ -1399,16 +1404,39 @@ impl RunSet {
     }
 
     /// Drop every run of `id` (its omap was cleared or the object removed).
-    pub fn drop_obj(&mut self, id: u64) {
+    pub fn drop_obj(&mut self, id: OmapId) {
         self.drop_upto(id, u64::MAX);
     }
 
     /// Newest order lsn among the runs of `id`.
-    pub fn newest(&self, id: u64) -> Option<u64> {
+    pub fn newest(&self, id: OmapId) -> Option<u64> {
         self.objs
             .get(&id)
             .and_then(|o| o.runs.last())
             .map(|r| r.lsn)
+    }
+
+    /// Newest order lsn among all runs (`None`: no runs): the cutoff of a pile spill (adr 0815).
+    pub fn newest_any(&self) -> Option<u64> {
+        self.objs
+            .values()
+            .filter_map(|o| o.runs.last())
+            .map(|r| r.lsn)
+            .max()
+    }
+
+    /// Drop the runs of every object with order lsn <= `upto` (spilled into a pile run, adr 0815): their parts leave the
+    /// floor index like a final merge slice's.
+    pub fn drop_through(&mut self, upto: u64) {
+        let ids: Vec<OmapId> = self.objs.keys().copied().collect();
+        for id in ids {
+            self.drop_upto(id, upto);
+        }
+    }
+
+    /// Objects holding runs, ascending.
+    pub fn obj_ids(&self) -> impl Iterator<Item = OmapId> + '_ {
+        self.objs.keys().copied()
     }
 
     /// An object waits for a compaction check.
@@ -1417,7 +1445,7 @@ impl RunSet {
     }
     /// The object longest without a new run, if it received none since [`RunSet::inserted`] was `mark` (idle: its runs
     /// merge). Objects holding only replayed or re-logged runs count as idle from the start.
-    pub fn idle_obj(&self, mark: u64) -> Option<u64> {
+    pub fn idle_obj(&self, mark: u64) -> Option<OmapId> {
         self.by_ins
             .first()
             .filter(|&&(li, _)| li <= mark)
@@ -1425,7 +1453,7 @@ impl RunSet {
     }
 
     /// `id` holds no run any more.
-    fn forget(&mut self, id: u64) {
+    fn forget(&mut self, id: OmapId) {
         if let Some(o) = self.objs.remove(&id) {
             self.by_ins.remove(&(o.last_ins, id));
         }
@@ -1437,13 +1465,13 @@ impl RunSet {
     }
 
     /// Next object to check for a compaction (it received runs since its last check).
-    pub fn next_cand(&mut self) -> Option<u64> {
+    pub fn next_cand(&mut self) -> Option<OmapId> {
         let id = self.cand.pop()?;
         self.queued.remove(&id);
         Some(id)
     }
     /// Check object `id` again (a compaction of it ended); queued at most once.
-    pub fn add_cand(&mut self, id: u64) {
+    pub fn add_cand(&mut self, id: OmapId) {
         if self.queued.insert(id) {
             self.cand.push(id);
         }
@@ -1457,7 +1485,7 @@ impl RunSet {
     /// nothing to compact.
     pub fn compaction(
         &self,
-        id: u64,
+        id: OmapId,
         fan: usize,
         max: usize,
         barrier: u64,
@@ -1704,7 +1732,7 @@ impl RunSet {
 /// A pure function of its inputs: the result does not depend on where or when it is built.
 #[derive(Debug)]
 pub struct Compaction {
-    id: u64,
+    id: OmapId,
     /// The inputs, oldest first, and the next entry of each.
     ins: Vec<Run>,
     pos: Vec<usize>,
@@ -1725,7 +1753,7 @@ pub struct Compaction {
 }
 
 impl Compaction {
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> OmapId {
         self.id
     }
     /// Input runs.
@@ -1865,6 +1893,9 @@ impl Compaction {
     }
 }
 
+/// Inputs up to which a [`Merge`] scans its heads per entry; above, it keeps them in a min-heap.
+const MERGE_LINEAR_MAX: usize = 8;
+
 /// K-way merge of runs over `[a, b)`: per key the newest run (last in `runs`) decides; a killed newest entry hides the
 /// key; a removal is yielded (callers drop the key). One pass over the live heads per entry (an object holds few runs: `run_max`, tiered by compaction): the smallest
 /// key, the newest run holding it and every run holding it, keys cached per head (no entry decode per compare).
@@ -1877,6 +1908,9 @@ struct Merge<'s> {
     head: Vec<&'s [u8]>,
     /// Scratch: the inputs holding the current key.
     same: Vec<usize>,
+    /// Min-heap of the inputs with entries left (by head key), used above [`MERGE_LINEAR_MAX`] inputs; `act` is then
+    /// not maintained.
+    heap: Vec<usize>,
 }
 
 impl<'s> Merge<'s> {
@@ -1900,18 +1934,102 @@ impl<'s> Merge<'s> {
                 }
             })
             .collect();
-        Merge {
+        let mut m = Merge {
             runs,
             pos,
             end,
             act,
             head,
             same: Vec::new(),
+            heap: Vec::new(),
+        };
+        if m.act.len() > MERGE_LINEAR_MAX {
+            for k in 0..m.act.len() {
+                let j = m.act[k];
+                m.heap_push(j);
+            }
+        }
+        m
+    }
+
+    /// Heap order: smaller head key first ([`okey_cmp`]).
+    fn heap_less(&self, x: usize, y: usize) -> bool {
+        okey_cmp(self.head[x], self.head[y]) == std::cmp::Ordering::Less
+    }
+    fn heap_push(&mut self, j: usize) {
+        self.heap.push(j);
+        let mut c = self.heap.len() - 1;
+        while c > 0 {
+            let p = (c - 1) / 2;
+            if !self.heap_less(self.heap[c], self.heap[p]) {
+                break;
+            }
+            self.heap.swap(c, p);
+            c = p;
+        }
+    }
+    fn heap_pop(&mut self) -> Option<usize> {
+        let top = *self.heap.first()?;
+        let last = self.heap.pop().expect("non-empty");
+        if !self.heap.is_empty() {
+            self.heap[0] = last;
+            let n = self.heap.len();
+            let mut c = 0;
+            loop {
+                let (l, r) = (2 * c + 1, 2 * c + 2);
+                let mut s = c;
+                if l < n && self.heap_less(self.heap[l], self.heap[s]) {
+                    s = l;
+                }
+                if r < n && self.heap_less(self.heap[r], self.heap[s]) {
+                    s = r;
+                }
+                if s == c {
+                    break;
+                }
+                self.heap.swap(c, s);
+                c = s;
+            }
+        }
+        Some(top)
+    }
+
+    /// [`Merge::next_ix`] over many inputs: the heads in a min-heap (log of the inputs per entry, not one pass over them).
+    fn next_ix_heap(&mut self) -> Option<(usize, usize)> {
+        loop {
+            let first = self.heap_pop()?;
+            let bk = self.head[first];
+            let mut b = first;
+            self.same.clear();
+            self.same.push(first);
+            while let Some(&t) = self.heap.first()
+                && okey_cmp(self.head[t], bk) == std::cmp::Ordering::Equal
+            {
+                self.heap_pop();
+                b = b.max(t);
+                self.same.push(t);
+            }
+            let i = self.pos[b];
+            // every input holding the key moves past it (older ones are shadowed)
+            for s in 0..self.same.len() {
+                let j = self.same[s];
+                self.pos[j] += 1;
+                if self.pos[j] < self.end[j] {
+                    self.head[j] = self.runs[j].blob.key(self.pos[j]);
+                    self.heap_push(j);
+                }
+            }
+            if !self.runs[b].is_dead(i) {
+                return Some((b, i));
+            }
         }
     }
 
     /// The next live entry as (input, entry index).
     fn next_ix(&mut self) -> Option<(usize, usize)> {
+        if !self.heap.is_empty() || self.act.len() > MERGE_LINEAR_MAX {
+            return self.next_ix_heap();
+        }
         loop {
             let (&first, rest) = self.act.split_first()?;
             // the smallest head key; among equal keys the newest input (highest index)
@@ -2086,16 +2204,16 @@ mod tests {
     }
 
     fn key(id: u64, u: &[u8]) -> Vec<u8> {
-        crate::obj::keys::omap_key(id, u)
+        crate::obj::keys::omap_key(OmapId::test(id), u)
     }
 
     fn run(id: u64, kv: &[(&[u8], &[u8])]) -> RunBlob {
         let mut b = RunBuilder::default();
-        let p = key_lo(id);
+        let p = key_lo(OmapId::test(id));
         for (k, v) in kv {
             b.push(&p, k, &[0], v);
         }
-        b.finish(id).unwrap()
+        b.finish(OmapId::test(id)).unwrap()
     }
 
     /// The `KeyIx` searches (`lower_bound`, the gallops `bound_from` and `ix_bound_from`, `find`, `find_at`) equal a
@@ -2125,7 +2243,8 @@ mod tests {
             us.dedup();
             let kv: Vec<(&[u8], &[u8])> = us.iter().map(|u| (u.as_slice(), &b"v"[..])).collect();
             let r = run(7, &kv);
-            let d = RunBlob::decode(7, r.len(), Bytes::copy_from_slice(r.raw())).unwrap();
+            let d =
+                RunBlob::decode(OmapId::test(7), r.len(), Bytes::copy_from_slice(r.raw())).unwrap();
             assert!(d == r, "case {case}: decode builds the same index");
             let plain = |k: &[u8]| r.offs.partition_point(|&o| ent(&r.buf, o).0 < k);
             let mut qs: Vec<Vec<u8>> = us.iter().map(|u| key(7, u)).collect();
@@ -2177,18 +2296,27 @@ mod tests {
         assert_eq!(r.find(&key(7, b"c")), Some(2));
         assert_eq!(r.find(&key(7, b"d")), None);
         assert_eq!(r.lower_bound(&key(7, b"bb")), 2);
-        let d = RunBlob::decode(7, 3, r.buf.clone()).unwrap();
+        let d = RunBlob::decode(OmapId::test(7), 3, r.buf.clone()).unwrap();
         assert_eq!(d, r);
         assert!(
-            RunBlob::decode(8, 3, r.buf.clone()).is_none(),
+            RunBlob::decode(OmapId::test(8), 3, r.buf.clone()).is_none(),
             "other object"
         );
-        assert!(RunBlob::decode(7, 2, r.buf.clone()).is_none(), "trailing");
-        assert!(RunBlob::decode(7, 4, r.buf.clone()).is_none(), "short");
+        assert!(
+            RunBlob::decode(OmapId::test(7), 2, r.buf.clone()).is_none(),
+            "trailing"
+        );
+        assert!(
+            RunBlob::decode(OmapId::test(7), 4, r.buf.clone()).is_none(),
+            "short"
+        );
         let u = run(7, &[(b"a", b"1")]);
         let mut cat = r.buf.to_vec();
         cat.extend_from_slice(&u.buf);
-        assert!(RunBlob::decode(7, 4, cat.into()).is_none(), "not ascending");
+        assert!(
+            RunBlob::decode(OmapId::test(7), 4, cat.into()).is_none(),
+            "not ascending"
+        );
         assert_eq!(r.tree_bytes(), r.raw().len() - 3 * 2);
     }
 
@@ -2221,9 +2349,9 @@ mod tests {
         assert_eq!(s.get(&key(1, b"c")), Hit::Dead);
         assert_eq!(s.scan(&a, &b).count(), 2);
         // merge view of the older run only
-        let o = &s.obj(1).unwrap().runs;
+        let o = &s.obj(OmapId::test(1)).unwrap().runs;
         let m: Vec<_> = s
-            .merge_ix(1, 10, &a, &b)
+            .merge_ix(OmapId::test(1), 10, &a, &b)
             .map(|(j, i)| o[j as usize].blob.key(i as usize).to_vec())
             .collect();
         assert_eq!(m, vec![key(1, b"a")]);
@@ -2235,10 +2363,10 @@ mod tests {
         assert_eq!(s.scan(&key(1, b""), &key(1, b"b\xff")).count(), 2);
         s.kill_range(&key(1, b""), &key(1, b"b\xff"));
         assert_eq!(s.scan(&a, &b).count(), 0);
-        s.drop_upto(1, 10);
+        s.drop_upto(OmapId::test(1), 10);
         assert_eq!(s.floor(), Some(11));
-        s.drop_obj(1);
-        s.drop_obj(2);
+        s.drop_obj(OmapId::test(1));
+        s.drop_obj(OmapId::test(2));
         assert!(s.is_empty());
         assert_eq!((s.mem(), s.entries(), s.tree_bytes()), (0, 0, 0));
     }
@@ -2246,11 +2374,78 @@ mod tests {
     /// A run of removals of object `id` (keys ascending).
     fn rm(id: u64, ks: &[&[u8]]) -> RunBlob {
         let mut b = RunBuilder::default();
-        let p = key_lo(id);
+        let p = key_lo(OmapId::test(id));
         for k in ks {
             b.push(&p, k, &[], &[]);
         }
-        b.finish(id).unwrap()
+        b.finish(OmapId::test(id)).unwrap()
+    }
+
+    /// A merge over many runs (min-heap above `MERGE_LINEAR_MAX` inputs) yields what a merge over few runs does: per key
+    /// the newest run's entry (removals included), ascending, killed newest entries hiding their key; compared with a
+    /// model for 1..40 runs of random puts and removals, scans of sub-ranges and kills.
+    #[test]
+    fn many_run_merges_match_the_model() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for nruns in [1usize, 3, 8, 9, 17, 40] {
+            let mut s = RunSet::default();
+            let mut model: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = Default::default();
+            for r in 0..nruns {
+                let mut ents: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = Default::default();
+                for _ in 0..(1 + next() % 40) {
+                    let k = format!("k{:04}", next() % 300).into_bytes();
+                    let v = if next() % 5 == 0 {
+                        Vec::new()
+                    } else {
+                        format!("v{r}").into_bytes()
+                    };
+                    ents.insert(k, v);
+                }
+                let mut b = RunBuilder::default();
+                let p = key_lo(OmapId::test(1));
+                for (k, v) in &ents {
+                    if v.is_empty() {
+                        b.push(&p, k, &[], &[]);
+                    } else {
+                        b.push(&p, k, &[0], v);
+                    }
+                    let mut tv = Vec::new();
+                    if !v.is_empty() {
+                        tv.push(0);
+                        tv.extend_from_slice(v);
+                    }
+                    model.insert(key(1, k), tv);
+                }
+                s.insert(10 + r as u64, b.finish(OmapId::test(1)).unwrap());
+            }
+            // a few kills (tree ops after the runs): the key's entries die in every run
+            for _ in 0..5 {
+                let k = key(1, format!("k{:04}", next() % 300).as_bytes());
+                s.kill(&k);
+                model.remove(&k);
+            }
+            for (lo, hi) in [(0u64, 300u64), (17, 150), (149, 151), (299, 300)] {
+                let (a, b) = (
+                    key(1, format!("k{lo:04}").as_bytes()),
+                    key(1, format!("k{hi:04}").as_bytes()),
+                );
+                let got: Vec<(Vec<u8>, Vec<u8>)> = s
+                    .scan(&a, &b)
+                    .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                    .collect();
+                let want: Vec<(Vec<u8>, Vec<u8>)> = model
+                    .range(a.clone()..b.clone())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                assert_eq!(got, want, "{nruns} runs, [{lo}, {hi})");
+            }
+        }
     }
 
     /// Removal entries (adr 0647 D1): a live removal hides its key from point reads (no tree lookup) and stays in the
@@ -2264,7 +2459,7 @@ mod tests {
         s.insert(11, rm(1, &[b"b", b"d"]));
         assert_eq!(
             s.tree_bytes(),
-            3 * (4 + 11 + 2),
+            3 * (4 + OPFX + 1 + 2),
             "removals take no tree bytes"
         );
         assert_eq!(s.get(&key(1, b"a")), Hit::Live(b"\x001"));
@@ -2281,10 +2476,10 @@ mod tests {
                 (key(1, b"d"), vec![]),
             ]
         );
-        let o = &s.obj(1).unwrap().runs;
+        let o = &s.obj(OmapId::test(1)).unwrap().runs;
         let (a, b) = (key(1, b""), key(2, b""));
         let m: Vec<_> = s
-            .merge_ix(1, 11, &a, &b)
+            .merge_ix(OmapId::test(1), 11, &a, &b)
             .map(|(j, i)| (j, o[j as usize].blob.key(i as usize).to_vec()))
             .collect();
         assert_eq!(
@@ -2300,7 +2495,7 @@ mod tests {
         let rl = s.relog_range(11, 11);
         assert_eq!(rl.len(), 1);
         assert!((0..rl[0].len()).all(|i| is_tomb(rl[0].entry(i).1)));
-        let d = RunBlob::decode(1, 2, Bytes::copy_from_slice(rl[0].raw())).unwrap();
+        let d = RunBlob::decode(OmapId::test(1), 2, Bytes::copy_from_slice(rl[0].raw())).unwrap();
         assert_eq!((d.len(), d.tree_bytes()), (2, 0));
         assert_eq!(d.entry(1), (&key(1, b"d")[..], &b""[..]));
         // a removal has no value to hand out; the kill leaves the tree to decide
@@ -2319,7 +2514,7 @@ mod tests {
                 (key(1, b"e"), vec![]),
             ]
         );
-        let mut c = s.compaction(1, 4, 16, 0, &[]).unwrap();
+        let mut c = s.compaction(OmapId::test(1), 4, 16, 0, &[]).unwrap();
         while !c.step(2) {}
         assert!(s.swap_in(c));
         assert_eq!(s.n_runs(), 1);
@@ -2329,10 +2524,10 @@ mod tests {
             4,
             "one entry per key: the removal cancelled the older puts"
         );
-        assert_eq!(s.tree_bytes(), 2 * (4 + 11 + 2));
+        assert_eq!(s.tree_bytes(), 2 * (4 + OPFX + 1 + 2));
         assert_eq!(s.get(&key(1, b"a")), Hit::Gone);
         assert_eq!(s.get(&key(1, b"b")), Hit::Live(b"\x003"));
-        s.drop_obj(1);
+        s.drop_obj(OmapId::test(1));
         assert_eq!((s.mem(), s.entries(), s.tree_bytes()), (0, 0, 0));
     }
 
@@ -2347,12 +2542,12 @@ mod tests {
         assert_eq!(b.range(&key(5, b"b"), &key(5, b"z")), 1..3);
         b.remove(1);
         assert_eq!(b.find(&key(5, b"b")), None);
-        let r = b.clone().finish(5).unwrap();
+        let r = b.clone().finish(OmapId::test(5)).unwrap();
         assert_eq!(r.len(), 2);
         assert_eq!(r.key(1), &key(5, b"c")[..]);
         b.remove(0);
         b.remove(2);
-        assert!(b.finish(5).is_none());
+        assert!(b.finish(OmapId::test(5)).is_none());
     }
 
     #[test]
@@ -2364,7 +2559,7 @@ mod tests {
         s.insert(10, run(1, &[(b"a", b"1"), (b"b", b"old")]));
         s.insert(11, run(1, &[(b"b", b"new"), (b"c", b"3")]));
         let before = view(&s, 1);
-        let mut c = s.compaction(1, 2, 4, 0, &[]).unwrap();
+        let mut c = s.compaction(OmapId::test(1), 2, 4, 0, &[]).unwrap();
         let reserved = c.reservation();
         while !c.step(1) {
             assert!(c.mem() <= reserved);
@@ -2386,10 +2581,10 @@ mod tests {
         let mut s = RunSet::default();
         s.insert(10, run(1, &[(b"a", b"old")]));
         s.insert(11, run(1, &[(b"b", b"old")]));
-        let mut c = s.compaction(1, 2, 4, 0, &[]).unwrap();
+        let mut c = s.compaction(OmapId::test(1), 2, 4, 0, &[]).unwrap();
         while !c.step(1) {}
         c.finish_output();
-        s.drop_obj(1);
+        s.drop_obj(OmapId::test(1));
         s.insert(11, run(1, &[(b"z", b"replacement")]));
         assert!(!s.swap_in(c));
         assert_eq!(
@@ -2481,7 +2676,7 @@ mod tests {
             }
             b.kill_keys(&ops, |o| o.as_deref());
             for id in [1, 2] {
-                assert_eq!(view(&a, id), view(&b, id), "round {round} object {id}");
+                assert_eq!(view(&a, id), view(&b, id), "round {round} object {id:?}");
             }
             assert_eq!(a.n_runs(), b.n_runs(), "round {round}");
             assert_eq!(a.lsns, b.lsns, "round {round}");
@@ -2508,18 +2703,18 @@ mod tests {
                 s.insert(10 + g, run(1, &kv));
             }
             s.insert(20, run(1, &[(&k(3), b"n"), (&k(150), b"n")]));
-            let mut c = s.compaction(1, 4, 16, 0, &[]).unwrap();
+            let mut c = s.compaction(OmapId::test(1), 4, 16, 0, &[]).unwrap();
             assert_eq!(c.inputs(), 4);
             while !c.step(7) {}
             // a merge up to 13 retires [k0, k80) in two slices, a tree op kills k120 (all runs)
-            s.retire(1, 13, &key(1, b""), &key(1, &k(40)));
-            s.retire(1, 13, &key(1, &k(40)), &key(1, &k(80)));
+            s.retire(OmapId::test(1), 13, &key(1, b""), &key(1, &k(40)));
+            s.retire(OmapId::test(1), 13, &key(1, &k(40)), &key(1, &k(80)));
             s.kill(&key(1, &k(120)));
             if !bulk {
-                s.objs.get_mut(&1).unwrap().retired = None;
+                s.objs.get_mut(&OmapId::test(1)).unwrap().retired = None;
             }
             assert!(s.swap_in(c));
-            let o = &s.obj(1).unwrap().runs;
+            let o = &s.obj(OmapId::test(1)).unwrap().runs;
             let parts: Vec<_> = o
                 .iter()
                 .flat_map(|r| r.parts.iter().map(|p| (p.ord, p.live)))
@@ -2557,8 +2752,8 @@ mod tests {
         s.kill(&key(1, b"c"));
         let before = view(&s, 1);
         // tier rule: 4 one-tier runs at fan 4; 3 runs at fan 4 only above max
-        assert!(s.compaction(1, 8, 16, 0, &[]).is_none());
-        let mut c = s.compaction(1, 4, 16, 0, &[]).unwrap();
+        assert!(s.compaction(OmapId::test(1), 8, 16, 0, &[]).is_none());
+        let mut c = s.compaction(OmapId::test(1), 4, 16, 0, &[]).unwrap();
         assert_eq!(c.inputs(), 4);
         assert!(!c.step(2));
         // d killed while building: dead in the result
@@ -2566,7 +2761,7 @@ mod tests {
         while !c.step(2) {}
         assert!(s.swap_in(c));
         assert_eq!(s.n_runs(), 2);
-        let o = &s.obj(1).unwrap().runs;
+        let o = &s.obj(OmapId::test(1)).unwrap().runs;
         assert_eq!((o.len(), o[0].lsn), (1, 14));
         let after = view(&s, 1);
         let want: Vec<_> = before
@@ -2577,7 +2772,11 @@ mod tests {
         assert_eq!(s.get(&key(1, b"d")), Hit::Dead);
         // parts: 10 (c dead, a b shadowed) and 12 (a shadowed, d dead) left the floor; 13 (e), 14 (a b) hold
         assert_eq!(s.floor(), Some(11));
-        let floors: Vec<_> = s.lsns.iter().copied().collect();
+        let floors: Vec<_> = s
+            .lsns
+            .iter()
+            .map(|&(rec, id, ord)| (rec, id.onode, ord))
+            .collect();
         assert_eq!(floors, vec![(11, 2, 11), (13, 1, 13), (14, 1, 14)]);
         // re-log of part 13 (record 20): the entries stay, the part moves
         let rl = s.relog_range(13, 13);
@@ -2585,17 +2784,25 @@ mod tests {
         assert_eq!((rl[0].ord(), rl[0].len()), (13, 1));
         s.insert(20, rl[0].clone());
         assert_eq!(s.n_runs(), 2);
-        let floors: Vec<_> = s.lsns.iter().copied().collect();
+        let floors: Vec<_> = s
+            .lsns
+            .iter()
+            .map(|&(rec, id, ord)| (rec, id.onode, ord))
+            .collect();
         assert_eq!(floors, vec![(11, 2, 11), (14, 1, 14), (20, 1, 13)]);
         assert_eq!(view(&s, 1), want);
         // killing the last live entry of part 14 releases it; the run stays for part 13
         s.kill(&key(1, b"a"));
         s.kill(&key(1, b"b"));
-        let floors: Vec<_> = s.lsns.iter().copied().collect();
+        let floors: Vec<_> = s
+            .lsns
+            .iter()
+            .map(|&(rec, id, ord)| (rec, id.onode, ord))
+            .collect();
         assert_eq!(floors, vec![(11, 2, 11), (20, 1, 13)]);
         s.kill(&key(1, b"e"));
-        assert!(!s.has_obj(1));
-        s.drop_obj(2);
+        assert!(!s.has_obj(OmapId::test(1)));
+        s.drop_obj(OmapId::test(2));
         assert!(s.is_empty());
         assert_eq!(
             (s.mem(), s.entries(), s.tree_bytes(), s.n_runs()),
@@ -2636,7 +2843,7 @@ mod tests {
                         b.push(&key(1, &k.to_be_bytes()), &[], &val, &[]);
                         model.insert(key(1, &k.to_be_bytes()), val);
                     }
-                    s.insert(lsn, b.finish(1).unwrap());
+                    s.insert(lsn, b.finish(OmapId::test(1)).unwrap());
                 }
                 3..=4 => {
                     let k = key(1, &(rnd(300) as u16).to_be_bytes());
@@ -2644,7 +2851,7 @@ mod tests {
                     model.remove(&k);
                 }
                 _ => match c.as_mut() {
-                    None => c = s.compaction(1, 2 + rnd(3) as usize, 6, 0, &[]),
+                    None => c = s.compaction(OmapId::test(1), 2 + rnd(3) as usize, 6, 0, &[]),
                     Some(cc) => {
                         if cc.step(1 + rnd(8) as usize) {
                             s.swap_in(c.take().unwrap());
@@ -2655,7 +2862,7 @@ mod tests {
             let want: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             assert_eq!(view(&s, 1), want, "lsn {lsn}");
             let linked: Vec<_> = s
-                .obj(1)
+                .obj(OmapId::test(1))
                 .map(|o| {
                     o.runs
                         .iter()
@@ -2666,16 +2873,20 @@ mod tests {
                 .unwrap_or_default();
             let mut linked: Vec<_> = linked;
             linked.sort_unstable();
-            let floors: Vec<_> = s.lsns.iter().copied().collect();
+            let floors: Vec<_> = s
+                .lsns
+                .iter()
+                .map(|&(rec, id, ord)| (rec, id.onode, ord))
+                .collect();
             assert_eq!(floors, linked, "lsn {lsn}");
-            if let Some(o) = s.obj(1) {
+            if let Some(o) = s.obj(OmapId::test(1)) {
                 for r in &o.runs {
                     let live: usize = r.parts.iter().map(|p| p.live).sum();
                     assert_eq!(live, r.live(), "lsn {lsn}");
                 }
             }
         }
-        s.drop_obj(1);
+        s.drop_obj(OmapId::test(1));
         assert_eq!(
             (s.mem(), s.entries(), s.tree_bytes(), s.n_runs()),
             (0, 0, 0, 0)
@@ -2689,7 +2900,7 @@ mod tests {
         for l in 1..=4u64 {
             s.insert(l, run(1, &[(&[b'a' + l as u8][..], b"v")]));
         }
-        let c = s.compaction(1, 4, 16, 0, &[]).unwrap();
+        let c = s.compaction(OmapId::test(1), 4, 16, 0, &[]).unwrap();
         let rl = s.relog_range(2, 2);
         s.insert(9, rl[0].clone());
         let mut c2 = c;
@@ -2697,10 +2908,10 @@ mod tests {
         assert!(!s.swap_in(c2));
         assert_eq!(s.n_runs(), 4);
         // runs at or below a merge barrier are not taken
-        assert!(s.compaction(1, 4, 16, 2, &[]).is_none());
-        let mut c = s.compaction(1, 2, 16, 2, &[]).unwrap();
+        assert!(s.compaction(OmapId::test(1), 4, 16, 2, &[]).is_none());
+        let mut c = s.compaction(OmapId::test(1), 2, 16, 2, &[]).unwrap();
         assert_eq!(c.inputs(), 2);
-        s.drop_upto(1, 3);
+        s.drop_upto(OmapId::test(1), 3);
         while !c.step(64) {}
         assert!(!s.swap_in(c));
     }
@@ -2712,7 +2923,7 @@ mod tests {
         let mut s = RunSet::default();
         s.insert(1, run(1, &[(b"a", b"1"), (b"b", b"1")]));
         s.insert(2, run(1, &[(b"c", b"2"), (b"d", b"2")]));
-        let mut c = s.compaction(1, 2, 16, 0, &[]).unwrap();
+        let mut c = s.compaction(OmapId::test(1), 2, 16, 0, &[]).unwrap();
         assert!(s.holds(&c));
         assert!(!c.step(1));
         s.kill(&key(1, b"a"));
@@ -2766,7 +2977,12 @@ mod tests {
         head[..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
         head[2..6].copy_from_slice(&(vl as u32).to_le_bytes());
         head[EHDR..].copy_from_slice(&key);
-        RunBlob::decode(id, 1, Bytes::from_owner(Sparse(p.cast(), len))).expect("valid run")
+        RunBlob::decode(
+            OmapId::test(id),
+            1,
+            Bytes::from_owner(Sparse(p.cast(), len)),
+        )
+        .expect("valid run")
     }
 
     /// Review 2026-11-03 #9: run entries are addressed by u32 offsets and the WAL op logs a u32 byte count. A run above
@@ -2781,7 +2997,7 @@ mod tests {
         s.insert(1, sparse_run(1, b"a", len));
         s.insert(2, sparse_run(1, b"b", len));
         let bytes: usize = s
-            .obj(1)
+            .obj(OmapId::test(1))
             .unwrap()
             .runs
             .iter()
@@ -2789,14 +3005,14 @@ mod tests {
             .sum();
         assert!(bytes > u32::MAX as usize);
         assert!(
-            s.compaction(1, 2, 16, 0, &[]).is_none(),
+            s.compaction(OmapId::test(1), 2, 16, 0, &[]).is_none(),
             "compaction of {bytes} input bytes planned"
         );
         // inputs that fit still compact
         let mut s = RunSet::default();
         s.insert(1, sparse_run(1, b"a", 1 << 20));
         s.insert(2, sparse_run(1, b"b", 1 << 20));
-        assert!(s.compaction(1, 2, 16, 0, &[]).is_some());
+        assert!(s.compaction(OmapId::test(1), 2, 16, 0, &[]).is_some());
     }
 
     /// The memory of a compaction is its output as allocated at the start (reserved at the inputs' bytes), not the part
@@ -2812,10 +3028,10 @@ mod tests {
             let kv: Vec<(&[u8], &[u8])> = kv.iter().map(|(k, v)| (&k[..], *v)).collect();
             s.insert(l, run(1, &kv));
         }
-        let mut c = s.compaction(1, 2, 16, 0, &[]).unwrap();
+        let mut c = s.compaction(OmapId::test(1), 2, 16, 0, &[]).unwrap();
         let start = c.mem();
         let inputs: usize = s
-            .obj(1)
+            .obj(OmapId::test(1))
             .unwrap()
             .runs
             .iter()
@@ -2885,7 +3101,7 @@ mod tests {
     /// merge). Prints the removal's cost per key, the compaction steps' time per op and the merges (all after the
     /// warm-up). Run: `KB_SHAPE=ig cargo test -p store --release --lib kill_keys_cost -- --ignored --nocapture`.
     #[test]
-    #[ignore = "microbench: run with --release"]
+    #[ignore = "T4: microbench: run with --release"]
     fn kill_keys_cost() {
         let env = |k: &str, d: usize| -> usize {
             std::env::var(k)
@@ -2973,14 +3189,14 @@ mod tests {
                 ks.sort();
                 let full: Vec<Vec<u8>> = ks.iter().map(|u| key(1, u)).collect();
                 // a run of removals takes the set batch's run-max admission
-                while rm_run && s.obj(1).is_some_and(|o| o.runs.len() >= 24) {
+                while rm_run && s.obj(OmapId::test(1)).is_some_and(|o| o.runs.len() >= 24) {
                     timed(op, &mut s, &mut cps, cb.max(256));
                 }
                 for _ in 0..pol * 64 {
                     let i = (splitmix(&mut prng) as usize % (pbuf.len() / 8)) * 8;
                     pbuf[i] = pbuf[i].wrapping_add(1);
                 }
-                let r = s.obj(1).map_or(0, |o| o.runs.len()) as u64;
+                let r = s.obj(OmapId::test(1)).map_or(0, |o| o.runs.len()) as u64;
                 let t0 = std::time::Instant::now();
                 if rm_run {
                     // as the stage builds it: the tree key prefix and the key per entry, no value
@@ -2989,7 +3205,7 @@ mod tests {
                         b.push(&pfx, k, &[], &[]);
                     }
                     lsn += 1;
-                    s.insert(lsn, b.finish(1).unwrap());
+                    s.insert(lsn, b.finish(OmapId::test(1)).unwrap());
                 } else {
                     s.kill_keys(&full, |k| Some(k.as_slice()));
                 }
@@ -3015,7 +3231,7 @@ mod tests {
                     })
                     .collect();
                 // run-max admission: the batch waits for compactions while the object holds 24 runs
-                while s.obj(1).is_some_and(|o| o.runs.len() >= 24) {
+                while s.obj(OmapId::test(1)).is_some_and(|o| o.runs.len() >= 24) {
                     timed(op, &mut s, &mut cps, cb.max(256));
                 }
                 let mut sorted: Vec<&Vec<u8>> = ks.iter().collect();
@@ -3025,13 +3241,13 @@ mod tests {
                     b.push(&pfx, k, &[0], &val);
                 }
                 lsn += 1;
-                s.insert(lsn, b.finish(1).unwrap());
+                s.insert(lsn, b.finish(OmapId::test(1)).unwrap());
                 q[c].push_back(ks);
             }
             timed(op, &mut s, &mut cps, cb);
             // the tree merge takes every run of the object (its compactions are lost and dropped at the next step)
             if soft > 0 && s.mem() >= soft {
-                s.drop_upto(1, lsn);
+                s.drop_upto(OmapId::test(1), lsn);
                 merges += (op >= ops / 5) as u64;
             }
         }
@@ -3048,28 +3264,32 @@ mod tests {
     /// (`omap_id`) and the run bounds (`key_lo`) must agree with the keys the object layer writes.
     #[test]
     fn omap_key_layout_matches_keys_rs() {
-        use crate::obj::keys::{omap_key, sub_range};
-        for id in [0u64, 1, 0x0102_0304_0506_0708, u64::MAX] {
-            let mut want = vec![b'o'];
+        use crate::obj::keys::{S_OMAP, omap_key, omap_range};
+        for id in [
+            OmapId::MIN,
+            OmapId {
+                pool: 1 << 40,
+                hash: 0x0102_0304,
+                onode: 0x0102_0304_0506_0708,
+            },
+            OmapId::from_be_bytes([u8::MAX; OmapId::LEN]),
+        ] {
+            let mut want = vec![T_OMAP];
             want.extend_from_slice(&id.to_be_bytes());
-            want.push(4);
-            assert_eq!(key_lo(id).as_slice(), want.as_slice());
+            want.push(S_OMAP);
             assert_eq!(key_lo(id).as_slice(), omap_key(id, b"").as_slice());
-            assert_eq!(
-                key_lo(id).as_slice(),
-                sub_range(T_OMAP, S_OMAP, id).0.as_slice()
-            );
-            for u in [&b""[..], b"k", b"\xff\x00key"] {
+            assert_eq!(key_lo(id).as_slice(), omap_range(id).0.as_slice());
+            for u in [b"".as_slice(), b"abc", b"\0", b"\xff\0"] {
                 let k = omap_key(id, u);
                 assert_eq!(&k[..OPFX], want.as_slice());
                 assert_eq!(&k[OPFX..], u);
                 assert_eq!(omap_id(&k), Some(id));
             }
         }
-        // not omap keys: other tag, other sub-tag, short
+        let id = OmapId::test(7);
         assert_eq!(omap_id(&crate::obj::keys::attr_key(7, b"a")), None);
-        assert_eq!(omap_id(&sub_range(T_OMAP, S_OMAP, 7).1), None);
-        assert_eq!(omap_id(&key_lo(7)[..OPFX - 1]), None);
+        assert_eq!(omap_id(&omap_range(id).1), None);
+        assert_eq!(omap_id(&key_lo(id)[..OPFX - 1]), None);
         assert_eq!(omap_id(b""), None);
     }
 
@@ -3095,16 +3315,16 @@ mod tests {
                     push(&mut model, id);
                 }
                 4..=5 => {
-                    s.add_cand(id);
+                    s.add_cand(OmapId::test(id));
                     push(&mut model, id);
                 }
-                6 => s.drop_obj(id),
-                _ => assert_eq!(s.next_cand(), model.pop()),
+                6 => s.drop_obj(OmapId::test(id)),
+                _ => assert_eq!(s.next_cand().map(|id| id.onode), model.pop()),
             }
             assert_eq!(s.has_cand(), !model.is_empty());
         }
         while let Some(id) = model.pop() {
-            assert_eq!(s.next_cand(), Some(id));
+            assert_eq!(s.next_cand(), Some(OmapId::test(id)));
         }
         assert_eq!(s.next_cand(), None);
     }
@@ -3112,7 +3332,7 @@ mod tests {
     /// Cost of queueing compaction candidates while many objects receive runs (WAL replay of runs, memtable flushes).
     /// Measurement: `cargo test --release -p store --lib runs::tests::cand_insert_cost -- --ignored --nocapture`.
     #[test]
-    #[ignore = "measurement"]
+    #[ignore = "T4: measurement"]
     fn cand_insert_cost() {
         for objs in [1_000u64, 10_000, 50_000] {
             let blobs: Vec<RunBlob> = (0..objs).map(|id| run(id, &[(b"k", b"v")])).collect();
@@ -3160,7 +3380,7 @@ mod tests {
                     s.insert(lsn, run(1, &kv));
                     // compact now and then: multi-part runs
                     if lsn % 3 == 0
-                        && let Some(mut c) = s.compaction(1, 2, 4, 0, &[])
+                        && let Some(mut c) = s.compaction(OmapId::test(1), 2, 4, 0, &[])
                     {
                         while !c.step(1 << 20) {}
                         s.swap_in(c);
@@ -3169,21 +3389,28 @@ mod tests {
                 s
             };
             let (mut a, mut b) = (build(), build());
-            multi += usize::from(a.objs[&1].runs.iter().any(|r| r.n_parts() > 1));
+            multi += usize::from(
+                a.objs[&OmapId::test(1)]
+                    .runs
+                    .iter()
+                    .any(|r| r.n_parts() > 1),
+            );
             let mut rng = crate::rng::Rng::new(seed ^ 0xabc);
             for _ in 0..40 {
-                let Some(o) = a.objs.get(&1) else { break };
+                let Some(o) = a.objs.get(&OmapId::test(1)) else {
+                    break;
+                };
                 let ri = rng.below(o.runs.len() as u64) as usize;
                 let len = o.runs[ri].blob.len() as u64;
                 let i0 = rng.below(len + 1) as usize;
                 let i1 = (i0 + rng.below(len / 3 + 2) as usize).min(len as usize);
-                let ea = a.kill_span(1, ri, i0, i1);
-                let eb = (i0..i1).fold(false, |e, i| b.kill_at(1, ri, i) | e);
+                let ea = a.kill_span(OmapId::test(1), ri, i0, i1);
+                let eb = (i0..i1).fold(false, |e, i| b.kill_at(OmapId::test(1), ri, i) | e);
                 assert_eq!(ea, eb, "seed {seed}: emptied");
                 assert_eq!(fp(&a), fp(&b), "seed {seed}: state");
                 if ea {
-                    a.drop_dead(1);
-                    b.drop_dead(1);
+                    a.drop_dead(OmapId::test(1));
+                    b.drop_dead(OmapId::test(1));
                 }
             }
         }
@@ -3194,7 +3421,7 @@ mod tests {
     /// each, the whole key range killed by `kill_range`, then (fresh set) retired by `retire`.
     /// Measurement: `cargo test --release -p store --lib runs::tests::range_kill_cost -- --ignored --nocapture`.
     #[test]
-    #[ignore = "measurement"]
+    #[ignore = "T4: measurement"]
     fn range_kill_cost() {
         for (runs, n) in [(1usize, 100_000usize), (4, 25_000)] {
             let keys: Vec<Vec<u8>> = (0..n).map(|i| format!("{i:08}").into_bytes()).collect();
@@ -3216,7 +3443,7 @@ mod tests {
                 best_k = best_k.min(t.elapsed().as_nanos() as f64 / (runs * n) as f64);
                 let mut s = set();
                 let t = std::time::Instant::now();
-                s.retire(1, u64::MAX, &a, &b);
+                s.retire(OmapId::test(1), u64::MAX, &a, &b);
                 best_r = best_r.min(t.elapsed().as_nanos() as f64 / (runs * n) as f64);
                 std::hint::black_box(&s);
             }
@@ -3232,12 +3459,41 @@ mod tests {
         for id in [1u64, 2, 3] {
             s.insert(id, run(id, &[(b"k", b"v")]));
         }
-        let ids = |a: &[u8], b: &[u8]| s.ids_in(a, b).collect::<Vec<_>>();
+        let ids = |a: &[u8], b: &[u8]| s.ids_in(a, b).map(|id| id.onode).collect::<Vec<_>>();
         assert_eq!(ids(&key(2, b""), &key(3, b"")), vec![2]);
         assert_eq!(ids(&key(2, b""), &key(3, b"a")), vec![2, 3]);
         assert_eq!(ids(b"", b"o"), Vec::<u64>::new());
         assert_eq!(ids(b"n", b"p"), vec![1, 2, 3]);
         assert_eq!(ids(b"p", b"q"), Vec::<u64>::new());
         assert_eq!(ids(b"", b"q"), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn pool_and_pg_bounds_cover_run_overlay_keys() {
+        use crate::obj::keys::omap_identity_range;
+
+        let pool = u64::MAX;
+        let mut s = RunSet::default();
+        for (i, id) in [
+            OmapId::from_parts(pool - 1, 1, 7),
+            OmapId::from_parts(pool, 0, 7),
+            OmapId::from_parts(pool, 1, 7),
+            OmapId::from_parts(pool, 3, 7),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut b = RunBuilder::default();
+            b.push(&key_lo(id), b"k", b"", b"v");
+            s.insert(i as u64 + 1, b.finish(id).unwrap());
+        }
+        let (a, b) = omap_identity_range(OmapId::pg_bounds(pool, 1, 1));
+        assert_eq!(s.scan(&a, &b).count(), 2);
+        s.kill_range(&a, &b);
+        assert_eq!(s.scan(&a, &b).count(), 0);
+
+        let (a, b) = omap_identity_range(OmapId::pool_bounds(pool));
+        assert_eq!(s.scan(&a, &b).count(), 1);
+        assert_eq!(s.scan(b"o", b"p").count(), 2);
     }
 }

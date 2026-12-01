@@ -46,23 +46,16 @@ pub fn section(build_id: &str) -> Section {
             "small-object allocation cost on the non-hot path",
             "build --features mimalloc",
         ),
-        feat(
-            "elastic",
-            "elastic shard capacity",
-            cfg!(feature = "elastic"),
-            "chunked store + shared pool (adr 0021 am. 55)",
-            "build with default features",
-        ),
         Check::new("build.codecs", "compression codecs")
             .val("lz4, zstd (always linked)")
             .why("payload codecs of the store/objclass paths; no feature switch")
             .ok(),
     ];
-    let lab = Check::new("build.lab", "lab/dev backends").why("file:/DevMemStore backends are DEV/LAB ONLY (adr 0024) and must not be in a production build");
+    let lab = Check::new("build.lab", "internal/dev backends").why("file:/DevMemStore backends are DEV/LAB ONLY (adr 0024) and must not be in a production build");
     v.push(if cfg!(feature = "lab") {
         lab.val("compiled in")
             .warn()
-            .fix("deploy the prod build (lab/build-remote.sh prod), not the lab one")
+            .fix("deploy the prod build (internal/build-remote.sh prod), not the lab one")
     } else {
         lab.val("compiled out").ok()
     });

@@ -116,7 +116,6 @@ impl H {
             match a {
                 Action::Send(s) => self.sent.push(*s),
                 Action::Persist { spg, token, txn } => {
-                    use peering::PgStoreOps;
                     self.store.submit(spg, &txn);
                     let more = self.set.on_commit(self.now, spg, token, &self.store);
                     q.extend(more);
@@ -220,12 +219,12 @@ impl H {
                 tid,
                 reqid: Default::default(),
                 soid: entry.soid.clone(),
-                stats: Default::default(),
+                stats: default_stats(),
                 txn_middle: Bytes::new(),
                 txn_data: Bytes::from(txn),
                 at_version: at,
                 trim_to,
-                log_entries: vec![entry],
+                logbl: denc::to_vec(&vec![entry]).expect("entries").into(),
                 temp_added: Default::default(),
                 temp_removed: Default::default(),
                 updated_hit_set_history: None,
@@ -345,7 +344,6 @@ fn review_ec_attribute_subread_silently_drops_binary_name() {
             value: b"must-survive",
         },
     );
-    use peering::PgStoreOps;
     h.store.submit(
         spg_me(),
         &peering::StoreTxn {

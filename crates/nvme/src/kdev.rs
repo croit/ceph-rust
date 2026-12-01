@@ -19,7 +19,16 @@
 //! Reads whose bytes stay in the store's data cache (`BlockDev::alloc_buf_ram_uninit`) come from the thread's cache region
 //! instead: 2 MiB chunks mapped on demand (never pre-faulted), each registered as one fixed buffer of the thread's ring
 //! (sparse table slots 1.., IORING_REGISTER_BUFFERS_UPDATE) and handed back when all its buffers are free
-//! ([`BlockDev::trim_ram`]), so the cache keeps the memory envelope's soft shrink (adr 0633).
+//! ([`BlockDev::trim_ram`]), so the cache keeps the memory envelope's soft shrink (adr 0633). Above the summed cache
+//! budgets of the thread's shards the trim also demotes partially-live chunks: their fixed-buffer slot is cleared, their
+//! free pages `MADV_DONTNEED`ed and the chunk frozen (no new allocation names it) until its last buffer goes back and the
+//! next trim unmaps it (adr 0633 am. 7). The demote stops at near-full chunks — unless the region is farther over than
+//! [`demote_over`] beyond the budgets, when they follow too, until the region is over budget no longer — and a trim's
+//! per-chunk loops (idle release, dead-frozen unmap, demote) share one [`TRIM_TIME`] wall-clock slice, each loop's first
+//! chunk always proceeding (the rest stays trim-due, the next trim takes it); the chunk-table scans that order the
+//! loops are bounded by the table size ([`CACHE_SLOTS`]), not by the clock, and the demotes by [`MAX_DEMOTES`] as well.
+//! The slice's clock is injected at the [`CacheRegion::trim_with`] seam: the live path passes the wall clock, the tests
+//! a fake one, so their exact chunk counts stay deterministic under the parallel test load.
 //! Cmd mode runs only after [`probe_cmd`] proved the kernel maps fixed buffers for passthrough (adr 0169 am. 1), and a
 //! passthrough command only ever names a registered buffer (arena or cache chunk, `IORING_URING_CMD_FIXED`): every other
 //! buffer (payload views, a read the cache region cannot take, an arena miss) is an O_DIRECT read/write on the namespace block node. A passthrough command with a
@@ -29,12 +38,12 @@
 
 use crate::{
     BlockDev, Completion, DSM_MAX_LBAS, DSM_RANGE_BYTES, DeallocLimits, Geometry, IoBuf, IoError,
-    NVM_DSM, NVM_READ, NVM_WRITE, NVM_WRITE_ZEROES, Nanos, Op, Rejected, Submit, SubmitError,
-    dsm_deallocate_all, dsm_ranges_into, errno_err, nvme_status_err,
+    NVM_DSM, NVM_READ, NVM_WRITE, NVM_WRITE_ZEROES, Nanos, OldestIo, Op, Rejected, Submit,
+    SubmitError, dsm_deallocate_all, dsm_ranges_into, errno_err, nvme_status_err,
 };
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use std::cell::{Cell, RefCell, UnsafeCell};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -53,10 +62,12 @@ pub fn validate_lvm_filesystem(path: &Path, expected_device: u64) -> Result<(), 
 }
 /// Largest single command: passthrough maps user pages without splitting (128 segments x 4 KiB worst case).
 const MAX_XFER_BYTES: u64 = 512 << 10;
-/// Device ring: submission entries (flushed every loop iteration) and completion entries. The queues' depths may sum
-/// to more than `RING_CQ` (one queue is clamped to a quarter of it): a full CQ spills into the kernel's overflow list,
-/// which `KRing::reap` drains (`cq_overflow`), so completions are delayed, never lost.
-/// `RING_SQ` is also the ring's in-flight command limit: every command owns its SQE until its CQE (`kdev_sq`).
+/// Device ring: submission entries (flushed every loop iteration) and completion entries. An SQE stays owned until its
+/// CQE is reaped (`kdev_sq`), so the thread's in-flight commands are capped at `RING_SQ`: every queue handle reports
+/// the smaller of its own slots and that headroom ([`thread_ring_space`], one queue's depth is clamped to `RING_CQ / 4`
+/// by [`queue_depth`]). `RING_SQ < RING_CQ`, so pending CQEs never exceed the CQ size and it cannot overflow in normal
+/// operation; the kernel's overflow list stays as a guard, and a completion it still cannot place stops the thread
+/// instead of losing the command ([`uring_access::cq::check_cq_overflow`]).
 const RING_SQ: u32 = 4096;
 const RING_CQ: u32 = 8192;
 /// Queue handles per device ring. Fixed-file slots: `q` = the queue's IO node, `MAX_QUEUES + q` = its namespace block
@@ -109,7 +120,18 @@ pub struct Ident {
     pub lbaf: u8,
     pub awupf: u32,
     pub awun: u32,
+    /// Indirection unit of the namespace in bytes (the QLC write granularity): `max(NPWG, NPWA) + 1` logical blocks of
+    /// Identify Namespace times [`data_bytes`](Self::data_bytes). Both fields are 0's based and only defined while the
+    /// NSFEAT OPTPERF field (bits 5:4) is `01b` or `10b`: `0` = absent (any other encoding, the fields are reserved and
+    /// ignored at any value) or no Identify at all ([`sysfs_ident`]) — a consumer then uses the logical block size. A
+    /// 4 KiB TLC namespace that reports NPWG = NPWA = 0 with OPTPERF valid yields `data_bytes` (one block), not 0.
+    pub iu_bytes: u32,
+    /// Namespace Optimal Write Size (NOWS) in bytes, same 0's-based / OPTPERF rule as [`iu_bytes`](Self::iu_bytes)
+    /// (`0` = not reported).
+    pub nows_bytes: u32,
     pub vwc: bool,
+    /// The volatile-cache state is attested (Identify), not read from an unproven sysfs attribute ([`sysfs_ident`]).
+    pub cache_attested: bool,
     pub dsm: bool,
     pub write_zeroes: bool,
     pub mdts: u8,
@@ -119,8 +141,50 @@ fn le16(b: &[u8], o: usize) -> u32 {
     u32::from(u16::from_le_bytes([b[o], b[o + 1]]))
 }
 
+/// NSFEAT OPTPERF field (bits 5:4 of Identify Namespace byte 24, NVM Command Set 1.1): NPWG, NPWA, NPDG, NPDA and
+/// NOWS are defined for this namespace while the field is `01b` or `10b`. `00b` and the reserved `11b` leave the fields
+/// reserved: their value carries no meaning.
+pub const NSFEAT_OPTPERF_MASK: u8 = 0x30;
+/// NPWG of Identify Namespace (0's based logical blocks, 2 bytes); NPWA follows at +2, NPDG at +4, NPDA at +6, NOWS
+/// at +8. NVMe Base/NVM Command Set spec, Identify Namespace Data Structure.
+const IDENT_NS_NPWG: usize = 64;
+const IDENT_NS_NPWA: usize = IDENT_NS_NPWG + 2;
+const IDENT_NS_NOWS: usize = IDENT_NS_NPWG + 8;
+
+/// Whether the NSFEAT byte (byte 24 of Identify Namespace) marks NPWG/NPWA/NOWS valid: the OPTPERF field (bits 5:4)
+/// is `01b` or `10b`.
+fn nsfeat_optperf(nsfeat: u8) -> bool {
+    matches!((nsfeat & NSFEAT_OPTPERF_MASK) >> 4, 0b01 | 0b10)
+}
+
+/// An OPTPERF-valid 0's based count of the Identify Namespace page: `None` while [`nsfeat_optperf`] is false (the field
+/// is reserved then, whatever it holds). A returned 0 means one unit, never absent.
+fn np_field(ns: &[u8], offset: usize) -> Option<u32> {
+    nsfeat_optperf(ns[24]).then_some(le16(ns, offset))
+}
+
+/// Preferred write granularity of an Identify Namespace page in bytes ([`Ident::iu_bytes`]): the larger of NPWG and
+/// NPWA, each 0's based (0 = one logical block), times `lba_size`. `0` = absent: [`nsfeat_optperf`] is false (the
+/// fields are ignored) or `lba_size` is unknown; a consumer then uses the logical block size. A 4 KiB TLC namespace
+/// that reports OPTPERF `01b`/`10b` with NPWG = NPWA = 0 reports `lba_size`.
+pub fn iu_bytes_from_ident(ns: &[u8], lba_size: u32) -> u32 {
+    let (Some(npwg), Some(npwa)) = (np_field(ns, IDENT_NS_NPWG), np_field(ns, IDENT_NS_NPWA))
+    else {
+        return 0;
+    };
+    (npwg.max(npwa) + 1).saturating_mul(lba_size)
+}
+
+/// Namespace Optimal Write Size of an Identify Namespace page in bytes ([`Ident::nows_bytes`]): NOWS, 0's based, times
+/// `lba_size`; `0` = absent ([`nsfeat_optperf`] false or `lba_size` unknown).
+pub fn nows_bytes_from_ident(ns: &[u8], lba_size: u32) -> u32 {
+    np_field(ns, IDENT_NS_NOWS).map_or(0, |nows| (nows + 1).saturating_mul(lba_size))
+}
+
 /// Parse the two identify pages (4096 B each). AWUPF/AWUN are 0's based; the namespace values win when NSFEAT bit 1
-/// says they are valid. Current format = FLBAS bits 3:0 (+ bits 6:5 as the high bits beyond 16 formats).
+/// says they are valid. The QLC write granularity comes from the 0's based NPWG/NPWA (and NOWS for reporting), valid
+/// only with the OPTPERF field (NSFEAT bits 5:4) `01b` or `10b`. Current format = FLBAS bits 3:0 (+ bits 6:5 as the high
+/// bits beyond 16 formats).
 pub fn parse_ident(ctrl: &[u8], ns: &[u8]) -> Ident {
     let flbas = ns[26];
     let idx = (flbas & 0x0f) | ((flbas >> 5) & 0x3) << 4;
@@ -132,19 +196,23 @@ pub fn parse_ident(ctrl: &[u8], ns: &[u8]) -> Ident {
     if ns[24] & 0x2 != 0 {
         (awupf, awun) = (le16(ns, 36) + 1, le16(ns, 34) + 1);
     }
+    let data_bytes = if (9..32).contains(&lbads) {
+        1 << lbads
+    } else {
+        0
+    };
     Ident {
         nsze: u64::from_le_bytes(ns[0..8].try_into().unwrap()),
-        data_bytes: if (9..32).contains(&lbads) {
-            1 << lbads
-        } else {
-            0
-        },
+        data_bytes,
         meta_bytes: lbaf & 0xffff,
         pi: ns[29] & 0x7,
         lbaf: idx,
         awupf,
         awun,
+        iu_bytes: iu_bytes_from_ident(ns, data_bytes),
+        nows_bytes: nows_bytes_from_ident(ns, data_bytes),
         vwc: ctrl[525] & 1 != 0,
+        cache_attested: true,
         dsm: oncs & (1 << 2) != 0,
         write_zeroes: oncs & (1 << 3) != 0,
         mdts: ctrl[77],
@@ -164,9 +232,12 @@ pub fn geometry_of(id: &Ident, mode: Mode, hw_max_kb: Option<u64>) -> Geometry {
     Geometry {
         lba_size: id.data_bytes,
         lba_count: id.nsze,
+        iu_bytes: id.iu_bytes,
+        nows_bytes: id.nows_bytes,
         awupf_lbas: id.awupf,
         awun_lbas: id.awun.max(id.awupf),
         vwc: id.vwc,
+        cache_attested: id.cache_attested,
         max_xfer_lbas: (max / ls).max(1) as u32,
         // direct: no discard path (production never trims on free); write zeroes = fallocate(ZERO_RANGE), which is not
         // FUA: refused on a volatile cache (the store then writes zero blocks with DSYNC)
@@ -212,6 +283,11 @@ fn ident_of(fd: RawFd, nsid: u32) -> Result<Option<Ident>, String> {
 /// kernel exposes show as an integrity profile (`integrity/tuple_size`) and are refused like an Identify format. The
 /// atomic write unit is not in sysfs on every kernel: 1 LBA (the store's minimum contract; recorded in the superblock
 /// only). A format the kernel hides (capacity 0: metadata it cannot handle) is refused with the format hint.
+/// The cache state is **not attested** here (`cache_attested: false`): `queue/write_cache` is a kernel setting, so a
+/// store that records PLP (`Superblock::plp`) refuses to run on it — it needs Identify access or the operator's
+/// explicit allow-volatile override (`mkfs --allow-vwc`, adr 0008). A write-through queue is refused at open even
+/// with that override ([`crate::cache::direct_cache_ok`]): the kernel would send neither flush nor FUA, so the
+/// per-write durability the override relies on cannot be honoured.
 pub fn sysfs_ident(sys: &Path) -> Result<Ident, String> {
     let num = |rel: &str| -> Result<u64, String> {
         read_sys(sys.join(rel))
@@ -238,8 +314,14 @@ pub fn sysfs_ident(sys: &Path) -> Result<Ident, String> {
         lbaf: 0,
         awupf: 1,
         awun: 1,
+        // the sysfs fallback has no Identify Namespace: NPWG/NPWA/NOWS are unknown, not invented
+        iu_bytes: 0,
+        nows_bytes: 0,
         // unreadable = volatile: writes then carry DSYNC (fail closed, like a lab block device)
         vwc: read_sys(sys.join("queue/write_cache")).is_none_or(|v| v != "write through"),
+        // `queue/write_cache` is a kernel setting, not proof that the drive has no volatile cache (the rule
+        // `klinear::identified_backing` applies to mapped storage): a store that records PLP refuses this state
+        cache_attested: false,
         dsm: num("queue/discard_max_hw_bytes").is_ok_and(|v| v > 0),
         write_zeroes: num("queue/write_zeroes_max_bytes").is_ok_and(|v| v > 0),
         mdts: 0,
@@ -247,19 +329,10 @@ pub fn sysfs_ident(sys: &Path) -> Result<Ident, String> {
 }
 
 /// Direct mode makes writes durable with `RWF_DSYNC`, which the kernel turns into FUA / flush only while the queue's
-/// `write_cache` says "write back". A volatile cache (Identify VWC) the kernel was told is write-through would ack
-/// writes before they are durable: refused with the fix.
+/// `write_cache` says "write back". The cache policy (attested state, write-through refusal) is
+/// [`crate::cache::direct_cache_ok`], shared with the mapped-LV path.
 pub(crate) fn direct_cache_ok(id: &Ident, sys: &Path) -> Result<(), String> {
-    let attr = sys.join("queue/write_cache");
-    if id.vwc && read_sys(&attr).as_deref() == Some("write through") {
-        return Err(format!(
-            "{}: volatile write cache (Identify VWC) but the kernel treats it as write-through, so it sends no flush or \
-             FUA and writes would be acked before they are durable. Fix: echo 'write back' > {}",
-            sys.display(),
-            attr.display()
-        ));
-    }
-    Ok(())
+    crate::cache::direct_cache_ok(id.vwc, id.cache_attested, sys)
 }
 
 /// Can this process create io_uring instances at all? Checked at every namespace open, so a host policy that refuses
@@ -531,10 +604,17 @@ impl std::fmt::Debug for KernelCtrl {
     }
 }
 
-/// Open `path`; an exclusive open that finds the device busy is retried for up to 2 s (udev probes a namespace briefly after
-/// a writer closed it), so only a lasting holder is reported as "in use".
+/// Exclusive open: udev probes a namespace briefly after a writer closed it, so a busy device is retried for up
+/// to [`EXCLUSIVE_OPEN_WAIT`]; only a lasting holder is reported as "in use".
+const EXCLUSIVE_OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Delay between two busy retries of an exclusive open.
+const EXCLUSIVE_OPEN_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Open `path`; only a lasting holder of an exclusive open is reported as "in use".
 fn open_flags(path: &Path, flags: i32, write: bool) -> std::io::Result<OwnedFd> {
     let mut tries = 0;
+    let max_tries = (EXCLUSIVE_OPEN_WAIT.as_millis() / EXCLUSIVE_OPEN_RETRY.as_millis()) as u32;
     loop {
         let r = std::fs::OpenOptions::new()
             .read(true)
@@ -546,15 +626,19 @@ fn open_flags(path: &Path, flags: i32, write: bool) -> std::io::Result<OwnedFd> 
             Err(e)
                 if e.raw_os_error() == Some(libc::EBUSY)
                     && flags & libc::O_EXCL != 0
-                    && tries < 40 =>
+                    && tries < max_tries =>
             {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(EXCLUSIVE_OPEN_RETRY);
             }
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) && flags & libc::O_EXCL != 0 => {
                 eprintln!(
-                    "WARNING TIMEOUT exclusive open exceeded 2s ({}: still busy after {tries} retries)",
-                    path.display()
+                    "{}",
+                    deadline::timeout_line(
+                        "exclusive open",
+                        EXCLUSIVE_OPEN_WAIT,
+                        &format!("{}: still busy after {tries} retries", path.display())
+                    )
                 );
                 return Err(e);
             }
@@ -654,6 +738,14 @@ impl KernelCtrl {
                 )
             }
         };
+        // The same admission the rebind path takes (crate::devclaim): `O_EXCL` above is the kernel's claim, the flock (held
+        // by this descriptor for the store's lifetime) and the record-lock probe catch a kernel-tier OSD, udev's transient
+        // event lock and a classic OSD's record lock, none of which `O_EXCL` sees.
+        crate::devclaim::admit(
+            claim.as_ref().unwrap_or(&io).as_fd(),
+            &blk,
+            crate::devclaim::FLOCK_WAIT,
+        )?;
         if mode == Mode::Direct && linear::is_mapped(&io)? {
             return linear::open(io, path);
         }
@@ -799,6 +891,7 @@ impl KernelCtrl {
             awupf: 1,
             awun: 1,
             vwc: true,
+            cache_attested: true,
             write_zeroes: true,
             ..Ident::default()
         };
@@ -847,6 +940,7 @@ impl KernelCtrl {
             awupf: 1,
             awun: 1,
             vwc,
+            cache_attested: true,
             write_zeroes: true,
             ..Ident::default()
         };
@@ -873,6 +967,7 @@ impl KernelCtrl {
             data_bytes: LBA,
             awupf: 1,
             awun: 1,
+            cache_attested: true,
             ..Ident::default()
         };
         Ok(Self::from_parts(
@@ -1062,6 +1157,28 @@ struct Arena {
     huge: bool,
 }
 
+impl Arena {
+    /// Carve `len` bytes off the tail: address, or `None` when the rest does not fit — `next` then stays where it was
+    /// (a failed large request must not strand the tail for later, smaller ones).
+    fn carve(&self, len: usize) -> Option<usize> {
+        let mut cur = self.next.load(Ordering::Relaxed);
+        loop {
+            if cur.checked_add(len)? > self.len {
+                return None;
+            }
+            match self.next.compare_exchange_weak(
+                cur,
+                cur + len,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(self.base + cur),
+                Err(now) => cur = now,
+            }
+        }
+    }
+}
+
 static ARENA: OnceLock<Option<Arena>> = OnceLock::new();
 /// Size of the registered buffer arena.
 const ARENA_LEN: usize = 512 << 20;
@@ -1209,13 +1326,85 @@ const TOUCH: usize = 4096;
 /// Live chunks (all threads) and reads that fell back to plain memory (`perf dump`, [`pool_counters`]).
 static CACHE_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HEAP: AtomicU64 = AtomicU64::new(0);
+/// Mapped-but-unadvised bytes of the cache regions of all threads and the bytes their live extents hold (`perf dump`,
+/// [`pool_counters`]): `kcache_resident_bytes` is what the kernel charges against the envelope, `kcache_live_bytes`
+/// what the caches' fill reads actually occupy.
+static CACHE_RESIDENT: AtomicU64 = AtomicU64::new(0);
+static CACHE_LIVE: AtomicU64 = AtomicU64::new(0);
+/// Demotions of a trim ([`CacheRegion::trim_with`], adr 0633 am. 7): chunks frozen and the bytes they handed back, plus
+/// the trims that stopped with everything demotable demoted (`kcache_over`).
+static CACHE_DEMOTED: AtomicU64 = AtomicU64::new(0);
+static CACHE_DEMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static CACHE_OVER: AtomicU64 = AtomicU64::new(0);
+/// Growth attempts that found every fixed-buffer slot of the chunk table held — a live or a frozen chunk (a demoted
+/// one keeps its slot until it fully ages out and the trim unmaps it), so the read fell back to heap memory (with
+/// `kcache_heap`, [`CacheRegion::grow_with`]; `perf dump`, [`pool_counters`]).
+static CACHE_SLOT_FULL: AtomicU64 = AtomicU64::new(0);
+/// Soft headroom the trim keeps above the summed budgets of the region's consumers ([`CacheRegion::trim_with`]): the
+/// churn of a hot current chunk and the consumers' cap changes must not flip the region between over and under budget
+/// on every call.
+const CACHE_ALLOWANCE: u64 = 8 << 20;
+/// Demotes one trim performs at most (a trim stays bounded: a shard calls it on every cache fit and driver pass).
+const MAX_DEMOTES: usize = 16;
+/// A demote must hand back at least this many bytes (a chunk's unadvised bytes minus its live ones), else the trim
+/// stops ([`CacheRegion::trim_with`], `kcache_over`): churning near-full chunks for less buys little envelope and
+/// costs a slot cycle each.
+const DEMOTE_MIN_FREE: usize = 1 << 20;
+/// Tier-two demote threshold (adr 0633 am. 7): the first tier stops once the emptiest candidate would hand back
+/// less than [`DEMOTE_MIN_FREE`] — near-full chunks cost a slot cycle each for little envelope. A region whose
+/// resident set still exceeds `budget_sum + CACHE_ALLOWANCE +` this is too far over for that thrift: the trim
+/// latches into the second tier and demotes the near-full candidates too, until the region is over budget no
+/// longer — the budget stays a bound even when every chunk is near-full (the eviction wave's wavefront). Four
+/// chunks, or a sixteenth of the budget, whichever is larger: a small budget's overshoot stays a multiple of
+/// chunks, a large one's stays proportional.
+fn demote_over(budget: u64) -> u64 {
+    (4 * CACHE_CHUNK as u64).max(budget / 16)
+}
+/// Re-admission step of the soft stop ([`CacheRegion::soft_stopped`]): the resident set must grow past the mark,
+/// or a budget sum shrink below it, by this much before the over-budget work runs again — churn of less must not
+/// re-run the candidate scan the stop exists to skip. 8 MiB or a hundredth of the budget, whichever is larger
+/// (a growth is whole chunks; a shrink of less does not change which chunks demote).
+fn stop_step(budget: u64) -> u64 {
+    (8 << 20).max(budget / 100)
+}
+/// Wall-clock slice of a trim's per-chunk loops ([`CacheRegion::trim_with`]): the idle releases, the dead-frozen
+/// unmaps and the demotes hand chunks back only while the trim stays within its one shared slice (the first chunk
+/// of each loop always proceeds, so a stalled clock cannot starve one), the work left stays trim-due, and the next
+/// trim takes it — the trim runs on the cache path (every fit, every driver pass), a region of thousands of chunks
+/// must not stall it; the chunk-table scans that find the loops' chunks are the clock-unbounded remainder, bounded
+/// by the table ([`CACHE_SLOTS`]) instead. One chunk costs a fixed-buffer unregistration, an advice and an unmap, a
+/// tenth to a quarter of a millisecond under load — a dead-frozen chunk's unmap is the munmap alone, its pages went
+/// back at its demotion and its buffers' returns: 2 ms lets a burst of ten-odd chunks land in one pass while staying
+/// far below the latency scale of the sweeps and passes that call the trim. The clock this slice reads is injected at
+/// the [`CacheRegion::trim_with`] seam — the live path passes the wall clock, the tests a fake one, so their exact
+/// counts never depend on the machine's load.
+const TRIM_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+/// Kernel page size, queried once (a `sysconf` failure, or a size the chunk cannot be cut into, means `0`: no page is
+/// ever advised back — correct, only the envelope loses). `MADV_DONTNEED` drops whole kernel pages, so only whole
+/// free kernel pages are advised ([`CacheRegion::advise_free`]): on a 4 KiB kernel every free page goes back, on a
+/// larger one a page that a live 4 KiB extent shares stays.
+fn kernel_page() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: page-size query.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if p >= TOUCH as libc::c_long
+            && (p as usize) <= CACHE_CHUNK
+            && CACHE_CHUNK.is_multiple_of(p as usize)
+        {
+            p as usize
+        } else {
+            0
+        }
+    })
+}
 
 /// Map one cache chunk (anonymous, private, read-write). Opted out of transparent huge pages: with THP `always` the first
 /// write into the 2 MiB-aligned chunk would fault and zero all of it at once, which [`CacheRegion::populate_next`] spreads
 /// page by page (the advice fails harmlessly on kernels without THP: their pages are 4 KiB anyway). `None` = mmap failed
 /// (errno kept).
 fn map_chunk() -> Option<usize> {
-    // SAFETY: anonymous mapping; it becomes a chunk (unmapped by `release_idle` only after it was unregistered and has no
+    // SAFETY: anonymous mapping; it becomes a chunk (unmapped by the trim only after it was unregistered and has no
     // live buffer) or stays mapped until the process ends.
     let p = unsafe {
         libc::mmap(
@@ -1239,14 +1428,55 @@ struct CacheChunk {
     base: usize,
     /// Bump offset of the next fresh buffer.
     used: usize,
+    /// Bytes of the live extents (whole 4 KiB pages, `TOUCH` each: a buffer's extent is one class).
+    live_bytes: u32,
+    /// Bytes already handed back to the kernel ([`CacheRegion::advise_free`], only a frozen chunk is advised): the
+    /// chunk's contribution to the resident bytes is `CACHE_CHUNK - advised`.
+    advised: u32,
+    /// Demoted (adr 0633 am. 7): its fixed-buffer slot was cleared, no new allocation names it, the pages no live
+    /// extent holds were advised back. It stays mapped for its live buffers; the trim unmaps it once the last of them
+    /// went back ([`CacheRegion::put`] hands their pages over).
+    frozen: bool,
+    /// Live 4 KiB pages, one bit each, least first (only the pages of live extents are set): what a demote or a
+    /// buffer of a frozen chunk hands back is exactly the complement of these.
+    pages: [u64; CACHE_CHUNK / TOUCH / 64],
     /// Buffers handed out and not yet back (a buffer parked in [`RETURNS`] is still live).
     live: u32,
 }
 
+impl CacheChunk {
+    /// Mark the pages of the extent at `addr` (`class` 4 KiB pages) live.
+    fn pages_live(&mut self, addr: usize, class: usize) {
+        let first = (addr - self.base) / TOUCH;
+        for p in first..first + class {
+            self.pages[p / 64] |= 1 << (p % 64);
+        }
+    }
+
+    /// Mark them free again.
+    fn pages_dead(&mut self, addr: usize, class: usize) {
+        let first = (addr - self.base) / TOUCH;
+        for p in first..first + class {
+            self.pages[p / 64] &= !(1 << (p % 64));
+        }
+    }
+}
+
 /// This thread's registered memory for data-cache reads. Buffers are carved bump-style from the current chunk and reused by
 /// exact size after they are freed; a chunk other than the current one with no live buffer is unregistered and unmapped by
-/// [`CacheRegion::release_idle`] (called after the cache evicted). One thread, one ring: no locks. Memory of a buffer
+/// [`CacheRegion::trim`] (called after the cache evicted). One thread, one ring: no locks. Memory of a buffer
 /// that is dropped where nobody can free it (its thread is gone) stays mapped until the process ends.
+///
+/// Above the summed budgets of its consumers ([`CacheRegion::set_budget`], the shards on this thread, their run block
+/// and data cache caps) plus [`CACHE_ALLOWANCE`] the trim demotes partially-live chunks: their slot is cleared, the
+/// pages no live extent holds advised back (`MADV_DONTNEED`), the chunk frozen — it stops allocating while its live
+/// buffers keep their bytes and complete (adr 0633 am. 7); farther over than [`demote_over`] beyond that the near-full
+/// chunks follow until the region is over budget no longer (the budget stays a bound under fragmentation), and the
+/// trim's per-chunk loops — the idle releases, the dead-frozen unmaps, the demotes — hand chunks back only within one
+/// shared [`TRIM_TIME`] slice of wall clock (each loop's first chunk always proceeds; the rest stays trim-due, the next
+/// trim takes it). The next trim unmaps a demoted chunk whose last buffer went
+/// back ([`CacheRegion::put`]). An in-flight fill read is never raced: it was submitted against the chunk's
+/// registration, which io_uring keeps alive until its requests complete, and its pages are live, so never advised.
 ///
 /// Growth never faults a chunk in on the op path (doc/perf/r4k-tail-20261102.md): registering pins every page, and pinning
 /// a fresh anonymous chunk faults and zeroes all 512 pages in one ~0.6 ms stall of the read that needed the room (1 of 512
@@ -1264,8 +1494,39 @@ struct CacheRegion {
     cur: Option<usize>,
     /// Chunks other than `cur` with no live buffer.
     idle: usize,
-    /// A registration call failed: the region takes no more chunks (loud once).
-    off: bool,
+    /// Consumers' cache budgets folded for the last trim (`consumer` = shard, bytes): the trim releases memory above
+    /// their sum. Empty = no consumer of this thread told a budget: the region only releases idle chunks (a tool that
+    /// uses the device directly keeps the old behaviour).
+    budgets: Vec<(u32, u64)>,
+    /// Sum of [`CacheRegion::budgets`] (kept cached: the over-budget check runs per allocation-time trim probe).
+    budget_sum: u64,
+    /// Mapped bytes minus advised-back ones: the chunks, the mapped-ahead `next`, a frozen chunk's live pages. What
+    /// the kernel charges against the envelope (`kcache_resident_bytes`).
+    resident: usize,
+    /// Demoted chunks with no live buffer left, waiting for the next trim to unmap them.
+    dead_frozen: u32,
+    /// The soft stop of a trim that ended over budget with nothing worth demoting left ([`CacheRegion::trim_with`]):
+    /// the resident bytes and the budget sum it stopped at. While the resident set has not grown past that mark by
+    /// the re-admission step ([`stop_step`]) and no consumer's budget sum has shrunk below it by the step either, the
+    /// region is not trim-due for its budget ([`CacheRegion::soft_stopped`]): the stuck state — an eviction wave's
+    /// hundreds of near-full chunks — would otherwise re-run the candidate scan and the last-resort unmap of `next`
+    /// on every driver pass, and churn of less than a step must not trip the mark's compare. A chunk going idle or
+    /// fully aging out, or the region getting under budget, ends the stop with their own trims.
+    stop: Option<(u64, u64)>,
+    /// A chunk growth failed (mmap or registration, [`CacheRegion::grow`]): no further growth is attempted before the next
+    /// trim ([`CacheRegion::trim`]), so a persistent error does not call mmap/register per allocation. A failed
+    /// *unregister* does not set this: its chunk stays idle and is retried by the next trim.
+    grow_failed: bool,
+    /// A growth failure was already warned about; cleared by the next successful growth (one warning per failure streak,
+    /// just as [`CacheRegion::unreg_warned`] keeps an unregister streak to one warning).
+    grow_warned: bool,
+    /// The chunk table was already full ([`CacheRegion::grow_with`] found every slot held) and it was warned about;
+    /// cleared by the next successful growth (one warning per full streak, the same discipline as
+    /// [`CacheRegion::grow_warned`]). The events themselves are counted in `kcache_slot_full`, one per attempt.
+    slot_warned: bool,
+    /// An unregister failure of a trim was already warned about; cleared by the next successful
+    /// unregister (a persistent error keeps its chunk idle for the next trim without a warning per trim).
+    unreg_warned: bool,
     /// The chunk the next growth registers: (base, bytes populated). Mapped when the current chunk is first carved and
     /// populated two pages per carved page ([`CacheRegion::populate_next`]): resident once the current chunk is half
     /// carved, before any allocation (at most a quarter chunk) can overflow it.
@@ -1279,7 +1540,15 @@ thread_local! {
         bins: Vec::new(),
         cur: None,
         idle: 0,
-        off: false,
+        budgets: Vec::new(),
+        budget_sum: 0,
+        resident: 0,
+        dead_frozen: 0,
+        stop: None,
+        grow_failed: false,
+        grow_warned: false,
+        slot_warned: false,
+        unreg_warned: false,
         next: None,
     }) };
 }
@@ -1305,8 +1574,9 @@ impl CacheRegion {
             self.bins = vec![Vec::new(); MAX_POOL_BLK + 1];
         }
         debug_assert_eq!(self.ring, ring.id, "one cache region per thread ring");
+        debug_assert_eq!(len, class * TOUCH, "a cache extent is class whole 4 KiB pages");
         if let Some((a, slot, init)) = self.bins.get_mut(class).and_then(Vec::pop) {
-            self.take(slot);
+            self.take(slot, a, class);
             return Some((a, slot, init));
         }
         if let Some(i) = self.cur
@@ -1316,6 +1586,9 @@ impl CacheRegion {
             let a = c.base + c.used;
             c.used += len;
             c.live += 1;
+            c.live_bytes += len as u32;
+            c.pages_live(a, class);
+            CACHE_LIVE.fetch_add(len as u64, Ordering::Relaxed);
             let used = c.used;
             self.populate_next(used);
             return Some((a, i as u16 + 1, false));
@@ -1324,22 +1597,31 @@ impl CacheRegion {
         let c = self.chunks[i].as_mut().expect("new chunk");
         c.used = len;
         c.live = 1;
+        c.live_bytes = len as u32;
         let base = c.base;
+        c.pages_live(base, class);
+        CACHE_LIVE.fetch_add(len as u64, Ordering::Relaxed);
         self.populate_next(len);
         Some((base, i as u16 + 1, false))
     }
 
     /// The current chunk is carved up to `used` bytes: map the next chunk if there is none and write its pages up to
     /// `2 * used` (one write per [`TOUCH`] stride faults a zeroed page in; the value written is the page's content
-    /// already). A failed map leaves `next` empty: the growth then maps and faults its chunk itself.
+    /// already). A failed map leaves `next` empty: the growth then maps and faults its chunk itself. While growth failed,
+    /// nothing is mapped ahead either (the same gate as [`CacheRegion::grow`]). A fresh map counts as resident at once
+    /// ([`CacheRegion::resident`]: the chunk exists, mapped and unadvised, before the growth takes it).
     fn populate_next(&mut self, used: usize) {
-        if self.off {
+        if self.grow_failed {
             return;
         }
+        let mut fresh = false;
         let (base, done) = match self.next {
             Some(n) => n,
             None => match map_chunk() {
-                Some(p) => (p, 0),
+                Some(p) => {
+                    fresh = true;
+                    (p, 0)
+                }
                 None => return,
             },
         };
@@ -1350,49 +1632,100 @@ impl CacheRegion {
             unsafe { std::ptr::write_volatile((base + at) as *mut u8, 0) };
             at += TOUCH;
         }
+        if fresh {
+            self.resident += CACHE_CHUNK;
+            CACHE_RESIDENT.fetch_add(CACHE_CHUNK as u64, Ordering::Relaxed);
+        }
         self.next = Some((base, at));
     }
 
-    /// Map and register a new chunk, make it current. `None` = the region cannot take one (reads go to plain memory).
+    /// Map and register a new chunk, make it current. `None` = the region cannot take one now (reads go to plain memory).
     fn grow(&mut self, ring: &KRing) -> Option<usize> {
-        if self.off {
+        let cache_slots = ring.cache_slots;
+        self.grow_with(cache_slots, map_chunk, |i, p| {
+            let iov = libc::iovec {
+                iov_base: p as *mut libc::c_void,
+                iov_len: CACHE_CHUNK,
+            };
+            // SAFETY: the chunk stays mapped until it is unregistered again.
+            unsafe {
+                ring.ring
+                    .submitter()
+                    .register_buffers_update(i as u32 + 1, &[iov], None)
+            }
+        })
+    }
+
+    /// [`CacheRegion::grow`] with the ring calls injected: `cache_slots` bounds the chunk table, `map` maps one chunk
+    /// (address, `None` = failed) and `register` registers it in the fixed-buffer slot of chunk index `i` (the map and
+    /// register steps are testable without a ring). A failed step fails only this growth: `None`, the chunk (mapped by
+    /// `map` or taken from `next`) is unmapped again and not counted, and [`CacheRegion::grow_failed`] keeps the next
+    /// demands from calling `map`/`register` before the next trim retries once (rev5 NVME-5). A table with every slot
+    /// held — a live or a frozen chunk, a demoted one keeps its slot until it fully ages out — fails the growth the
+    /// same way but sets no retry gate (the slot check is a table scan, no kernel call to keep off the op path): the
+    /// attempt is counted (`kcache_slot_full`) and warned once per full streak ([`CacheRegion::slot_warned`], cleared
+    /// by the next successful growth), and the reads fall back to heap memory until a trim frees a slot.
+    fn grow_with(
+        &mut self,
+        cache_slots: u32,
+        map: impl FnOnce() -> Option<usize>,
+        register: impl FnOnce(usize, usize) -> std::io::Result<()>,
+    ) -> Option<usize> {
+        if self.grow_failed {
             return None;
         }
         let i = match self.chunks.iter().position(Option::is_none) {
             Some(i) => i,
-            None if (self.chunks.len() as u32) < ring.cache_slots => {
+            None if (self.chunks.len() as u32) < cache_slots => {
                 self.chunks.push(None);
                 self.chunks.len() - 1
             }
-            None => return None,
+            None => {
+                // every slot held: the reads take heap memory (counted in `kcache_heap` at the allocation site),
+                // warned once per full streak — not gated, the check is a table scan, no kernel call
+                CACHE_SLOT_FULL.fetch_add(1, Ordering::Relaxed);
+                if !self.slot_warned {
+                    self.slot_warned = true;
+                    eprintln!(
+                        "WARNING kernel store: the data-cache chunk table is full ({} slots): cache reads use plain memory until a trim frees one",
+                        cache_slots
+                    );
+                }
+                return None;
+            }
         };
         // the populated next chunk, else (a thread's first chunk, a failed map) a fresh mapping its registration faults in
-        let Some(p) = self.next.take().map(|(base, _)| base).or_else(map_chunk) else {
-            self.off = true;
-            eprintln!(
-                "WARNING kernel store: data-cache chunk mmap failed ({}): cache reads use plain memory",
-                std::io::Error::last_os_error()
-            );
+        let ahead = self.next.take();
+        let Some(p) = ahead.map(|(base, _)| base).or_else(map) else {
+            self.grow_failed = true;
+            if !self.grow_warned {
+                self.grow_warned = true;
+                eprintln!(
+                    "WARNING kernel store: data-cache chunk mmap failed ({}): cache reads use plain memory, the next trim retries the growth",
+                    std::io::Error::last_os_error()
+                );
+            }
             return None;
         };
-        let iov = libc::iovec {
-            iov_base: p as *mut libc::c_void,
-            iov_len: CACHE_CHUNK,
-        };
-        // SAFETY: the chunk stays mapped until it is unregistered again.
-        if let Err(e) = unsafe {
-            ring.ring
-                .submitter()
-                .register_buffers_update(i as u32 + 1, &[iov], None)
-        } {
-            self.off = true;
-            eprintln!(
-                "WARNING kernel store: registering a data-cache chunk failed ({e}): cache reads use plain memory"
-            );
+        if let Err(e) = register(i, p) {
+            self.grow_failed = true;
+            if !self.grow_warned {
+                self.grow_warned = true;
+                eprintln!(
+                    "WARNING kernel store: registering a data-cache chunk failed ({e}): cache reads use plain memory, the next trim retries the growth"
+                );
+            }
+            // the mapping is gone again: a chunk mapped ahead had counted as resident
+            self.resident = self.resident.saturating_sub(ahead.map_or(0, |_| CACHE_CHUNK));
+            if ahead.is_some() {
+                CACHE_RESIDENT.fetch_sub(CACHE_CHUNK as u64, Ordering::Relaxed);
+            }
             // SAFETY: just mapped, never registered.
             unsafe { libc::munmap(p as *mut libc::c_void, CACHE_CHUNK) };
             return None;
         }
+        self.grow_warned = false;
+        self.slot_warned = false;
         if let Some(o) = self.cur
             && self.chunks[o].as_ref().is_some_and(|c| c.live == 0)
         {
@@ -1401,70 +1734,531 @@ impl CacheRegion {
         self.chunks[i] = Some(CacheChunk {
             base: p,
             used: 0,
+            live_bytes: 0,
+            advised: 0,
+            frozen: false,
+            pages: [0; CACHE_CHUNK / TOUCH / 64],
             live: 0,
         });
         self.cur = Some(i);
+        // the chunk from `next` was counted resident when it was mapped ahead; a fresh mapping counts now
+        if ahead.is_none() {
+            self.resident += CACHE_CHUNK;
+            CACHE_RESIDENT.fetch_add(CACHE_CHUNK as u64, Ordering::Relaxed);
+        }
         CACHE_CHUNKS.fetch_add(1, Ordering::Relaxed);
         Some(i)
     }
 
-    /// A buffer of `slot` leaves the free list.
-    fn take(&mut self, slot: u16) {
+    /// A buffer of `slot` is live again: its whole pages are marked and its bytes counted. An extent never spans
+    /// a page of another extent: extents are whole 4 KiB pages of one class (`block_class`).
+    fn take(&mut self, slot: u16, addr: usize, class: usize) {
         let i = slot as usize - 1;
         let c = self.chunks[i].as_mut().expect("live chunk");
+        debug_assert!(
+            !c.frozen,
+            "a frozen chunk never re-enters the free list (adr 0633 am. 7)"
+        );
         if c.live == 0 && self.cur != Some(i) {
             self.idle -= 1;
         }
         c.live += 1;
+        c.live_bytes += (class * TOUCH) as u32;
+        c.pages_live(addr, class);
+        CACHE_LIVE.fetch_add((class * TOUCH) as u64, Ordering::Relaxed);
     }
 
-    /// A buffer of `slot` is free again.
+    /// A buffer of `slot` is free again. A frozen chunk's buffer hands its own pages back at once
+    /// ([`CacheRegion::advise_free`]: the demoted chunk never allocates again, so nobody can reuse them) and never
+    /// re-enters the free list; the last buffer gone leaves the chunk for the next trim to unmap
+    /// ([`CacheRegion::dead_frozen`]). A fill read still in flight keeps its buffer live until its completion drops
+    /// it, so no page of it is ever handed back under the kernel.
     fn put(&mut self, slot: u16, addr: usize, class: usize, init: bool) {
         let i = slot as usize - 1;
+        let len = class * TOUCH;
+        let (frozen, base, now_dead) = {
+            let c = self.chunks[i].as_mut().expect("live chunk");
+            debug_assert!(
+                addr >= c.base
+                    && addr + len <= c.base + CACHE_CHUNK
+                    && (addr - c.base).is_multiple_of(TOUCH),
+                "a cache extent is whole pages of the chunk"
+            );
+            c.live -= 1;
+            c.live_bytes -= len as u32;
+            c.pages_dead(addr, class);
+            (c.frozen, c.base, c.live == 0)
+        };
+        CACHE_LIVE.fetch_sub(len as u64, Ordering::Relaxed);
+        if frozen {
+            let first = (addr - base) / TOUCH;
+            let back = self.advise_free(i, first, first + class);
+            self.resident = self.resident.saturating_sub(back);
+            CACHE_RESIDENT.fetch_sub(back as u64, Ordering::Relaxed);
+            if now_dead {
+                self.dead_frozen += 1;
+            }
+            return;
+        }
         self.bins[class].push((addr, slot, init));
-        let c = self.chunks[i].as_mut().expect("live chunk");
-        c.live -= 1;
-        if c.live == 0 && self.cur != Some(i) {
+        if now_dead && self.cur != Some(i) {
             self.idle += 1;
         }
     }
 
-    /// Unregister and unmap every chunk (not the current one) without a live buffer.
-    fn release_idle(&mut self, ring: &KRing) {
-        if self.idle == 0 {
-            return;
+    /// A trim ([`CacheRegion::trim`]) is due: an idle chunk to release, a failed growth to retry (the trim
+    /// clears [`CacheRegion::grow_failed`]), a demoted chunk with no live buffer left to unmap, or the region over
+    /// its consumers' budgets and not soft-stopped. Looking at `idle` alone would leave the retry gate set forever
+    /// once a growth failed while nothing was idle (rev5 NVME-5).
+    fn trim_due(&self) -> bool {
+        self.idle != 0
+            || self.grow_failed
+            || self.dead_frozen != 0
+            || self.over_budget() && !self.soft_stopped()
+    }
+
+    /// The region holds more resident bytes than its consumers' budgets allow ([`CACHE_ALLOWANCE`]). Only a region
+    /// whose consumers told a budget is bounded ([`CacheRegion::set_budget`]): one that never did (a tool using the
+    /// device directly) only releases idle chunks.
+    fn over_budget(&self) -> bool {
+        !self.budgets.is_empty() && self.resident as u64 > self.budget_sum.saturating_add(CACHE_ALLOWANCE)
+    }
+
+    /// The soft-stop gate, O(1) (the over-budget check runs per allocation-time trim probe and per driver pass):
+    /// a trim recorded the resident bytes and budget sum it stopped over budget at ([`CacheRegion::stop`]), and
+    /// nothing changed since but churn — the resident set did not grow past the mark by the re-admission step
+    /// ([`stop_step`]: a refill mapped new chunks), no consumer's budget sum shrank below it by the step (a cap
+    /// that moved by less does not change which chunks demote). A chunk going idle or a demoted chunk fully
+    /// aging out does not pass this check either: their release is always due ([`CacheRegion::trim_due`]), it
+    /// just is not the over-budget work.
+    fn soft_stopped(&self) -> bool {
+        self.stop.is_some_and(|(resident, budget)| {
+            let step = stop_step(self.budget_sum);
+            (self.resident as u64) < resident + step
+                && budget.saturating_sub(self.budget_sum) < step
+        })
+    }
+
+    /// Fold one consumer's cache budget (its shards' current caps in bytes; the trim releases the region's memory
+    /// above the sum over its consumers, so a shrunken cap takes effect at the next call, a grown one with it).
+    /// Returns whether a trim is due now ([`CacheRegion::trim_due`]).
+    fn set_budget(&mut self, consumer: u32, budget: u64) -> bool {
+        self.fold_budget(consumer, budget);
+        self.trim_due()
+    }
+
+    fn fold_budget(&mut self, consumer: u32, budget: u64) {
+        match self.budgets.iter_mut().find(|(c, _)| *c == consumer) {
+            Some(e) => {
+                self.budget_sum = self.budget_sum.saturating_sub(e.1).saturating_add(budget);
+                e.1 = budget;
+            }
+            None => {
+                self.budgets.push((consumer, budget));
+                self.budget_sum = self.budget_sum.saturating_add(budget);
+            }
         }
-        let dead: Vec<usize> = (0..self.chunks.len())
-            .filter(|&i| {
-                self.cur != Some(i) && self.chunks[i].as_ref().is_some_and(|c| c.live == 0)
-            })
-            .collect();
-        self.idle = 0;
+    }
+
+    /// The trim this thread's caches call ([`BlockDev::trim_ram`], after they evicted or their caps changed):
+    /// unregisters and unmaps every chunk (not the current one) without a live buffer, and demotes the region down
+    /// to its consumers' budgets (adr 0633 am. 7).
+    fn trim(&mut self, ring: &mut KRing) {
+        // flush first: an SQE queued in the ring names its chunk's fixed slot, and the unregister below must not
+        // overtake it into the kernel (an SQE submitted after its slot was cleared would fault on the stale index).
+        // Once submitted, io_uring keeps a replaced registration's pages pinned until its requests complete, which
+        // is what makes the demote safe against the fill reads still in flight.
+        ring.flush();
+        // A flush that could not submit (EBUSY/EAGAIN/EINTR: the CQ is full, a signal) leaves SQEs queued in
+        // userspace, still naming fixed slots no one may clear yet — the demote waits for a trim whose flush
+        // drained the queue and retries then. Everything else a trim does is safe with them queued: a chunk an
+        // SQE names holds that buffer live (a queue owns the buffer of its SQE until the completion is reaped), so
+        // it is neither idle nor fully aged out, and the pre-populated `next` is named by nothing.
+        let queued = ring.pending != 0;
+        // the wall clock of the trim's TRIM_TIME slice, read through the `elapsed` seam below — one read per
+        // per-chunk loop step, the same single read the slice always took (the tests inject a fake clock there)
+        let started = std::time::Instant::now();
         let empty = libc::iovec {
             iov_base: std::ptr::null_mut(),
             iov_len: 0,
         };
-        for &i in &dead {
-            // SAFETY: clearing a slot of the ring this region registered on.
-            if let Err(e) = unsafe {
-                ring.ring
-                    .submitter()
-                    .register_buffers_update(i as u32 + 1, &[empty], None)
-            } {
-                self.off = true;
-                eprintln!(
-                    "WARNING kernel store: unregistering a data-cache chunk failed ({e}): the chunk stays mapped"
-                );
-                continue;
+        self.trim_with(
+            &[],
+            queued,
+            |i| {
+                // SAFETY: clearing a slot of the ring this region registered on.
+                unsafe {
+                    ring.ring
+                        .submitter()
+                        .register_buffers_update(i as u32 + 1, &[empty], None)
+                }
+            },
+            || started.elapsed(),
+        );
+    }
+
+    /// `CacheRegion::trim` with the ring call injected and no budget folded: releases the idle chunks
+    /// alone (the tests' trim; the live path folds the budgets in [`KernelDev::trim_ram`] first, then calls this
+    /// through [`CacheRegion::trim`]). Its clock is one that never advances — these tests are not about the
+    /// [`TRIM_TIME`] slice, and their expectations of one trim taking all its per-chunk work stay deterministic
+    /// however the parallel test load stalls the machine.
+    #[cfg(test)]
+    fn release_idle_with(&mut self, unregister: impl FnMut(usize) -> std::io::Result<()>) {
+        self.trim_with(&[], false, unregister, || std::time::Duration::ZERO);
+    }
+
+    /// The trim, with the ring calls injected and the budgets folded first: `unregister` clears the fixed-buffer
+    /// slot of chunk index `i` (the steps are testable without a ring), `queued` says the ring's flush could not
+    /// submit all its SQEs (they stay queued in userspace naming fixed slots: the demote must not overtake them
+    /// into the kernel, this trim skips it and a later one retries). A trim, in order: folds the budgets, ends
+    /// the growth retry gate ([`CacheRegion::grow_failed`]: a failed growth lets exactly one retry through per trim,
+    /// whether or not the trim had anything to release), unregisters and unmaps every idle chunk (a failed unregister
+    /// keeps it mapped and registered, with its free-list entries valid, and counts it back into `idle`: the next trim
+    /// retries it instead of one transient error dropping the chunk for the process, rev5 NVME-5), unmaps the demoted
+    /// chunks whose last buffer went back ([`CacheRegion::dead_frozen`]), and while the region is over budget demotes
+    /// partially-live chunks — emptiest first, a fully-live one never (it buys no envelope for its slot cycle) — in
+    /// two tiers: the first gives up (counted in `kcache_over`) once the emptiest candidate would hand back less
+    /// than [`DEMOTE_MIN_FREE`] (everything left churns the slot table without buying envelope); the second — a
+    /// region still farther over than [`demote_over`] beyond the budgets — latches and demotes the near-full
+    /// candidates too, until the region is over budget no longer, so the budget stays a bound under fragmentation.
+    /// The idle releases, the dead-frozen unmaps and the demotes hand chunks back only while the trim stays within
+    /// its one [`TRIM_TIME`] slice (the first chunk of each loop always proceeds; the rest stays trim-due and the
+    /// next trim takes it): the trim runs on the cache path, a region of thousands of chunks must not stall it —
+    /// the chunk-table scans that find the loops' chunks and sort the candidates are the slice's clock-unbounded
+    /// remainder, bounded by the table ([`CACHE_SLOTS`]) instead, and the demotes are capped by [`MAX_DEMOTES`].
+    /// `elapsed` is that slice's clock — the time since this trim started, one read per loop step: the live path
+    /// passes the wall clock ([`CacheRegion::trim`]); the tests inject a fake one through this seam, the same one
+    /// that carries their `unregister`, because a real 2 ms slice under the parallel test load cuts a trim's work
+    /// short at random (madvise, munmap, contention) and the exact chunk counts their single-trim expectations
+    /// assert would flake — a clock that never advances keeps them deterministic, a stepping one makes the slice
+    /// tests' counts exact.
+    /// That soft stop records the resident
+    /// bytes and budget sum it stopped at ([`CacheRegion::stop`]): until the resident set grows past them or a
+    /// budget sum shrinks below them by the re-admission step ([`stop_step`]), or a chunk goes idle or fully ages
+    /// out, the over-budget work is not due again — the fast path stays O(1) ([`CacheRegion::soft_stopped`]). Last
+    /// resort, still over budget with nothing left to demote: the pre-populated `next` chunk is unmapped (never the
+    /// current one frozen: it keeps carving; a growth maps and faults its chunk itself until the pressure passes) —
+    /// the soft stop's mark is taken before it, so the refill that maps `next` again reaches the mark without
+    /// passing it and the unmap does not churn.
+    ///
+    /// A demote never races a fill read: the slot is cleared before anything is advised back, and io_uring keeps a
+    /// replaced registration's pages pinned until its in-flight requests complete — the read lands into the pinned
+    /// pages, its buffer goes back through [`CacheRegion::put`], which hands the (now free) pages over. A frozen
+    /// chunk's live buffers keep their fixed slot named by nothing new ([`KBuf::fixed_index`]); its free pages went
+    /// back when it was demoted, the rest as their buffers age out.
+    fn trim_with(
+        &mut self,
+        budgets: &[(u32, u64)],
+        queued: bool,
+        mut unregister: impl FnMut(usize) -> std::io::Result<()>,
+        mut elapsed: impl FnMut() -> std::time::Duration,
+    ) {
+        for &(consumer, budget) in budgets {
+            self.fold_budget(consumer, budget);
+        }
+        self.grow_failed = false;
+        // one time slice for every per-chunk loop of this trim (the idle releases, the dead-frozen unmaps, the
+        // demotes): each loop's first chunk always proceeds (a stalled clock cannot starve one), the work left
+        // stays trim-due and the next trim takes it. `elapsed` is the slice's clock, injected above with the
+        // unregister: the live path passes the wall clock since the trim started, the tests a fake one. The
+        // chunk-table scans that find the loops' chunks are bounded by the table ([`CACHE_SLOTS`]), not by the
+        // clock, and the demotes are capped by [`MAX_DEMOTES`]
+        if self.idle > 0 {
+            let dead: Vec<usize> = (0..self.chunks.len())
+                .filter(|&i| {
+                    self.cur != Some(i)
+                        && self.chunks[i].as_ref().is_some_and(|c| c.live == 0 && !c.frozen)
+                })
+                .collect();
+            self.idle = 0;
+            // the releases hand one chunk back each while the trim stays within the slice; the first always
+            // proceeds, the rest stays idle — trim-due — for the next trim
+            for (n, &i) in dead.iter().enumerate() {
+                if n > 0 && elapsed() >= TRIM_TIME {
+                    self.idle += dead.len() - n;
+                    break;
+                }
+                if let Err(e) = unregister(i) {
+                    self.idle += 1;
+                    if !self.unreg_warned {
+                        self.unreg_warned = true;
+                        eprintln!(
+                            "WARNING kernel store: unregistering a data-cache chunk failed ({e}): the chunk stays mapped, the next trim retries it"
+                        );
+                    }
+                    continue;
+                }
+                self.unreg_warned = false;
+                self.unmap(i);
             }
-            let c = self.chunks[i].take().expect("dead chunk");
+        }
+        if self.dead_frozen > 0 {
+            let dead: Vec<usize> = (0..self.chunks.len())
+                .filter(|&i| {
+                    self.chunks[i].as_ref().is_some_and(|c| c.frozen && c.live == 0)
+                })
+                .collect();
+            // the unmaps hand one chunk back each while the trim stays within the slice (the demote cascade's
+            // backlog — hundreds of frozen chunks aged out after the caches shrank — must not stall the cache
+            // path either); the first always proceeds, the rest keeps its exact `dead_frozen` count — trim-due —
+            // for the next trim
+            for (n, &i) in dead.iter().enumerate() {
+                if n > 0 && elapsed() >= TRIM_TIME {
+                    break;
+                }
+                self.dead_frozen = self.dead_frozen.saturating_sub(1);
+                self.unmap(i);
+            }
+        }
+        // the over-budget work needs the queue drained (the demote's unregister must not overtake a userspace-queued
+        // SQE) and the last soft stop passed; the release steps above are safe either way
+        let mut marked = false;
+        if !queued && !self.soft_stopped() {
+            if self.over_budget() {
+                // emptiest first: the one a demote hands back the most for. A fully-live chunk is no candidate:
+                // demoting it would buy no envelope for its slot cycle.
+                let mut cands: Vec<usize> = (0..self.chunks.len())
+                    .filter(|&i| {
+                        self.cur != Some(i)
+                            && self.chunks[i].as_ref().is_some_and(|c| {
+                                !c.frozen && c.live_bytes > 0 && (c.live_bytes as usize) < CACHE_CHUNK
+                            })
+                    })
+                    .collect();
+                cands.sort_unstable_by_key(|&i| {
+                    self.chunks[i].as_ref().expect("live chunk").live_bytes
+                });
+                // tier 1 stops once the emptiest candidate would hand back less than DEMOTE_MIN_FREE with the
+                // region within this of the budgets' bound; farther over, the trim latches into tier 2 for this
+                // pass and demotes the near-full candidates too, until the region is over budget no longer
+                let tier2_at = self
+                    .budget_sum
+                    .saturating_add(CACHE_ALLOWANCE)
+                    .saturating_add(demote_over(self.budget_sum));
+                // whether the loop ended with nothing left to demote: no candidate at all, the emptiest one
+                // under the minimum with the region within the tier-2 threshold, or every candidate demoted
+                // with the region still over budget (its live extents hold the overshoot) — the stuck state
+                // the soft stop records. MAX_DEMOTES, the time slice, and a failed unregister leave work for
+                // the next trim, which retries it; an under-budget region has none of it — none of the three
+                // proves the region cannot shrink.
+                let mut soft = cands.is_empty();
+                let mut tier2 = false;
+                let mut demoted = 0;
+                for i in &cands {
+                    if demoted == MAX_DEMOTES || !self.over_budget() {
+                        soft = false;
+                        break;
+                    }
+                    if demoted > 0 && elapsed() >= TRIM_TIME {
+                        // the slice is up: the demotes left stay trim-due, the next trim takes them — no stop
+                        // is recorded for a region that still has work
+                        soft = false;
+                        break;
+                    }
+                    let frees = CACHE_CHUNK
+                        - self.chunks[*i]
+                            .as_ref()
+                            .expect("live chunk")
+                            .live_bytes as usize;
+                    if frees < DEMOTE_MIN_FREE && !tier2 {
+                        if (self.resident as u64) > tier2_at {
+                            // this far over, the near-full chunks are worth their slot cycles: the budget is
+                            // the bound, the overshoot is bounded instead
+                            tier2 = true;
+                        } else {
+                            // the emptiest candidate: every other one hands back even less
+                            CACHE_OVER.fetch_add(1, Ordering::Relaxed);
+                            soft = true;
+                            break;
+                        }
+                    }
+                    if let Err(e) = unregister(*i) {
+                        if !self.unreg_warned {
+                            self.unreg_warned = true;
+                            eprintln!(
+                                "WARNING kernel store: unregistering a data-cache chunk failed ({e}): the chunk stays mapped, the next trim retries it"
+                            );
+                        }
+                        soft = false; // the next trim retries this chunk
+                        continue;
+                    }
+                    self.unreg_warned = false;
+                    self.demote(*i);
+                    demoted += 1;
+                }
+                // a loop that ran to its end demoted every candidate (a break always leaves one for a retry):
+                // still over budget, the live extents hold the overshoot — the same stuck state as an empty
+                // scan, taken here rather than one rescan later
+                if (soft || demoted == cands.len()) && self.over_budget() {
+                    // the mark is the resident set this trim gave up on, taken before the last resort below: the
+                    // refill that maps `next` again reaches it without passing it, so the unmap does not churn per
+                    // pass
+                    self.stop = Some((self.resident as u64, self.budget_sum));
+                    marked = true;
+                }
+            }
+            if self.over_budget()
+                && let Some((base, _)) = self.next.take()
+            {
+                self.unmap_next(base);
+            }
+        }
+        if !marked && !self.over_budget() {
+            // under budget (or never bounded): a soft stop an earlier trim took no longer describes the region. The
+            // one this trim just took stays even if the last resort below brought it under budget — the unmap is the
+            // one-shot relief the mark bounds, and clearing it would re-run the scan and the unmap on every refill
+            self.stop = None;
+        }
+    }
+
+    /// Demote chunk `i` (its fixed-buffer slot was just cleared): its free-list entries are dropped — no new
+    /// allocation names the chunk — the pages no live extent holds are advised back, and it is frozen. Its live
+    /// buffers keep their bytes; [`CacheRegion::put`] hands their pages over as they age out, and the next trim
+    /// unmaps the chunk once the last of them went back ([`CacheRegion::dead_frozen`]).
+    fn demote(&mut self, i: usize) {
+        let back = {
+            let c = self.chunks[i].as_mut().expect("live chunk");
+            c.frozen = true;
             let (lo, hi) = (c.base, c.base + CACHE_CHUNK);
             for b in &mut self.bins {
                 b.retain(|&(a, _, _)| a < lo || a >= hi);
             }
-            // SAFETY: unregistered, no live buffer, no free-list entry points into it.
-            unsafe { libc::munmap(c.base as *mut libc::c_void, CACHE_CHUNK) };
+            self.advise_free(i, 0, CACHE_CHUNK / TOUCH)
+        };
+        debug_assert!(
+            self.chunks[i]
+                .as_ref()
+                .expect("live chunk")
+                .advised as usize
+                <= CACHE_CHUNK
+                - self.chunks[i].as_ref().expect("live chunk").live_bytes as usize,
+            "only pages of the chunk no live extent holds are advised back"
+        );
+        self.resident = self.resident.saturating_sub(back);
+        CACHE_RESIDENT.fetch_sub(back as u64, Ordering::Relaxed);
+        CACHE_DEMOTED.fetch_add(1, Ordering::Relaxed);
+        CACHE_DEMOTED_BYTES.fetch_add(back as u64, Ordering::Relaxed);
+        CACHE_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Hand the kernel the pages of chunk `i` that no live extent holds, within 4 KiB pages `[lo, hi)`. Only whole
+    /// free kernel pages are advised ([`kernel_page`]): `MADV_DONTNEED` drops a whole kernel page, and the smallest
+    /// stride a live extent occupies is 4 KiB — a page it shares is never advised. Returns the bytes advised (best
+    /// effort: a failed advice keeps its pages resident, the resident bytes stay an estimate and the envelope
+    /// settles at the next trim).
+    fn advise_free(&mut self, i: usize, lo: usize, hi: usize) -> usize {
+        let kp = kernel_page();
+        if kp == 0 {
+            return 0;
+        }
+        let per = kp / TOUCH;
+        let base = self.chunks[i].as_ref().expect("live chunk").base;
+        let mut run: Option<(usize, usize)> = None; // (first kernel page's 4 KiB page, 4 KiB pages in the run)
+        let mut back = 0;
+        for p in (lo / per * per..hi.next_multiple_of(per)).step_by(per) {
+            let free = {
+                let c = self.chunks[i].as_ref().expect("live chunk");
+                (p..p + per).all(|q| c.pages[q / 64] >> (q % 64) & 1 == 0)
+            };
+            match (free, run) {
+                (true, None) => run = Some((p, per)),
+                (true, Some((s, n))) => run = Some((s, n + per)),
+                (false, Some((s, n))) => {
+                    self.advise_range(base + s * TOUCH, n * TOUCH);
+                    back += n * TOUCH;
+                    run = None;
+                }
+                (false, None) => {}
+            }
+        }
+        if let Some((s, n)) = run {
+            self.advise_range(base + s * TOUCH, n * TOUCH);
+            back += n * TOUCH;
+        }
+        if back > 0 {
+            let c = self.chunks[i].as_mut().expect("live chunk");
+            c.advised += back as u32;
+        }
+        back
+    }
+
+    /// One `MADV_DONTNEED` over `[addr, addr + len)` (best effort).
+    fn advise_range(&self, addr: usize, len: usize) {
+        // SAFETY: whole kernel pages inside the chunk's own mapping, none live (`advise_free` checked).
+        unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+    }
+
+    /// Unmap chunk `i` and forget it (the caller unregistered it, or it never registered): its free-list entries go
+    /// with it. A frozen chunk's unadvised live pages are still mapped — they are the resident bytes it keeps until
+    /// here. A frozen chunk holds no free-list entry (its demotion dropped them and a frozen buffer's
+    /// [`CacheRegion::put`] never re-enters one), so its unmap skips the bins pass below — the retain is O(all bins)
+    /// per chunk, and the dead-frozen backlog a demote cascade leaves would pay it per unmapped chunk.
+    fn unmap(&mut self, i: usize) {
+        let c = self.chunks[i].take().expect("dead chunk");
+        let (lo, hi) = (c.base, c.base + CACHE_CHUNK);
+        if !c.frozen {
+            for b in &mut self.bins {
+                b.retain(|&(a, _, _)| a < lo || a >= hi);
+            }
+        } else {
+            debug_assert!(
+                self.bins.iter().flatten().all(|&(a, _, _)| a < lo || a >= hi),
+                "a frozen chunk holds no free-list entry"
+            );
+        }
+        let mapped = CACHE_CHUNK - c.advised as usize;
+        // SAFETY: no live buffer, no free-list entry points into it.
+        unsafe { libc::munmap(c.base as *mut libc::c_void, CACHE_CHUNK) };
+        self.resident = self.resident.saturating_sub(mapped);
+        CACHE_RESIDENT.fetch_sub(mapped as u64, Ordering::Relaxed);
+        if !c.frozen {
             CACHE_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Unmap the pre-populated `next` chunk (never registered, no buffer points into it): the last resort of a trim
+    /// that cannot get under budget any other way. A growth maps and faults its chunk itself until the pressure
+    /// passes (the am. 2 fast path is lost, not correctness).
+    fn unmap_next(&mut self, base: usize) {
+        // SAFETY: mapped ahead, never registered, no buffer points into it.
+        unsafe { libc::munmap(base as *mut libc::c_void, CACHE_CHUNK) };
+        self.resident = self.resident.saturating_sub(CACHE_CHUNK);
+        CACHE_RESIDENT.fetch_sub(CACHE_CHUNK as u64, Ordering::Relaxed);
+    }
+}
+
+impl Drop for CacheRegion {
+    /// The region's thread ended: its gauges must not outlive it — after thread churn `kcache_resident_bytes` would
+    /// count dead regions' chunks against the envelope forever (the design's verification recipe compares them with
+    /// the caches' live caps), and no `put` ever runs for a gone thread's buffers, so `kcache_live_bytes` would
+    /// drift the same way. A chunk with no live buffer — no `KBuf` exists, so no queued or in-flight SQE names its
+    /// slot either: a queue owns the buffer an SQE names until its completion is reaped — is unmapped here as a trim
+    /// would release it. A chunk a live buffer still holds (reply data read on another thread) only comes off the
+    /// gauges: unmapping it would corrupt that reader, so it stays mapped until the process ends (the documented
+    /// pre-existing leak of a thread that ends with handed-out cache buffers), written off the envelope here since
+    /// nothing will ever be handed back through it. Neither unregister is attempted: the ring of the thread is on
+    /// its own way out (its fixed-buffer table dies with it, the kernel unpins then), and no slot is reused after
+    /// the region that would reuse it is gone.
+    fn drop(&mut self) {
+        if let Some((base, _)) = self.next.take() {
+            // SAFETY: mapped ahead, never registered, no buffer points into it.
+            unsafe { libc::munmap(base as *mut libc::c_void, CACHE_CHUNK) };
+            self.resident = self.resident.saturating_sub(CACHE_CHUNK);
+            CACHE_RESIDENT.fetch_sub(CACHE_CHUNK as u64, Ordering::Relaxed);
+        }
+        for slot in self.chunks.iter_mut() {
+            let Some(c) = slot.take() else { continue };
+            let mapped = CACHE_CHUNK - c.advised as usize;
+            if c.live == 0 {
+                // SAFETY: no live buffer, no free-list user — this thread's allocations are gone with it.
+                unsafe { libc::munmap(c.base as *mut libc::c_void, CACHE_CHUNK) };
+            }
+            self.resident = self.resident.saturating_sub(mapped);
+            CACHE_RESIDENT.fetch_sub(mapped as u64, Ordering::Relaxed);
+            CACHE_LIVE.fetch_sub(c.live_bytes as u64, Ordering::Relaxed);
+            if !c.frozen {
+                CACHE_CHUNKS.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1495,12 +2289,29 @@ fn cache_free(b: &KBuf, slot: u16, ring: u64) {
         .unwrap_or(false);
     if !local && let Some(o) = b.owner {
         // refused (owner gone): the memory stays mapped in its chunk until the process ends
-        RETURNS.put(o, addr, CACHE_KEY | (slot as usize) << 16 | class);
+        RETURNS.put::<false>(o, addr, CACHE_KEY | (slot as usize) << 16 | class);
     }
 }
 
 fn pool_class(len: usize) -> Option<usize> {
     crate::block_class(len, MAX_POOL_BLK)
+}
+
+/// Whether the chunk of `slot` on the cache region of `ring` is frozen (demoted, its fixed-buffer slot cleared).
+/// Only the region's own thread can be asked — a buffer's `ring` is the id of the thread's ring, unique for the
+/// process, and the region of that ring is that thread's TLS [`CACHE`] — so the check never lies about another
+/// region. Undecidable (a thread teardown) answers frozen: the safe answer, the plain path is always correct and a
+/// stale fixed index is not ([`KBuf::fixed_index`]).
+fn frozen_slot(ring: u64, slot: u16) -> bool {
+    CACHE
+        .try_with(|c| {
+            let c = c.borrow();
+            !(c.ring == ring
+                && c.chunks
+                    .get(slot as usize - 1)
+                    .is_some_and(|k| k.as_ref().is_some_and(|c| !c.frozen)))
+        })
+        .unwrap_or(true)
 }
 
 /// The `/proc/self/maps` lines (`start-end perms path`) overlapping `[addr, addr + len)`, `unmapped` where none covers a
@@ -1612,7 +2423,11 @@ static RETURNS: crate::shelf::Returns = crate::shelf::Returns::new();
 /// Return counters for `perf dump` (logger `flashstore_dma_pool`): `kreturn_hits` (shared read buffers taken back by the
 /// core that allocated them), `kreturn_refused` (owner gone: the dropping thread pools the buffer, nothing is lost),
 /// `kcache_chunks` (registered data-cache chunks of all cores, 2 MiB each), `kcache_heap` (cache reads that got plain
-/// memory because the cache region could not take them: block-node reads).
+/// memory because the cache region could not take them: block-node reads), `kcache_resident_bytes` / `kcache_live_bytes`
+/// (mapped-unadvised and live bytes of the regions, the envelope's gauges), `kcache_demoted_chunks` /
+/// `kcache_demoted_bytes` (what the trims handed back by demotion, adr 0633 am. 7), `kcache_over` (trims that
+/// stopped over budget with everything demotable demoted) and `kcache_slot_full` (growth attempts that found every
+/// fixed-buffer slot of a chunk table held: the reads fell back to heap memory).
 pub fn pool_counters() -> Vec<(String, u64)> {
     let (hits, refused) = RETURNS.stats();
     vec![
@@ -1623,6 +2438,27 @@ pub fn pool_counters() -> Vec<(String, u64)> {
             CACHE_CHUNKS.load(Ordering::Relaxed),
         ),
         ("kcache_heap".to_owned(), CACHE_HEAP.load(Ordering::Relaxed)),
+        (
+            "kcache_resident_bytes".to_owned(),
+            CACHE_RESIDENT.load(Ordering::Relaxed),
+        ),
+        (
+            "kcache_live_bytes".to_owned(),
+            CACHE_LIVE.load(Ordering::Relaxed),
+        ),
+        (
+            "kcache_demoted_chunks".to_owned(),
+            CACHE_DEMOTED.load(Ordering::Relaxed),
+        ),
+        (
+            "kcache_demoted_bytes".to_owned(),
+            CACHE_DEMOTED_BYTES.load(Ordering::Relaxed),
+        ),
+        ("kcache_over".to_owned(), CACHE_OVER.load(Ordering::Relaxed)),
+        (
+            "kcache_slot_full".to_owned(),
+            CACHE_SLOT_FULL.load(Ordering::Relaxed),
+        ),
     ]
 }
 
@@ -1648,7 +2484,7 @@ impl Drop for SharedK {
         };
         if let Some(key) = key
             && let Some(owner) = b.owner
-            && RETURNS.put(owner, b.ptr as usize, key)
+            && RETURNS.put::<false>(owner, b.ptr as usize, key)
         {
             return; // on its way home: the memory stays out of every pool until its owner adopts it
         }
@@ -1691,21 +2527,17 @@ impl KBuf {
                     if let Some(a) = arena() {
                         if len > CHUNK / 4 {
                             // large: straight from the arena (a chunk would waste its tail)
-                            let off = a.next.fetch_add(len, Ordering::Relaxed);
-                            if off + len <= a.len {
-                                return Some((a.base + off, false, true));
+                            if let Some(addr) = a.carve(len) {
+                                return Some((addr, false, true));
                             }
                         } else if p.cur + len <= p.end {
                             let addr = p.cur;
                             p.cur += len;
                             return Some((addr, false, true));
-                        } else {
-                            let off = a.next.fetch_add(CHUNK, Ordering::Relaxed);
-                            if off + CHUNK <= a.len {
-                                p.cur = a.base + off + len;
-                                p.end = a.base + off + CHUNK;
-                                return Some((a.base + off, false, true));
-                            }
+                        } else if let Some(addr) = a.carve(CHUNK) {
+                            p.cur = addr + len;
+                            p.end = addr + CHUNK;
+                            return Some((addr, false, true));
                         }
                     }
                     p.take_heap(c, len).map(|(a, init)| (a, init, false))
@@ -1862,11 +2694,17 @@ impl KBuf {
     }
 
     /// The fixed-buffer index a command on ring `fx` names for this buffer: the arena on a ring that registered it, a cache
-    /// chunk on the ring of its thread; `None` = plain memory (block-node IO).
+    /// chunk on the ring of its thread — unless the chunk was demoted (adr 0633 am. 7): its slot was cleared for the
+    /// demote, a new growth may register it for a different chunk, so a command of this buffer takes the plain path.
+    /// `None` = plain memory (block-node IO). This one gate sees every command that names the buffer, read or write:
+    /// no SQE submitted after the demote ever names a frozen chunk's slot (a fill read in flight at the demote
+    /// completes against the old registration, which io_uring keeps alive until it does).
     fn fixed_index(&self, fx: Fx) -> Option<u16> {
         match self.kind {
             Kind::Arena if fx.arena => Some(0),
-            Kind::Cache { slot, ring } if ring == fx.ring => Some(slot),
+            Kind::Cache { slot, ring } if ring == fx.ring && !frozen_slot(ring, slot) => {
+                Some(slot)
+            }
             _ => None,
         }
     }
@@ -1930,6 +2768,10 @@ impl Drop for KBuf {
 impl IoBuf for KBuf {
     fn len(&self) -> usize {
         self.len
+    }
+    /// A zero-copy write view aliases the caller's immutable payload.
+    fn is_shared(&self) -> bool {
+        self.is_view()
     }
     fn as_slice(&self) -> &[u8] {
         self.initialize();
@@ -2008,6 +2850,14 @@ fn enter_retry_later(e: &std::io::Error) -> bool {
     )
 }
 
+/// A CQE with timing captured at the ring's first reap, even if a sibling queue reaped it.
+struct KDone {
+    slot: u32,
+    res: i32,
+    latency_ns: u64,
+    device_latency_ns: u64,
+}
+
 /// Per-thread device ring shared by the thread's queue handles.
 struct KRing {
     /// Submission side: one SQE per in-flight command (never the crate's `submission()` on this ring).
@@ -2020,14 +2870,20 @@ struct KRing {
     dsm_warned: bool,
     /// Sparse table slots after the arena for data-cache chunks ([`CacheRegion`]); 0 = the kernel has no sparse table.
     cache_slots: u32,
-    /// Completions per queue id: (slot, result).
-    done: Vec<Vec<(u32, i32)>>,
+    /// Completions per queue id, including evidence at the first reap.
+    done: Vec<Vec<KDone>>,
+    /// One clock origin for submissions, CQ checks, observed latencies and in-flight ages of every queue.
+    epoch: std::time::Instant,
+    previous_reap: u64,
     free_q: Vec<u32>,
     /// SQEs queued since the last submit.
     pending: u32,
     /// `io_uring_enter` failed with an error that is not "retry later": SQEs may never reach the kernel (latched).
     dead: crate::DeadLatch,
-    /// Submit calls / SQEs submitted / reap passes that found CQEs (diagnostics).
+    /// Dropped-completion counter of this ring as of the last reap (see
+    /// [`uring_access::cq::check_cq_overflow`]).
+    cq_dropped: u32,
+    /// `io_uring_enter` calls (flushes, the CQ-overflow pass, bounded waits) / SQEs those calls submitted (diagnostics).
     enters: u64,
     sqes: u64,
     /// Queue ids handed back by handles that left this ring.
@@ -2085,13 +2941,20 @@ impl KRing {
             dsm_warned: false,
             cache_slots,
             done: Vec::new(),
+            epoch: std::time::Instant::now(),
+            previous_reap: 0,
             free_q: Vec::new(),
             pending: 0,
             dead: crate::DeadLatch::default(),
+            cq_dropped: 0,
             enters: 0,
             sqes: 0,
             retired: Arc::default(),
         })
+    }
+
+    fn clock(&self) -> u64 {
+        (self.epoch.elapsed().as_nanos() as u64).max(1)
     }
 
     fn fx(&self) -> Fx {
@@ -2153,19 +3016,19 @@ impl KRing {
         }
     }
 
-    /// Queue one command in an SQE of its own (`kdev_sq`; reaping first when every SQE is in flight). `false` = all
+    /// Queue one command in an SQE of its own (`kdev_sq`; reaping first when every SQE is in flight). `None` = all
     /// SQEs still in flight: the caller retries after a poll (`QueueFull`). Every buffer the SQE points at is owned by
     /// the queue's pending slot until its CQE is reaped.
-    fn push(&mut self, e: &squeue::Entry128) -> bool {
+    fn push(&mut self, e: &squeue::Entry128) -> Option<u32> {
         for _ in 0..2 {
-            if self.sq.push(e.clone()).is_some() {
+            if let Some(index) = self.sq.push(e.clone()) {
                 self.pending += 1;
-                return true;
+                return Some(index);
             }
             self.flush();
             self.reap();
         }
-        false
+        None
     }
 
     fn flush(&mut self) {
@@ -2177,13 +3040,43 @@ impl KRing {
     }
 
     /// `io_uring_enter`. EBUSY/EAGAIN: completions must be reaped first, EINTR: interrupted; the SQEs stay queued for
-    /// the next flush. Any other error means the ring cannot submit: latched dead (`is_dead`), loud once.
+    /// the next flush. Any other error means the ring cannot submit: latched dead (`is_dead`), loud once. The caller
+    /// books the enter itself (it is the one that knows why it entered).
     fn enter(&mut self) {
-        match self.ring.submit() {
-            Ok(n) => {
-                self.sqes += n as u64;
-                self.pending = self.pending.saturating_sub(n as u32);
-            }
+        let r = self.ring.submit();
+        self.entered(r);
+    }
+
+    /// Submit this ring's queued SQEs and block until one completion may be reaped or `max` elapsed:
+    /// `io_uring_enter` with GETEVENTS, one completion wanted, `max` as its timeout (`submit_with_args`, the
+    /// EXT_ARG form of kernel 5.11+). The CQEs stay for the next [`Self::reap`]; the enter flushes the kernel's
+    /// overflow list too, so no completion is lost on the way. `ETIME` is the bounded wait running out, not a failed
+    /// submit: the kernel returns it only when the enter submitted no SQE (a submitted count wins over the wait's
+    /// result), so it books as an enter that submitted nothing and the ring stays healthy.
+    fn wait_completion(&mut self, q: u32, max: std::time::Duration) {
+        if !self.done[q as usize].is_empty() {
+            return; // a poll of a sibling queue on this ring already reaped one of this queue's completions
+        }
+        let ts = types::Timespec::from(max);
+        let args = types::SubmitArgs::new().timespec(&ts);
+        self.enters += 1;
+        let r = match self.ring.submitter().submit_with_args(1, &args) {
+            Err(e) if e.raw_os_error() == Some(libc::ETIME) => Ok(0),
+            r => r,
+        };
+        self.entered(r);
+    }
+
+    /// Book one `io_uring_enter`: SQEs submitted, or "reap first" / interrupted, or the ring latched dead.
+    fn entered(&mut self, r: std::io::Result<usize>) {
+        if self.pending != 0 {
+            let now = self.clock();
+            let n = self.sq.stamp_submitted(now);
+            self.sqes += u64::from(n);
+            self.pending = self.pending.saturating_sub(n);
+        }
+        match r {
+            Ok(_) => {}
             Err(e) if enter_retry_later(&e) => {}
             Err(e) => self
                 .dead
@@ -2195,16 +3088,31 @@ impl KRing {
         if self.sq.cq_overflow() {
             self.enter(); // GETEVENTS flushes the kernel's overflow list
         }
-        let mut cq = self.ring.completion();
-        cq.sync();
-        for c in &mut cq {
-            // user_data: queue id << 32 | SQE index << 16 | queue slot
-            let u = c.user_data();
-            self.sq.release(u);
-            if let Some(v) = self.done.get_mut((u >> 32) as usize) {
-                v.push(((u & 0xffff) as u32, c.result()));
+        let seen = self.clock();
+        let previous = std::mem::replace(&mut self.previous_reap, seen);
+        let now = {
+            let mut cq = self.ring.completion();
+            cq.sync();
+            for c in &mut cq {
+                // user_data: queue id << 32 | SQE index << 16 | queue slot
+                let u = c.user_data();
+                let issued = self.sq.issued(sq::index_of(u));
+                let (device_latency_ns, latency_ns) =
+                    crate::completion_latencies(issued, previous, seen);
+                self.sq.release(u);
+                if let Some(v) = self.done.get_mut((u >> 32) as usize) {
+                    v.push(KDone {
+                        slot: (u & 0xffff) as u32,
+                        res: c.result(),
+                        latency_ns,
+                        device_latency_ns,
+                    });
+                }
             }
-        }
+            cq.overflow()
+        };
+        // a dropped completion never releases its SQE slot or reaches its queue: the command it completed is lost
+        uring_access::cq::check_cq_overflow(&mut self.cq_dropped, now, "nvme kdev");
     }
 }
 
@@ -2226,6 +3134,18 @@ fn current_ring_id() -> u64 {
         unsafe { &*r.get() }.as_ref().map_or(0, |k| k.id)
     })
     .unwrap_or(0)
+}
+
+/// Free SQEs of this thread's device ring (`RING_SQ` while this thread has none yet): one SQE per in-flight command,
+/// so this is the submission headroom every queue handle on the thread shares.
+fn thread_ring_space() -> usize {
+    RING.try_with(|r| {
+        // SAFETY: as in `current_ring_id`: this thread's ring, read without holding another reference to it.
+        unsafe { &*r.get() }
+            .as_ref()
+            .map_or(RING_SQ as usize, |k| k.sq.free_count())
+    })
+    .unwrap_or(RING_SQ as usize)
 }
 
 /// Submit this thread's queued device SQEs (the kernel tier calls it at the end of every loop iteration).
@@ -2394,8 +3314,12 @@ fn probe_completion(
         let left = PROBE_WAIT.saturating_sub(t0.elapsed());
         if left.is_zero() {
             eprintln!(
-                "WARNING TIMEOUT {what} probe exceeded {:.3}s (the controller did not complete the command)",
-                PROBE_WAIT.as_secs_f64()
+                "{}",
+                deadline::timeout_line(
+                    &format!("{what} probe"),
+                    PROBE_WAIT,
+                    "the controller did not complete the command"
+                )
             );
             return Err(format!(
                 "probe: no completion within {}s",
@@ -2542,6 +3466,8 @@ struct Pending {
     /// Path of the command (meaning of its completion result).
     via: Via,
     lba: u64,
+    /// Owned SQE index: the ring stamps actual submission and captures timing at the first CQ reap.
+    sqe: u32,
 }
 
 /// Path of a submitted command.
@@ -2653,11 +3579,15 @@ impl KernelDev {
         // SAFETY: this thread's ring, alive until thread exit; no other reference is held across this call.
         let r = unsafe { &mut *p };
         if r.id != self.ring_id {
-            assert_eq!(
-                self.inflight(),
-                0,
-                "kernel nvme queue moved to another thread with IO in flight"
-            );
+            if self.inflight() > 0 {
+                // same state `reap` latches dead: the issuer's ring is gone, its binding and the buffers still owned
+                // by IO cannot be reached from here
+                self.dead.trip(
+                    "kernel store",
+                    format_args!("queue used off its issuing thread with IO in flight"),
+                );
+                return Err(SubmitError::Dead);
+            }
             let q = r
                 .add_queue(self.c.io.as_raw_fd(), self.c.block_fd())
                 .map_err(|_| SubmitError::Dead)?;
@@ -2825,9 +3755,9 @@ impl KernelDev {
             }
         };
         let e = e.user_data(u64::from(self.qid) << 32 | u64::from(slot));
-        if !r.push(&e) {
+        let Some(sqe) = r.push(&e) else {
             return Err(Rejected::new(SubmitError::QueueFull, buf));
-        }
+        };
         self.free.pop();
         self.slots[slot as usize] = Some(Pending {
             tag,
@@ -2836,6 +3766,7 @@ impl KernelDev {
             keep,
             via,
             lba,
+            sqe,
         });
         Ok(())
     }
@@ -2852,6 +3783,7 @@ impl KernelDev {
         self.submit_inner(op, lba, n as u32, tag, Some(buf), None)
     }
 
+    /// Reap this queue's finished commands with timing already captured on the ring clock.
     fn reap(&mut self, out: &mut Vec<Completion<KBuf>>) -> usize {
         if self.ring_id != current_ring_id() {
             // Send permits moving even a busy handle. Its issuer may have exited;
@@ -2872,7 +3804,13 @@ impl KernelDev {
         }
         let list = std::mem::take(&mut r.done[q]);
         let n0 = out.len();
-        for &(slot, res) in &list {
+        for &KDone {
+            slot,
+            res,
+            latency_ns,
+            device_latency_ns,
+        } in &list
+        {
             let Some(p) = self.slots.get_mut(slot as usize).and_then(Option::take) else {
                 self.dead
                     .empty_slot(format_args!("kernel store {}", self.c.path.display()), slot);
@@ -2934,8 +3872,11 @@ impl KernelDev {
             out.push(Completion {
                 tag: p.tag,
                 op: p.op,
+                lba: p.lba,
                 result,
                 buf: p.buf,
+                latency_ns,
+                device_latency_ns,
             });
         }
         let mut list = list;
@@ -3027,6 +3968,15 @@ impl BlockDev for KernelDev {
     }
     type Buf = KBuf;
 
+    /// The block node's file name (`nvme2n1`, `ng2n1`): the name the operator gave the device.
+    fn name(&self) -> &str {
+        self.c
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("-")
+    }
+
     fn submits_at_flush(&self) -> bool {
         true
     }
@@ -3048,13 +3998,17 @@ impl BlockDev for KernelDev {
             Err(_) => KBuf::new_heap_uninit(len),
         }
     }
-    fn trim_ram(&mut self) {
-        if CACHE.try_with(|c| c.borrow().idle == 0).unwrap_or(true) {
+    fn trim_ram(&mut self, consumer: u32, budget: u64) {
+        // the budget folds first, unconditionally: a shrunken cap takes effect at this call even when no trim is
+        // due now, and the fold alone is O(1) (no ring, no syscalls)
+        if !CACHE
+            .try_with(|c| c.borrow_mut().set_budget(consumer, budget))
+            .unwrap_or(false)
+        {
             return;
         }
         if let Ok(r) = self.bind() {
-            let ring: &KRing = r;
-            let _ = CACHE.try_with(|c| c.borrow_mut().release_idle(ring));
+            let _ = CACHE.try_with(|c| c.borrow_mut().trim(r));
         }
     }
     /// Views only 4 KiB-aligned memory ([`VIEW_ALIGN`]); anything else is `None` and the caller copies into an
@@ -3079,11 +4033,38 @@ impl BlockDev for KernelDev {
         }
         KBuf::view(data)
     }
+    /// Free slots of this queue, capped by this thread's ring SQE headroom ([`thread_ring_space`]): the queues on one
+    /// thread share its ring, which holds one SQE per in-flight command. Submitting `queue_space()` commands without
+    /// reaping in between therefore finds an SQE for every one of them.
     fn queue_space(&self) -> usize {
-        self.free.len()
+        self.free.len().min(thread_ring_space())
     }
     fn queue_depth(&self) -> usize {
         self.slots.len()
+    }
+    /// Own slots only: `queue_space` is capped by the thread ring, so its difference to the depth would also count the
+    /// SQEs a sibling queue holds on that ring.
+    fn in_flight(&self) -> usize {
+        self.inflight()
+    }
+    /// Only commands actually handed to the kernel and not yet reaped from the shared CQ. Queued SQEs and CQEs
+    /// already reaped by a sibling have a zero stamp. Age ends at the latest CQ check, so a pause between that
+    /// check and the stall scan cannot falsely age a command that completed during the pause.
+    fn oldest_in_flight(&self) -> Option<OldestIo> {
+        if self.ring.is_null() || self.ring_id != current_ring_id() {
+            return None;
+        }
+        // SAFETY: this thread's live ring, read only during this call.
+        let r = unsafe { &*self.ring };
+        crate::oldest_in_flight(
+            self.qid,
+            r.previous_reap,
+            self.slots.iter().enumerate().filter_map(|(slot, p)| {
+                let p = p.as_ref()?;
+                let user = u64::from(self.qid) << 32 | slot as u64;
+                Some((r.sq.issued_for(p.sqe, user), p.op, p.lba))
+            }),
+        )
     }
     fn submit_write(&mut self, lba: u64, buf: KBuf, tag: u64) -> Submit<KBuf> {
         self.rw(Op::Write, lba, buf, tag)
@@ -3159,6 +4140,17 @@ impl BlockDev for KernelDev {
             return 0;
         }
         self.reap(out)
+    }
+    /// Wait in the kernel for one completion of this queue ([`KRing::wait_completion`]) instead of polling for it: this
+    /// thread's ring submits the queued SQEs and blocks for a CQE, bounded by `max`. Nothing to wait for without
+    /// commands in flight; a handle that moved off its issuing thread never touches that thread's ring (a busy
+    /// migration is already [`BlockDev::is_dead`], an idle one rebinds at its next submit).
+    fn wait_completion(&mut self, max: std::time::Duration) {
+        if self.inflight() == 0 || self.ring_id != current_ring_id() {
+            return;
+        }
+        // SAFETY: ring identity matches this thread's live TLS ring (checked above).
+        unsafe { &mut *self.ring }.wait_completion(self.qid, max);
     }
 }
 

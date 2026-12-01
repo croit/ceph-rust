@@ -1,0 +1,17 @@
+# Clay patterns whose classic v21.2.0 outcome is a refusal (rc != 0 in testdata/ec-parity/destructive.tsv) while the
+# croit decoder serves them. Every row is proven byte-exact in
+# crates/ec/tests/ec_parity.rs::step5_clay_serves_beyond_classic against the oracle's stored shard bytes
+# (pools/<pool>/shard<N>, checked against their sha256) and the oracle input object (gen.sh:
+# pattern(stripe_width * 2 + 7, seed), pools/<pool>/meta); the encode of that input reproduces the oracle shards too.
+#
+# Scope: the destructive.tsv degraded-read probes are the only recorded classic decode outcomes in testdata/ec-parity,
+# so only probed patterns have a classic outcome to compare against. Probes with rc=0 are not rows (classic serves
+# them as well): clayshec435/clayshec436 lost 0, 1, 0 1, 0 4, 1 5, 2 3 and claycg425/clayl8425 lost 0, 1.
+# clayco425, claycg324 and claymap_DD_ were never probed, and no unprobed pattern of any clay pool has a recorded
+# classic outcome.
+#
+# A pattern whose oracle shards are not stored raw (shards > 16 KiB: claycg425, clayco425, claycg324, clayl8425) cannot
+# be proven from oracle bytes; if such a pattern ever shows a classic refusal, the codec must refuse it like classic
+# instead of gaining a row here.
+pool	lost	ours	classic
+clayshec435	0,4	decode ok	rc=1 MISMATCH

@@ -25,8 +25,8 @@ pub use history::PgHistory;
 pub use info::{PgHitSetHistory, PgHitSetInfo, PgInfo};
 pub use intervals::{
     BoundsCheck, BoundsVerdict, CompactInterval, EcPoolInfo, IntervalInput, MapFlags, Mapping,
-    MergeMeta, NONE_OSD, OsdMapView, PastIntervals, PgInterval, PoolParams, PriorSet, can_peer,
-    check_new_interval, is_new_interval, is_new_interval_maps, to_shards,
+    MergeMeta, NONE_OSD, OsdMapView, PastIntervals, PgInterval, PoolParams, PriorSet, Recoverable,
+    can_peer, check_new_interval, is_new_interval, is_new_interval_maps, to_shards,
 };
 pub use log::{
     LogDup, LogEntry, LogOp, LogOpReturnItem, ObjectCleanRegions, ObjectModDesc, PgLog, ShardIdSet,

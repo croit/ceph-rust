@@ -4,6 +4,8 @@
 //! CRUSH location of the OSD, fixed once at start (spec osd-lifecycle.md 1.4): option `crush_location`, else the
 //! output of the executable `crush_location_hook`, else `host=<short hostname>`, `root=default`. An invalid location
 //! or a failed hook is an error: the OSD never falls back to the default (that would move it out of its failure domain).
+//! A location whose `host=` is another host (or that has none) is sent as configured with one loud warning: classic sends
+//! it too, and refusing would move a deliberately placed OSD.
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -231,15 +233,37 @@ fn timeout_fired(
     ))
 }
 
-/// The OSD's location from its config lookup `get` (precedence option > hook > default). Errors name the option.
+/// Warnings about the location's `host=` against this host's identity (spec osd-lifecycle.md 1.4: the default host is
+/// the hostname up to the first `.`). A location that names another host is sent as configured — classic does, and the
+/// mon may place an OSD deliberately — and a missing `host=` pair has no default there either: both are loud warnings,
+/// never a start failure (`opt` = the option the location came from).
+pub fn host_warnings(opt: &str, loc: &Location, hostname: &str) -> Vec<String> {
+    let host = hostname.split('.').next().unwrap_or(hostname);
+    match loc.iter().find(|(t, _)| t == "host") {
+        Some((_, h)) if h == host => Vec::new(),
+        Some((_, h)) => vec![format!(
+            "WARNING {opt}: host={h} differs from this host's name {host} (the default host is the hostname up to the \
+             first '.'); the location is sent as configured"
+        )],
+        None => vec![format!(
+            "WARNING {opt}: no host= pair (this host's name is {host}); the location is sent as configured, so the OSD \
+             is placed by its other buckets only"
+        )],
+    }
+}
+
+/// The OSD's location from its config lookup `get` (precedence option > hook > default), with the warnings about its
+/// `host=` pair ([`host_warnings`]). Errors name the option.
 pub fn resolve(
     get: impl Fn(&str) -> Option<String>,
     hostname: &str,
     whoami: i32,
-) -> Result<Location, String> {
+) -> Result<(Location, Vec<String>), String> {
     let opt = get("crush_location").unwrap_or_default();
     if !opt.trim().is_empty() {
-        return parse(&opt).map_err(|e| format!("crush_location {opt:?}: {e}"));
+        let loc = parse(&opt).map_err(|e| format!("crush_location {opt:?}: {e}"))?;
+        let warn = host_warnings("crush_location", &loc, hostname);
+        return Ok((loc, warn));
     }
     let hook = get("crush_location_hook").unwrap_or_default();
     if !hook.trim().is_empty() {
@@ -256,13 +280,18 @@ pub fn resolve(
         let cluster = get("cluster").unwrap_or_else(|| "ceph".into());
         let out = run_hook(hook, &cluster, whoami, timeout)
             .map_err(|e| format!("crush_location_hook: {e}"))?;
-        return parse(&out)
-            .map_err(|e| format!("crush_location_hook {hook:?} printed {out:?}: {e}"));
+        let loc = parse(&out)
+            .map_err(|e| format!("crush_location_hook {hook:?} printed {out:?}: {e}"))?;
+        let warn = host_warnings("crush_location_hook", &loc, hostname);
+        return Ok((loc, warn));
     }
-    Ok(vec![
-        ("host".to_owned(), hostname.to_owned()),
-        ("root".to_owned(), "default".to_owned()),
-    ])
+    Ok((
+        vec![
+            ("host".to_owned(), hostname.to_owned()),
+            ("root".to_owned(), "default".to_owned()),
+        ],
+        Vec::new(),
+    ))
 }
 
 #[cfg(test)]
@@ -335,30 +364,85 @@ mod tests {
 
     #[test]
     fn precedence_option_hook_default() {
-        assert_eq!(
-            resolve(conf(&[]), "h1", 3).unwrap(),
-            loc(&[("host", "h1"), ("root", "default")])
-        );
+        let at = |c: &[(&str, &str)]| resolve(conf(c), "h1", 3).unwrap().0;
+        assert_eq!(at(&[]), loc(&[("host", "h1"), ("root", "default")]));
         let h = hook("prec", "echo 'root=r9 host=hh'");
         assert_eq!(
-            resolve(conf(&[("crush_location_hook", &h)]), "h1", 3).unwrap(),
+            at(&[("crush_location_hook", &h)]),
             loc(&[("host", "hh"), ("root", "r9")])
         );
         assert_eq!(
-            resolve(
-                conf(&[
-                    ("crush_location_hook", &h),
-                    ("crush_location", "root=a,host=b")
-                ]),
-                "h1",
-                3
-            )
-            .unwrap(),
+            at(&[
+                ("crush_location_hook", &h),
+                ("crush_location", "root=a,host=b")
+            ]),
             loc(&[("host", "b"), ("root", "a")]),
             "the option beats the hook"
         );
         let e = resolve(conf(&[("crush_location", "root=a,host")]), "h1", 3).unwrap_err();
         assert!(e.starts_with("crush_location "), "{e}");
+    }
+
+    /// A `host=` that is not this host, and a location without `host=`, are sent as configured with one loud warning
+    /// (compat: classic sends them too, and refusing would move the OSD out of a deliberate placement). The warning
+    /// names the option, the configured host and the derived one; a matching host warns about nothing.
+    #[test]
+    fn host_pair_warns_but_never_refuses() {
+        // the default derivation: the hostname up to the first '.' (spec osd-lifecycle.md 1.4)
+        let (l, w) = resolve(
+            conf(&[("crush_location", "root=d,rack=r1,host=node7")]),
+            "node7.example.com",
+            3,
+        )
+        .unwrap();
+        assert_eq!(l, loc(&[("host", "node7"), ("rack", "r1"), ("root", "d")]));
+        assert!(w.is_empty(), "{w:?}");
+        let (l, w) = resolve(
+            conf(&[("crush_location", "root=d,host=node8")]),
+            "node7.example.com",
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            l,
+            loc(&[("host", "node8"), ("root", "d")]),
+            "sent as configured"
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("WARNING crush_location: host=node8 differs"),
+            "{}",
+            w[0]
+        );
+        assert!(
+            w[0].contains("node7"),
+            "the derived host is named: {}",
+            w[0]
+        );
+        let (_, w) = resolve(
+            conf(&[("crush_location", "root=d,rack=r1")]),
+            "node7.example.com",
+            3,
+        )
+        .unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with("WARNING crush_location: no host= pair"),
+            "{}",
+            w[0]
+        );
+        assert!(w[0].contains("node7"), "{}", w[0]);
+        // a hook's location is named as the hook's
+        let h = hook("hostdiff", "echo 'root=d host=elsewhere'");
+        let (_, w) = resolve(conf(&[("crush_location_hook", &h)]), "node7", 1).unwrap();
+        assert!(w[0].starts_with("WARNING crush_location_hook:"), "{}", w[0]);
+        // the default location never warns
+        assert!(
+            resolve(conf(&[]), "node7.example.com", 1)
+                .unwrap()
+                .1
+                .is_empty()
+        );
     }
 
     /// The hook gets classic's argv and its trailing newline is stripped.

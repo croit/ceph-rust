@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
+// SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
+// SPDX-FileContributor: Martin Verges, croit GmbH
 //! Request-scoped bounded scan accumulation over the foreign base.
 use super::super::shardio::SplinterScanMemo;
 use super::*;
-impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
+impl<D: BlockDev, C: CoreClock> Stage<'_, '_, D, C> {
     pub(super) fn splinter_list_memo(
         &mut self,
         id: u64,
@@ -95,6 +97,7 @@ impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
                     bytes: 0,
                     walked: None,
                     touched: 0,
+                    ready_at: 0,
                 },
                 engine_cursor: Some((Bytes::copy_from_slice(from), excl)),
                 engine_revision: revision,

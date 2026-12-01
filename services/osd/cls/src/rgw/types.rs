@@ -9,7 +9,7 @@
 
 use crate::env_struct;
 use crate::wire::{dec_packed, enc_packed, legacy};
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 use denc::{BufMut, Decode, Decoder, Encode, Encoder};
 use std::collections::BTreeMap;
 
@@ -814,7 +814,11 @@ impl<'a> Decode<'a> for LinkOlhOp {
                 ..Default::default()
             };
             if v == 2 {
-                x.unmod_since = UTime::new(d.u64()? as u32, 0);
+                // Legacy form: the seconds repeat as a bare u64 copy of the wire
+                // field. A peer value beyond the 32-bit range saturates instead of
+                // wrapping into the past.
+                let sec = d.u64()?;
+                x.unmod_since = Time::new(i64::try_from(sec).unwrap_or(i64::MAX), 0).to_wire();
             }
             if v >= 3 {
                 d.u64()?;
@@ -1187,3 +1191,31 @@ env_struct!(ReshardListRet (1, 1) { entries: Vec<ReshardEntry>, is_truncated: bo
 env_struct!(ReshardGetOp (1, 1) { entry: ReshardEntry });
 env_struct!(ReshardGetRet (1, 1) { entry: ReshardEntry });
 env_struct!(ReshardRemoveOp (1, 1) { tenant: Vec<u8>, bucket_name: Vec<u8>, bucket_id: Vec<u8> });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The v2 `link_olh` form repeats `unmod_since` as a bare u64. A legacy peer
+    /// value beyond the 32-bit wire range saturates at `u32::MAX`, never wraps.
+    #[test]
+    fn legacy_link_olh_unmod_since_saturates() {
+        for (sec, want) in [(1_700_000_000u64, 1_700_000_000u32), (u64::MAX, u32::MAX)] {
+            let mut e = Encoder::new();
+            e.versioned(2, 1, |e| {
+                ObjKey::default().encode(e)?;
+                Vec::<u8>::new().encode(e)?;
+                e.bool(false)?;
+                Vec::<u8>::new().encode(e)?;
+                DirEntryMeta::default().encode(e)?;
+                e.u64(0)?;
+                e.bool(false)?;
+                e.u16(0)?;
+                e.u64(sec)
+            })
+            .unwrap();
+            let op = LinkOlhOp::decode(&mut Decoder::new(&e.into_vec())).unwrap();
+            assert_eq!(op.unmod_since, UTime::new(want, 0));
+        }
+    }
+}

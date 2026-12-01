@@ -306,7 +306,7 @@ pub(crate) fn commit<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>, mut t: OTxn<'_>) 
     }
     // operator repairs must work on a full device too (same class as PG state txns)
     t.sys = true;
-    c.ad.with_store(|s| s.commit(&t))?;
+    c.ad.with_store(|s| s.commit(&store::Mounting::new(), &t))?;
     Ok(())
 }
 
@@ -527,7 +527,7 @@ fn remove_object<D: BlockDev, C: Clock>(
     let missing = c.ad.with_store(|s| s.stat(&cid, g))?.is_none();
     if missing && c.o.force && g.generation == Ghobject::NO_GEN && peering::snaps::is_clone(&g.hobj)
     {
-        // A `clone_missing` clone (CS-5456 class): the object is gone on every replica, only its
+        // A `clone_missing` clone (CS-XXXX class): the object is gone on every replica, only its
         // SnapMapper entry is left. The object removal itself is already a no-op, so drop just the
         // mapper entry (reverse + forward keys) in one store txn.
         writeln!(
@@ -538,6 +538,7 @@ fn remove_object<D: BlockDev, C: Clock>(
             return Ok(());
         }
         c.ad.try_submit(
+            &store::Mounting::new(),
             spg,
             &StoreTxn {
                 ops: vec![StoreOp::SnapMap(vec![peering::snaps::MapOp::Remove {
@@ -610,7 +611,7 @@ fn remove_object<D: BlockDev, C: Clock>(
         commit(c, generated)?;
     }
     if !c.o.dry_run && !ops.is_empty() {
-        c.ad.try_submit(spg, &StoreTxn { ops })?;
+        c.ad.try_submit(&store::Mounting::new(), spg, &StoreTxn { ops })?;
     }
     crate::checkpoint(c)
 }

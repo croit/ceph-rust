@@ -1,14 +1,14 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
-//! Dedup info listing, client side without I/O (croit fork `wip-ifed-dedup` `IoCtx::dedup_candidate_list*`,
+//! Dedup info listing, client side without I/O (upstream reference `wip-ifed-dedup` `IoCtx::dedup_candidate_list*`,
 //! doc/spec/dedup-client.md 1-3; adr 0593-dedup-deep-scrub-reformat). A [`DedupCursor`] walks one digest shard of a pool
 //! over every up OSD serving the listing; each call asks some of those OSDs for their next records ([`DedupListArgs`],
 //! sent as MOSDDedupList by the runtime) and [`DedupCursor::apply`] turns a reply into a [`DedupItemBatch`] and advances
 //! that OSD's position. Batches of one OSD are sorted by digest and continue each other.
 
-pub use messages::DedupListResult;
 use messages::FEATUREMASK_OSD_DEDUP_LIST;
+pub use messages::{DEDUP_DIGEST_SHA256, DedupListResult};
 use osdmap::OsdMap;
 
 /// Listing failures; [`DedupError::errno`] gives librados' negative errno.
@@ -51,13 +51,16 @@ impl DedupError {
     }
 }
 
-/// One record: raw digest, raw object hash, creation time (recording OSD's wall clock, ns since the epoch), age in seconds
-/// at the OSD's reply time, source OSD.
+/// One record: raw digest and its algorithm (`DEDUP_DIGEST_*`; group by both), raw object hash, last-scrub time (recording
+/// OSD's wall clock, ns since the epoch), age in seconds, source OSD, onode id and record incarnation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DedupItem {
     pub digest: Vec<u8>,
+    pub digest_alg: u8,
     pub hash: u32,
     pub timestamp: u64,
+    pub onode_id: u64,
+    pub incarnation: u64,
     pub age: f64,
     pub osd: i32,
 }
@@ -131,8 +134,11 @@ pub fn items_of(osd: i32, r: &DedupListResult) -> Vec<DedupItem> {
         .iter()
         .map(|e| DedupItem {
             digest: e.digest.clone(),
+            digest_alg: e.digest_alg,
             hash: e.oid_hash.reverse_bits(),
             timestamp: e.timestamp,
+            onode_id: e.onode_id,
+            incarnation: e.incarnation,
             age: if r.now > e.timestamp {
                 (r.now - e.timestamp) as f64 / 1e9
             } else {
@@ -369,7 +375,10 @@ mod tests {
             entries: entries
                 .iter()
                 .map(|&(d, h, t)| DedupListEntry {
-                    digest: vec![d; 16],
+                    onode_id: 0,
+                    incarnation: 0,
+                    digest: vec![d; 32],
+                    digest_alg: DEDUP_DIGEST_SHA256,
                     timestamp: t,
                     oid_hash: h,
                 })

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -158,43 +158,6 @@ pub fn parse_none_payload(b: &[u8]) -> Result<(u8, EntityName, u64)> {
     let name = EntityName::decode(&mut d)?;
     let gid = d.u64()?;
     Ok((mode, name, gid))
-}
-
-/// Auth method NONE, OSD as client toward a mon (spec sec 12).
-#[derive(Debug, Clone)]
-pub struct NoneMonClient {
-    name: ByteEntityName,
-    global_id: u64,
-    done: bool,
-}
-
-impl NoneMonClient {
-    pub fn new(name: EntityName, global_id: u64) -> Self {
-        Self::new_bytes(name.into(), global_id)
-    }
-    pub fn new_bytes(name: ByteEntityName, global_id: u64) -> Self {
-        Self {
-            name,
-            global_id,
-            done: false,
-        }
-    }
-    /// AUTH_REQUEST payload.
-    pub fn start(&mut self) -> Vec<u8> {
-        self.done = false;
-        mon_auth_payload(&self.name, self.global_id)
-    }
-    /// AUTH_DONE: any payload is success; adopts the assigned global_id.
-    pub fn on_done(&mut self, global_id: u64, _payload: &[u8]) {
-        self.global_id = global_id;
-        self.done = true;
-    }
-    pub fn global_id(&self) -> u64 {
-        self.global_id
-    }
-    pub fn is_done(&self) -> bool {
-        self.done
-    }
 }
 
 /// Auth method NONE, OSD as client toward a non-mon peer: the "none authorizer".

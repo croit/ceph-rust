@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Raw head data-object WRITE segments, before image writer policy.
@@ -234,7 +234,7 @@ impl DataLocator {
             access: Access::Write,
             context: RequestContext {
                 snap_sequence: snap_context.sequence,
-                snapshots: snap_context.ids.clone(),
+                snapshots: snap_context.ids.clone().into(),
                 ..Default::default()
             },
             operations: vec![OsdOp::write_bytes(
@@ -401,7 +401,7 @@ mod tests {
             assert_eq!(payload.len(), plan.extent.length as usize);
             assert_eq!(plan.logical_offset, 1020 + consumed as u64);
             assert_eq!(plan.request.context.snap_sequence, 9);
-            assert_eq!(plan.request.context.snapshots, [9, 5]);
+            assert_eq!(plan.request.context.snapshots.as_ref(), &[9, 5][..]);
             assert_eq!(plan.request.target.pool, 11);
             assert_eq!(plan.request.target.namespace, b"ns");
             lengths.push(plan.extent.length);
@@ -450,7 +450,7 @@ mod tests {
             assert_eq!(payload.as_ptr(), pointer);
             assert_eq!(payload.len(), length as usize);
             assert_eq!(plan.request.context.snap_sequence, 9);
-            assert_eq!(plan.request.context.snapshots, [9, 5]);
+            assert_eq!(plan.request.context.snapshots.as_ref(), &[9, 5][..]);
         }
         assert!(segments.next_segment().unwrap().is_none());
         assert!(matches!(
@@ -487,7 +487,7 @@ mod tests {
             grouped.request.operations[1].indata.as_ptr(),
             second.as_ptr()
         );
-        assert_eq!(grouped.request.context.snapshots, [9, 5]);
+        assert_eq!(grouped.request.context.snapshots.as_ref(), &[9, 5][..]);
         assert!(grouped.request.preflight(1 << 20).is_ok());
         assert!(cursor.next_group().unwrap().is_none());
 
@@ -529,7 +529,7 @@ mod tests {
         );
         assert_eq!(plan.request.context.snapid, opwire::NOSNAP);
         assert_eq!(plan.request.context.snap_sequence, 9);
-        assert_eq!(plan.request.context.snapshots, vec![9, 5]);
+        assert_eq!(plan.request.context.snapshots.as_ref(), &[9, 5][..]);
         assert_eq!(plan.request.access, Access::Write);
         assert_eq!(plan.request.operations[0].indata.as_ptr(), data.as_ptr());
         assert_eq!(plan.request.operations[0].indata.len(), 4);

@@ -26,6 +26,10 @@ Repeat per device. Keep at least one full copy of each PG in the cluster at all 
 
 `prepare` refuses a device that holds a foreign, non-blank store (exit 3). It erases the device only with `--wipe`. Confirm the device before you add it.
 
+## Encrypted classic OSDs
+
+A classic OSD with LUKS encryption cannot be taken over: there is no in-place conversion. Migrate it like any other OSD and prepare the new OSD with `--sed-opal` on an Opal 2 drive to keep at-rest encryption.
+
 ## Check before you start
 
 - `ceph health` is `HEALTH_OK`.
@@ -38,3 +42,4 @@ Repeat per device. Keep at least one full copy of each PG in the cluster at all 
 - [How to prepare and activate](prepare-and-activate.md)
 - [How to replace or remove an OSD](replace-or-remove-osd.md)
 - [How to upgrade a cluster](upgrade-rolling.md)
+- [How to run on a Proxmox VE node](proxmox.md)

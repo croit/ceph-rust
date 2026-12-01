@@ -1,14 +1,13 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! The `nbd` client: fixed-newstyle handshake, option haggling and the
 //! transmission phase, over TCP, AF_UNIX and AF_VSOCK.
 //!
 //! Spec: `doc/spec/rustyrbd/migration-source-http-s3-nbd.md`, "Stream
-//! `nbd`", "URI forms" and "Protocol subset". Stage 10c PART 1 is the
-//! client and the URI parser ([`super::nbd_uri`]); the `SourceStream`
-//! adapter (`nbd` stream incl. `list_sparse`) is PART 2 and is not built
-//! here.
+//! `nbd`", "URI forms" and "Protocol subset". This module is the client and
+//! the URI parser ([`super::nbd_uri`]); the `SourceStream` adapter (`nbd`
+//! stream incl. `list_sparse`) is [`super::nbd_stream`].
 //!
 //! One connection per client behind a mutex, one request in flight (stock
 //! serialises all NBD I/O per stream). `open` runs the whole handshake
@@ -21,23 +20,34 @@
 //! Deliberate divergences from stock (spec "Our behaviour"): a `HOLE`
 //! descriptor without the `ZERO` bit is DATA ([`BlockStatusExtent::zeroed`]),
 //! a read above the payload limit is split instead of refused, a
-//! zero-length extent is a no-op, and every timeout is loud
+//! zero-length block-status descriptor is a protocol error (`-EINVAL`), and
+//! every timeout is loud
 //! (`WARNING TIMEOUT nbd <connect|handshake|read|block-status> exceeded
-//! <n>s (<uri without query>)`) with `-ETIMEDOUT`. TLS (`nbds*`) is stage
-//! 10c-tls: [`NbdClient::open`] refuses a TLS URI with `-ENOTSUP` for now.
+//! <n>s (<uri without query>)`) with `-ETIMEDOUT`.
+//!
+//! TLS (`nbds`, `nbds+unix`, `nbds+vsock`): `NBD_OPT_STARTTLS` and the rustls
+//! client handshake on the same socket (spec step 4), everything after
+//! inside TLS. The config comes from the one shared [`tls`] helper;
+//! `tls-verify-peer=false` is the only way to get the accept-any verifier
+//! and prints one warning per open.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use deadline::timeout_line;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::journal_backend::{EINVAL, EIO, ENOENT, EPERM};
-use crate::migration_source::ENOTSUP;
-use crate::migration_source::nbd_uri::{NbdUri, Transport};
+use crate::migration_source::nbd_uri::{NbdUri, TlsOptions, Transport};
+use crate::migration_source::tls::{self, ClientAuth, PeerCheck, Roots};
+use crate::migration_source::{CONNECT_TIMEOUT, ENOTSUP, IO_TIMEOUT, be_u16, be_u32, be_u64};
 
 /// `ENOTCONN`: the client is not open, or a failed call left it unusable.
 const ENOTCONN: i32 = -denc::errno::ENOTCONN;
@@ -53,11 +63,6 @@ const ENOMEM: i32 = crate::migration_source::ENOMEM;
 const ENOSPC: i32 = -denc::errno::ENOSPC;
 /// `EOVERFLOW`: the server carried an overflow error on the wire.
 const EOVERFLOW: i32 = -denc::errno::EOVERFLOW;
-
-/// Connect timeout of the loud-timeout rule (spec "Lead decisions", 2).
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// I/O idle timeout of the loud-timeout rule (spec "Lead decisions", 2).
-pub const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `NBDMAGIC`: the first 8 bytes of every greeting.
 const NBDMAGIC: u64 = 0x4e42_444d_4147_4943;
@@ -81,6 +86,8 @@ const FLAG_NO_ZEROES: u16 = 2;
 
 /// `NBD_OPT_EXPORT_NAME`.
 const OPT_EXPORT_NAME: u32 = 1;
+/// `NBD_OPT_STARTTLS`.
+const OPT_STARTTLS: u32 = 5;
 /// `NBD_OPT_GO`.
 const OPT_GO: u32 = 7;
 /// `NBD_OPT_STRUCTURED_REPLY`.
@@ -104,7 +111,7 @@ const ERROR_POLICY: u32 = 2;
 /// `NBD_REP_ERR_TLS_REQD`: the server requires TLS first.
 const ERROR_TLS_REQD: u32 = 5;
 /// `NBD_REP_ERR_UNKNOWN`: the export does not exist.
-const ERROR_UNKNOWN: u32 = 6;
+pub(crate) const ERROR_UNKNOWN: u32 = 6;
 /// `NBD_REP_ERR_SHUTDOWN`: the server is shutting down.
 const ERROR_SHUTDOWN: u32 = 7;
 
@@ -114,11 +121,11 @@ const INFO_EXPORT: u16 = 0;
 const INFO_BLOCK_SIZE: u16 = 3;
 
 /// `NBD_CMD_READ`.
-const CMD_READ: u16 = 0;
+pub(crate) const CMD_READ: u16 = 0;
 /// `NBD_CMD_DISC`.
-const CMD_DISC: u16 = 2;
+pub(crate) const CMD_DISC: u16 = 2;
 /// `NBD_CMD_BLOCK_STATUS`.
-const CMD_BLOCK_STATUS: u16 = 7;
+pub(crate) const CMD_BLOCK_STATUS: u16 = 7;
 
 /// `NBD_REPLY_FLAG_DONE`: the last chunk of one request.
 const CHUNK_DONE: u16 = 1;
@@ -152,6 +159,17 @@ const MAX_OPTION_REPLY: u32 = 64 * 1024;
 const MAX_CHUNK_PAYLOAD: u32 = 64 * 1024 * 1024;
 /// The payload limit when the server advertises none (protocol default).
 const DEFAULT_MAX_PAYLOAD: u32 = 32 * 1024 * 1024;
+/// The largest structured error-chunk payload: `u32` error, `u16` message
+/// length, the message (at most 65535 bytes, the wire field's hard limit)
+/// and, for `ERROR_OFFSET`, the `u64` offset.
+const MAX_ERROR_PAYLOAD: u64 = 6 + 0xffff + 8;
+/// Extra chunks one block-status reply may carry beyond the number of
+/// `min_block` units in the request: one `NONE` terminator and one error
+/// chunk.
+const BLOCK_STATUS_CHUNK_SLACK: u64 = 2;
+/// Extra chunks one structured read reply may carry beyond the byte count
+/// of the request: one `NONE` terminator and one error chunk.
+const READ_CHUNK_SLACK: u64 = 2;
 
 /// The operation names of the loud-timeout line.
 const OP_CONNECT: &str = "connect";
@@ -197,6 +215,48 @@ struct Timeouts {
     io: Duration,
 }
 
+/// The TLS half of one `nbds` URI: the parameters and the name the peer
+/// certificate must match (and that SNI carries).
+#[derive(Clone, Debug)]
+struct TlsPlan {
+    options: TlsOptions,
+    server_name: String,
+}
+
+/// The TLS plan of one URI: `tls-hostname`, else the URI host (spec "URI
+/// forms"). A Unix socket and a vsock cid carry no host name, so a peer
+/// check there needs an explicit `tls-hostname`; without a peer check the
+/// name is only the (unused) SNI and `localhost` stands in.
+fn tls_plan(uri: &NbdUri) -> Result<Option<TlsPlan>, i32> {
+    let Some(options) = uri.tls() else {
+        return Ok(None);
+    };
+    let server_name = match &options.hostname {
+        Some(name) => name.clone(),
+        None => match uri.transport() {
+            Transport::Tcp { host, .. } => host.clone(),
+            Transport::Unix { .. } | Transport::Vsock { .. } => {
+                if options.verify_peer {
+                    return Err(EINVAL);
+                }
+                TLS_NO_HOST.to_owned()
+            }
+        },
+    };
+    Ok(Some(TlsPlan {
+        options: options.clone(),
+        server_name,
+    }))
+}
+
+/// The SNI stand-in of a no-verify TLS connection without a host name.
+const TLS_NO_HOST: &str = "localhost";
+
+/// The files of `tls-certificates=<dir>`.
+const CA_CERT_FILE: &str = "ca-cert.pem";
+const CLIENT_CERT_FILE: &str = "client-cert.pem";
+const CLIENT_KEY_FILE: &str = "client-key.pem";
+
 /// The mutable client state behind the mutex.
 #[derive(Debug, Default)]
 struct State {
@@ -220,19 +280,17 @@ impl NbdClient {
     }
 
     /// Connect and run the whole handshake (prepare time). A second call on
-    /// an open client is a no-op. `-ENOTSUP` for a TLS URI (stage 10c-tls).
+    /// an open client is a no-op. A TLS URI runs `NBD_OPT_STARTTLS` and the
+    /// TLS handshake as part of it.
     pub fn open(&self) -> Result<(), i32> {
         let mut state = self.lock();
         if state.conn.is_some() {
             return Ok(());
         }
-        if self.uri.tls().is_some() {
-            return Err(ENOTSUP);
-        }
+        let tls = tls_plan(&self.uri)?;
         let result = connect(&self.uri, self.timeouts.connect).and_then(|socket| {
-            let mut conn = Conn::new(socket, &self.uri, self.timeouts.io)?;
-            conn.handshake(self.uri.export())?;
-            Ok(conn)
+            let conn = Conn::new(socket, &self.uri, self.timeouts, tls)?;
+            conn.handshake(self.uri.export())
         });
         match result {
             Ok(conn) => {
@@ -321,6 +379,8 @@ struct Conn {
     socket: Socket,
     display: String,
     io_timeout: Duration,
+    connect_timeout: Duration,
+    tls: Option<TlsPlan>,
     fixed: bool,
     no_zeroes: bool,
     structured: bool,
@@ -333,14 +393,21 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(socket: Socket, uri: &NbdUri, io_timeout: Duration) -> Result<Self, i32> {
+    fn new(
+        socket: Socket,
+        uri: &NbdUri,
+        timeouts: Timeouts,
+        tls: Option<TlsPlan>,
+    ) -> Result<Self, i32> {
         socket
-            .set_timeouts(io_timeout)
+            .set_timeouts(timeouts.io)
             .map_err(|error| os_errno(&error))?;
         Ok(Self {
             socket,
             display: uri.display().to_owned(),
-            io_timeout,
+            io_timeout: timeouts.io,
+            connect_timeout: timeouts.connect,
+            tls,
             fixed: false,
             no_zeroes: false,
             structured: false,
@@ -355,7 +422,7 @@ impl Conn {
 
     /// Fixed-newstyle handshake, options, then export selection (spec
     /// "Protocol subset", steps 1-8).
-    fn handshake(&mut self, export: &str) -> Result<(), i32> {
+    fn handshake(mut self, export: &str) -> Result<Self, i32> {
         let mut greeting = [0u8; 16];
         self.read_exact(OP_HANDSHAKE, &mut greeting)?;
         if be_u64(&greeting, 0) != NBDMAGIC {
@@ -380,10 +447,20 @@ impl Conn {
         self.no_zeroes = offered & FLAG_NO_ZEROES != 0;
         let client_flags = offered & (FLAG_FIXED_NEWSTYLE | FLAG_NO_ZEROES);
         self.write_all(OP_HANDSHAKE, &u32::from(client_flags).to_be_bytes())?;
+        if self.tls.is_some() {
+            // STARTTLS is an option: without FIXED_NEWSTYLE the server cannot
+            // take it (spec step 4).
+            if !self.fixed {
+                self.dead = true;
+                return Err(ENOTSUP);
+            }
+            self = self.start_tls()?;
+        }
         if !self.fixed {
             // Without FIXED_NEWSTYLE no option may be sent: the export name
             // follows bare and there is no option reply.
-            return self.export_name(export);
+            self.export_name(export)?;
+            return Ok(self);
         }
         match self.option_exchange(OPT_STRUCTURED_REPLY, &[], |_, _| Ok(())) {
             Ok(()) => self.structured = true,
@@ -394,10 +471,40 @@ impl Conn {
             self.negotiate_meta_context(export)?;
         }
         match self.go(export) {
-            Ok(()) => Ok(()),
-            Err(ENOTSUP) => self.export_name(export),
-            Err(errno) => Err(errno),
+            Ok(()) => {}
+            Err(ENOTSUP) => self.export_name(export)?,
+            Err(errno) => return Err(errno),
         }
+        Ok(self)
+    }
+
+    /// `NBD_OPT_STARTTLS` and the TLS client handshake on the same socket
+    /// (spec step 4); every later byte runs inside TLS. Any error reply to
+    /// the option is `-ENOTSUP`; the handshake itself is bounded by the
+    /// connect limit and prints the loud line when it expires.
+    fn start_tls(mut self) -> Result<Self, i32> {
+        let plan = self
+            .tls
+            .clone()
+            .expect("start_tls runs only on a TLS connection");
+        match self.option_exchange(OPT_STARTTLS, &[], |_, _| Ok(())) {
+            Ok(()) => {}
+            // A protocol violation already dropped the connection.
+            Err(errno) if self.dead => return Err(errno),
+            Err(_) => {
+                self.dead = true;
+                return Err(ENOTSUP);
+            }
+        }
+        let socket = self.socket;
+        self.socket = tls_handshake(
+            socket,
+            &plan,
+            self.connect_timeout,
+            self.io_timeout,
+            &self.display,
+        )?;
+        Ok(self)
     }
 
     /// `NBD_OPT_SET_META_CONTEXT` for `base:allocation`; an error reply or
@@ -555,7 +662,7 @@ impl Conn {
         while done < out.len() {
             let chunk = (out.len() - done).min(self.max_payload as usize);
             let at = offset + done as u64;
-            let cookie = self.send_request(OP_READ, CMD_READ, at, chunk as u32, &[])?;
+            let cookie = self.send_request(OP_READ, CMD_READ, at, chunk as u32)?;
             let slice = &mut out[done..done + chunk];
             if self.structured {
                 self.read_structured_reply(at, slice, cookie)?;
@@ -589,9 +696,21 @@ impl Conn {
         out: &mut [u8],
         cookie: u64,
     ) -> Result<(), i32> {
-        let mut covered = vec![0u8; out.len().div_ceil(8)];
+        let mut coverage = Coverage::new(offset, out.len());
+        // Every data/hole chunk must cover at least one byte, so a reply
+        // carries at most one progressive chunk per requested byte, plus a
+        // `NONE` terminator and one error chunk. A peer that only sends
+        // empty or skipped chunks hits the bound instead of keeping the read
+        // alive forever.
+        let max_chunks = out.len() as u64 + READ_CHUNK_SLACK;
+        let mut chunks = 0u64;
         let mut error = None;
         loop {
+            chunks += 1;
+            if chunks > max_chunks {
+                self.dead = true;
+                return Err(EINVAL);
+            }
             let (flags, ty, length) = self.read_chunk_header(OP_READ, cookie)?;
             let done = flags & CHUNK_DONE != 0;
             match ty {
@@ -610,7 +729,12 @@ impl Conn {
                     self.read_exact(OP_READ, &mut field)?;
                     let at = be_u64(&field, 0);
                     let data_length = u64::from(length) - 8;
-                    let start = match reserve(&mut covered, out, offset, at, data_length) {
+                    if data_length == 0 {
+                        // Covers no byte of the request: no progress.
+                        self.dead = true;
+                        return Err(EINVAL);
+                    }
+                    let start = match coverage.reserve(at, data_length) {
                         Ok(start) => start,
                         Err(errno) => {
                             self.dead = true;
@@ -630,7 +754,12 @@ impl Conn {
                     self.read_exact(OP_READ, &mut field)?;
                     let at = be_u64(&field, 0);
                     let hole = u64::from(be_u32(&field, 8));
-                    let start = match reserve(&mut covered, out, offset, at, hole) {
+                    if hole == 0 {
+                        // Covers no byte of the request: no progress.
+                        self.dead = true;
+                        return Err(EINVAL);
+                    }
+                    let start = match coverage.reserve(at, hole) {
                         Ok(start) => start,
                         Err(errno) => {
                             self.dead = true;
@@ -640,7 +769,7 @@ impl Conn {
                     out[start..start + hole as usize].fill(0);
                 }
                 CHUNK_ERROR | CHUNK_ERROR_OFFSET => {
-                    let payload = self.read_payload(OP_READ, length)?;
+                    let payload = self.read_payload(OP_READ, length, MAX_ERROR_PAYLOAD)?;
                     match error_chunk(&payload, ty == CHUNK_ERROR_OFFSET) {
                         Ok(errno) => error = Some(errno),
                         Err(errno) => {
@@ -671,7 +800,7 @@ impl Conn {
         if let Some(errno) = error {
             return Err(errno);
         }
-        if (0..out.len()).any(|at| covered[at / 8] & (1 << (at % 8)) == 0) {
+        if !coverage.complete() {
             self.dead = true;
             return Err(EIO);
         }
@@ -695,8 +824,15 @@ impl Conn {
         Ok((be_u16(&header, 4), be_u16(&header, 6), length))
     }
 
-    /// Read and return one chunk payload (error and unknown chunks).
-    fn read_payload(&mut self, op: &str, length: u32) -> Result<Vec<u8>, i32> {
+    /// Read and return one chunk payload (error and unknown chunks). A
+    /// payload above what the chunk type can legally carry for the request
+    /// is a protocol violation (`-EINVAL`, connection dropped) and is
+    /// refused before it is allocated.
+    fn read_payload(&mut self, op: &str, length: u32, max: u64) -> Result<Vec<u8>, i32> {
+        if u64::from(length) > max {
+            self.dead = true;
+            return Err(EINVAL);
+        }
         let mut payload = vec![0u8; length as usize];
         self.read_exact(op, &mut payload)?;
         Ok(payload)
@@ -717,6 +853,12 @@ impl Conn {
     /// `NBD_CMD_BLOCK_STATUS` over `[offset, offset + length)`; empty when no
     /// meta context was negotiated, the range is empty, or it does not
     /// intersect the export.
+    ///
+    /// The reply covers exactly the requested `[offset, offset + count)`: a
+    /// descriptor that reaches past its end is truncated there, and every
+    /// later descriptor is consumed and discarded, never stored. A
+    /// zero-length descriptor is a protocol error, and the chunk count is
+    /// bounded by the number of `min_block` units in the request.
     fn block_status(&mut self, offset: u64, length: u64) -> Result<Vec<BlockStatusExtent>, i32> {
         let Some(context) = self.allocation_context else {
             return Ok(Vec::new());
@@ -736,17 +878,30 @@ impl Conn {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let cookie = self.send_request(
-            OP_BLOCK_STATUS,
-            CMD_BLOCK_STATUS,
-            offset,
-            count as u32,
-            &context.to_be_bytes(),
-        )?;
+        // One descriptor covers at least `min_block` bytes, so the reply
+        // carries at most one chunk per unit; two more cover a `NONE`
+        // terminator and one error chunk. The offset need not be
+        // `min_block`-aligned (the seam passes the extents it is given), so
+        // the range spans a partial block at each end on top of its full
+        // units. A reply above the bound is a protocol violation.
+        let unit = u64::from(self.min_block);
+        let units = (offset % unit + count).div_ceil(unit);
+        let max_chunks = units + BLOCK_STATUS_CHUNK_SLACK;
+        // `u32` context id, then one (`u32` length, `u32` flags) descriptor
+        // per unit of the range.
+        let max_payload = 4 + 8 * units;
+        let request_end = offset + count;
+        let cookie = self.send_request(OP_BLOCK_STATUS, CMD_BLOCK_STATUS, offset, count as u32)?;
         let mut extents = Vec::new();
         let mut walk = offset;
         let mut error = None;
+        let mut chunks = 0u64;
         loop {
+            chunks += 1;
+            if chunks > max_chunks {
+                self.dead = true;
+                return Err(EINVAL);
+            }
             let (flags, ty, length) = self.read_chunk_header(OP_BLOCK_STATUS, cookie)?;
             let done = flags & CHUNK_DONE != 0;
             match ty {
@@ -757,30 +912,43 @@ impl Conn {
                     }
                 }
                 CHUNK_BLOCK_STATUS => {
-                    let payload = self.read_payload(OP_BLOCK_STATUS, length)?;
+                    let payload = self.read_payload(OP_BLOCK_STATUS, length, max_payload)?;
                     if payload.len() < 4 || (payload.len() - 4) % 8 != 0 {
                         self.dead = true;
                         return Err(EINVAL);
                     }
                     if be_u32(&payload, 0) == context {
                         let descriptors = &payload[4..];
+                        if descriptors.is_empty() {
+                            // A chunk without a descriptor makes no progress.
+                            self.dead = true;
+                            return Err(EINVAL);
+                        }
                         for at in (0..descriptors.len()).step_by(8) {
-                            let length = u64::from(be_u32(descriptors, at));
+                            let described = u64::from(be_u32(descriptors, at));
                             let flags = be_u32(descriptors, at + 4);
-                            if length == 0 {
+                            if described == 0 {
+                                // BLOCK_STATUS carries one or more non-empty
+                                // descriptors.
+                                self.dead = true;
+                                return Err(EINVAL);
+                            }
+                            if walk >= request_end {
+                                // Past the requested end: consumed and
+                                // discarded, never stored.
                                 continue;
                             }
                             extents.push(BlockStatusExtent {
                                 offset: walk,
-                                length,
+                                length: described.min(request_end - walk),
                                 flags,
                             });
-                            walk = walk.saturating_add(length);
+                            walk = walk.saturating_add(described);
                         }
                     }
                 }
                 CHUNK_ERROR | CHUNK_ERROR_OFFSET => {
-                    let payload = self.read_payload(OP_BLOCK_STATUS, length)?;
+                    let payload = self.read_payload(OP_BLOCK_STATUS, length, MAX_ERROR_PAYLOAD)?;
                     match error_chunk(&payload, ty == CHUNK_ERROR_OFFSET) {
                         Ok(errno) => error = Some(errno),
                         Err(errno) => {
@@ -806,28 +974,16 @@ impl Conn {
         if let Some(errno) = error {
             return Err(errno);
         }
-        // Servers may describe more than was asked; trim to the request.
-        let mut trimmed = Vec::with_capacity(extents.len());
-        for mut extent in extents {
-            if extent.offset >= end {
-                continue;
-            }
-            extent.length = extent.length.min(end - extent.offset);
-            trimmed.push(extent);
-        }
-        Ok(trimmed)
+        Ok(extents)
     }
 
-    /// One request header (and an optional extra payload); returns the
-    /// cookie the reply must echo.
-    fn send_request(
-        &mut self,
-        op: &str,
-        ty: u16,
-        offset: u64,
-        length: u32,
-        extra: &[u8],
-    ) -> Result<u64, i32> {
+    /// One request header; returns the cookie the reply must echo.
+    ///
+    /// The compact request header has no payload field: payloads need
+    /// `NBD_OPT_EXTENDED_HEADERS`, which this client never negotiates, so a
+    /// request is exactly the 28-byte header (a `BLOCK_STATUS` carries its
+    /// meta-context id in the reply filter, not on the wire).
+    fn send_request(&mut self, op: &str, ty: u16, offset: u64, length: u32) -> Result<u64, i32> {
         let cookie = self.next_cookie;
         self.next_cookie = self.next_cookie.wrapping_add(1);
         let mut frame = [0u8; 28];
@@ -837,9 +993,6 @@ impl Conn {
         frame[16..24].copy_from_slice(&offset.to_be_bytes());
         frame[24..28].copy_from_slice(&length.to_be_bytes());
         self.write_all(op, &frame)?;
-        if !extra.is_empty() {
-            self.write_all(op, extra)?;
-        }
         Ok(cookie)
     }
 
@@ -887,14 +1040,14 @@ impl Conn {
     /// is its errno; the connection is always dropped.
     fn io_error(&mut self, op: &str, error: &io::Error) -> i32 {
         self.dead = true;
+        if ioerr::io_timed_out(error) {
+            diag::diag!(
+                "{}",
+                timeout_line(&format!("nbd {op}"), self.io_timeout, &self.display)
+            );
+            return ETIMEDOUT;
+        }
         match error.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                diag::diag!(
-                    "{}",
-                    timeout_line(&format!("nbd {op}"), self.io_timeout, &self.display)
-                );
-                ETIMEDOUT
-            }
             io::ErrorKind::UnexpectedEof => EIO,
             _ => os_errno(error),
         }
@@ -902,31 +1055,82 @@ impl Conn {
 }
 
 /// One connected socket; AF_VSOCK has no `std` wrapper, so it stays a raw
-/// descriptor.
+/// descriptor, and after `NBD_OPT_STARTTLS` the same socket runs inside TLS.
 #[derive(Debug)]
 enum Socket {
     Tcp(TcpStream),
     Unix(UnixStream),
     Vsock(OwnedFd),
+    Tls(Box<StreamOwned<ClientConnection, Socket>>),
+    /// The fixed reply bytes of the unit tests; writes are discarded.
+    #[cfg(test)]
+    Memory(MemoryStream),
 }
 
-impl Socket {
+/// The in-memory byte stream of the unit tests: the reply the fake server
+/// sent, read to its end and then at EOF. Requests are written to the void.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct MemoryStream {
+    reply: io::Cursor<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl Read for MemoryStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reply.read(buf)
+    }
+}
+
+#[cfg(test)]
+impl Write for MemoryStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.read(buf),
             Self::Unix(stream) => stream.read(buf),
             Self::Vsock(fd) => read_fd(fd.as_raw_fd(), buf),
+            Self::Tls(stream) => stream.read(buf),
+            #[cfg(test)]
+            Self::Memory(stream) => stream.read(buf),
         }
     }
+}
 
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(stream) => stream.write_all(buf),
-            Self::Unix(stream) => stream.write_all(buf),
-            Self::Vsock(fd) => write_all_fd(fd.as_raw_fd(), buf),
+            Self::Tcp(stream) => stream.write(buf),
+            Self::Unix(stream) => stream.write(buf),
+            Self::Vsock(fd) => write_fd(fd.as_raw_fd(), buf),
+            Self::Tls(stream) => stream.write(buf),
+            #[cfg(test)]
+            Self::Memory(stream) => stream.write(buf),
         }
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            Self::Unix(stream) => stream.flush(),
+            Self::Vsock(_) => Ok(()),
+            Self::Tls(stream) => stream.flush(),
+            #[cfg(test)]
+            Self::Memory(stream) => stream.flush(),
+        }
+    }
+}
+
+impl Socket {
     fn set_timeouts(&self, io_timeout: Duration) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => {
@@ -938,6 +1142,9 @@ impl Socket {
                 stream.set_write_timeout(Some(io_timeout))
             }
             Self::Vsock(fd) => set_socket_timeouts(fd.as_raw_fd(), io_timeout),
+            Self::Tls(stream) => stream.sock.set_timeouts(io_timeout),
+            #[cfg(test)]
+            Self::Memory(_) => Ok(()),
         }
     }
 
@@ -953,8 +1160,153 @@ impl Socket {
                 // SAFETY: the descriptor is owned by the client and alive.
                 unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
             }
+            Self::Tls(stream) => {
+                // Send the TLS close_notify, then the FIN. A peer that is
+                // already gone is fine; no read, so close never blocks.
+                stream.conn.send_close_notify();
+                let _ = stream.conn.write_tls(&mut stream.sock);
+                stream.sock.shutdown();
+            }
+            #[cfg(test)]
+            Self::Memory(_) => {}
         }
     }
+}
+
+/// The rustls client config of one `nbds` URI: the trust anchors
+/// (`tls-certificates=<dir>` or the platform store), the optional client
+/// certificate and, for `tls-verify-peer=false`, the accept-any verifier
+/// plus the one loud line per open that names what is disabled.
+fn tls_config(plan: &TlsPlan, display: &str) -> Result<std::sync::Arc<ClientConfig>, i32> {
+    let options = &plan.options;
+    let peer = if options.verify_peer {
+        PeerCheck::Verify(match &options.certificates {
+            Some(dir) => Roots::Explicit(load_ca(Path::new(dir))?),
+            None => Roots::Platform(tls::platform_roots()?),
+        })
+    } else {
+        diag::diag!("{}", no_verify_warning(&plan.server_name, display));
+        PeerCheck::Any
+    };
+    let client_auth = match &options.certificates {
+        Some(dir) => load_client_auth(Path::new(dir))?,
+        None => None,
+    };
+    tls::client_config(peer, client_auth)
+}
+
+/// The `tls-verify-peer=false` warning, printed once per open.
+fn no_verify_warning(name: &str, display: &str) -> String {
+    format!("WARNING migration source nbd TLS peer verification disabled for {name} ({display})")
+}
+
+/// `tls-certificates=<dir>`: `ca-cert.pem`, the trust anchors.
+fn load_ca(dir: &Path) -> Result<Vec<CertificateDer<'static>>, i32> {
+    let certificates = pem_certificates(&dir.join(CA_CERT_FILE))?;
+    if certificates.is_empty() {
+        return Err(EINVAL);
+    }
+    Ok(certificates)
+}
+
+/// `tls-certificates=<dir>`: `client-cert.pem` and `client-key.pem` when the
+/// directory carries a client identity (mutual TLS); a certificate without
+/// its key is a config error.
+fn load_client_auth(dir: &Path) -> Result<Option<ClientAuth>, i32> {
+    let chain = match pem_certificates(&dir.join(CLIENT_CERT_FILE)) {
+        Ok(chain) => chain,
+        // No client identity in this directory.
+        Err(ENOENT) => return Ok(None),
+        Err(errno) => return Err(errno),
+    };
+    if chain.is_empty() {
+        return Err(EINVAL);
+    }
+    let key = PrivateKeyDer::from_pem_file(dir.join(CLIENT_KEY_FILE)).map_err(pem_errno)?;
+    Ok(Some(ClientAuth { chain, key }))
+}
+
+fn pem_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, i32> {
+    CertificateDer::pem_file_iter(path)
+        .map_err(pem_errno)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| EINVAL)
+}
+
+/// A missing certificate file is `-ENOENT`, any other read failure `-EIO`
+/// and a malformed PEM `-EINVAL`.
+fn pem_errno(error: rustls::pki_types::pem::Error) -> i32 {
+    match error {
+        rustls::pki_types::pem::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            ENOENT
+        }
+        rustls::pki_types::pem::Error::Io(_) => EIO,
+        _ => EINVAL,
+    }
+}
+
+/// The TLS client handshake on the socket that already answered the
+/// STARTTLS ACK. One deadline of `connect` bounds the whole handshake, not
+/// each read: before every step the socket timeouts shrink to the time left,
+/// so a peer that trickles a byte just inside each timeout cannot extend it.
+/// The socket runs on the I/O idle limit afterwards; a timeout prints the
+/// loud line.
+fn tls_handshake(
+    socket: Socket,
+    plan: &TlsPlan,
+    connect: Duration,
+    io: Duration,
+    display: &str,
+) -> Result<Socket, i32> {
+    let config = tls_config(plan, display)?;
+    let name = ServerName::try_from(plan.server_name.clone()).map_err(|_| EINVAL)?;
+    let mut connection = ClientConnection::new(config, name).map_err(|_| EIO)?;
+    let mut socket = socket;
+    let deadline = Instant::now() + connect;
+    // One write and one read per step. rustls's `complete_io` is itself a
+    // progress loop, so a peer that trickles a byte just inside each socket
+    // timeout would keep it inside one call and never reach this deadline.
+    while connection.is_handshaking() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            diag::diag!("{}", timeout_line("nbd handshake", connect, display));
+            return Err(ETIMEDOUT);
+        }
+        // A zero duration would mean "no timeout" to the kernel, so the
+        // deadline check above runs first.
+        socket
+            .set_timeouts(remaining)
+            .map_err(|error| os_errno(&error))?;
+        if let Err(error) = handshake_step(&mut connection, &mut socket) {
+            if ioerr::io_timed_out(&error) {
+                diag::diag!("{}", timeout_line("nbd handshake", connect, display));
+                return Err(ETIMEDOUT);
+            }
+            diag::diag!(
+                "WARNING migration source nbd TLS handshake failed ({}): {error}",
+                display
+            );
+            return Err(EIO);
+        }
+    }
+    socket.set_timeouts(io).map_err(|error| os_errno(&error))?;
+    Ok(Socket::Tls(Box::new(StreamOwned::new(connection, socket))))
+}
+
+/// One TLS handshake step: write everything rustls queued, then read and
+/// process one record chunk. `-EIO` on a protocol failure or a closed peer.
+fn handshake_step(connection: &mut ClientConnection, socket: &mut Socket) -> Result<(), io::Error> {
+    connection.write_tls(socket)?;
+    if !connection.wants_read() {
+        return Ok(());
+    }
+    if connection.read_tls(socket)? == 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    connection
+        .process_new_packets()
+        .map(|_| ())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// `libc::read` on a raw descriptor, retrying `EINTR`.
@@ -972,31 +1324,19 @@ fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-/// `libc::write` of the whole buffer on a raw descriptor, retrying `EINTR`.
-fn write_all_fd(fd: RawFd, buf: &[u8]) -> io::Result<()> {
-    let mut done = 0usize;
-    while done < buf.len() {
-        // SAFETY: the slice starts at `done` and is readable to its end.
-        let written = unsafe {
-            libc::write(
-                fd,
-                buf[done..].as_ptr().cast(),
-                buf.len().saturating_sub(done),
-            )
-        };
-        if written > 0 {
-            done += written as usize;
-            continue;
-        }
-        if written == 0 {
-            return Err(io::Error::from(io::ErrorKind::WriteZero));
+/// `libc::write` on a raw descriptor, retrying `EINTR`.
+fn write_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is a valid readable slice for its whole length.
+        let written = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if written >= 0 {
+            return Ok(written as usize);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
     }
-    Ok(())
 }
 
 /// `SO_RCVTIMEO` and `SO_SNDTIMEO` of a raw descriptor (AF_VSOCK).
@@ -1224,32 +1564,85 @@ fn os_errno(error: &io::Error) -> i32 {
     error.raw_os_error().map_or(EIO, |code| -code)
 }
 
-/// Mark `[at, at + length)` of one request as covered and return its start
-/// index in `out`. A range outside the request or a byte covered twice is
-/// `-EIO`; the caller then writes the bytes or the zeroes itself, so a data
-/// chunk needs no staging buffer.
-fn reserve(
-    covered: &mut [u8],
-    out: &[u8],
+/// The coverage of one structured read request: sorted, disjoint, merged
+/// intervals of the request range.
+///
+/// Interval tracking instead of a per-byte bitmap: a request costs one entry
+/// per reply chunk (at most a handful, one per data/hole piece), never one
+/// bit per byte. Every byte must be covered exactly once at `DONE`.
+#[derive(Debug)]
+struct Coverage {
+    /// The first byte of the request.
     request: u64,
-    at: u64,
+    /// The request length in bytes.
     length: u64,
-) -> Result<usize, i32> {
-    let end = at.checked_add(length).ok_or(EIO)?;
-    let request_end = request + out.len() as u64;
-    if at < request || end > request_end {
-        return Err(EIO);
+    /// The covered intervals, sorted, disjoint and merged.
+    covered: Vec<(u64, u64)>,
+}
+
+impl Coverage {
+    fn new(request: u64, length: usize) -> Self {
+        Self {
+            request,
+            length: length as u64,
+            covered: Vec::new(),
+        }
     }
-    let start = (at - request) as usize;
-    let stop = start + length as usize;
-    for byte in start..stop {
-        let (index, bit) = (byte / 8, 1u8 << (byte % 8));
-        if covered[index] & bit != 0 {
+
+    /// Mark `[at, at + length)` of the request as covered and return its
+    /// start index in the output. A range outside the request or a byte
+    /// covered twice is `-EIO`; the caller then writes the bytes or the
+    /// zeroes itself, so a data chunk needs no staging buffer.
+    fn reserve(&mut self, at: u64, length: u64) -> Result<usize, i32> {
+        let end = at.checked_add(length).ok_or(EIO)?;
+        let request_end = self.request.checked_add(self.length).ok_or(EIO)?;
+        if at < self.request || end > request_end {
             return Err(EIO);
         }
-        covered[index] |= bit;
+        if length == 0 {
+            return Ok((at - self.request) as usize);
+        }
+        // The first interval that ends after `at`: every earlier one ends at
+        // or before it and cannot overlap.
+        let pos = self
+            .covered
+            .partition_point(|&(_, interval_end)| interval_end <= at);
+        if self.covered.get(pos).is_some_and(|&(start, _)| start < end) {
+            return Err(EIO);
+        }
+        // Merge with a preceding interval that ends exactly at `at` (the
+        // protocol allows the chunks in any order; touching is not overlap).
+        let (mut start, mut end) = (at, end);
+        if let Some(&(prev_start, prev_end)) = pos.checked_sub(1).map(|i| &self.covered[i])
+            && prev_end == at
+        {
+            start = prev_start;
+            self.covered.remove(pos - 1);
+        }
+        let insert_at = self
+            .covered
+            .partition_point(|&(_, interval_end)| interval_end <= start);
+        while let Some(&(next_start, next_end)) = self.covered.get(insert_at) {
+            if next_start > end {
+                break;
+            }
+            end = end.max(next_end);
+            self.covered.remove(insert_at);
+        }
+        self.covered.insert(insert_at, (start, end));
+        Ok((at - self.request) as usize)
     }
-    Ok(start)
+
+    /// `true` when the intervals cover the request exactly once.
+    fn complete(&self) -> bool {
+        match self.covered.as_slice() {
+            [] => self.length == 0,
+            [(start, end)] => {
+                *start == self.request && *end == self.request.saturating_add(self.length)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The errno of one structured error chunk: `u32` error, `u16` message
@@ -1327,27 +1720,182 @@ fn parse_info(
     Ok(())
 }
 
-fn be_u16(buf: &[u8], at: usize) -> u16 {
-    u16::from_be_bytes([buf[at], buf[at + 1]])
-}
-
-fn be_u32(buf: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
-}
-
-fn be_u64(buf: &[u8], at: usize) -> u64 {
-    u64::from_be_bytes([
-        buf[at],
-        buf[at + 1],
-        buf[at + 2],
-        buf[at + 3],
-        buf[at + 4],
-        buf[at + 5],
-        buf[at + 6],
-        buf[at + 7],
-    ])
-}
-
 #[cfg(test)]
 #[path = "nbd_tests.rs"]
-mod tests;
+pub(crate) mod nbd_tests;
+
+/// The reply-loop guards, driven by fixed reply bytes over the in-memory
+/// stream: no thread, no socket and no sleep, so every test ends after a
+/// bounded number of reads.
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    /// The one meta context the fake handshake negotiated.
+    const CONTEXT: u32 = 1;
+    /// The first cookie the client sends (`Conn::next_cookie` starts at 1).
+    const COOKIE: u64 = 1;
+
+    /// A connection whose fake server reply is fixed before the call.
+    fn memory_conn(reply: Vec<u8>) -> Conn {
+        let uri = NbdUri::parse("nbd://127.0.0.1:1/head").expect("uri");
+        let socket = Socket::Memory(MemoryStream {
+            reply: io::Cursor::new(reply),
+        });
+        let timeouts = Timeouts {
+            connect: Duration::from_secs(1),
+            io: Duration::from_secs(1),
+        };
+        let mut conn = Conn::new(socket, &uri, timeouts, None).expect("conn");
+        conn.structured = true;
+        conn.allocation_context = Some(CONTEXT);
+        conn.size = 1 << 20;
+        conn
+    }
+
+    /// One structured chunk with a payload whose length matches the header.
+    fn chunk(ty: u16, done: bool, payload: &[u8]) -> Vec<u8> {
+        chunk_with_length(ty, done, payload, payload.len() as u32)
+    }
+
+    /// One structured chunk whose header may claim a different length than
+    /// the bytes that follow it (a malicious server).
+    fn chunk_with_length(ty: u16, done: bool, payload: &[u8], claimed: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 + payload.len());
+        out.extend_from_slice(&STRUCTURED_REPLY_MAGIC.to_be_bytes());
+        out.extend_from_slice(&(if done { CHUNK_DONE } else { 0 }).to_be_bytes());
+        out.extend_from_slice(&ty.to_be_bytes());
+        out.extend_from_slice(&COOKIE.to_be_bytes());
+        out.extend_from_slice(&claimed.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A `BLOCK_STATUS` payload: the context id and its descriptors.
+    fn descriptors(context: u32, entries: &[(u32, u32)]) -> Vec<u8> {
+        let mut payload = context.to_be_bytes().to_vec();
+        for &(length, flags) in entries {
+            payload.extend_from_slice(&length.to_be_bytes());
+            payload.extend_from_slice(&flags.to_be_bytes());
+        }
+        payload
+    }
+
+    /// An `OFFSET_HOLE` payload.
+    fn hole(at: u64, length: u32) -> Vec<u8> {
+        let mut payload = at.to_be_bytes().to_vec();
+        payload.extend_from_slice(&length.to_be_bytes());
+        payload
+    }
+
+    /// An `OFFSET_DATA` payload.
+    fn data(at: u64, bytes: &[u8]) -> Vec<u8> {
+        let mut payload = at.to_be_bytes().to_vec();
+        payload.extend_from_slice(bytes);
+        payload
+    }
+
+    #[test]
+    fn block_status_does_not_store_past_the_requested_end() {
+        // The first descriptor overshoots the 4 KiB request and is truncated
+        // there; the second starts past the end and must be consumed and
+        // discarded, never stored.
+        let mut reply = chunk(
+            CHUNK_BLOCK_STATUS,
+            false,
+            &descriptors(CONTEXT, &[(8192, STATE_ZERO)]),
+        );
+        reply.extend(chunk(
+            CHUNK_BLOCK_STATUS,
+            true,
+            &descriptors(CONTEXT, &[(4096, STATE_HOLE)]),
+        ));
+        let mut conn = memory_conn(reply);
+        assert_eq!(
+            conn.block_status(0, 4096),
+            Ok(vec![BlockStatusExtent {
+                offset: 0,
+                length: 4096,
+                flags: STATE_ZERO,
+            }])
+        );
+    }
+
+    #[test]
+    fn a_zero_length_block_status_descriptor_is_einval() {
+        let reply = chunk(CHUNK_BLOCK_STATUS, true, &descriptors(CONTEXT, &[(0, 0)]));
+        let mut conn = memory_conn(reply);
+        assert_eq!(conn.block_status(0, 4096), Err(EINVAL));
+        assert!(conn.dead);
+    }
+
+    #[test]
+    fn a_block_status_reply_above_the_chunk_bound_is_einval() {
+        // A 16-byte request has 16 one-byte units: 16 descriptor chunks plus
+        // a NONE terminator and one error chunk. One chunk more is a
+        // protocol violation and must not wait for DONE.
+        let mut reply = chunk(CHUNK_BLOCK_STATUS, false, &descriptors(CONTEXT, &[(16, 0)]));
+        for _ in 0..18 {
+            reply.extend(chunk(
+                CHUNK_BLOCK_STATUS,
+                false,
+                &descriptors(CONTEXT, &[(1, 0)]),
+            ));
+        }
+        let mut conn = memory_conn(reply);
+        assert_eq!(conn.block_status(0, 16), Err(EINVAL));
+        assert!(conn.dead);
+    }
+
+    #[test]
+    fn an_oversized_chunk_payload_is_einval_before_it_is_read() {
+        // The block-status cap for 4096 one-byte units is 4 + 8 * 4096; a
+        // payload of 65536 bytes is refused from the header alone (the
+        // stream carries no payload, so an allocation/read would end in an
+        // EOF `-EIO` instead).
+        let mut conn = memory_conn(chunk_with_length(CHUNK_BLOCK_STATUS, true, &[], 65536));
+        assert_eq!(conn.block_status(0, 4096), Err(EINVAL));
+        assert!(conn.dead);
+        // An error chunk may carry a 65535-byte message, one byte more is a
+        // protocol violation.
+        let mut conn = memory_conn(chunk_with_length(
+            CHUNK_ERROR,
+            true,
+            &[],
+            (MAX_ERROR_PAYLOAD + 1) as u32,
+        ));
+        assert_eq!(conn.block_status(0, 4096), Err(EINVAL));
+        assert!(conn.dead);
+    }
+
+    #[test]
+    fn a_read_reply_with_a_zero_progress_chunk_is_einval() {
+        // A zero-length hole and a data chunk with an empty body cover no
+        // byte of the request.
+        for reply in [
+            chunk(CHUNK_OFFSET_HOLE, true, &hole(0, 0)),
+            chunk(CHUNK_OFFSET_DATA, true, &data(0, &[])),
+        ] {
+            let mut conn = memory_conn(reply);
+            let mut out = [0x5au8; 4];
+            assert_eq!(conn.read_at(0, &mut out), Err(EINVAL));
+            assert!(conn.dead);
+            assert_eq!(out, [0u8; 4], "the output is cleared");
+        }
+    }
+
+    #[test]
+    fn a_read_reply_above_the_chunk_bound_is_einval() {
+        // 16 requested bytes allow 16 progressive chunks plus a NONE
+        // terminator and one error chunk. Skipped chunks make no progress,
+        // so a peer cannot keep the read alive with them.
+        let mut reply = Vec::new();
+        for _ in 0..19 {
+            reply.extend(chunk(1000, false, &[]));
+        }
+        let mut conn = memory_conn(reply);
+        let mut out = [0u8; 16];
+        assert_eq!(conn.read_at(0, &mut out), Err(EINVAL));
+        assert!(conn.dead);
+    }
+}

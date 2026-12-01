@@ -17,6 +17,7 @@ use super::{
     ranges_from, ranges_touch,
 };
 use crate::StoreError;
+use crate::obj::keys::OmapId;
 use bytes::Bytes;
 use std::cmp::Ordering;
 use std::ops::Bound;
@@ -45,7 +46,7 @@ pub fn flush(
 /// retries it.
 #[derive(Debug)]
 pub struct FlushJob {
-    ids: Vec<u64>,
+    ids: Vec<OmapId>,
     /// Next object (index into `ids`) and the last key pushed of it.
     oi: usize,
     after: Option<Bytes>,
@@ -65,6 +66,11 @@ impl FlushJob {
             run_id,
             lsn: (mem.lsn_lo(), mem.lsn_hi()),
         }
+    }
+
+    /// Heap bytes of the output builder ([`RunBuilder::meta_bytes`]).
+    pub fn meta_bytes(&self) -> usize {
+        self.b.meta_bytes()
     }
 
     /// Push entries until `chunks` chunks were sealed in this step or the memtable is done; then the run is finished
@@ -113,9 +119,122 @@ pub enum Plan {
     Rewrite,
 }
 
+/// Input chunk accounting for installed merges. Bytes are encoded fence lengths, not padded blocks.
+/// Rewrite reasons are exclusive, in planner order.
+/// Late overlap moves are a subset of moved chunks.
+/// GC prefixes count only consumed chunks (including a partially consumed boundary chunk).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergeCounts {
+    pub rewrite_small_chunks: u64,
+    pub rewrite_small_bytes: u64,
+    pub rewrite_tomb_gc_chunks: u64,
+    pub rewrite_tomb_gc_bytes: u64,
+    pub rewrite_range_chunks: u64,
+    pub rewrite_range_bytes: u64,
+    pub rewrite_overlap_chunks: u64,
+    pub rewrite_overlap_bytes: u64,
+    pub rewrite_straddle_chunks: u64,
+    pub rewrite_straddle_bytes: u64,
+    pub overlap_late_moves_chunks: u64,
+    pub overlap_late_moves_bytes: u64,
+    pub moved_chunks: u64,
+    pub moved_bytes: u64,
+    pub dropped_chunks: u64,
+}
+
+impl MergeCounts {
+    pub fn add(&mut self, other: &Self) {
+        self.rewrite_small_chunks += other.rewrite_small_chunks;
+        self.rewrite_small_bytes += other.rewrite_small_bytes;
+        self.rewrite_tomb_gc_chunks += other.rewrite_tomb_gc_chunks;
+        self.rewrite_tomb_gc_bytes += other.rewrite_tomb_gc_bytes;
+        self.rewrite_range_chunks += other.rewrite_range_chunks;
+        self.rewrite_range_bytes += other.rewrite_range_bytes;
+        self.rewrite_overlap_chunks += other.rewrite_overlap_chunks;
+        self.rewrite_overlap_bytes += other.rewrite_overlap_bytes;
+        self.rewrite_straddle_chunks += other.rewrite_straddle_chunks;
+        self.rewrite_straddle_bytes += other.rewrite_straddle_bytes;
+        self.overlap_late_moves_chunks += other.overlap_late_moves_chunks;
+        self.overlap_late_moves_bytes += other.overlap_late_moves_bytes;
+        self.moved_chunks += other.moved_chunks;
+        self.moved_bytes += other.moved_bytes;
+        self.dropped_chunks += other.dropped_chunks;
+    }
+
+    pub fn perf_counters(&self) -> [(&'static str, bool, u64); 15] {
+        [
+            (
+                "olsm_rewrite_small_chunks",
+                false,
+                self.rewrite_small_chunks,
+            ),
+            ("olsm_rewrite_small_bytes", false, self.rewrite_small_bytes),
+            (
+                "olsm_rewrite_tomb_gc_chunks",
+                false,
+                self.rewrite_tomb_gc_chunks,
+            ),
+            (
+                "olsm_rewrite_tomb_gc_bytes",
+                false,
+                self.rewrite_tomb_gc_bytes,
+            ),
+            (
+                "olsm_rewrite_range_chunks",
+                false,
+                self.rewrite_range_chunks,
+            ),
+            ("olsm_rewrite_range_bytes", false, self.rewrite_range_bytes),
+            (
+                "olsm_rewrite_overlap_chunks",
+                false,
+                self.rewrite_overlap_chunks,
+            ),
+            (
+                "olsm_rewrite_overlap_bytes",
+                false,
+                self.rewrite_overlap_bytes,
+            ),
+            (
+                "olsm_rewrite_straddle_chunks",
+                false,
+                self.rewrite_straddle_chunks,
+            ),
+            (
+                "olsm_rewrite_straddle_bytes",
+                false,
+                self.rewrite_straddle_bytes,
+            ),
+            (
+                "olsm_overlap_late_moves_chunks",
+                false,
+                self.overlap_late_moves_chunks,
+            ),
+            (
+                "olsm_overlap_late_moves_bytes",
+                false,
+                self.overlap_late_moves_bytes,
+            ),
+            ("olsm_moved_chunks", false, self.moved_chunks),
+            ("olsm_moved_bytes", false, self.moved_bytes),
+            ("olsm_dropped_chunks", false, self.dropped_chunks),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RewriteReason {
+    Small,
+    TombGc,
+    Range,
+    Overlap,
+    Straddle,
+}
+
 /// Result of a merge.
 #[derive(Debug, Default)]
 pub struct MergeOut {
+    pub counts: MergeCounts,
     /// Output runs with their places (none: every input entry and range vanished).
     pub runs: Vec<RunMeta>,
     /// Unconsumed suffixes of a GC prefix, keeping their original run ids and LSN bounds.
@@ -161,6 +280,17 @@ fn plan_chunk(
     bounds: &[Gk],
     repack: bool,
 ) -> Plan {
+    classify_chunk(inputs, i, ci, bottom, bounds, repack).0
+}
+
+fn classify_chunk(
+    inputs: &[Arc<RunMeta>],
+    i: usize,
+    ci: usize,
+    bottom: bool,
+    bounds: &[Gk],
+    repack: bool,
+) -> (Plan, Option<RewriteReason>) {
     let f = &inputs[i].fences[ci];
     let newer = &inputs[..i];
     let dropped = f.first_id == f.last_id
@@ -169,9 +299,13 @@ fn plan_chunk(
                 .is_some_and(|x| x.covers_span(f.first_id, &f.first, &f.last))
         });
     if dropped {
-        return Plan::Drop;
+        return (Plan::Drop, None);
     }
-    let small = repack && (f.len as usize) < super::CHUNK_TARGET / 2;
+    // A disjoint single-object tail is already clean: preserve it even below half target.
+    // Overlap, tombstone GC, ranges and partition bounds still force rewrites below.
+    let small = repack
+        && (f.len as usize) < super::CHUNK_TARGET / 2
+        && (f.first_id != f.last_id || (f.len as usize) < super::CHUNK_TARGET / 16);
     let tomb_gc = bottom && f.tombs > 0;
     let range_hit = newer
         .iter()
@@ -189,11 +323,23 @@ fn plan_chunk(
     let straddle = bounds
         .get(k)
         .is_some_and(|g| g.cmp_at(f.last_id, &f.last) != Ordering::Greater);
-    if small || tomb_gc || range_hit || overlap || straddle {
-        Plan::Rewrite
-    } else {
-        Plan::Move
-    }
+    let reason = [
+        (small, RewriteReason::Small),
+        (tomb_gc, RewriteReason::TombGc),
+        (range_hit, RewriteReason::Range),
+        (overlap, RewriteReason::Overlap),
+        (straddle, RewriteReason::Straddle),
+    ]
+    .into_iter()
+    .find_map(|(hit, reason)| hit.then_some(reason));
+    (
+        if reason.is_some() {
+            Plan::Rewrite
+        } else {
+            Plan::Move
+        },
+        reason,
+    )
 }
 
 /// The fixed inputs of [`plan_chunk`] for one merge.
@@ -208,14 +354,20 @@ impl Planner {
     /// Plan chunk `cur.plan.len()` of input `i` (the cursor's next unplanned chunk).
     fn extend(&self, inputs: &[Arc<RunMeta>], i: usize, cur: &mut Cur) {
         let ci = cur.plan.len();
-        cur.plan.push(plan_chunk(
-            inputs,
-            i,
-            ci,
-            self.bottom,
-            &self.bounds,
-            self.repack,
-        ));
+        let (plan, reason) = classify_chunk(inputs, i, ci, self.bottom, &self.bounds, self.repack);
+        // Overlap precedes straddling in reason precedence, but both prohibit a move.
+        let f = &inputs[i].fences[ci];
+        let k = self
+            .bounds
+            .partition_point(|g| g.cmp_at(f.first_id, &f.first) != Ordering::Greater);
+        let straddle = self
+            .bounds
+            .get(k)
+            .is_some_and(|g| g.cmp_at(f.last_id, &f.last) != Ordering::Greater);
+        cur.late
+            .push(reason == Some(RewriteReason::Overlap) && !straddle);
+        cur.plan.push(plan);
+        cur.reasons.push(reason);
     }
 }
 
@@ -233,21 +385,84 @@ struct FillCx<'a> {
 struct Cur {
     /// Plans of the chunks the cursor (or the read-ahead) reached so far, in chunk order.
     plan: Vec<Plan>,
+    reasons: Vec<Option<RewriteReason>>,
+    /// Overlap is the only rewrite requirement; decide at the heap frontier before reading.
+    late: Vec<bool>,
+    /// A frontier decision required decoding this chunk. Retained across read misses.
+    load_requested: bool,
     /// Cursor position at the previous read-ahead ([`MergeJob::next_reads`]).
     seen: usize,
     ci: usize,
     chunk: Option<Chunk>,
     pos: usize,
+    /// Current object, refreshed only at an identity boundary.
+    id: OmapId,
 }
 
 enum Head<'c> {
-    Moved(u64, &'c [u8]),
-    Entry(u64, &'c [u8]),
+    Unloaded(&'c OmapId, &'c [u8]),
+    Entry(&'c OmapId, &'c [u8]),
     Done,
 }
 
 impl Cur {
-    /// Skip dropped chunks, load the next rewrite chunk; afterwards `head` is valid. A failed load leaves the cursor
+    /// Account once on the first consumed entry, or on a successful drop/move. This includes
+    /// a partially consumed GC boundary, but excludes untouched residual chunks and retries.
+    fn account(&self, run: &RunMeta, out: &mut MergeOut) {
+        let f = &run.fences[self.ci];
+        let bytes = u64::from(f.len);
+        let counts = &mut out.counts;
+        match self.plan[self.ci] {
+            Plan::Move => {
+                counts.moved_chunks += 1;
+                counts.moved_bytes += bytes;
+                if self.late[self.ci] {
+                    counts.overlap_late_moves_chunks += 1;
+                    counts.overlap_late_moves_bytes += bytes;
+                }
+            }
+            Plan::Drop => counts.dropped_chunks += 1,
+            Plan::Rewrite => match self.reasons[self.ci].expect("rewrite reason") {
+                RewriteReason::Small => {
+                    counts.rewrite_small_chunks += 1;
+                    counts.rewrite_small_bytes += bytes;
+                }
+                RewriteReason::TombGc => {
+                    counts.rewrite_tomb_gc_chunks += 1;
+                    counts.rewrite_tomb_gc_bytes += bytes;
+                }
+                RewriteReason::Range => {
+                    counts.rewrite_range_chunks += 1;
+                    counts.rewrite_range_bytes += bytes;
+                }
+                RewriteReason::Overlap => {
+                    counts.rewrite_overlap_chunks += 1;
+                    counts.rewrite_overlap_bytes += bytes;
+                }
+                RewriteReason::Straddle => {
+                    counts.rewrite_straddle_chunks += 1;
+                    counts.rewrite_straddle_bytes += bytes;
+                }
+            },
+        }
+        if self.plan[self.ci] != Plan::Move {
+            out.freed.push((f.blk, f.nblk));
+        }
+    }
+
+    fn advance(&mut self, detached: Option<&Chunk>, run: &RunMeta, out: &mut MergeOut) {
+        if self.pos == 0 {
+            self.account(run, out);
+        }
+        self.pos += 1;
+        let c = detached.or(self.chunk.as_ref()).expect("entry cursor");
+        if self.pos < c.len() && !c.same_id(self.pos - 1, self.pos) {
+            self.id = c.id(self.pos);
+        }
+    }
+
+    /// Skip drops and load required rewrites, leaving late candidates at their fence first key.
+    /// Afterwards `head` is valid. A failed load leaves the cursor
     /// where it was (retry).
     fn fill(
         &mut self,
@@ -266,6 +481,7 @@ impl Cur {
                 *cx.work = cx.work.saturating_add(u64::from(run.fences[self.ci].len));
                 *cx.spent += 1;
                 self.ci += 1;
+                self.load_requested = false;
                 continue;
             }
             if self.ci == self.plan.len() {
@@ -276,12 +492,17 @@ impl Cur {
                     *cx.work = cx.work.saturating_add(u64::from(run.fences[self.ci].len));
                     *cx.spent += 1;
                     cx.out.dropped += 1;
+                    self.account(run, cx.out);
                     self.ci += 1;
                 }
                 Plan::Move => return Ok(()),
+                Plan::Rewrite if self.late[self.ci] && !self.load_requested => return Ok(()),
                 Plan::Rewrite => {
                     let c = load_chunk(rd, run, self.ci)?;
                     cx.out.rewritten += 1;
+                    if !c.is_empty() {
+                        self.id = c.id(0);
+                    }
                     self.chunk = Some(c);
                     self.pos = 0;
                 }
@@ -290,13 +511,13 @@ impl Cur {
     }
     fn head<'c>(&'c self, run: &'c RunMeta) -> Head<'c> {
         if let Some(c) = &self.chunk {
-            return Head::Entry(c.id(self.pos), c.key(self.pos));
+            return Head::Entry(&self.id, c.key(self.pos));
         }
         if self.ci >= run.fences.len() {
             return Head::Done;
         }
         let f = &run.fences[self.ci];
-        Head::Moved(f.first_id, &f.first)
+        Head::Unloaded(&f.first_id, &f.first)
     }
 }
 
@@ -336,6 +557,8 @@ struct Suffix {
 #[derive(Debug)]
 struct Heads {
     heap: Vec<usize>,
+    /// Heap heads still represented by fences. With none, duplicate suppression needs no loads.
+    unloaded: usize,
     refill: Vec<usize>,
     /// Sorted source indices holding range tombstones. Point-only inputs need no per-key range probes.
     ranges: Vec<usize>,
@@ -389,14 +612,19 @@ impl MergeJob {
             .iter()
             .map(|_| Cur {
                 plan: Vec::new(),
+                reasons: Vec::new(),
+                late: Vec::new(),
+                load_requested: false,
                 seen: 0,
                 ci: 0,
                 chunk: None,
                 pos: 0,
+                id: OmapId::MIN,
             })
             .collect();
         let heads = Box::new(Heads {
             heap: Vec::with_capacity(pick.inputs.len()),
+            unloaded: 0,
             refill: (0..pick.inputs.len()).rev().collect(),
             ranges: pick
                 .inputs
@@ -436,14 +664,18 @@ impl MergeJob {
         next
     }
 
+    pub(crate) fn has_prefix_budget(&self) -> bool {
+        self.prefix_budget.is_some()
+    }
+
     /// The merge's input runs, newest first.
     pub fn inputs(&self) -> &[Arc<RunMeta>] {
         &self.pick.inputs
     }
 
-    fn head_key(&self, input: usize) -> (u64, &[u8]) {
+    fn head_key(&self, input: usize) -> (&OmapId, &[u8]) {
         match self.curs[input].head(&self.pick.inputs[input]) {
-            Head::Moved(id, key) | Head::Entry(id, key) => (id, key),
+            Head::Unloaded(id, key) | Head::Entry(id, key) => (id, key),
             Head::Done => unreachable!("finished cursor in merge heap"),
         }
     }
@@ -452,10 +684,11 @@ impl MergeJob {
         let (ai, ak) = self.head_key(a);
         let (bi, bk) = self.head_key(b);
         // Inputs are newest first. The first source decides among equal keys, including point tombstones.
-        cmp_gk(ai, ak, bi, bk).then_with(|| a.cmp(&b))
+        (if ai == bi { ak.cmp(bk) } else { ai.cmp(bi) }).then_with(|| a.cmp(&b))
     }
 
     fn head_push(&mut self, input: usize) {
+        self.heads.unloaded += usize::from(self.curs[input].chunk.is_none());
         self.heads.heap.push(input);
         let mut i = self.heads.heap.len() - 1;
         while i > 0 {
@@ -470,6 +703,7 @@ impl MergeJob {
 
     fn head_pop(&mut self) -> usize {
         let first = self.heads.heap[0];
+        self.heads.unloaded -= usize::from(self.curs[first].chunk.is_none());
         let last = self.heads.heap.pop().expect("nonempty merge heap");
         if !self.heads.heap.is_empty() {
             self.heads.heap[0] = last;
@@ -498,22 +732,59 @@ impl MergeJob {
         first
     }
 
+    fn fill_one(&mut self, i: usize, io: &mut impl ChunkRead) -> Result<(), StoreError> {
+        let mut cx = FillCx {
+            inputs: &self.pick.inputs,
+            planner: &self.planner,
+            out: &mut self.out,
+            work: &mut self.work,
+            spent: &mut self.spent,
+        };
+        self.curs[i].fill(i, &mut cx, io)
+    }
+
     fn fill_heads(&mut self, io: &mut impl ChunkRead) -> Result<(), StoreError> {
         while let Some(&i) = self.heads.refill.last() {
-            let mut cx = FillCx {
-                inputs: &self.pick.inputs,
-                planner: &self.planner,
-                out: &mut self.out,
-                work: &mut self.work,
-                spent: &mut self.spent,
-            };
-            self.curs[i].fill(i, &mut cx, io)?;
+            self.fill_one(i, io)?;
             self.heads.refill.pop();
             if !matches!(self.curs[i].head(&self.pick.inputs[i]), Head::Done) {
                 self.head_push(i);
             }
         }
         Ok(())
+    }
+
+    /// Decode a fence already in the heap; retain its unloaded count until the read succeeds.
+    fn load_head(&mut self, i: usize, io: &mut impl ChunkRead) -> Result<(), StoreError> {
+        debug_assert!(self.curs[i].chunk.is_none());
+        self.curs[i].load_requested = true;
+        self.fill_one(i, io)?;
+        self.heads.unloaded -= 1;
+        Ok(())
+    }
+
+    /// Loading preserves a head's key (the fence first is an actual entry), hence heap order.
+    /// On a miss no tied version has advanced, and the decode request survives helper eviction.
+    fn load_equal_heads(
+        &mut self,
+        h: usize,
+        winner: usize,
+        io: &mut impl ChunkRead,
+    ) -> Result<(), StoreError> {
+        let Some(&i) = self.heads.heap.get(h) else {
+            return Ok(());
+        };
+        let (id, key) = self.head_key(winner);
+        let (other_id, other_key) = self.head_key(i);
+        if cmp_gk(*id, key, *other_id, other_key) != Ordering::Equal {
+            return Ok(());
+        }
+        if self.curs[i].chunk.is_none() {
+            debug_assert_eq!(self.curs[i].plan[self.curs[i].ci], Plan::Rewrite);
+            self.load_head(i, io)?;
+        }
+        self.load_equal_heads(2 * h + 1, winner, io)?;
+        self.load_equal_heads(2 * h + 2, winner, io)
     }
 
     fn chunks(&self) -> usize {
@@ -525,12 +796,35 @@ impl MergeJob {
         self.pick.gc
     }
 
-    /// The extents of the next `ahead` chunks each input reads (rewrites) after its loaded chunk, appended to `out`
-    /// (read-ahead of an owner that supplies the chunks, [`super::remote`]). Chunks are planned on demand: per input a
-    /// call plans at most `ahead` chunks plus the chunks its cursor consumed since the previous call, so the planned
-    /// frontier keeps ahead of the merge and deepens through stretches of moved chunks, while planning stays
-    /// proportional to the merge's progress (a GC prefix never plans its inputs to the end).
+    pub(crate) fn bottom(&self) -> bool {
+        self.pick.bottom
+    }
+
+    /// Heap bytes of the open output builders ([`RunBuilder::meta_bytes`]).
+    pub fn meta_bytes(&self) -> usize {
+        self.piece.as_ref().map_or(0, |p| p.b.meta_bytes())
+            + self.suffix.as_ref().map_or(0, |s| s.b.meta_bytes())
+    }
+
+    /// The extents each input reads next, appended to `out` (read-ahead of an owner that supplies them,
+    /// [`super::remote`]): for its next `ahead` chunks after its loaded chunk, a rewritten chunk's blocks and crc pages,
+    /// a moved chunk's bloom, page start and crc pages (the output copies them); for a suffix being rebuilt, the pages
+    /// of its next `ahead` moved chunks. Chunks are planned on demand: per input a call plans at most `ahead` chunks
+    /// plus the chunks its cursor consumed since the previous call, so the planned frontier keeps ahead of the merge,
+    /// while planning stays proportional to the merge's progress (a GC prefix never plans its inputs to the end).
+    /// Overlap-only candidates need both possible paths ready: data for a rewrite, and detail
+    /// pages for a late move. Otherwise each newly selected move can return to the owner for
+    /// metadata, serializing a prefetched batch. This adds at most two metadata extents per
+    /// candidate within the existing `ahead` window; planning and step budgets do not grow.
+    /// Prefetched data is discarded without decoding when the frontier chooses a move.
     pub fn next_reads(&mut self, ahead: usize, out: &mut Vec<(u64, u32)>) {
+        if let Some(s) = &self.suffix {
+            let run = &self.pick.inputs[s.input];
+            let from = s.ci + usize::from(s.pos.is_some());
+            for i in from..run.fences.len().min(from + ahead) {
+                out.extend(run.detail_exts(i));
+            }
+        }
         if self.out.prefix_end.is_some() {
             return;
         }
@@ -538,24 +832,37 @@ impl MergeJob {
         for (i, c) in self.curs.iter_mut().enumerate() {
             let run = &inputs[i];
             let from = (c.ci + usize::from(c.chunk.is_some())).min(c.plan.len());
-            let rewrite = |p: &Plan| *p == Plan::Rewrite;
+            let wanted = |p: &Plan| *p != Plan::Drop;
             let mut found = c.plan[from..]
                 .iter()
-                .filter(|p| rewrite(p))
+                .filter(|p| wanted(p))
                 .take(ahead)
                 .count();
             let stop = (c.plan.len() + ahead + from.saturating_sub(c.seen)).min(run.fences.len());
             c.seen = from;
             while found < ahead && c.plan.len() < stop {
                 self.planner.extend(inputs, i, c);
-                found += usize::from(rewrite(c.plan.last().expect("planned")));
+                found += usize::from(wanted(c.plan.last().expect("planned")));
             }
-            out.extend(
-                (from..c.plan.len())
-                    .filter(|&k| rewrite(&c.plan[k]))
-                    .take(ahead)
-                    .map(|k| (run.fences[k].blk, run.fences[k].nblk)),
-            );
+            let mut left = ahead;
+            for k in from..c.plan.len() {
+                if left == 0 {
+                    break;
+                }
+                match c.plan[k] {
+                    Plan::Rewrite => {
+                        out.push((run.fences[k].blk, run.fences[k].nblk));
+                        if c.late[k] {
+                            out.extend(run.detail_exts(k));
+                        } else {
+                            out.push(run.crcs_ext(k));
+                        }
+                    }
+                    Plan::Move => out.extend(run.detail_exts(k)),
+                    Plan::Drop => continue,
+                }
+                left -= 1;
+            }
         }
     }
 
@@ -602,7 +909,7 @@ impl MergeJob {
 
     /// Before pushing an item at `(id, key)`: close the regions it lies past, cut a new piece in a gap when the open one
     /// reached the cut size.
-    fn route(&mut self, io: &mut impl BlockSink, id: u64, key: &[u8]) -> Result<(), StoreError> {
+    fn route(&mut self, io: &mut impl BlockSink, id: OmapId, key: &[u8]) -> Result<(), StoreError> {
         while !below(self.pick.regions[self.ri].hi.as_ref(), id, key) {
             let hi = self.pick.regions[self.ri].hi.clone();
             self.close(io, hi)?;
@@ -630,7 +937,11 @@ impl MergeJob {
     }
 
     /// Rebuild suffix metadata with the original ids: a concurrent flush must remain newer than these inputs.
-    fn finish_suffixes(&mut self, io: &mut impl BlockSink, end: &Gk) -> Result<(), StoreError> {
+    fn finish_suffixes(
+        &mut self,
+        io: &mut (impl BlockSink + ChunkRead),
+        end: &Gk,
+    ) -> Result<(), StoreError> {
         while self.suffix_next < self.pick.inputs.len() {
             if self.suffix.is_none() {
                 let input = self.suffix_next;
@@ -698,26 +1009,13 @@ impl MergeJob {
         Ok(())
     }
 
-    /// Only consumed rewrite/drop chunks leave the allocation set. A partial boundary chunk was copied into its
-    /// residual, while unread suffix chunks and moved prefix chunks remain referenced by their output metadata.
+    /// Data frees were recorded on consumption. Only original run metadata remains to collect;
+    /// metadata retained by an untouched residual still belongs to that residual.
     fn collect_frees(&mut self) {
         // Suffixes are emitted in input order. Retained original metadata remains owned by its residual;
         // rewritten suffixes have a new extent even though their run id is unchanged.
         let mut residuals = self.out.residuals.iter().peekable();
-        for (run, c) in self.pick.inputs.iter().zip(&self.curs) {
-            let consumed = if self.out.prefix_end.is_some() {
-                c.ci + usize::from(c.chunk.is_some() && c.pos > 0)
-            } else {
-                run.fences.len()
-            };
-            debug_assert!(c.plan.len() >= consumed, "consumed chunks are planned");
-            self.out.freed.extend(
-                run.fences[..consumed]
-                    .iter()
-                    .zip(&c.plan)
-                    .filter(|(_, p)| **p != Plan::Move)
-                    .map(|(f, _)| (f.blk, f.nblk)),
-            );
+        for run in &self.pick.inputs {
             let keep_meta = residuals.peek().is_some_and(|r| r.id == run.id)
                 && residuals.next().is_some_and(|r| r.meta_blk == run.meta_blk);
             if !keep_meta {
@@ -746,25 +1044,51 @@ impl MergeJob {
             };
             if self.prefix_budget.is_some_and(|budget| self.work >= budget) && self.processed {
                 let (id, key) = self.head_key(w);
-                let end = Gk::new(id, key);
+                let end = Gk::new(*id, key);
                 self.out.prefix_end = Some(end);
                 self.tail = true;
                 break;
             }
-            if matches!(self.curs[w].head(&self.pick.inputs[w]), Head::Moved(..)) {
+            if matches!(self.curs[w].head(&self.pick.inputs[w]), Head::Unloaded(..)) {
                 let run = self.pick.inputs[w].clone();
                 let ci = self.curs[w].ci;
                 let f = &run.fences[ci];
+                if self.curs[w].plan[ci] == Plan::Rewrite {
+                    // Every refill is complete: other heads are exact entries or lower bounds.
+                    // Previously consumed entries are strictly below this chunk's first key.
+                    let clear = !self.curs[w].load_requested
+                        && self.heads.heap.iter().all(|&i| {
+                            if i == w {
+                                return true;
+                            }
+                            let (id, key) = self.head_key(i);
+                            cmp_gk(*id, key, f.last_id, &f.last) == Ordering::Greater
+                        });
+                    if clear {
+                        // Persist before any fallible output work, including moved metadata reads.
+                        self.curs[w].plan[ci] = Plan::Move;
+                    } else {
+                        self.load_head(w, io)?;
+                        // Fence first is an actual entry, so loading preserves heap order.
+                        continue;
+                    }
+                }
                 self.route(io, f.first_id, &f.first)?;
                 let p = self.piece.as_mut().expect("routed");
                 p.b.push_moved(io, &run, ci)?;
                 self.out.moved += 1;
+                self.curs[w].account(&run, &mut self.out);
                 let popped = self.head_pop();
                 debug_assert_eq!(popped, w);
                 self.curs[w].ci += 1;
                 self.heads.refill.push(w);
                 self.processed = true;
                 continue;
+            }
+            // Decode all tied versions before consuming any. Heap order prunes non-tied subtrees.
+            if self.heads.unloaded > 0 {
+                self.load_equal_heads(1, w, io)?;
+                self.load_equal_heads(2, w, io)?;
             }
             // Keep the key borrowed from its decoded chunk while the output writer may mutate the job. The
             // removed source is restored before returning any refusal, so retries see the identical winning key.
@@ -794,13 +1118,13 @@ impl MergeJob {
                 self.head_push(w);
                 return Err(e);
             }
-            self.curs[w].pos += 1;
+            self.curs[w].advance(Some(&c), &self.pick.inputs[w], &mut self.out);
             self.heads.refill.push(w);
             // All versions of this key form consecutive heap roots. Consume the complete group before any
             // refill or prefix cut; lower-priority versions must never survive into a residual suffix.
             while let Some(&i) = self.heads.heap.first() {
                 let (next_id, next_key) = self.head_key(i);
-                if cmp_gk(id, key, next_id, next_key) != Ordering::Equal {
+                if cmp_gk(id, key, *next_id, next_key) != Ordering::Equal {
                     break;
                 }
                 debug_assert!(matches!(
@@ -809,7 +1133,7 @@ impl MergeJob {
                 ));
                 let popped = self.head_pop();
                 debug_assert_eq!(popped, i);
-                self.curs[i].pos += 1;
+                self.curs[i].advance(None, &self.pick.inputs[i], &mut self.out);
                 self.heads.refill.push(i);
             }
             self.curs[w].chunk = Some(c);
@@ -901,6 +1225,361 @@ mod prefix_tests {
         }
     }
 
+    #[test]
+    fn rewrite_reason_counters_include_conservative_range_contacts() {
+        for reason in [
+            "small",
+            "tomb_gc",
+            "range",
+            "range_count",
+            "overlap",
+            "straddle",
+            "move",
+            "drop",
+        ] {
+            let mut dev = MemBlocks::new();
+            let mut old = Memtable::default();
+            let id = OmapId::test(1);
+            let value = Bytes::from(vec![7; 17_000]);
+            if reason == "small" {
+                old.put(1, id, Bytes::from_static(b"a"), Bytes::from_static(b"v"));
+                old.put(
+                    1,
+                    OmapId::test(2),
+                    Bytes::from_static(b"z"),
+                    Bytes::from_static(b"v"),
+                );
+            } else if reason == "tomb_gc" {
+                old.del(1, id, Bytes::from_static(b"a"));
+                old.put(
+                    1,
+                    id,
+                    Bytes::from_static(b"z"),
+                    Bytes::from(vec![7; 34_000]),
+                );
+            } else {
+                old.put(1, id, Bytes::from_static(b"a"), value.clone());
+                old.put(1, id, Bytes::from_static(b"z"), value.clone());
+            }
+            let old = run(&mut dev, 1, &old, 0);
+            assert_eq!(old.fences.len(), 1);
+            let bytes = u64::from(old.fences[0].len);
+            let mut newer = Memtable::default();
+            match reason {
+                "range" => newer.del_range(
+                    2,
+                    id,
+                    Bytes::from_static(b"a"),
+                    Some(Bytes::from_static(b"b")),
+                ),
+                "range_count" => newer.del_range(
+                    2,
+                    id,
+                    Bytes::from_static(b"m"),
+                    Some(Bytes::from_static(b"n")),
+                ),
+                "drop" => newer.del_range(2, id, Bytes::from_static(b"a"), None),
+                "overlap" => {
+                    newer.put(2, id, Bytes::from_static(b"b"), value.clone());
+                    newer.put(2, id, Bytes::from_static(b"y"), value);
+                }
+                _ => {}
+            }
+            let mut inputs = vec![old];
+            if !newer.is_empty() {
+                inputs.insert(0, run(&mut dev, 2, &newer, 0));
+            }
+            let mut p = pick(inputs.clone(), 100, false);
+            if reason == "straddle" {
+                let bound = Gk::new(id, b"m");
+                p.regions[0].hi = Some(bound.clone());
+                p.regions.push(Region {
+                    lo: bound,
+                    hi: None,
+                    part: None,
+                });
+            }
+            let out = merge(p, &mut dev).unwrap();
+            let mut expected = MergeCounts::default();
+            match reason {
+                "small" => {
+                    expected.rewrite_small_chunks = 1;
+                    expected.rewrite_small_bytes = bytes;
+                }
+                "tomb_gc" => {
+                    expected.rewrite_tomb_gc_chunks = 1;
+                    expected.rewrite_tomb_gc_bytes = bytes;
+                }
+                "range" | "range_count" => {
+                    expected.rewrite_range_chunks = 1;
+                    expected.rewrite_range_bytes = bytes;
+                }
+                "overlap" => {
+                    expected.rewrite_overlap_chunks = 1;
+                    expected.rewrite_overlap_bytes = bytes;
+                    expected.moved_chunks = 1;
+                    expected.moved_bytes = u64::from(inputs[0].fences[0].len);
+                    expected.overlap_late_moves_chunks = 1;
+                    expected.overlap_late_moves_bytes = expected.moved_bytes;
+                }
+                "straddle" => {
+                    expected.rewrite_straddle_chunks = 1;
+                    expected.rewrite_straddle_bytes = bytes;
+                }
+                "move" => {
+                    expected.moved_chunks = 1;
+                    expected.moved_bytes = bytes;
+                }
+                "drop" => expected.dropped_chunks = 1,
+                _ => unreachable!(),
+            }
+            assert_eq!(out.counts, expected, "{reason}");
+        }
+    }
+
+    #[test]
+    fn dropped_enclosing_chunk_is_never_read() {
+        for hit in [false, true] {
+            let mut dev = MemBlocks::new();
+            let id = OmapId::test(1);
+            let mut old = Memtable::default();
+            let mut newest = Memtable::default();
+            let value = Bytes::from(vec![1; 17_000]);
+            for key in [b"a", b"z"] {
+                old.put(1, id, Bytes::copy_from_slice(key), value.clone());
+            }
+            if hit {
+                old.put(1, id, Bytes::from_static(b"m"), Bytes::from_static(b"v"));
+            }
+            for key in [b"b", b"y"] {
+                newest.put(3, id, Bytes::copy_from_slice(key), value.clone());
+            }
+            let mut middle = Memtable::default();
+            middle.del_range(2, id, Bytes::from_static(b"a"), None);
+            let inputs = vec![
+                run(&mut dev, 3, &newest, 0),
+                run(&mut dev, 2, &middle, 0),
+                run(&mut dev, 1, &old, 0),
+            ];
+            let bytes = u64::from(inputs[0].fences[0].len);
+            // Corrupt the dropped data: neither planning nor finishing may read it.
+            let dropped = inputs[2].fences[0].blk;
+            dev.write(
+                dropped,
+                vec![0; inputs[2].fences[0].nblk as usize * crate::BLK],
+                &[],
+            )
+            .unwrap();
+            let mut p = pick(inputs, 100, false);
+            let bound = Gk::new(id, b"m");
+            p.regions[0].hi = Some(bound.clone());
+            p.regions.push(Region {
+                lo: bound,
+                hi: None,
+                part: None,
+            });
+            let mut job = MergeJob::new(p);
+            let mut io = RoundReads {
+                dev: &mut dev,
+                supplied: Default::default(),
+                missed: Vec::new(),
+            };
+            let mut out = None;
+            for _ in 0..1000 {
+                match job.step(&mut io, 1) {
+                    Ok(Some(result)) => {
+                        out = Some(result);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(StoreError::Miss) => {
+                        let mut want = std::mem::take(&mut io.missed);
+                        job.next_reads(1, &mut want);
+                        assert!(want.iter().all(|&(blk, _)| blk != dropped));
+                        // Like the owner, discard pages not requested for the next helper round.
+                        io.supplied = want.into_iter().collect();
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            let out = out.expect("merge must progress across page eviction");
+            assert_eq!(out.counts.dropped_chunks, 1);
+            assert_eq!(out.counts.rewrite_overlap_chunks, 1);
+            assert_eq!(out.counts.rewrite_overlap_bytes, bytes);
+            assert_eq!(out.runs.iter().map(|r| r.entries).sum::<u64>(), 2);
+        }
+    }
+
+    /// A late move must not need an owner round trip to switch from data to metadata.
+    /// Many fences put page starts on different metadata pages than the prefetched CRCs.
+    #[test]
+    fn late_move_uses_the_original_read_ahead() {
+        let mut dev = MemBlocks::new();
+        let id = OmapId::test(1);
+        let value = Bytes::from(vec![1; 30_000]);
+        let mut old = Memtable::default();
+        let mut new = Memtable::default();
+        for i in 0..64u8 {
+            for key in *b"az" {
+                old.put(1, id, Bytes::copy_from_slice(&[i, key]), value.clone());
+            }
+            for key in *b"by" {
+                new.put(2, id, Bytes::copy_from_slice(&[i, key]), value.clone());
+            }
+        }
+        let inputs = vec![run(&mut dev, 2, &new, 0), run(&mut dev, 1, &old, 0)];
+        let mut job = MergeJob::new(pick(inputs, 100, false));
+        let mut want = Vec::new();
+        job.next_reads(2, &mut want);
+        let mut io = RoundReads {
+            dev: &mut dev,
+            supplied: want.into_iter().collect(),
+            missed: Vec::new(),
+        };
+        for _ in 0..10 {
+            assert!(
+                job.step(&mut io, 1)
+                    .expect("prefetched both frontier paths")
+                    .is_none()
+            );
+            if job.out.moved > 0 {
+                assert_eq!(job.out.moved, 1);
+                assert!(io.missed.is_empty());
+                return;
+            }
+        }
+        panic!("bounded steps must reach the prefetched late move");
+    }
+
+    #[test]
+    fn late_overlap_moves_and_rewrites_survive_helper_eviction() {
+        for case in [
+            "disjoint",
+            "interleaved",
+            "equal",
+            "range",
+            "straddle",
+            "dropped",
+        ] {
+            let mut dev = MemBlocks::new();
+            let id = OmapId::test(1);
+            let value = Bytes::from(vec![1; 17_000]);
+            let mut old = Memtable::default();
+            for k in [b"a", b"z"] {
+                old.put(1, id, Bytes::copy_from_slice(k), value.clone());
+            }
+            if case == "interleaved" {
+                old.put(1, id, Bytes::from_static(b"m"), Bytes::from_static(b"old"));
+            }
+            let age = if case == "dropped" { 4 } else { 2 };
+            let mut newer = Memtable::default();
+            for k in [if case == "equal" { b"a" } else { b"b" }, b"y"] {
+                newer.put(
+                    age,
+                    id,
+                    Bytes::copy_from_slice(k),
+                    Bytes::from(vec![2; 17_000]),
+                );
+            }
+            let old = run(&mut dev, 1, &old, 0);
+            let newer = run(&mut dev, age, &newer, 0);
+            let candidate = newer.fences[0].clone();
+            let mut inputs = vec![newer, old];
+            if case == "range" || case == "dropped" {
+                let mut ranges = Memtable::default();
+                ranges.del_range(
+                    3,
+                    id,
+                    Bytes::from_static(b"a"),
+                    if case == "dropped" {
+                        None
+                    } else {
+                        Some(Bytes::from_static(b"c"))
+                    },
+                );
+                let ranges = run(&mut dev, 3, &ranges, 0);
+                inputs.insert(if case == "dropped" { 1 } else { 0 }, ranges);
+            }
+            let mut p = pick(inputs.clone(), 100, false);
+            if case == "straddle" {
+                let bound = Gk::new(id, b"m");
+                p.regions[0].hi = Some(bound.clone());
+                p.regions.push(Region {
+                    lo: bound,
+                    hi: None,
+                    part: None,
+                });
+            }
+            let mut job = MergeJob::new(p);
+            let mut want = Vec::new();
+            job.next_reads(2, &mut want);
+            let mut io = RoundReads {
+                dev: &mut dev,
+                supplied: Default::default(),
+                missed: Vec::new(),
+            };
+            let mut result = None;
+            let mut misses = 0;
+            for _ in 0..1000 {
+                match job.step(&mut io, 1) {
+                    Ok(Some(out)) => {
+                        result = Some(out);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(StoreError::Miss) => {
+                        misses += 1;
+                    }
+                    Err(e) => panic!("{case}: {e:?}"),
+                }
+                let mut want = std::mem::take(&mut io.missed);
+                if matches!(case, "disjoint" | "dropped") {
+                    assert!(
+                        !want.contains(&(candidate.blk, candidate.nblk)),
+                        "late move reads no data: {case}"
+                    );
+                }
+                job.next_reads(1, &mut want);
+                io.supplied = want.into_iter().collect();
+            }
+            let out = result.expect("late decision progresses across helper eviction");
+            if matches!(case, "disjoint" | "interleaved" | "equal") {
+                assert!(misses > 0, "{case}");
+            }
+            let late = matches!(case, "disjoint" | "dropped");
+            assert_eq!(
+                out.counts.overlap_late_moves_chunks,
+                u64::from(late),
+                "{case}"
+            );
+            assert_eq!(
+                out.counts.overlap_late_moves_bytes,
+                if late { u64::from(candidate.len) } else { 0 }
+            );
+            assert_eq!(
+                out.freed.contains(&(candidate.blk, candidate.nblk)),
+                !late,
+                "{case}"
+            );
+            assert_eq!(out.moved as u64, out.counts.moved_chunks);
+            if case == "range" {
+                assert!(out.counts.rewrite_range_chunks > 0);
+            }
+            // Compare every original key with the normal newest-first read model, including the equal-key case.
+            let expected = mounted(io.dev, &inputs);
+            let keys = [b"a", b"b", b"m", b"y", b"z"];
+            let values: Vec<_> = keys
+                .iter()
+                .map(|k| expected.get(io.dev, id, *k).unwrap())
+                .collect();
+            let outputs = replace(io.dev, out);
+            let actual = mounted(io.dev, &outputs);
+            for (k, value) in keys.into_iter().zip(values) {
+                assert!(actual.get(io.dev, id, k).unwrap() == value, "{case} {k:?}");
+            }
+        }
+    }
+
     fn mounted(dev: &mut MemBlocks, runs: &[Arc<RunMeta>]) -> Olsm {
         let recs: Vec<_> = runs.iter().map(|r| RunDesc::of(r)).collect();
         Olsm::new(Manifest::mount(CHUNK_TARGET as u64, 2, &recs, dev).unwrap())
@@ -923,15 +1602,15 @@ mod prefix_tests {
         let mut base = Memtable::default();
         let value = Bytes::from(vec![7; 512]);
         for i in 0..2048 {
-            base.put(1, 1, key(i), value.clone());
+            base.put(1, OmapId::test(1), key(i), value.clone());
         }
         let base = run(&mut dev, 1, &base, 1);
         let mut newer = Memtable::default();
-        newer.del_range(2, 1, key(100), Some(key(1800)));
+        newer.del_range(2, OmapId::test(1), key(100), Some(key(1800)));
         // A source's own entry supersedes its range tombstone.
-        newer.put(2, 1, key(900), Bytes::from_static(b"new"));
+        newer.put(2, OmapId::test(1), key(900), Bytes::from_static(b"new"));
         for i in (0..100).step_by(2) {
-            newer.del(2, 1, key(i));
+            newer.del(2, OmapId::test(1), key(i));
         }
         let newer = run(&mut dev, 2, &newer, 0);
         let out = merge(pick(vec![newer, base], 100, true), &mut dev).unwrap();
@@ -952,7 +1631,7 @@ mod prefix_tests {
         let runs = replace(&mut dev, out);
         let lsm = mounted(&mut dev, &runs);
         for i in 0..2048 {
-            let actual = read::get(&lsm.sources(), &mut dev, 1, &key(i)).unwrap();
+            let actual = read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i)).unwrap();
             let expect = if i == 900 {
                 Some(Bytes::from_static(b"new"))
             } else if (100..1800).contains(&i) || i < 100 && i % 2 == 0 {
@@ -964,14 +1643,61 @@ mod prefix_tests {
         }
         // New writes must stay newer than retained original-id suffixes after a mount.
         let mut last = Memtable::default();
-        last.put(3, 1, key(1900), Bytes::from_static(b"latest"));
+        last.put(3, OmapId::test(1), key(1900), Bytes::from_static(b"latest"));
         let mut runs = runs;
         runs.push(run(&mut dev, 20_000, &last, 0));
         let lsm = mounted(&mut dev, &runs);
         assert_eq!(
-            read::get(&lsm.sources(), &mut dev, 1, &key(1900)).unwrap(),
+            read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(1900)).unwrap(),
             Some(Bytes::from_static(b"latest"))
         );
+    }
+
+    #[test]
+    fn tail_sealed_before_a_move_remains_eligible_for_repacking() {
+        let mut dev = MemBlocks::new();
+        let id = OmapId::test(1);
+        let mut large = RunBuilder::new();
+        large
+            .push(&mut dev, id, b"z", Some(&vec![7; 8192]))
+            .unwrap();
+        let (large, _) = large.finish(&mut dev, 1, 1, 1).unwrap();
+        let mut builder = RunBuilder::new();
+        builder.push(&mut dev, id, b"a", Some(b"tiny")).unwrap();
+        builder.push_moved(&mut dev, &large, 0).unwrap();
+        let (mixed, _) = builder.finish(&mut dev, 2, 1, 1).unwrap();
+        assert_eq!(mixed.fences.len(), 2);
+        assert!(mixed.fences[0].len < (super::super::CHUNK_TARGET / 16) as u32);
+        let plans = plan(&[Arc::new(mixed)], true, &[]);
+        assert!(plans[0][0] == Plan::Rewrite);
+        assert!(plans[0][1] == Plan::Move);
+    }
+
+    #[test]
+    fn ascending_object_flushes_repack_sub_floor_chunks() {
+        let mut dev = MemBlocks::new();
+        let mut runs = Vec::new();
+        for batch in 0..64u64 {
+            let mut mem = Memtable::default();
+            mem.put(
+                batch + 1,
+                OmapId::test(1),
+                key(batch as usize),
+                Bytes::from(vec![7; 128]),
+            );
+            runs.insert(0, run(&mut dev, batch + 1, &mem, 0));
+        }
+        assert_eq!(runs.iter().map(|r| r.fences.len()).sum::<usize>(), 64);
+        let out = merge(pick(runs, 100, false), &mut dev).unwrap();
+        let runs = replace(&mut dev, out);
+        assert_eq!(runs.iter().map(|r| r.fences.len()).sum::<usize>(), 1);
+        let lsm = mounted(&mut dev, &runs);
+        for i in 0..64 {
+            assert_eq!(
+                read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i)).unwrap(),
+                Some(Bytes::from(vec![7; 128]))
+            );
+        }
     }
 
     #[test]
@@ -980,11 +1706,11 @@ mod prefix_tests {
         let mut base = Memtable::default();
         let value = Bytes::from(vec![3; 512]);
         for i in 0..4096 {
-            base.put(1, 1, key(i), value.clone());
+            base.put(1, OmapId::test(1), key(i), value.clone());
         }
         let mut newer = Memtable::default();
         for i in (0..4096).step_by(2) {
-            newer.del(2, 1, key(i));
+            newer.del(2, OmapId::test(1), key(i));
         }
         let mut runs = vec![run(&mut dev, 2, &newer, 0), run(&mut dev, 1, &base, 1)];
         let mut frontier = None;
@@ -1004,7 +1730,7 @@ mod prefix_tests {
             let lsm = mounted(&mut dev, &runs);
             for i in 0..4096 {
                 assert_eq!(
-                    read::get(&lsm.sources(), &mut dev, 1, &key(i)).unwrap(),
+                    read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i)).unwrap(),
                     (i % 2 == 1).then(|| value.clone()),
                     "round {round} key {i}"
                 );
@@ -1021,7 +1747,7 @@ mod prefix_tests {
         let mut dev = MemBlocks::new();
         let mut mem = Memtable::default();
         for i in 0..20_000 {
-            mem.del(1, 1, key(i));
+            mem.del(1, OmapId::test(1), key(i));
         }
         let input = run(&mut dev, 1, &mem, 0);
         let out = merge(pick(vec![input], 100, true), &mut dev).unwrap();
@@ -1032,7 +1758,7 @@ mod prefix_tests {
         let lsm = mounted(&mut dev, &runs);
         for i in [0, 10_000, 19_999] {
             assert!(
-                read::get(&lsm.sources(), &mut dev, 1, &key(i))
+                read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i))
                     .unwrap()
                     .is_none()
             );
@@ -1044,7 +1770,7 @@ mod prefix_tests {
         let mut dev = MemBlocks::new();
         let mut mem = Memtable::default();
         for i in 0..1024 {
-            mem.put(1, 1, key(i), Bytes::from(vec![1; 512]));
+            mem.put(1, OmapId::test(1), key(i), Bytes::from(vec![1; 512]));
         }
         let input = run(&mut dev, 1, &mem, 0);
         let out = merge(pick(vec![input], 100, false), &mut dev).unwrap();
@@ -1061,9 +1787,9 @@ mod prefix_tests {
         let mut newer = Memtable::default();
         let value = Bytes::from(vec![9; 512]);
         for i in 0..2048 {
-            base.put(1, 1, key(i), value.clone());
+            base.put(1, OmapId::test(1), key(i), value.clone());
             if i % 2 == 0 {
-                newer.del(2, 1, key(i));
+                newer.del(2, OmapId::test(1), key(i));
             }
         }
         let inputs = vec![run(&mut dev, 2, &newer, 0), run(&mut dev, 1, &base, 1)];
@@ -1096,7 +1822,7 @@ mod prefix_tests {
         let lsm = mounted(&mut dev, &inputs);
         for i in 0..2048 {
             assert_eq!(
-                read::get(&lsm.sources(), &mut dev, 1, &key(i)).unwrap(),
+                read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i)).unwrap(),
                 (i % 2 == 1).then(|| value.clone())
             );
         }
@@ -1116,7 +1842,7 @@ mod prefix_tests {
         let lsm = mounted(&mut dev, &runs);
         for i in 0..2048 {
             assert_eq!(
-                read::get(&lsm.sources(), &mut dev, 1, &key(i)).unwrap(),
+                read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i)).unwrap(),
                 (i % 2 == 1).then(|| value.clone())
             );
         }
@@ -1130,16 +1856,21 @@ mod prefix_tests {
             let value = Bytes::from(vec![7; 512]);
             let mut newer = Memtable::default();
             for i in 0..2048 {
-                base.put(1, 1, key(i), value.clone());
+                base.put(1, OmapId::test(1), key(i), value.clone());
                 if i % 2 == 0 {
-                    newer.del(2, 1, key(i));
+                    newer.del(2, OmapId::test(1), key(i));
                 }
             }
             let base = run(&mut dev, 1, &base, 1);
             let newer = run(&mut dev, 2, &newer, 0);
             let mut future = Memtable::default();
-            future.del_range(1, 1, key(if crossing { 0 } else { 5000 }), Some(key(7000)));
-            future.put(1, 1, key(6000), Bytes::from_static(b"future"));
+            future.del_range(
+                1,
+                OmapId::test(1),
+                key(if crossing { 0 } else { 5000 }),
+                Some(key(7000)),
+            );
+            future.put(1, OmapId::test(1), key(6000), Bytes::from_static(b"future"));
             let future = run(&mut dev, 3, &future, 2);
             let mut p = pick(vec![newer, base, future.clone()], 100, true);
             p.dst_tier = 2;
@@ -1148,7 +1879,7 @@ mod prefix_tests {
                 .prefix_end
                 .clone()
                 .expect("prefix stops before future input");
-            assert!(end.cmp_at(1, &key(2048)) == Ordering::Less);
+            assert!(end.cmp_at(OmapId::test(1), &key(2048)) == Ordering::Less);
             let residual = out.residuals.iter().find(|r| r.id == future.id).unwrap();
             assert_eq!(residual.place.lo, end);
             if crossing {
@@ -1178,17 +1909,17 @@ mod prefix_tests {
             let lsm = mounted(&mut dev, &runs);
             for i in 0..2048 {
                 assert_eq!(
-                    read::get(&lsm.sources(), &mut dev, 1, &key(i)).unwrap(),
+                    read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i)).unwrap(),
                     (i % 2 == 1).then(|| value.clone()),
                     "crossing={crossing} key {i}"
                 );
             }
             assert_eq!(
-                read::get(&lsm.sources(), &mut dev, 1, &key(6000)).unwrap(),
+                read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(6000)).unwrap(),
                 Some(Bytes::from_static(b"future"))
             );
             assert!(
-                read::get(&lsm.sources(), &mut dev, 1, &key(6500))
+                read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(6500))
                     .unwrap()
                     .is_none()
             );
@@ -1204,11 +1935,11 @@ mod prefix_tests {
         let mut old = Memtable::default();
         let long = |i: usize| Bytes::from(format!("k{i:06}{}", "p".repeat(200)));
         for i in 0..20_000 {
-            old.del(1, 1, long(i));
+            old.del(1, OmapId::test(1), long(i));
         }
         let old = run(&mut dev, 1, &old, 1);
         let mut new = Memtable::default();
-        new.put(2, 1, key(99_999), Bytes::from_static(b"x"));
+        new.put(2, OmapId::test(1), key(99_999), Bytes::from_static(b"x"));
         let new = run(&mut dev, 2, &new, 0);
         let p = pick(vec![new, old.clone()], 100, false);
         let mut j = MergeJob::new(p);
@@ -1218,6 +1949,15 @@ mod prefix_tests {
             let r = j.step(&mut dev, 1).unwrap();
             if r.is_none() {
                 assert!(j.spent - spent <= 1, "one input chunk per one-chunk step");
+                assert!(
+                    j.out.freed.len() >= j.spent,
+                    "data frees must be collected during bounded work"
+                );
+                assert!(
+                    j.out.counts.rewrite_small_chunks + j.out.counts.rewrite_tomb_gc_chunks
+                        >= j.spent as u64,
+                    "counters must be collected during bounded work"
+                );
             }
             steps += 1;
             if let Some(out) = r {
@@ -1231,6 +1971,7 @@ mod prefix_tests {
             old.fences.len()
         );
         assert_eq!(out.rewritten, old.fences.len() + 1);
+        assert_eq!(out.moved, 0, "the sub-4KiB live tail repacks");
         assert_eq!(out.runs.iter().map(|r| r.entries).sum::<u64>(), 1);
     }
 
@@ -1244,15 +1985,15 @@ mod prefix_tests {
             Memtable::default(),
         );
         for i in 0..3000 {
-            a.put(1, 1, key(i), Bytes::from(vec![1; 300]));
+            a.put(1, OmapId::test(1), key(i), Bytes::from(vec![1; 300]));
             if i % 3 == 0 {
-                b.put(2, 1, key(i), Bytes::from(vec![2; 300]));
+                b.put(2, OmapId::test(1), key(i), Bytes::from(vec![2; 300]));
             }
             if (1000..1500).contains(&i) {
-                c.del(3, 1, key(i));
+                c.del(3, OmapId::test(1), key(i));
             }
         }
-        c.del_range(3, 1, key(2000), Some(key(2600)));
+        c.del_range(3, OmapId::test(1), key(2000), Some(key(2600)));
         let inputs = vec![
             run(&mut dev, 3, &c, 0),
             run(&mut dev, 2, &b, 0),
@@ -1321,9 +2062,9 @@ mod prefix_tests {
             let value = Bytes::from(vec![5; 512]);
             let mut newer = Memtable::default();
             for i in 0..1024 {
-                base.put(1, 1, key(i), value.clone());
+                base.put(1, OmapId::test(1), key(i), value.clone());
                 if i % 2 == 0 {
-                    newer.del(2, 1, key(i));
+                    newer.del(2, OmapId::test(1), key(i));
                 }
             }
             let inputs = vec![run(&mut dev, 2, &newer, 0), run(&mut dev, 1, &base, 1)];
@@ -1349,20 +2090,24 @@ mod prefix_tests {
             assert_eq!(io.refused, refuse.is_some());
             let out = out.expect("job must finish after a refused lease");
             assert!(out.prefix_end.is_some());
+            let counts = out.counts;
+            let freed = out.freed.clone();
             let runs = replace(&mut dev, out);
             let lsm = mounted(&mut dev, &runs);
             for i in 0..1024 {
                 assert_eq!(
-                    read::get(&lsm.sources(), &mut dev, 1, &key(i)).unwrap(),
+                    read::get(&lsm.sources(), &mut dev, OmapId::test(1), &key(i)).unwrap(),
                     (i % 2 == 1).then(|| value.clone()),
                     "allocation {refuse:?} key {i}"
                 );
             }
-            calls
+            (calls, counts, freed)
         };
-        let allocations = attempt(None);
+        let (allocations, counts, freed) = attempt(None);
         for i in 0..allocations {
-            attempt(Some(i));
+            let (_, retry_counts, retry_freed) = attempt(Some(i));
+            assert_eq!(retry_counts, counts, "allocation {i}");
+            assert_eq!(retry_freed, freed, "allocation {i}");
         }
     }
 
@@ -1375,7 +2120,7 @@ mod prefix_tests {
             for id in 1..=2 {
                 let mut mem = Memtable::default();
                 for i in 0..512 {
-                    mem.put(id, id, key(i), value.clone());
+                    mem.put(id, OmapId::test(id), key(i), value.clone());
                 }
                 inputs.insert(0, run(&mut dev, id, &mem, 0));
             }
@@ -1413,7 +2158,7 @@ mod prefix_tests {
             let lsm = mounted(&mut dev, &runs);
             for id in 1..=2 {
                 let (actual, more) =
-                    read::list(&lsm.sources(), &mut dev, id, None, b"", 513).unwrap();
+                    read::list(&lsm.sources(), &mut dev, OmapId::test(id), None, b"", 513).unwrap();
                 assert!(!more);
                 assert_eq!(actual.len(), 512);
                 for (i, (k, v)) in actual.iter().enumerate() {
@@ -1426,6 +2171,91 @@ mod prefix_tests {
         let allocations = attempt(None);
         for i in 0..allocations {
             attempt(Some(i));
+        }
+    }
+
+    #[test]
+    fn late_overlap_move_survives_every_allocation_refusal() {
+        let attempt = |refuse| {
+            let mut dev = MemBlocks::new();
+            let id = OmapId::test(1);
+            let value = Bytes::from(vec![9; 17_000]);
+            let mut inputs = Vec::new();
+            for (age, keys) in [(1, [b"a", b"z"]), (2, [b"b", b"y"])] {
+                let mut mem = Memtable::default();
+                for k in keys {
+                    mem.put(age, id, Bytes::copy_from_slice(k), value.clone());
+                }
+                inputs.insert(0, run(&mut dev, age, &mem, 0));
+            }
+            let candidate = inputs[0].fences[0].clone();
+            let mut job = MergeJob::new(pick(inputs, 100, false));
+            let mut io = RefuseAlloc {
+                dev: &mut dev,
+                calls: 0,
+                refuse,
+                refused: false,
+            };
+            let mut result = None;
+            for _ in 0..1000 {
+                match job.step(&mut io, 1) {
+                    Ok(Some(out)) => {
+                        result = Some(out);
+                        break;
+                    }
+                    Ok(None) | Err(StoreError::Busy) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            let calls = io.calls;
+            assert_eq!(io.refused, refuse.is_some());
+            let out = result.expect("late move retries allocations");
+            assert_eq!(out.counts.overlap_late_moves_chunks, 1);
+            assert_eq!(out.moved, 1);
+            assert_eq!(out.rewritten, 1);
+            assert!(!out.freed.contains(&(candidate.blk, candidate.nblk)));
+            let runs = replace(&mut dev, out);
+            let lsm = mounted(&mut dev, &runs);
+            let (entries, more) = read::list(&lsm.sources(), &mut dev, id, None, b"", 10).unwrap();
+            assert!(!more);
+            assert_eq!(entries.len(), 4);
+            for ((k, v), expected) in entries.iter().zip([b"a", b"b", b"y", b"z"]) {
+                assert_eq!(k.as_ref(), expected);
+                assert_eq!(*v, value);
+            }
+            calls
+        };
+        for i in 0..attempt(None) {
+            attempt(Some(i));
+        }
+    }
+
+    struct RoundReads<'a> {
+        dev: &'a mut MemBlocks,
+        supplied: std::collections::BTreeSet<(u64, u32)>,
+        missed: Vec<(u64, u32)>,
+    }
+
+    impl BlockSink for RoundReads<'_> {
+        fn alloc(&mut self, n: u32) -> Result<u64, StoreError> {
+            self.dev.alloc(n)
+        }
+        fn write(&mut self, b: u64, data: Vec<u8>, crcs: &[u32]) -> Result<(), StoreError> {
+            self.dev.write(b, data, crcs)
+        }
+        fn sync(&mut self) -> Result<(), StoreError> {
+            self.dev.sync()
+        }
+    }
+
+    impl ChunkRead for RoundReads<'_> {
+        fn read(&mut self, b: u64, n: u32) -> Result<Bytes, StoreError> {
+            if self.supplied.contains(&(b, n)) {
+                self.dev.read(b, n)
+            } else {
+                self.missed.push((b, n));
+                Err(StoreError::Miss)
+            }
         }
     }
 
@@ -1470,29 +2300,29 @@ mod prefix_tests {
             let mut newest = Memtable::default();
             for i in 0..1024 {
                 let value = Bytes::from(vec![1; 256]);
-                base.put(1, 1, key(i), value.clone());
+                base.put(1, OmapId::test(1), key(i), value.clone());
                 expected.insert(key(i).to_vec(), value);
                 if i % 2 == 0 {
-                    mid.del(2, 1, key(i));
+                    mid.del(2, OmapId::test(1), key(i));
                     expected.remove(key(i).as_ref());
                 } else {
                     let value = Bytes::from(vec![2; 256]);
-                    mid.put(2, 1, key(i), value.clone());
+                    mid.put(2, OmapId::test(1), key(i), value.clone());
                     expected.insert(key(i).to_vec(), value);
                 }
             }
-            newest.del_range(3, 1, key(100), Some(key(800)));
+            newest.del_range(3, OmapId::test(1), key(100), Some(key(800)));
             expected.retain(|k, _| {
                 k.as_slice() < key(100).as_ref() || k.as_slice() >= key(800).as_ref()
             });
             for i in [0, 200] {
-                newest.put(3, 1, key(i), Bytes::from_static(b"newest"));
+                newest.put(3, OmapId::test(1), key(i), Bytes::from_static(b"newest"));
                 expected.insert(key(i).to_vec(), Bytes::from_static(b"newest"));
             }
-            newest.del(3, 1, key(901));
+            newest.del(3, OmapId::test(1), key(901));
             expected.remove(key(901).as_ref());
             let mut base = (*run(&mut dev, 1, &base, 1)).clone();
-            base.place.hi = Some(Gk::new(1, &key(10_000)));
+            base.place.hi = Some(Gk::new(OmapId::test(1), &key(10_000)));
             let mut inputs = vec![
                 run(&mut dev, 3, &newest, 0),
                 run(&mut dev, 2, &mid, 0),
@@ -1505,12 +2335,12 @@ mod prefix_tests {
                 let mut mem = Memtable::default();
                 for i in lo..lo + 128 {
                     let value = Bytes::from(vec![part as u8; 256]);
-                    mem.put(1, 1, key(i), value.clone());
+                    mem.put(1, OmapId::test(1), key(i), value.clone());
                     expected.insert(key(i).to_vec(), value);
                 }
                 let mut future = (*run(&mut dev, 10 + part as u64, &mem, 1)).clone();
-                future.place.lo = Gk::new(1, &key(lo));
-                future.place.hi = Some(Gk::new(1, &key(lo + 1000)));
+                future.place.lo = Gk::new(OmapId::test(1), &key(lo));
+                future.place.hi = Some(Gk::new(OmapId::test(1), &key(lo + 1000)));
                 inputs.push(Arc::new(future));
             }
             let mut job = MergeJob::new(pick(inputs, 1000, gc));
@@ -1535,8 +2365,15 @@ mod prefix_tests {
             assert_eq!(out.prefix_end.is_some(), gc);
             let runs = replace(&mut dev, out);
             let lsm = mounted(&mut dev, &runs);
-            let (actual, more) =
-                read::list(&lsm.sources(), &mut dev, 1, None, b"", expected.len() + 1).unwrap();
+            let (actual, more) = read::list(
+                &lsm.sources(),
+                &mut dev,
+                OmapId::test(1),
+                None,
+                b"",
+                expected.len() + 1,
+            )
+            .unwrap();
             assert!(!more);
             let actual: BTreeMap<_, _> = actual.into_iter().map(|(k, v)| (k.to_vec(), v)).collect();
             assert_eq!(actual, expected, "gc={gc}");

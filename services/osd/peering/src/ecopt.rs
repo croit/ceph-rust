@@ -13,6 +13,17 @@ use denc::types::{Eversion, ShardId};
 use pgwire::{LogEntry, PgInfo};
 use std::collections::VecDeque;
 
+/// The object_info an attrs set carries (`_`): `None` when the attr is absent or does not decode. Every EC caller
+/// decides what "no usable object_info" means for it (refuse the direct read / push / recovery, no fingerprint): one
+/// decode, one answer.
+pub(crate) fn attrs_oi(
+    attrs: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Option<replwire::ObjectInfo> {
+    attrs
+        .get(b"_".as_slice())
+        .and_then(|b| denc::from_slice::<replwire::ObjectInfo>(b).ok())
+}
+
 /// pwlc "invalid" sentinel (backfill / async recovery target until the next interval): epoch 0, version max.
 pub const PWLC_INVALID: Eversion = Eversion {
     version: u64::MAX,
@@ -130,7 +141,9 @@ pub fn keep_partial_writes(
         .unwrap_or_default();
     let present: Vec<i8> = infos
         .iter()
-        .filter(|(_, i)| i.last_update >= min_lu && i.last_epoch_started >= max_les)
+        .filter(|(_, i)| {
+            !i.is_incomplete() && i.last_update >= min_lu && i.last_epoch_started >= max_les
+        })
         .map(|(s, _)| *s)
         .collect();
     let mut kept = None;
@@ -146,7 +159,7 @@ pub fn keep_partial_writes(
                 && present.contains(s)
                 && !infos
                     .iter()
-                    .any(|(s2, i2)| s2 == s && i2.last_update >= e.version)
+                    .any(|(s2, i2)| s2 == s && !i2.is_incomplete() && i2.last_update >= e.version)
         });
         if lacking {
             break;

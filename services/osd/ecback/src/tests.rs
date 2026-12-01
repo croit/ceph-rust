@@ -233,20 +233,32 @@ fn ltxn(ops: &[L]) -> Vec<u8> {
     t.encode_v9().unwrap()
 }
 
+/// The v9 blob `s`'s local skeleton and its out-of-line payloads decode to.
+pub(crate) fn skel_flat(s: &crate::SharedTxn) -> Vec<u8> {
+    Transaction::decode_split(&s.skel, &s.refs, 4096)
+        .unwrap()
+        .encode_v9()
+        .unwrap()
+}
+
+/// The wire bytes of `s`'s rope: `inline` with the `zc` runs spliced in.
+pub(crate) fn rope_flat(s: &crate::SharedTxn) -> Vec<u8> {
+    let (mut flat, mut pos) = (Vec::new(), 0);
+    for (at, r) in &s.zc {
+        flat.extend_from_slice(&s.inline[pos..*at]);
+        flat.extend_from_slice(r);
+        pos = *at;
+    }
+    flat.extend_from_slice(&s.inline[pos..]);
+    flat
+}
+
 /// Shared generation (wire rope + local skeleton) is byte-identical to the copied blobs.
 pub(crate) fn check_shared(shared: &[crate::SharedTxn], blobs: &[Vec<u8>]) {
     assert_eq!(shared.len(), blobs.len());
     for (sh, (s, b)) in shared.iter().zip(blobs).enumerate() {
-        let (mut flat, mut pos) = (Vec::new(), 0);
-        for (at, r) in &s.zc {
-            flat.extend_from_slice(&s.inline[pos..*at]);
-            flat.extend_from_slice(r);
-            pos = *at;
-        }
-        flat.extend_from_slice(&s.inline[pos..]);
-        assert_eq!(&flat, b, "shard {sh}: rope");
-        let t = Transaction::decode_split(&s.skel, &s.refs, 4096).unwrap();
-        assert_eq!(&t.encode_v9().unwrap(), b, "shard {sh}: skeleton");
+        assert_eq!(&rope_flat(s), b, "shard {sh}: rope");
+        assert_eq!(&skel_flat(s), b, "shard {sh}: skeleton");
         assert_eq!(s.zc.len(), s.refs.len(), "shard {sh}: same payloads shared");
     }
 }
@@ -1120,7 +1132,8 @@ fn random_ops_clay() {
     }
 }
 
-/// clay primary role only for MDS scalars (spec ec-clay.md 0.6); sub-chunk size % 64 == 32 is primary-capable.
+/// clay primary role for the scalars we implement (spec ec-clay.md 0.6, ec-parity.md 9); sub-chunk size % 64 == 32 is
+/// primary-capable.
 #[test]
 fn clay_primary_restriction() {
     let f = facts_with(2, 2, 256, true, "clay", "", &[("d", "3")]);
@@ -1128,11 +1141,11 @@ fn clay_primary_restriction() {
     // sc = 32 (classic <= 21.1.x wrote wrong parity, fixed in 21.2.0): primary like classic 21.2.0
     let f = facts_with(2, 2, 128, true, "clay", "", &[("d", "3")]);
     assert!(f.primary_ok && Backend::new(&f).is_some());
-    // scalar shec: MDS (= reed_sol_van) for m == 2, not for m >= 3 (shard only)
+    // scalar shec: MDS (= reed_sol_van) for m == 2, folded shec encode + per-lane solve for m >= 3
     let f = facts_with(4, 2, 4096, true, "clay", "", &[("scalar_mds", "shec")]);
     assert!(f.primary_ok && Backend::new(&f).is_some());
     let f = facts_with(4, 3, 6912, true, "clay", "", &[("scalar_mds", "shec")]);
-    assert!(!f.primary_ok && Backend::new(&f).is_none());
+    assert!(f.primary_ok && Backend::new(&f).is_some());
 }
 
 /// clay (3,2,4) at the lab pool geometry (chunk 4096, sub-chunk 512): multi-chunk, multi-stripe objects read from
@@ -1224,50 +1237,56 @@ fn encode_stripes_crc_block_crcs_match_a_pass_over_every_shard() {
     }
 }
 
-/// EC parity step 3 (spec ec-parity.md 3.4): legacy isa k=2 m=1 mapping `_DD` (M' = [1, 2, 0]) stores the classic
-/// literal index sequence: client chunk 0 on shard 1, shard 0 = the unassigned input slot (zeros here), shard 2 =
-/// parity (overwrites client chunk 1). Re-encoding what a read returns (recovery) gives the same shards; an optimized
-/// pool keeps plain placement.
 #[test]
-fn literal_placement_isa_mapping() {
-    let f = facts_with(
-        2,
-        1,
-        64,
-        false,
-        "isa",
-        "reed_sol_van",
-        &[("mapping", "_DD")],
-    );
-    assert_eq!(f.chunk_mapping, [1, 2, 0]);
-    let b = Backend::new(&f).unwrap();
-    assert!(b.codec.rewrites_data());
-    let data = pat(2 * 128, 7);
-    let sh = b.encode_stripes(&data);
-    let (s, c) = (128usize, 64usize);
-    for st in 0..2 {
-        let d0 = &data[st * s..st * s + c];
-        assert_eq!(&sh[1][st * c..(st + 1) * c], d0);
-        assert!(sh[0][st * c..(st + 1) * c].iter().all(|x| *x == 0));
-        // isa row 0 is XOR: parity = zeros ^ d0
-        assert_eq!(&sh[2][st * c..(st + 1) * c], d0);
+fn optimized_isa_mapping_preserves_client_chunks() {
+    let profile = BTreeMap::from([
+        ("plugin".into(), "isa".into()),
+        ("k".into(), "2".into()),
+        ("m".into(), "1".into()),
+        ("mapping".into(), "_DD".into()),
+    ]);
+    let Verdict::Supported(f) = evaluate(&PoolEcInput {
+        size: 3,
+        min_size: 2,
+        stripe_width: 8192,
+        flag_optimizations: true,
+        nonprimary_shards: vec![2],
+        profile: Some(&profile),
+        ..Default::default()
+    }) else {
+        panic!("optimized ISA mapping must be admitted");
+    };
+    let be = Backend::new(&f).unwrap();
+    let data = [vec![7u8; 4096], vec![9u8; 4096]].concat();
+    let shards = be.encode_stripes(&data);
+    assert_eq!(shards[1], data[..4096]);
+    assert_eq!(shards[2], data[4096..]);
+    assert_eq!(shards[0], vec![7 ^ 9; 4096]);
+}
+
+/// Legacy placement retains the inner code's shard order within the data and parity groups (ec-parity.md 3.4).
+#[test]
+fn legacy_isa_permutations_preserve_client_chunks() {
+    let plain = Backend::new(&facts(2, 3, 64, false, "isa", "reed_sol_van")).unwrap();
+    let data = pat(128, 7);
+    for (mapping, perm) in [("_D", [1, 0, 2, 3, 4]), ("DD__D", [0, 1, 4, 2, 3])] {
+        let f = facts_with(
+            2,
+            3,
+            64,
+            false,
+            "isa",
+            "reed_sol_van",
+            &[("mapping", mapping)],
+        );
+        assert_eq!(f.chunk_mapping, perm);
+        let be = Backend::new(&f).unwrap();
+        let shards = be.encode_stripes(&data);
+        assert_eq!(shards[perm[0] as usize], data[..64]);
+        assert_eq!(shards[perm[1] as usize], data[64..]);
+        let in_shard_order = [&shards[0][..], &shards[1][..]].concat();
+        assert_eq!(shards, plain.encode_stripes(&in_shard_order));
     }
-    let (sh2, crcs) = b.encode_stripes_crc(&data);
-    assert_eq!(sh2, sh);
-    for (v, cr) in sh.iter().zip(&crcs) {
-        assert_eq!(cr.crc(0), crc::crc32c(0, v));
-    }
-    // a read returns shard M'[r] as client chunk r; re-encoding it reproduces every shard
-    let logical: Vec<u8> = (0..2)
-        .flat_map(|st| [&sh[1][st * c..(st + 1) * c], &sh[2][st * c..(st + 1) * c]].concat())
-        .collect();
-    assert_eq!(b.encode_stripes(&logical), sh);
-    let plain = Backend::from_profile(&f.profile, (128, 64), f.chunk_mapping.clone(), false)
-        .unwrap()
-        .literal_placement(false)
-        .unwrap();
-    assert!(!plain.codec.rewrites_data());
-    assert_eq!(plain.encode_stripes(&data)[2][..c], data[c..2 * c]);
 }
 
 /// Degenerate ranges: `raw_chunks_of` says "none" for an empty range and `Err(EINVAL)` instead of wrapping past
@@ -1327,7 +1346,7 @@ fn shard_size_of_an_impossible_object_is_an_error() {
 /// A permuted chunk mapping keeps its codec when the `Backend` is shared: the placement is rebuilt from a clone, not
 /// from an exclusive `Arc` unwrap (which would silently drop a supported pool).
 #[test]
-fn literal_placement_of_a_shared_backend() {
+fn legacy_placement_of_a_shared_backend() {
     let be = Backend::from_parts(
         "isa",
         "reed_sol_van",
@@ -1338,7 +1357,7 @@ fn literal_placement_of_a_shared_backend() {
     )
     .unwrap();
     let _shared = be.clone();
-    assert!(be.literal_placement(true).is_some());
+    assert!(be.with_legacy_placement("isa", false).is_some());
 }
 
 /// Truncate-up past 64 MiB is a classic-legal op (only `osd_max_object_size` bounds objects, in the op layer): the

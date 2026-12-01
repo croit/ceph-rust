@@ -258,7 +258,11 @@ fn conf_cross_checks() {
     );
     r.w("etc/ceph/ceph.conf", "[osd.0]\nflashstore_lcores = 0-11\nflashstore_hugepages_mb = 4096\n[osd.1]\nflashstore_lcores = 11-14\nflashstore_hugepages_mb = 9000\nflashstore_dev = spdk:0000:03:00.0\n");
     let rep = run(&r.opts());
-    assert_eq!(status(&rep, "conf.osd.0.cores").0, Status::Warn, ">8 cores");
+    assert_eq!(
+        status(&rep, "conf.osd.0.cores").0,
+        Status::Ok,
+        "12 lcores are 8 physical cores, above the 4-core entry minimum"
+    );
     assert_eq!(
         status(&rep, "conf.osd.1.cores").0,
         Status::Fail,
@@ -270,6 +274,92 @@ fn conf_cross_checks() {
         "need 13096 MiB, have 8192"
     );
     assert_eq!(rep.exit_code(), 1);
+}
+
+#[test]
+fn ram_need_counts_a_block_device_capacity() {
+    let r = Root::new("ram-block");
+    host(&r);
+    r.w("dev/nvme0n1", "");
+    r.w(
+        "sys/block/nvme0n1/size",
+        &(15_360_000_000_000u64 / 512).to_string(),
+    );
+    r.w(
+        "etc/ceph/ceph.conf",
+        "[osd.0]\nflashstore_lcores = 0-3\nflashstore_dev = /dev/nvme0n1\n",
+    );
+    let (s, v) = status(&run(&r.opts()), "mem.total");
+    assert_eq!(s, Status::Ok, "{v}");
+    // 16 + 2 + 4 + 0.08 * 15.36 = 23.2288 -> 24 GiB
+    assert!(v.contains("need 24 GiB"), "{v}");
+    assert!(!v.contains("base only"), "{v}");
+}
+
+#[test]
+fn ram_need_names_the_osds_without_a_capacity() {
+    let r = Root::new("ram-spdk");
+    host(&r);
+    nvme(
+        &r,
+        "0000:03:00.0",
+        "vfio-pci",
+        "write through",
+        "4096",
+        "16.0 GT/s PCIe",
+    );
+    r.w("dev/nvme1n1", "");
+    r.w(
+        "sys/block/nvme1n1/size",
+        &(7_680_000_000_000u64 / 512).to_string(),
+    );
+    r.w(
+        "etc/ceph/ceph.conf",
+        "[osd.0]\nflashstore_lcores = 0-3\nflashstore_dev = spdk:0000:03:00.0\n[osd.1]\nflashstore_lcores = 8-11\nflashstore_dev = /dev/nvme1n1\n",
+    );
+    let (s, v) = status(&run(&r.opts()), "mem.total");
+    assert_eq!(s, Status::Ok, "{v}");
+    // 16 + (2 + 4 + 0.08 * 7.68 = 6.6144) + (2 + 4) = 28.6144 -> 29 GiB
+    assert!(v.contains("need 29 GiB"), "{v}");
+    assert!(
+        v.contains("device capacity unknown for osd.0 (base only)"),
+        "{v}"
+    );
+    assert!(!v.contains("osd.1 (base only)"), "{v}");
+}
+
+#[test]
+fn ram_need_counts_a_kernel_bound_controller() {
+    let r = Root::new("ram-bdf");
+    host(&r);
+    nvme(
+        &r,
+        "0000:03:00.0",
+        "nvme",
+        "write through",
+        "4096",
+        "16.0 GT/s PCIe",
+    );
+    // a second namespace of the same controller is summed
+    r.d("sys/bus/pci/devices/0000:03:00.0/nvme/nvme0/nvme0n2");
+    r.w(
+        "sys/block/nvme0n1/size",
+        &(15_360_000_000_000u64 / 512).to_string(),
+    );
+    r.w(
+        "sys/block/nvme0n2/size",
+        &(15_360_000_000_000u64 / 512).to_string(),
+    );
+    r.w(
+        "etc/ceph/ceph.conf",
+        "[osd.0]\nflashstore_lcores = 0-3\nflashstore_dev = 0000:03:00.0\n",
+    );
+    let (s, v) = status(&run(&r.opts()), "mem.total");
+    assert_eq!(s, Status::Ok, "{v}");
+    // 16 + 2 + 4 + 2 * 0.08 * 15.36 = 24.4576 -> 25 GiB
+    assert!(v.contains("need 25 GiB"), "{v}");
+    assert!(v.contains("2 namespaces summed for osd.0"), "{v}");
+    assert!(!v.contains("base only"), "{v}");
 }
 
 #[test]

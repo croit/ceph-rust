@@ -7,7 +7,7 @@
 mod common;
 use common::*;
 use peering::Body;
-use replwire::{MBackfillReserve, MRecoveryReserve, ReplMsg};
+use replwire::{MBackfillReserve, MOSDPGScan, MRecoveryReserve, ReplMsg};
 
 fn small_logs(c: &mut peering::Config) {
     c.min_pg_log_entries = 10;
@@ -148,6 +148,48 @@ fn bf_reserve(s: &Sim, ty: u32) -> Body {
         primary_num_bytes: 0,
         shard_num_bytes: 0,
     }))
+}
+
+/// `MBackfillReserve` RELEASE / REQUEST of `prim` to `victim` captured so far, in send order (`release`, `request`).
+fn reserve_traffic(s: &Sim, prim: i32, victim: i32) -> Vec<&'static str> {
+    s.captured
+        .iter()
+        .filter_map(|(f, t, b)| match b {
+            Body::Repl(ReplMsg::BackfillReserve(m)) if (*f, *t) == (prim, victim) => match m.ty {
+                MBackfillReserve::RELEASE => Some("release"),
+                MBackfillReserve::REQUEST => Some("request"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Backfill traffic of `prim` and `victim` captured so far, in send order: the reservation messages above, a GET_DIGEST
+/// (`scan`) and any batch message (`batch`: push, pull, backfill progress/finish, removal).
+fn backfill_traffic(s: &Sim, prim: i32, victim: i32) -> Vec<&'static str> {
+    s.captured
+        .iter()
+        .filter_map(|(f, t, b)| match b {
+            Body::Repl(ReplMsg::BackfillReserve(m)) if (*f, *t) == (prim, victim) => match m.ty {
+                MBackfillReserve::RELEASE => Some("release"),
+                MBackfillReserve::REQUEST => Some("request"),
+                _ => None,
+            },
+            Body::Repl(ReplMsg::Scan(m))
+                if (*f, *t) == (prim, victim) && m.op == MOSDPGScan::OP_GET_DIGEST =>
+            {
+                Some("scan")
+            }
+            Body::Repl(
+                ReplMsg::Push(_)
+                | ReplMsg::Pull(_)
+                | ReplMsg::Backfill(_)
+                | ReplMsg::BackfillRemove(_),
+            ) if (*f, *t) == (prim, victim) => Some("batch"),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Wait until the primary has asked for the slot, hold the replica's answer back (grant never arrives).
@@ -416,6 +458,9 @@ fn stale_recovery_grant_does_not_release_a_held_backfill_slot() {
 /// behind our next message: a RELEASE (or a new REQUEST) sent before its answer takes it to RepNotRecovering, where
 /// that event aborts it (lab: 09-revoke round 5b, osd.1 PG 7.d). So a stop while the scan is unanswered owes the
 /// RELEASE until the DIGEST (or REVOKE_TOOFULL / REJECT_TOOFULL / the scan deadline) arrives; the re-request waits.
+/// A REVOKE during the open scan stops the batch and queues it again at once (classic `DeferBackfill`): the owed
+/// RELEASE goes out with the answer, then exactly one re-REQUEST and a fresh scan before the batch goes on — not after
+/// `osd_backfill_retry_interval`.
 #[test]
 fn release_waits_for_the_answer_to_an_open_scan() {
     let (mut s, victim) = backfill_setup(79);
@@ -425,26 +470,39 @@ fn release_waits_for_the_answer_to_an_open_scan() {
         s.pg(prim, spg(1, 0))
             .is_some_and(|p| p.state_string().contains("backfilling"))
     });
-    // the digest answer is held back: the scan stays open
-    s.blocked.insert((victim, prim));
-    s.run_for(5 * MS);
-    let before = msgs(&s, 99);
+    // the target's listing read waits for the store: its digest stays open
+    s.nodes
+        .get_mut(&victim)
+        .unwrap()
+        .store
+        .read_waits
+        .set(u32::MAX);
+    s.capture = true;
     // the target preempts our slot (REVOKE): stop, release, queue again
     let m = bf_reserve(&s, MBackfillReserve::REVOKE);
     s.inject(victim, prim, m);
     s.run_for(200 * MS);
     assert_eq!(
-        msgs(&s, 99),
-        before,
-        "RELEASE / REQUEST sent while the scan is open"
+        s.sent.get(&(victim, prim, 94)).copied().unwrap_or(0),
+        0,
+        "the scan is open (no digest sent)"
     );
-    s.heal();
-    s.run_for(200 * MS);
+    let early = reserve_traffic(&s, prim, victim);
     assert!(
-        msgs(&s, 99) >= before + 2,
-        "owed RELEASE and the new REQUEST after the digest"
+        early.is_empty(),
+        "no RELEASE / REQUEST before the open scan is answered: {early:?}"
     );
-    s.run_until(120_000 * MS, "clean", |s| s.pool_clean(1));
+    // the store answers again: the owed RELEASE, then the re-REQUEST, then a fresh scan before any batch
+    s.nodes.get_mut(&victim).unwrap().store.read_waits.set(0);
+    s.run_until(10_000 * MS, "clean without the retry interval", |s| {
+        s.pool_clean(1)
+    });
+    let seq = backfill_traffic(&s, prim, victim);
+    assert_eq!(
+        seq.iter().take(4).copied().collect::<Vec<_>>(),
+        ["release", "request", "scan", "batch"],
+        "owed RELEASE, re-REQUEST, fresh scan, then the batch: {seq:?}"
+    );
 }
 
 /// PG-L2: the pool option `recovery_priority` (pool_opts key 3, via `PoolParams`) reaches the backfill REQUEST.

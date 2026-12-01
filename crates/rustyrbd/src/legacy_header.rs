@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Legacy (format-1) on-disk codecs: header, snapshot list and `rbd_directory`
@@ -12,6 +12,11 @@
 //! v2 read path consumes, builds the header of a new image, and codes the
 //! `rbd_directory` tmap (image names in the object data, v2 entries in its
 //! omap). It performs no I/O and issues no mutations.
+//!
+//! A header whose 34-byte text slot carries the migration marker decodes like
+//! an ordinary one with [`LegacyHeader::migrating`] set: the marker replaces
+//! only those bytes, so the order, size, prefix and snapshot arrays are read
+//! exactly as for an ordinary format-1 image.
 
 use crate::{ImageSnapContext, SnapshotInfo, SnapshotNamespace};
 
@@ -48,7 +53,7 @@ pub fn build_legacy_header(
     block_prefix: &[u8],
 ) -> [u8; LEGACY_HEADER_FIXED_BYTES] {
     let mut header = [0u8; LEGACY_HEADER_FIXED_BYTES];
-    header[..RBD_HEADER_TEXT.len()].copy_from_slice(RBD_HEADER_TEXT);
+    header[..RBD_HEADER_TEXT.len()].copy_from_slice(legacy_header_magic(false));
     let prefix = &block_prefix[..block_prefix.len().min(LEGACY_BLOCK_PREFIX_MAX)];
     header[40..40 + prefix.len()].copy_from_slice(prefix);
     header[64..68].copy_from_slice(RBD_SIGNATURE);
@@ -72,9 +77,22 @@ pub const LEGACY_OBJECT_NAME_WIDTH: u32 = 12;
 /// Ordinary format-1 image magic, compared including its NUL terminator
 /// (34 bytes in the 40-byte text slot).
 pub const RBD_HEADER_TEXT: &[u8; 34] = b"<<< Rados Block Device Image >>>\n\0";
-/// Migration marker, the same byte length as the ordinary magic. Recognized
-/// and reported, never handled by this read path (WP-7).
+/// Migration marker, the same byte length as the ordinary magic. A header
+/// carrying it is a format-1 migration source or destination
+/// (`doc/spec/rustyrbd/migration-lifecycle.md`, "Migration marker").
 pub const RBD_MIGRATE_HEADER_TEXT: &[u8; 34] = b"<<< Migrating RBD Image      >>>\n\0";
+
+/// The 34-byte magic of a format-1 header: the ordinary image text or the
+/// migration marker. Both are 33 characters plus their NUL terminator, so a
+/// marker write (Q3) and its restore (K1/B12) replace exactly these bytes and
+/// leave the rest of the fixed header and the snapshot arrays untouched.
+pub fn legacy_header_magic(migrating: bool) -> &'static [u8; 34] {
+    if migrating {
+        RBD_MIGRATE_HEADER_TEXT
+    } else {
+        RBD_HEADER_TEXT
+    }
+}
 
 /// One decoded legacy snapshot record (newest first, matching on-disk order).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +124,9 @@ impl LegacySnapshot {
 /// Decoded fixed header plus its trailing snapshot arrays.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacyHeader {
+    /// The text slot carries the migration marker instead of the ordinary
+    /// magic: the image is a format-1 migration source or destination.
+    pub migrating: bool,
     /// Object order; the object size is `2^order`.
     pub order: u8,
     /// Logical image size in bytes.
@@ -127,9 +148,6 @@ pub enum LegacyHeaderError {
     /// The 34-byte magic is neither the ordinary text nor the migration marker
     /// (`-ENXIO`).
     BadMagic,
-    /// The header carries the migration marker: recognized, but a migration
-    /// source is out of scope for this read path (WP-7).
-    Migration,
     /// The snapshot records and names disagree, or a name is not NUL-terminated
     /// inside `snap_names_len` (`-EIO`).
     InconsistentSnapshots,
@@ -143,7 +161,6 @@ impl std::fmt::Display for LegacyHeaderError {
         match self {
             Self::Truncated => f.write_str("truncated RBD format-1 header"),
             Self::BadMagic => f.write_str("unrecognized RBD format-1 header magic"),
-            Self::Migration => f.write_str("RBD format-1 migration marker is not handled"),
             Self::InconsistentSnapshots => f.write_str("inconsistent RBD format-1 snapshot array"),
             Self::InvalidSnapContext => f.write_str("invalid RBD format-1 snapshot context"),
         }
@@ -151,6 +168,18 @@ impl std::fmt::Display for LegacyHeaderError {
 }
 
 impl std::error::Error for LegacyHeaderError {}
+
+impl LegacyHeaderError {
+    /// The errno of a malformed header: a short header or an inconsistent
+    /// snapshot array is `-EIO`, a magic that is neither the ordinary text nor
+    /// the migration marker is `-ENXIO`.
+    pub fn errno(self) -> i32 {
+        match self {
+            Self::Truncated | Self::InconsistentSnapshots | Self::InvalidSnapContext => -libc::EIO,
+            Self::BadMagic => -libc::ENXIO,
+        }
+    }
+}
 
 fn take_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, LegacyHeaderError> {
     let end = cursor.checked_add(8).ok_or(LegacyHeaderError::Truncated)?;
@@ -220,24 +249,25 @@ fn validate_snap_context(
 impl LegacyHeader {
     /// Decode the 112-byte fixed header and its trailing snapshot arrays.
     ///
-    /// The ordinary magic (`RBD_HEADER_TEXT`) is accepted; the migration marker
-    /// is reported as [`LegacyHeaderError::Migration`] and anything else is
-    /// [`LegacyHeaderError::BadMagic`]. An object shorter than the fixed header
-    /// or shorter than its declared variable portion is
-    /// [`LegacyHeaderError::Truncated`]; names must be NUL-terminated inside
-    /// `snap_names_len` and the Snapshot IDs must form a valid SnapContext.
+    /// The ordinary magic (`RBD_HEADER_TEXT`) and the migration marker
+    /// (`RBD_MIGRATE_HEADER_TEXT`, reported as [`Self::migrating`]) are
+    /// accepted; anything else is [`LegacyHeaderError::BadMagic`]. An object
+    /// shorter than the fixed header or shorter than its declared variable
+    /// portion is [`LegacyHeaderError::Truncated`]; names must be
+    /// NUL-terminated inside `snap_names_len` and the Snapshot IDs must form a
+    /// valid SnapContext.
     pub fn decode(bytes: &[u8]) -> Result<Self, LegacyHeaderError> {
         if bytes.len() < LEGACY_HEADER_FIXED_BYTES {
             return Err(LegacyHeaderError::Truncated);
         }
         let magic = &bytes[..RBD_HEADER_TEXT.len()];
-        if magic == RBD_HEADER_TEXT {
-            // ordinary format-1 image
-        } else if magic == RBD_MIGRATE_HEADER_TEXT {
-            return Err(LegacyHeaderError::Migration);
+        let migrating = if magic == legacy_header_magic(false) {
+            false
+        } else if magic == legacy_header_magic(true) {
+            true
         } else {
             return Err(LegacyHeaderError::BadMagic);
-        }
+        };
         let order = bytes[76];
         let image_size = u64::from_le_bytes(bytes[80..88].try_into().expect("fixed-size slice"));
         let snap_seq = u64::from_le_bytes(bytes[88..96].try_into().expect("fixed-size slice"));
@@ -300,6 +330,7 @@ impl LegacyHeader {
 
         validate_snap_context(snap_seq, &snapshots)?;
         Ok(Self {
+            migrating,
             order,
             image_size,
             block_prefix,
@@ -600,6 +631,9 @@ mod tests {
         assert_ne!(RBD_HEADER_TEXT, RBD_MIGRATE_HEADER_TEXT);
         assert!(RBD_HEADER_TEXT.ends_with(b"\n\0"));
         assert!(RBD_MIGRATE_HEADER_TEXT.ends_with(b"\n\0"));
+        // The one magic helper selects exactly the two constants.
+        assert_eq!(legacy_header_magic(false), RBD_HEADER_TEXT);
+        assert_eq!(legacy_header_magic(true), RBD_MIGRATE_HEADER_TEXT);
     }
 
     #[test]
@@ -643,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_magic_and_migration_marker_are_distinguished() {
+    fn wrong_magic_is_rejected_and_the_marker_decodes_as_migrating() {
         let bytes = header_bytes(22, 8192, 0, &[]);
         let mut wrong = bytes.clone();
         wrong[0] = b'X';
@@ -651,12 +685,59 @@ mod tests {
             LegacyHeader::decode(&wrong),
             Err(LegacyHeaderError::BadMagic)
         );
+        // The marker is a format-1 header, not an error: every field outside
+        // the 34-byte text slot is read exactly as for the ordinary magic.
         let mut migrate = bytes;
-        migrate[..34].copy_from_slice(RBD_MIGRATE_HEADER_TEXT);
+        migrate[..34].copy_from_slice(legacy_header_magic(true));
+        let decoded = LegacyHeader::decode(&migrate).unwrap();
+        assert!(decoded.migrating);
+        let plain = LegacyHeader::decode(&header_bytes(22, 8192, 0, &[])).unwrap();
+        assert!(!plain.migrating);
         assert_eq!(
-            LegacyHeader::decode(&migrate),
-            Err(LegacyHeaderError::Migration)
+            LegacyHeader {
+                migrating: false,
+                ..decoded
+            },
+            plain
         );
+    }
+
+    #[test]
+    fn the_marker_replaces_only_the_34_byte_text_slot() {
+        let snapshots = [
+            (b"newest".as_slice(), 9u64, 4096u64),
+            (b"oldest".as_slice(), 3u64, 1024u64),
+        ];
+        let ordinary = header_bytes(22, 3 * 4096, 9, &snapshots);
+        // The marker write (Q3) and its restore (K1/B12) are one 34-byte range
+        // write at offset 0.
+        let mut marked = ordinary.clone();
+        marked[..34].copy_from_slice(legacy_header_magic(true));
+        assert_eq!(marked.len(), ordinary.len());
+        assert_eq!(&marked[34..], &ordinary[34..]);
+        assert_eq!(&marked[..34], RBD_MIGRATE_HEADER_TEXT);
+
+        let decoded = LegacyHeader::decode(&marked).unwrap();
+        assert!(decoded.migrating);
+        let plain = LegacyHeader::decode(&ordinary).unwrap();
+        assert!(!plain.migrating);
+        assert_eq!(
+            LegacyHeader {
+                migrating: false,
+                ..decoded.clone()
+            },
+            plain
+        );
+        assert_eq!(decoded.snapshots, plain.snapshots);
+        assert_eq!(decoded.snap_seq, 9);
+        assert_eq!(decoded.image_size, 3 * 4096);
+        assert_eq!(decoded.block_prefix, b"rb.1.1.1");
+
+        // Restoring the ordinary magic leaves the rest of the object intact.
+        let mut restored = marked;
+        restored[..34].copy_from_slice(legacy_header_magic(false));
+        assert_eq!(restored, ordinary);
+        assert!(!LegacyHeader::decode(&restored).unwrap().migrating);
     }
 
     #[test]

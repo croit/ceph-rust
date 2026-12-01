@@ -59,7 +59,7 @@ fn a_small_dma_budget_backpressures_reads_and_never_panics() {
     assert_eq!(BUDGET.held(), 0);
     dmapool::set_budget(32 * MIB as u64);
 
-    // Codex review P1-2: core A parks the whole read gate (24 MiB) and then allocates nothing; core B, its own pool
+    // Review P1-2: core A parks the whole read gate (24 MiB) and then allocates nothing; core B, its own pool
     // empty, is refused 1 MiB. A's next store sweep gives back the room B wants, and B's retry is admitted (before: A's
     // sweep freed nothing while everything held was at the gate, and B was refused for good).
     let (to_a, a_cmd) = mpsc::channel::<()>();

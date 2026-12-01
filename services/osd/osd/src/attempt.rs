@@ -13,6 +13,11 @@
 use opwire::MOSDOpReply;
 use rdma::placement::{ControlRecord, WindowDescriptor};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+/// Live attempts keyed by `(tid, retry)`: both numbers are advertised by the client, so the map uses a randomly seeded
+/// fast hasher (no fixed seed, no SipHash cost).
+type AttemptMap = HashMap<(u64, u32), Attempt, foldhash::fast::RandomState>;
 
 /// Why a descriptor was not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +51,7 @@ struct Attempt {
 /// (the client re-advertises on the new session or faults its window).
 #[derive(Default)]
 pub struct Attempts {
-    live: HashMap<(u64, u32), Attempt>,
+    live: AttemptMap,
 }
 
 impl Attempts {
@@ -65,18 +70,17 @@ impl Attempts {
         if d.attempt.connection != session {
             return Err(Reject::Session);
         }
-        if self.live.contains_key(&(tid, d.attempt.retry)) {
-            return Err(Reject::Alias);
-        }
-        self.live.insert(
-            (tid, d.attempt.retry),
-            Attempt {
-                grant: d,
-                cancelled: false,
-                reply: None,
-            },
-        );
-        Ok(d.attempt.retry)
+        let retry = d.attempt.retry;
+        let slot = match self.live.entry((tid, retry)) {
+            Entry::Occupied(_) => return Err(Reject::Alias),
+            Entry::Vacant(slot) => slot,
+        };
+        slot.insert(Attempt {
+            grant: d,
+            cancelled: false,
+            reply: None,
+        });
+        Ok(retry)
     }
 
     /// A CANCEL record on this session: the matching live attempt becomes
@@ -250,5 +254,60 @@ mod tests {
         assert_eq!(a.cancel(5, &cancel_record(5, 7, 0, 99)), Some((7, 0)));
         // the op's reply races the CANCEL: it leaves the same home
         assert!(a.done(7, 0));
+    }
+
+    /// std `HashMap` (SipHash, randomized) vs the attempt map's hasher and key type (foldhash, randomized). Both keys are
+    /// advertised by the client; the shape is a transaction id with its retry number.
+    #[test]
+    #[ignore = "T3: microbench std SipHash vs foldhash on (tid, retry) attempt keys (ns/op)"]
+    fn microbench_attempt_key_map() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        const LOOKS: usize = 1_000_000;
+        fn ns(d: Duration, n: usize) -> f64 {
+            d.as_secs_f64() * 1e9 / n as f64
+        }
+        for n in [1usize, 1024] {
+            // The attempt map's key and hasher, a slot-sized value instead of the attempt record.
+            type AttemptKeyMap = HashMap<(u64, u32), usize, foldhash::fast::RandomState>;
+            // Live attempts of one link: an op's tid, its first try.
+            let keys: Vec<(u64, u32)> = (0..n as u64).map(|tid| (tid, 0)).collect();
+            let mut sip: HashMap<(u64, u32), usize> = HashMap::with_capacity(keys.len());
+            let mut live: AttemptKeyMap =
+                HashMap::with_capacity_and_hasher(keys.len(), Default::default());
+            let ins_sip = Instant::now();
+            for (i, &k) in keys.iter().enumerate() {
+                sip.insert(k, i);
+            }
+            let ins_sip = ins_sip.elapsed();
+            let ins_live = Instant::now();
+            for (i, &k) in keys.iter().enumerate() {
+                live.insert(k, i);
+            }
+            let ins_live = ins_live.elapsed();
+            let get_sip = Instant::now();
+            let mut a = 0usize;
+            for i in 0..LOOKS {
+                a += sip.get(&keys[i % keys.len()]).copied().unwrap_or(0);
+            }
+            let get_sip = get_sip.elapsed();
+            let get_live = Instant::now();
+            let mut b = 0usize;
+            for i in 0..LOOKS {
+                b += live.get(&keys[i % keys.len()]).copied().unwrap_or(0);
+            }
+            let get_live = get_live.elapsed();
+            black_box((a, b));
+            assert_eq!(sip.len(), keys.len());
+            assert_eq!(live.len(), keys.len());
+            println!(
+                "attempt_bench entries={} insert: sip={:.1}ns foldhash={:.1}ns | lookup: sip={:.1}ns foldhash={:.1}ns",
+                keys.len(),
+                ns(ins_sip, keys.len()),
+                ns(ins_live, keys.len()),
+                ns(get_sip, LOOKS),
+                ns(get_live, LOOKS),
+            );
+        }
     }
 }

@@ -1,22 +1,21 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Standard LUKS headers and AES-XTS; see the pinned encryption wire contract.
-use aes::{Aes128, Aes256};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit, consts::U16};
 use pbkdf2::pbkdf2_hmac;
 use rand::Rng;
+use ripemd::Ripemd160;
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use xts_mode::{Array, Xts128};
+use xts::Xts;
 use zeroize::Zeroizing;
 
 pub const FORMAT_LUKS1: u8 = 0;
 pub const FORMAT_LUKS2: u8 = 1;
 pub const ALG_AES128: u8 = 0;
 pub const ALG_AES256: u8 = 1;
-pub const DATA_OFFSET: u64 = 8 * 1024 * 1024;
 pub const SECTOR_SIZE: u64 = 4096;
 /// Standard primary magic (offset 0).
 pub const MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
@@ -28,6 +27,12 @@ pub const CLONE_SECONDARY: &[u8; 6] = b"LDBR\xba\xbe";
 const STRIPES: usize = 4000;
 const ITERATIONS: u32 = 200_000;
 const HEADER_SIZE: usize = 16 * 1024;
+/// libcryptsetup's default LUKS2 header size: two metadata copies plus the
+/// keyslots area (spec "Header fields fixed by D").
+const LUKS2_DEFAULT_HEADER_SIZE: u64 = 16 * 1024 * 1024;
+/// The keyslots area libcryptsetup reserves by default. A period above 16 MiB
+/// keeps this area and zero-pads the rest of the reserved `[0, D)` prefix.
+const LUKS2_KEYSLOTS_SIZE: u64 = LUKS2_DEFAULT_HEADER_SIZE - 2 * HEADER_SIZE as u64;
 /// KDF parameter bounds enforced on the unlock path before any derivation,
 /// see doc/spec/rustyrbd/luks-kdf-limits.md. The memory and cpus maxima are
 /// libcryptsetup's own hard limits (`crypt_pbkdf_get_limits`,
@@ -38,6 +43,9 @@ const HEADER_SIZE: usize = 16 * 1024;
 const ARGON2_MAX_MEMORY_KIB: u32 = 4 * 1024 * 1024; // 4 GiB
 const ARGON2_MAX_CPUS: u32 = 4;
 const ARGON2_MAX_WORK_KIB: u64 = 1_000 * ARGON2_MAX_MEMORY_KIB as u64;
+
+/// Largest LUKS data unit size [`sector_size_supported`] accepts.
+const MAX_SECTOR_SIZE: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LuksError {
@@ -66,12 +74,49 @@ impl std::fmt::Debug for LuksLoad {
             .finish_non_exhaustive()
     }
 }
-fn key_size(alg: u8) -> Result<usize, LuksError> {
+/// Volume-key length in bytes for a pinned algorithm id.
+pub fn key_size(alg: u8) -> Result<usize, LuksError> {
     match alg {
         ALG_AES128 => Ok(32),
         ALG_AES256 => Ok(64),
         _ => Err(LuksError::BadKeySize),
     }
+}
+
+/// LUKS1 keyslot area end in 512-byte sectors: `LUKS_ALIGN_KEYSLOTS` (8
+/// sectors) advanced eight times by `round_up(H + k, 8)`, where `k` is the
+/// per-slot anti-forensic material length in sectors (spec "Resulting data
+/// offset"). This is 2056 sectors for a 32-byte key and 4040 for a 64-byte
+/// key.
+fn luks1_keyslot_end(key_size: usize) -> u64 {
+    let material = (key_size as u64 * STRIPES as u64).div_ceil(512);
+    (0..8).fold(8u64, |end, _| (end + material).div_ceil(8) * 8)
+}
+
+/// The data offset of a newly formatted header: the first raw byte that
+/// belongs to the encrypted payload (spec "Data offset and minimum size
+/// (stock v21.2.0)").
+///
+/// `stripe_period` is the object-set size `stripe_count * object_size` (the
+/// reference `get_stripe_period()`), not the copy period. LUKS1 rounds its
+/// keyslot-area end up to the period, LUKS2 rounds libcryptsetup's default
+/// header size up to it. A period that cannot describe a whole number of
+/// 512-byte sectors is `-EINVAL`; a rounded value that does not fit a `u64`
+/// is `-EOVERFLOW`.
+pub fn data_offset(format: u8, key_size: usize, stripe_period: u64) -> Result<u64, i32> {
+    if !matches!(key_size, 32 | 64) || stripe_period == 0 || !stripe_period.is_multiple_of(512) {
+        return Err(-libc::EINVAL);
+    }
+    let sectors = stripe_period / 512;
+    let end = match format {
+        FORMAT_LUKS1 => luks1_keyslot_end(key_size),
+        FORMAT_LUKS2 => LUKS2_DEFAULT_HEADER_SIZE / 512,
+        _ => return Err(-libc::EINVAL),
+    };
+    end.div_ceil(sectors)
+        .checked_mul(sectors)
+        .and_then(|value| value.checked_mul(512))
+        .ok_or(-libc::EOVERFLOW)
 }
 fn random(len: usize) -> Zeroizing<Vec<u8>> {
     let mut value = Zeroizing::new(vec![0; len]);
@@ -102,10 +147,14 @@ fn field(data: &[u8], off: usize, len: usize) -> Result<&str, LuksError> {
 fn put_field(data: &mut [u8], off: usize, text: &str) {
     data[off..off + text.len()].copy_from_slice(text.as_bytes());
 }
+/// The LUKS hash/PBKDF digest of a header field. libcryptsetup accepts any
+/// kernel hash; these are the ones a formatted image can carry.
 fn hash(name: &str, bytes: &[u8]) -> Result<Vec<u8>, LuksError> {
     match name {
+        "sha1" => Ok(Sha1::digest(bytes).to_vec()),
         "sha256" => Ok(Sha256::digest(bytes).to_vec()),
         "sha512" => Ok(Sha512::digest(bytes).to_vec()),
+        "ripemd160" => Ok(Ripemd160::digest(bytes).to_vec()),
         _ => Err(LuksError::Kdf),
     }
 }
@@ -121,8 +170,10 @@ fn pbkdf(
     }
     let mut out = Zeroizing::new(vec![0; len]);
     match name {
+        "sha1" => pbkdf2_hmac::<Sha1>(key, salt, iterations, &mut out),
         "sha256" => pbkdf2_hmac::<Sha256>(key, salt, iterations, &mut out),
         "sha512" => pbkdf2_hmac::<Sha512>(key, salt, iterations, &mut out),
+        "ripemd160" => pbkdf2_hmac::<Ripemd160>(key, salt, iterations, &mut out),
         _ => return Err(LuksError::Kdf),
     };
     Ok(out)
@@ -132,8 +183,10 @@ fn equal(a: &[u8], b: &[u8]) -> bool {
 }
 fn diffuse(bytes: &mut [u8], name: &str) -> Result<(), LuksError> {
     match name {
+        "sha1" => diffuse_with::<Sha1>(bytes),
         "sha256" => diffuse_with::<Sha256>(bytes),
         "sha512" => diffuse_with::<Sha512>(bytes),
+        "ripemd160" => diffuse_with::<Ripemd160>(bytes),
         _ => return Err(LuksError::Kdf),
     }
     Ok(())
@@ -197,7 +250,7 @@ fn uuid() -> String {
     let mut bytes = random(16);
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
-    let text = hex::encode(bytes);
+    let text = crate::hex::encode(&bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &text[..8],
@@ -217,8 +270,16 @@ fn slot_area(header: &[u8], offset: u64, size: u64, payload: u64) -> Result<&[u8
     header.get(start..end).ok_or(LuksError::BadHeader)
 }
 
-pub fn luks1_create(passphrase: &[u8], alg: u8) -> Result<(Vec<u8>, LuksLoad), LuksError> {
-    luks1_create_at(passphrase, alg, DATA_OFFSET, DATA_OFFSET)
+/// Create standard LUKS1 metadata for a `stripe_period`-aligned data offset
+/// and a raw image that ends exactly at it (visible size 0).
+pub fn luks1_create(
+    passphrase: &[u8],
+    alg: u8,
+    stripe_period: u64,
+) -> Result<(Vec<u8>, LuksLoad), LuksError> {
+    let offset = data_offset(FORMAT_LUKS1, key_size(alg)?, stripe_period)
+        .map_err(|_| LuksError::BadHeader)?;
+    luks1_create_at(passphrase, alg, offset, offset)
 }
 
 /// Allocate the reserved header prefix. The caller has validated `len`
@@ -237,14 +298,16 @@ fn header_prefix(len: u64) -> Result<Vec<u8>, LuksError> {
 /// Create standard LUKS metadata with an explicitly aligned raw payload
 /// offset inside a raw image of `raw_size` bytes. The returned buffer spans
 /// the whole reserved prefix, so the offset is validated against the image
-/// before anything is allocated.
+/// and the format's keyslot area before anything is allocated.
 pub fn luks1_create_at(
     passphrase: &[u8],
     alg: u8,
     data_offset: u64,
     raw_size: u64,
 ) -> Result<(Vec<u8>, LuksLoad), LuksError> {
-    if data_offset < DATA_OFFSET
+    let key_len = key_size(alg)?;
+    let keyslots_end = luks1_keyslot_end(key_len) * 512;
+    if data_offset < keyslots_end
         || !data_offset.is_multiple_of(512)
         || data_offset > raw_size
         || u32::try_from(data_offset / 512).is_err()
@@ -252,7 +315,7 @@ pub fn luks1_create_at(
         return Err(LuksError::BadHeader);
     }
 
-    let key = random(key_size(alg)?);
+    let key = random(key_len);
     let salt = random(32);
     let digest_salt = random(32);
     let mut header = header_prefix(data_offset)?;
@@ -352,29 +415,43 @@ fn checksum_copy(header: &mut [u8], offset: usize, size: usize) {
     let checksum = Sha256::digest(&header[offset..offset + size]);
     header[offset + 448..offset + 480].copy_from_slice(&checksum);
 }
-pub fn luks2_create(passphrase: &[u8], alg: u8) -> Result<(Vec<u8>, LuksLoad), LuksError> {
-    luks2_create_at(passphrase, alg, DATA_OFFSET, DATA_OFFSET)
+/// Create standard LUKS2 metadata for a `stripe_period`-aligned data offset
+/// and a raw image that ends exactly at it (visible size 0).
+pub fn luks2_create(
+    passphrase: &[u8],
+    alg: u8,
+    stripe_period: u64,
+) -> Result<(Vec<u8>, LuksLoad), LuksError> {
+    let offset = data_offset(FORMAT_LUKS2, key_size(alg)?, stripe_period)
+        .map_err(|_| LuksError::BadHeader)?;
+    luks2_create_at(passphrase, alg, offset, offset)
 }
 
 /// Create standard LUKS metadata with an explicitly aligned raw payload
 /// offset inside a raw image of `raw_size` bytes. The returned buffer spans
 /// the whole reserved prefix, so the offset is validated against the image
-/// before anything is allocated.
+/// and the first keyslot area before anything is allocated.
 pub fn luks2_create_at(
     passphrase: &[u8],
     alg: u8,
     data_offset: u64,
     raw_size: u64,
 ) -> Result<(Vec<u8>, LuksLoad), LuksError> {
-    if data_offset < DATA_OFFSET
+    let key_len = key_size(alg)?;
+    let area_size = (key_len * STRIPES).next_multiple_of(4096) as u64;
+    let keyslots_start = 2 * HEADER_SIZE as u64;
+    if data_offset < keyslots_start + area_size
         || !data_offset.is_multiple_of(512)
         || data_offset > raw_size
         || usize::try_from(data_offset).is_err()
     {
         return Err(LuksError::BadHeader);
     }
+    // libcryptsetup's default keyslots area, clipped to the reserved prefix so
+    // an explicit smaller offset still produces a self-consistent header.
+    let keyslots_size = LUKS2_KEYSLOTS_SIZE.min(data_offset - keyslots_start);
 
-    let key = random(key_size(alg)?);
+    let key = random(key_len);
     let salt = random(32);
     let digest_salt = random(32);
     let slot_offset = 2 * HEADER_SIZE;
@@ -389,7 +466,7 @@ pub fn luks2_create_at(
         key.len(),
     )?;
     AesXts::new(&kdf, 512)?.apply(&mut area, 0, false)?;
-    let json=serde_json::json!({"keyslots":{"0":{"type":"luks2","key_size":key.len(),"af":{"type":"luks1","stripes":STRIPES,"hash":"sha256"},"area":{"type":"raw","offset":slot_offset.to_string(),"size":area.len().to_string(),"encryption":"aes-xts-plain64","key_size":key.len()},"kdf":{"type":"argon2id","time":3,"memory":65536,"cpus":4,"salt":STANDARD.encode(&salt)}}},"tokens":{},"segments":{"0":{"type":"crypt","offset":data_offset.to_string(),"size":"dynamic","encryption":"aes-xts-plain64","iv_tweak":"0","sector_size":4096}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":ITERATIONS,"salt":STANDARD.encode(&digest_salt),"digest":STANDARD.encode(pbkdf("sha256",&key,&digest_salt,ITERATIONS,32)?) }},"config":{"json_size":(HEADER_SIZE-4096).to_string(),"keyslots_size":(data_offset as usize-2*HEADER_SIZE).to_string()}}).to_string();
+    let json=serde_json::json!({"keyslots":{"0":{"type":"luks2","key_size":key.len(),"af":{"type":"luks1","stripes":STRIPES,"hash":"sha256"},"area":{"type":"raw","offset":slot_offset.to_string(),"size":area.len().to_string(),"encryption":"aes-xts-plain64","key_size":key.len()},"kdf":{"type":"argon2id","time":3,"memory":65536,"cpus":4,"salt":STANDARD.encode(&salt)}}},"tokens":{},"segments":{"0":{"type":"crypt","offset":data_offset.to_string(),"size":"dynamic","encryption":"aes-xts-plain64","iv_tweak":"0","sector_size":4096}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":ITERATIONS,"salt":STANDARD.encode(&digest_salt),"digest":STANDARD.encode(pbkdf("sha256",&key,&digest_salt,ITERATIONS,32)?) }},"config":{"json_size":(HEADER_SIZE-4096).to_string(),"keyslots_size":keyslots_size.to_string()}}).to_string();
     if json.len() + 4096 >= HEADER_SIZE {
         return Err(LuksError::BadJson);
     }
@@ -544,7 +621,7 @@ fn unlock_luks2(
     let payload = decimal(segment, "offset")?;
     let sector_size =
         usize::try_from(number(segment, "sector_size")?).map_err(|_| LuksError::BadJson)?;
-    if !matches!(sector_size, 512 | 4096) {
+    if !sector_size_supported(sector_size) {
         return Err(LuksError::BadHeader);
     }
     let slots = value
@@ -786,48 +863,28 @@ pub fn required_header_size(header: &[u8]) -> Result<usize, LuksError> {
     }
 }
 
-/// Expanded AES key schedules, built once per key. The `aes` crate wipes
-/// each schedule on drop (feature `zeroize`).
-/// Boxed: the schedules differ by kilobytes (AES-NI vs soft backends).
-enum Schedule {
-    Aes128(Box<Keys<Aes128>>),
-    Aes256(Box<Keys<Aes256>>),
+/// AES-XTS for one volume key (see [`AesXts`]).
+///
+/// Emitted once for an AES-256-XTS key whose halves are equal: AWS-LC's XTS cipher refuses such a
+/// key, so `xts` serves it with its RustCrypto reference.
+const EQUAL_HALVES_WARNING: &str = "WARNING luks: AES-256-XTS volume key halves are equal, \
+     using the RustCrypto reference (AWS-LC's XTS cipher refuses equal key halves)";
+
+/// A LUKS data-unit ("sector") size: 512..=4096 bytes, a power of two.
+/// libcryptsetup accepts these for the LUKS2 crypt segment; LUKS1 is fixed at
+/// 512.
+pub fn sector_size_supported(sector_size: usize) -> bool {
+    (512..=MAX_SECTOR_SIZE).contains(&sector_size) && sector_size.is_power_of_two()
 }
 
-/// XTS area cipher plus the two block ciphers for partial-unit transforms.
-struct Keys<C> {
-    area: Xts128<C>,
-    data: C,
-    tweak: C,
-}
-
-impl Schedule {
-    fn new(key: &[u8]) -> Result<Self, LuksError> {
-        match key.len() {
-            32 => {
-                let (k1, k2) = key.split_at(16);
-                Ok(Self::Aes128(Box::new(Keys {
-                    area: Xts128::new(cipher_key(k1)?, cipher_key(k2)?),
-                    data: cipher_key(k1)?,
-                    tweak: cipher_key(k2)?,
-                })))
-            }
-            64 => {
-                let (k1, k2) = key.split_at(32);
-                Ok(Self::Aes256(Box::new(Keys {
-                    area: Xts128::new(cipher_key(k1)?, cipher_key(k2)?),
-                    data: cipher_key(k1)?,
-                    tweak: cipher_key(k2)?,
-                })))
-            }
-            _ => Err(LuksError::BadKeySize),
-        }
-    }
-}
-
+/// AES-XTS for LUKS keyslot areas and image data.
+///
+/// The `xts` crate serves it: AES-256-XTS through AWS-LC's `EVP_aes_256_xts`, and AES-128-XTS (and
+/// an AES-256 key whose halves are equal) through its RustCrypto `aes` + `xts-mode` reference. A
+/// shared instance is safe for every I/O thread of an image.
 pub struct AesXts {
     key: Zeroizing<Vec<u8>>,
-    schedule: Schedule,
+    xts: Xts,
     sector_size: usize,
 }
 
@@ -846,15 +903,23 @@ impl std::fmt::Debug for AesXts {
 }
 
 impl AesXts {
-    /// Build a cryptor from a 32- or 64-byte volume key and the LUKS sector
-    /// size (512 for LUKS1, 4096 for LUKS2). The AES key schedules are
+    /// Build a cryptor from a 32- or 64-byte volume key and the LUKS data-unit
+    /// size (512 for LUKS1, the LUKS2 `sector_size`). The AES key schedules are
     /// expanded here once, not per operation.
     pub fn new(volume_key: &[u8], sector_size: usize) -> Result<Self, LuksError> {
-        if !matches!(sector_size, 512 | 4096) {
+        if !sector_size_supported(sector_size) {
             return Err(LuksError::BadHeader);
         }
+        if matches!(volume_key.len(), 32 | 64)
+            && equal(
+                &volume_key[..volume_key.len() / 2],
+                &volume_key[volume_key.len() / 2..],
+            )
+        {
+            diag::diag!("{EQUAL_HALVES_WARNING}");
+        }
         Ok(Self {
-            schedule: Schedule::new(volume_key)?,
+            xts: Xts::new(volume_key).map_err(|_| LuksError::BadKeySize)?,
             key: Zeroizing::new(volume_key.to_vec()),
             sector_size,
         })
@@ -880,33 +945,20 @@ impl AesXts {
         if !data.len().is_multiple_of(self.sector_size) {
             return Err(LuksError::BadKeySize);
         }
-        // LUKS `xts-plain64` convention: the 64-bit sector number is stored
-        // little-endian in the first 8 bytes of the 16-byte initial tweak, the
-        // rest is zero (the reference `BlockCrypto` builds the IV exactly
-        // this way).
-        let get_tweak = |i: u128| {
-            let mut b = [0u8; 16];
-            let number = sector as u128 + (i - sector as u128) * (self.sector_size / 512) as u128;
-            b[..8].copy_from_slice(&(number as u64).to_le_bytes());
-            Array(b)
-        };
-        match &self.schedule {
-            Schedule::Aes128(keys) => {
-                let area = &keys.area;
-                if decrypt {
-                    area.decrypt_area(data, self.sector_size, sector as u128, get_tweak);
-                } else {
-                    area.encrypt_area(data, self.sector_size, sector as u128, get_tweak);
-                }
-            }
-            Schedule::Aes256(keys) => {
-                let area = &keys.area;
-                if decrypt {
-                    area.decrypt_area(data, self.sector_size, sector as u128, get_tweak);
-                } else {
-                    area.encrypt_area(data, self.sector_size, sector as u128, get_tweak);
-                }
-            }
+        // LUKS `xts-plain64` convention: the tweak of a data unit is the number
+        // of the 512-byte sector it starts at, stored little-endian in the first
+        // 8 bytes of the 16-byte initial tweak, the rest zero. A data unit of
+        // `sector_size` bytes therefore advances the tweak by `sector_size / 512`
+        // per unit.
+        let stride = (self.sector_size / 512) as u128;
+        for (index, unit) in data.chunks_exact_mut(self.sector_size).enumerate() {
+            let tweak = u128::from(sector) + index as u128 * stride;
+            let result = if decrypt {
+                self.xts.decrypt_sector(unit, tweak)
+            } else {
+                self.xts.encrypt_sector(unit, tweak)
+            };
+            result.map_err(|_| LuksError::BadKeySize)?;
         }
         Ok(())
     }
@@ -930,77 +982,25 @@ impl AesXts {
         {
             return self.apply(data, offset / 512, decrypt);
         }
-        match &self.schedule {
-            Schedule::Aes128(keys) => apply_xts_blocks(
-                &keys.data,
-                &keys.tweak,
-                self.sector_size,
-                data,
-                offset,
-                decrypt,
-            ),
-            Schedule::Aes256(keys) => apply_xts_blocks(
-                &keys.data,
-                &keys.tweak,
-                self.sector_size,
-                data,
-                offset,
-                decrypt,
-            ),
+        let unit = self.sector_size;
+        let mut at = offset;
+        let mut cursor = 0;
+        while cursor < data.len() {
+            let within = (at % unit as u64) as usize;
+            let span = (unit - within).min(data.len() - cursor);
+            let tweak = u128::from(at / unit as u64) * (unit as u128 / 512);
+            self.xts
+                .crypt_blocks(
+                    &mut data[cursor..cursor + span],
+                    tweak,
+                    within / 16,
+                    decrypt,
+                )
+                .map_err(|_| LuksError::BadKeySize)?;
+            cursor += span;
+            at += span as u64;
         }
         Ok(())
-    }
-}
-
-/// Expand an AES key in place from the wiped key buffer; the `aes` crate
-/// wipes the expanded schedule on drop (feature `zeroize`).
-fn cipher_key<C: KeyInit>(key: &[u8]) -> Result<C, LuksError> {
-    C::new_from_slice(key).map_err(|_| LuksError::BadKeySize)
-}
-
-fn apply_xts_blocks<C: BlockSizeUser<BlockSize = U16> + BlockCipherEncrypt + BlockCipherDecrypt>(
-    data_cipher: &C,
-    tweak_cipher: &C,
-    unit: usize,
-    data: &mut [u8],
-    offset: u64,
-    decrypt: bool,
-) {
-    let mut at = offset;
-    let mut cursor = 0;
-    while cursor < data.len() {
-        let within = (at % unit as u64) as usize;
-        let span = (unit - within).min(data.len() - cursor);
-        let mut tweak: Array<u8, U16> = Array([0u8; 16]);
-        tweak.0[..8].copy_from_slice(&(at / unit as u64 * (unit as u64 / 512)).to_le_bytes());
-        tweak_cipher.encrypt_block(&mut tweak);
-        let advance = |tweak: &mut Array<u8, U16>| {
-            let value = u128::from_le_bytes(tweak.0);
-            tweak.0 = ((value << 1) ^ if value >> 127 != 0 { 0x87 } else { 0 }).to_le_bytes();
-        };
-        for _ in 0..within / 16 {
-            advance(&mut tweak);
-        }
-        let mut block_start = cursor;
-        while block_start < cursor + span {
-            let block =
-                Array::slice_as_mut_array(&mut data[block_start..block_start + 16]).unwrap();
-            for i in 0..16 {
-                block[i] ^= tweak[i];
-            }
-            if decrypt {
-                data_cipher.decrypt_block(block);
-            } else {
-                data_cipher.encrypt_block(block);
-            }
-            for i in 0..16 {
-                block[i] ^= tweak[i];
-            }
-            advance(&mut tweak);
-            block_start += 16;
-        }
-        cursor += span;
-        at += span as u64;
     }
 }
 
@@ -1133,12 +1133,344 @@ impl Cryptor {
 mod tests {
     use super::*;
 
+    /// Default RBD layout period: a 4 MiB object, one stripe.
+    const PERIOD: u64 = 4 << 20;
+    /// The fixed data offset older builds wrote for every image.
+    const LEGACY_OFFSET: u64 = 8 << 20;
+
+    /// A 64-byte AES-256-XTS key with independent halves, which AWS-LC keys directly.
+    fn key256() -> [u8; 64] {
+        let mut key = [7u8; 64];
+        key[32..].fill(9);
+        key
+    }
+
+    /// The data offset a default layout produces for one format/algorithm.
+    fn default_offset(format: u8, alg: u8) -> u64 {
+        data_offset(format, key_size(alg).unwrap(), PERIOD).unwrap()
+    }
+
+    /// Spec "Data offset and minimum size (stock v21.2.0)" vector table.
+    #[test]
+    fn data_offset_matches_the_pinned_vector_table() {
+        for (period, luks1, luks2) in [
+            (4 << 20, 4 << 20, 16 << 20),
+            (8 << 20, 8 << 20, 16 << 20),
+            (1 << 20, 2 << 20, 16 << 20),
+            (16 << 20, 16 << 20, 16 << 20),
+            (64 << 20, 64 << 20, 64 << 20),
+        ] {
+            for key in [32, 64] {
+                assert_eq!(
+                    data_offset(FORMAT_LUKS1, key, period),
+                    Ok(luks1),
+                    "LUKS1, {key}-byte key, period {period}"
+                );
+                assert_eq!(
+                    data_offset(FORMAT_LUKS2, key, period),
+                    Ok(luks2),
+                    "LUKS2, {key}-byte key, period {period}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn data_offset_rejects_invalid_geometry() {
+        assert_eq!(data_offset(FORMAT_LUKS1, 32, 0), Err(-libc::EINVAL));
+        // A period that is not a whole number of 512-byte sectors.
+        assert_eq!(
+            data_offset(FORMAT_LUKS2, 32, (3 << 20) + 256),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(data_offset(FORMAT_LUKS1, 48, PERIOD), Err(-libc::EINVAL));
+        assert_eq!(data_offset(9, 32, PERIOD), Err(-libc::EINVAL));
+        // The largest representable period rounds to itself and stays inside
+        // a u64; only a period below the format's header rounds it up.
+        let huge = u64::MAX / 512 * 512;
+        assert_eq!(data_offset(FORMAT_LUKS1, 32, huge), Ok(huge));
+        assert_eq!(data_offset(FORMAT_LUKS2, 32, huge), Ok(huge));
+    }
+
+    /// The LUKS1 anti-forensic split with an explicit hash, built
+    /// independently of the loader's name dispatch (`af_split` hardcodes the
+    /// encoder's sha256).
+    fn af_split_with<D: Digest>(key: &[u8], stripes: usize) -> Vec<u8> {
+        let len = key.len() * stripes;
+        let mut out = vec![0u8; len];
+        rand::rng().fill_bytes(&mut out[..len]);
+        let mut accumulator = vec![0u8; key.len()];
+        for stripe in out[..key.len() * (stripes - 1)].chunks_exact(key.len()) {
+            for (a, b) in accumulator.iter_mut().zip(stripe) {
+                *a ^= b;
+            }
+            diffuse_with::<D>(&mut accumulator);
+        }
+        for (dst, (a, b)) in out[key.len() * (stripes - 1)..]
+            .iter_mut()
+            .zip(accumulator.iter().zip(key))
+        {
+            *dst = a ^ b;
+        }
+        out
+    }
+
+    /// A LUKS1 header whose hash field is `sha1`, as `cryptsetup luksFormat
+    /// --type luks1` wrote it before the 1.7 default changed to sha256. The
+    /// slot key derivations use the hash primitives directly, so a wrong name
+    /// dispatch in the loader fails this vector.
+    fn luks1_sha1_header(passphrase: &[u8]) -> (Vec<u8>, Vec<u8>, u64) {
+        const KEY_LEN: usize = 32;
+        const SLOT_OFFSET: u64 = 4096;
+        let data_offset = default_offset(FORMAT_LUKS1, ALG_AES128);
+        let key = random(KEY_LEN);
+        let salt = random(32);
+        let digest_salt = random(32);
+        let slot_key = Zeroizing::new({
+            let mut out = vec![0; KEY_LEN];
+            pbkdf2_hmac::<Sha1>(passphrase, &salt, 1000, &mut out);
+            out
+        });
+        let mut material = Zeroizing::new(af_split_with::<Sha1>(&key, STRIPES));
+        AesXts::new(&slot_key, 512)
+            .unwrap()
+            .apply(&mut material, 0, false)
+            .unwrap();
+        let mut header = header_prefix(data_offset).unwrap();
+        header[..6].copy_from_slice(MAGIC);
+        header[6..8].copy_from_slice(&1u16.to_be_bytes());
+        put_field(&mut header, 8, "aes");
+        put_field(&mut header, 40, "xts-plain64");
+        put_field(&mut header, 72, "sha1");
+        header[104..108].copy_from_slice(&((data_offset / 512) as u32).to_be_bytes());
+        header[108..112].copy_from_slice(&(KEY_LEN as u32).to_be_bytes());
+        {
+            let mut digest = vec![0; 20];
+            pbkdf2_hmac::<Sha1>(&key, &digest_salt, 1000, &mut digest);
+            header[112..132].copy_from_slice(&digest);
+        }
+        header[132..164].copy_from_slice(&digest_salt);
+        header[164..168].copy_from_slice(&1000u32.to_be_bytes());
+        put_field(&mut header, 168, &uuid());
+        let slot = 208;
+        header[slot..slot + 4].copy_from_slice(&0x00ac71f3u32.to_be_bytes());
+        header[slot + 4..slot + 8].copy_from_slice(&1000u32.to_be_bytes());
+        header[slot + 8..slot + 40].copy_from_slice(&salt);
+        header[slot + 40..slot + 44].copy_from_slice(&((SLOT_OFFSET / 512) as u32).to_be_bytes());
+        header[slot + 44..slot + 48].copy_from_slice(&(STRIPES as u32).to_be_bytes());
+        let start = SLOT_OFFSET as usize;
+        header[start..start + material.len()].copy_from_slice(&material);
+        (header, key.to_vec(), data_offset)
+    }
+
+    /// LUKS2 metadata with an explicit crypt-segment data unit size, built by
+    /// rewriting the created header's same-length `sector_size` field and
+    /// re-signing both copies.
+    fn luks2_sector_size(sector_size: u16, passphrase: &[u8]) -> Vec<u8> {
+        let (mut header, _) = luks2_create(passphrase, ALG_AES128, PERIOD).unwrap();
+        let from = b"\"sector_size\":4096".to_vec();
+        let to = format!("\"sector_size\":{sector_size:04}").into_bytes();
+        let mut patched = 0;
+        let mut at = 0;
+        while let Some(found) = header[at..]
+            .windows(from.len())
+            .position(|window| window == from)
+        {
+            let start = at + found;
+            header[start..start + to.len()].copy_from_slice(&to);
+            at = start + to.len();
+            patched += 1;
+        }
+        assert_eq!(patched, 2, "one segment in both metadata copies");
+        checksum_copy(&mut header, 0, HEADER_SIZE);
+        checksum_copy(&mut header, HEADER_SIZE, HEADER_SIZE);
+        header
+    }
+
+    /// RBDIO-13: a LUKS1 header with the pre-1.7 sha1 hash unlocks, and a
+    /// LUKS2 header with a 1024/2048-byte data unit loads and turns one unit
+    /// into the ciphertext that unit size defines.
+    #[test]
+    fn luks1_sha1_and_luks2_wide_sector_headers_unlock() {
+        let (header, key, data_offset) = luks1_sha1_header(b"sha1-pass");
+        let load = luks1_parse(&header, b"sha1-pass").unwrap();
+        assert_eq!(&*load.volume_key, &key[..]);
+        assert_eq!(load.data_offset, data_offset);
+        assert_eq!(load.sector_size, 512);
+        assert_eq!(
+            luks1_parse(&header, b"wrong"),
+            Err(LuksError::WrongPassphrase)
+        );
+
+        for sector_size in [1024u16, 2048, 4096] {
+            let header = luks2_sector_size(sector_size, b"wide-pass");
+            let load = luks2_parse(&header, b"wide-pass").unwrap();
+            assert_eq!(load.sector_size, usize::from(sector_size));
+            let cryptor = AesXts::new(&load.volume_key, load.sector_size).unwrap();
+            let plaintext = vec![0x5au8; load.sector_size];
+            let mut unit = plaintext.clone();
+            cryptor.apply(&mut unit, 3, false).unwrap();
+            assert_ne!(unit, plaintext, "ciphertext for {sector_size}");
+            cryptor.apply(&mut unit, 3, true).unwrap();
+            assert_eq!(unit, plaintext, "round trip for {sector_size}");
+        }
+    }
+
+    /// The supported data unit sizes are 512..=4096 powers of two; other
+    /// widths keep refusing like the pinned reference.
+    #[test]
+    fn data_unit_sizes_outside_the_cryptsetup_range_are_refused() {
+        for supported in [512, 1024, 2048, 4096] {
+            assert!(sector_size_supported(supported));
+            assert!(AesXts::new(&[1u8; 32], supported).is_ok());
+        }
+        for unsupported in [0, 256, 768, 8192, 65536] {
+            assert!(!sector_size_supported(unsupported));
+            assert!(matches!(
+                AesXts::new(&[1u8; 32], unsupported),
+                Err(LuksError::BadHeader)
+            ));
+        }
+    }
+
+    /// The loader's hash dispatch covers the hashes libcryptsetup accepts for
+    /// a LUKS1/LUKS2 header field.
+    #[test]
+    fn hash_and_pbkdf_dispatch_cover_libcryptsetup_hashes() {
+        let sha1 = hash("sha1", b"abc").unwrap();
+        assert_eq!(
+            crate::hex::encode(&sha1),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        let ripemd = hash("ripemd160", b"abc").unwrap();
+        assert_eq!(
+            crate::hex::encode(&ripemd),
+            "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+        );
+        // RFC 6070 PBKDF2-HMAC-SHA1 vector (c = 2, dkLen = 20).
+        assert_eq!(
+            crate::hex::encode(&pbkdf("sha1", b"password", b"salt", 2, 20).unwrap()),
+            "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
+        );
+        assert!(pbkdf("ripemd160", b"password", b"salt", 2, 20).is_ok());
+        assert_eq!(hash("md5", b"abc"), Err(LuksError::Kdf));
+        assert_eq!(pbkdf("md5", b"k", b"s", 1, 20), Err(LuksError::Kdf));
+        assert_eq!(diffuse(&mut [0u8; 64], "md5"), Err(LuksError::Kdf));
+        for name in ["sha1", "sha256", "sha512", "ripemd160"] {
+            let mut bytes = [0u8; 64];
+            diffuse(&mut bytes, name).unwrap();
+            assert_ne!(bytes, [0u8; 64], "diffuse {name}");
+        }
+    }
+
+    /// The LUKS1 encoder already lays the eight keyslot areas out like
+    /// libcryptsetup; the payload offset must cover the last one.
+    #[test]
+    fn luks1_header_carries_the_computed_payload_offset_and_keyslots() {
+        for (alg, offsets) in [
+            (ALG_AES128, [8u32, 264, 520, 776, 1032, 1288, 1544, 1800]),
+            (ALG_AES256, [8, 512, 1016, 1520, 2024, 2528, 3032, 3536]),
+        ] {
+            for period in [4 << 20, 64 << 20] {
+                let offset = data_offset(FORMAT_LUKS1, key_size(alg).unwrap(), period).unwrap();
+                let (header, load) = luks1_create_at(b"passphrase", alg, offset, offset).unwrap();
+                assert_eq!(be32(&header, 104).unwrap() as u64 * 512, offset);
+                for (slot, expected) in offsets.iter().enumerate() {
+                    assert_eq!(
+                        be32(&header, 208 + slot * 48 + 40).unwrap(),
+                        *expected,
+                        "slot {slot}, period {period}"
+                    );
+                }
+                assert!(offset / 512 >= luks1_keyslot_end(key_size(alg).unwrap()));
+                assert_eq!(load.data_offset, offset);
+                assert_eq!(
+                    luks1_parse(&header, b"passphrase").unwrap().data_offset,
+                    offset
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn luks2_header_carries_the_computed_segment_offset_and_areas() {
+        for alg in [ALG_AES128, ALG_AES256] {
+            for period in [4 << 20, 64 << 20] {
+                let key = key_size(alg).unwrap();
+                let offset = data_offset(FORMAT_LUKS2, key, period).unwrap();
+                let (header, load) = luks2_create_at(b"passphrase", alg, offset, offset).unwrap();
+                for copy in [0, HEADER_SIZE] {
+                    assert_eq!(be64(&header, copy + 8).unwrap(), HEADER_SIZE as u64);
+                }
+                let end = header[4096..].iter().position(|byte| *byte == 0).unwrap() + 4096;
+                let json: serde_json::Value = serde_json::from_slice(&header[4096..end]).unwrap();
+                assert_eq!(
+                    decimal(&json["segments"]["0"], "offset").unwrap(),
+                    offset,
+                    "segment offset, period {period}"
+                );
+                assert_eq!(
+                    decimal(&json["config"], "keyslots_size").unwrap(),
+                    LUKS2_KEYSLOTS_SIZE
+                );
+                assert_eq!(
+                    decimal(&json["config"], "json_size").unwrap(),
+                    (HEADER_SIZE - 4096) as u64
+                );
+                let area = &json["keyslots"]["0"]["area"];
+                assert_eq!(
+                    decimal(area, "offset").unwrap(),
+                    2 * HEADER_SIZE as u64,
+                    "the keyslot area starts after both metadata copies"
+                );
+                assert_eq!(
+                    decimal(area, "size").unwrap(),
+                    (key * STRIPES).next_multiple_of(4096) as u64
+                );
+                assert_eq!(load.data_offset, offset);
+                assert_eq!(
+                    luks2_parse(&header, b"passphrase").unwrap().data_offset,
+                    offset
+                );
+            }
+        }
+    }
+
+    /// Images formatted by an older build carry a fixed 8 MiB-rounded offset
+    /// in their header; loading them must keep working.
+    #[test]
+    fn headers_with_the_old_eight_mib_offset_still_load() {
+        let (header, _) =
+            luks1_create_at(b"old", ALG_AES128, LEGACY_OFFSET, LEGACY_OFFSET).unwrap();
+        assert_eq!(
+            luks1_parse(&header, b"old").unwrap().data_offset,
+            LEGACY_OFFSET
+        );
+        assert_eq!(required_header_size(&header), Ok(LEGACY_OFFSET as usize));
+
+        let (header, _) =
+            luks2_create_at(b"old", ALG_AES128, LEGACY_OFFSET, LEGACY_OFFSET).unwrap();
+        assert_eq!(
+            luks2_parse(&header, b"old").unwrap().data_offset,
+            LEGACY_OFFSET
+        );
+        assert_eq!(required_header_size(&header), Ok(LEGACY_OFFSET as usize));
+        // The old encoder sized the keyslots area to the whole reserved
+        // prefix instead of libcryptsetup's 16 MiB default.
+        let end = header[4096..].iter().position(|byte| *byte == 0).unwrap() + 4096;
+        let json: serde_json::Value = serde_json::from_slice(&header[4096..end]).unwrap();
+        assert_eq!(
+            decimal(&json["config"], "keyslots_size").unwrap(),
+            LEGACY_OFFSET - 2 * HEADER_SIZE as u64
+        );
+    }
+
     #[test]
     fn luks2_round_trips_the_volume_key() {
-        let (header, load) = luks2_create(b"passphrase", ALG_AES256).unwrap();
+        let (header, load) = luks2_create(b"passphrase", ALG_AES256, PERIOD).unwrap();
         let parsed = luks2_parse(&header, b"passphrase").unwrap();
         assert_eq!(parsed.volume_key, load.volume_key);
-        assert_eq!(parsed.data_offset, DATA_OFFSET);
+        assert_eq!(parsed.data_offset, default_offset(FORMAT_LUKS2, ALG_AES256));
         assert_eq!(detect_format(&header), Some(FORMAT_LUKS2));
     }
 
@@ -1158,11 +1490,15 @@ mod tests {
         header[6..8].copy_from_slice(&2u16.to_be_bytes());
         for corrupt_size in [0, 32768, u64::MAX] {
             header[8..16].copy_from_slice(&corrupt_size.to_be_bytes());
-            assert_eq!(required_header_size(&header), Ok(DATA_OFFSET as usize));
+            assert_eq!(
+                required_header_size(&header),
+                Ok(LEGACY_OFFSET as usize),
+                "8 MiB is the segment offset of this header"
+            );
         }
         // A secondary outside the available prefix requires further reads.
         assert_eq!(required_header_size(&header[..4096]), Ok(32768));
-        header.resize(8 * 1024 * 1024, 0);
+        header.resize(LEGACY_OFFSET as usize, 0);
         header[off..off + 6].fill(0);
         assert_eq!(required_header_size(&header), Err(LuksError::BadHeader));
     }
@@ -1170,22 +1506,20 @@ mod tests {
     #[test]
     fn key_material_is_wiped_on_drop() {
         fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
-        let (_, load) = luks2_create(b"wipe", ALG_AES128).unwrap();
+        let (_, load) = luks2_create(b"wipe", ALG_AES128, PERIOD).unwrap();
         wiped(&load.volume_key);
         let xts = AesXts::new(&load.volume_key, 512).unwrap();
         wiped(&xts.key);
-        wiped(&cipher_key::<Aes128>(&xts.key[..16]).unwrap());
-        wiped(&cipher_key::<Aes256>(&[0; 32]).unwrap());
         wiped(&pbkdf("sha256", b"wipe", b"salt", 1, 32).unwrap());
         wiped(&af_split(&load.volume_key, 512).unwrap());
     }
 
     #[test]
     fn luks1_round_trips_the_volume_key() {
-        let (header, load) = luks1_create(b"passphrase", ALG_AES128).unwrap();
+        let (header, load) = luks1_create(b"passphrase", ALG_AES128, PERIOD).unwrap();
         let parsed = luks1_parse(&header, b"passphrase").unwrap();
         assert_eq!(parsed.volume_key, load.volume_key);
-        assert_eq!(parsed.data_offset, DATA_OFFSET);
+        assert_eq!(parsed.data_offset, default_offset(FORMAT_LUKS1, ALG_AES128));
         assert_eq!(detect_format(&header), Some(FORMAT_LUKS1));
         assert!(
             !header
@@ -1196,7 +1530,7 @@ mod tests {
 
     #[test]
     fn clone_header_magic_restores_standard_luks_checksums() {
-        let (mut header, load) = luks2_create(b"clone-key", ALG_AES128).unwrap();
+        let (mut header, load) = luks2_create(b"clone-key", ALG_AES128, PERIOD).unwrap();
         mark_clone_magic(&mut header).unwrap();
         assert_eq!(detect_format(&header), Some(FORMAT_LUKS2));
         assert_eq!(
@@ -1209,24 +1543,24 @@ mod tests {
             load.volume_key
         );
 
-        let (mut header, _) = luks1_create(b"clone-key", ALG_AES128).unwrap();
+        let (mut header, _) = luks1_create(b"clone-key", ALG_AES128, PERIOD).unwrap();
         mark_clone_magic(&mut header).unwrap();
         assert_eq!(restore_clone_magic(&mut header), Ok(true));
         assert_eq!(
             luks1_parse(&header, b"clone-key").unwrap().data_offset,
-            DATA_OFFSET
+            default_offset(FORMAT_LUKS1, ALG_AES128)
         );
     }
 
     #[test]
     fn flatten_restore_plan_names_the_magic_to_rewrite() {
-        let (mut header, _) = luks2_create(b"clone-key", ALG_AES128).unwrap();
+        let (mut header, _) = luks2_create(b"clone-key", ALG_AES128, PERIOD).unwrap();
         assert_eq!(flatten_restore_plan(&header[..16]), Ok(None));
         mark_clone_magic(&mut header).unwrap();
         let size = u64::from_be_bytes(header[8..16].try_into().unwrap());
         assert_eq!(flatten_restore_plan(&header[..16]), Ok(Some(Some(size))));
         assert_eq!(&header[size as usize..size as usize + 6], CLONE_SECONDARY);
-        let (mut header, _) = luks1_create(b"clone-key", ALG_AES128).unwrap();
+        let (mut header, _) = luks1_create(b"clone-key", ALG_AES128, PERIOD).unwrap();
         mark_clone_magic(&mut header).unwrap();
         assert_eq!(flatten_restore_plan(&header[..16]), Ok(Some(None)));
         assert_eq!(flatten_restore_plan(&[0u8; 16]), Ok(None));
@@ -1234,7 +1568,7 @@ mod tests {
 
     #[test]
     fn aes_xts_round_trips() {
-        let load = luks2_create(b"passphrase", ALG_AES256).unwrap().1;
+        let load = luks2_create(b"passphrase", ALG_AES256, PERIOD).unwrap().1;
         let xts = AesXts::new(&load.volume_key, SECTOR_SIZE as usize).unwrap();
         let mut data = vec![0u8; 4096];
         for (i, b) in data.iter_mut().enumerate() {
@@ -1249,7 +1583,7 @@ mod tests {
 
     #[test]
     fn aes_xts_sectors_differ() {
-        let load = luks2_create(b"passphrase", ALG_AES256).unwrap().1;
+        let load = luks2_create(b"passphrase", ALG_AES256, PERIOD).unwrap().1;
         let xts = AesXts::new(&load.volume_key, SECTOR_SIZE as usize).unwrap();
         let data = vec![0u8; 4096];
         let mut s0 = data.clone();
@@ -1257,6 +1591,57 @@ mod tests {
         xts.apply(&mut s0, 0, false).unwrap();
         xts.apply(&mut s1, 1, false).unwrap();
         assert_ne!(s0, s1);
+    }
+
+    /// A LUKS AES-256-XTS volume key whose halves are equal cannot be keyed by AWS-LC's XTS
+    /// cipher, so `xts` serves it with its RustCrypto reference and the transform round-trips. The
+    /// exact bytes are pinned by the fixed vector set in `tests/luks_xts_vectors.rs`.
+    #[test]
+    fn equal_halves_fall_back_to_the_reference() {
+        let key = [7u8; 64];
+        let xts = AesXts::new(&key, 4096).unwrap();
+
+        let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let mut buf = data.clone();
+        xts.apply(&mut buf, 3, false).unwrap();
+        assert_ne!(buf, data, "ciphertext must differ");
+        xts.apply(&mut buf, 3, true).unwrap();
+        assert_eq!(buf, data, "round trip");
+    }
+
+    /// A 32-byte volume key is AES-128-XTS, which AWS-LC has no cipher for: `xts` serves it with its
+    /// RustCrypto reference and it round-trips, also for a fragment inside a data unit.
+    #[test]
+    fn aes_128_keys_use_the_reference() {
+        let key: Vec<u8> = (0..32u8).collect();
+        let xts = AesXts::new(&key, 4096).unwrap();
+
+        let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let mut buf = data.clone();
+        xts.apply(&mut buf, 3, false).unwrap();
+        xts.apply(&mut buf, 3, true).unwrap();
+        assert_eq!(buf, data, "round trip");
+
+        let mut fragment = data.clone();
+        xts.apply_blocks(&mut fragment[1024..1056], 4096 + 1024, false)
+            .unwrap();
+        assert_ne!(&fragment[1024..1056], &data[1024..1056]);
+        xts.apply_blocks(&mut fragment[1024..1056], 4096 + 1024, true)
+            .unwrap();
+        assert_eq!(fragment, data, "block fragment round trip");
+    }
+
+    /// A LUKS AES-256-XTS volume key with independent halves runs on AWS-LC's own XTS cipher.
+    #[test]
+    fn independent_halves_use_aws_lc_xts() {
+        let key = key256();
+        let xts = AesXts::new(&key, 4096).unwrap();
+
+        let data: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let mut buf = data.clone();
+        xts.apply(&mut buf, 3, false).unwrap();
+        xts.apply(&mut buf, 3, true).unwrap();
+        assert_eq!(buf, data, "round trip");
     }
 
     #[test]
@@ -1269,9 +1654,9 @@ mod tests {
 
     #[test]
     fn wrong_passphrase_is_rejected() {
-        let (h2, _) = luks2_create(b"right", ALG_AES256).unwrap();
+        let (h2, _) = luks2_create(b"right", ALG_AES256, PERIOD).unwrap();
         assert_eq!(luks2_parse(&h2, b"wrong"), Err(LuksError::WrongPassphrase));
-        let (h1, _) = luks1_create(b"right", ALG_AES128).unwrap();
+        let (h1, _) = luks1_create(b"right", ALG_AES128, PERIOD).unwrap();
         assert_eq!(luks1_parse(&h1, b"wrong"), Err(LuksError::WrongPassphrase));
     }
 
@@ -1279,7 +1664,7 @@ mod tests {
     fn create_rejects_a_payload_offset_beyond_the_raw_image() {
         // A created header spans the whole reserved prefix, so an offset the
         // image cannot hold is rejected before anything is allocated.
-        for offset in [DATA_OFFSET + 512, 1 << 40, u64::MAX - 511] {
+        for offset in [(1 << 20) + 512, 1 << 40, u64::MAX - 511] {
             assert_eq!(
                 luks1_create_at(b"x", ALG_AES128, offset, 1 << 20),
                 Err(LuksError::BadHeader),
@@ -1291,6 +1676,15 @@ mod tests {
                 "LUKS2 offset {offset}"
             );
         }
+        // An offset that does not cover the keyslot area is a header error.
+        assert_eq!(
+            luks1_create_at(b"x", ALG_AES256, 0, 1 << 20),
+            Err(LuksError::BadHeader)
+        );
+        assert_eq!(
+            luks2_create_at(b"x", ALG_AES256, 0, 1 << 20),
+            Err(LuksError::BadHeader)
+        );
         // A representable offset still builds the exact reserved prefix.
         let (header, load) = luks2_create_at(b"x", ALG_AES128, 16 << 20, 16 << 20).unwrap();
         assert_eq!(header.len(), 16 << 20);
@@ -1299,16 +1693,16 @@ mod tests {
 
     #[test]
     fn raw_offset_rejects_an_unrepresentable_logical_offset() {
-        let cryptor = Cryptor::new(&[7; 64], DATA_OFFSET, 4096).unwrap();
-        assert_eq!(cryptor.raw_offset(0), Ok(DATA_OFFSET));
-        assert_eq!(cryptor.raw_offset(4096), Ok(DATA_OFFSET + 4096));
+        let cryptor = Cryptor::new(&[7; 64], PERIOD, 4096).unwrap();
+        assert_eq!(cryptor.raw_offset(0), Ok(PERIOD));
+        assert_eq!(cryptor.raw_offset(4096), Ok(PERIOD + 4096));
         assert_eq!(
             cryptor.raw_offset(u64::MAX),
             Err(LuksError::BadHeader),
             "a shifted offset that overflows must not wrap"
         );
         assert_eq!(
-            cryptor.raw_offset(u64::MAX - DATA_OFFSET),
+            cryptor.raw_offset(u64::MAX - PERIOD),
             Ok(u64::MAX),
             "the highest representable raw offset stays accepted"
         );
@@ -1316,11 +1710,11 @@ mod tests {
 
     #[test]
     fn cryptor_round_trips_across_sectors() {
-        let load = luks2_create(b"passphrase", ALG_AES256).unwrap().1;
-        let cryptor = Cryptor::new(&load.volume_key, DATA_OFFSET, SECTOR_SIZE as usize).unwrap();
-        assert_eq!(cryptor.data_offset(), DATA_OFFSET);
-        assert_eq!(cryptor.raw_offset(0), Ok(DATA_OFFSET));
-        assert_eq!(cryptor.raw_offset(4096), Ok(DATA_OFFSET + 4096));
+        let load = luks2_create(b"passphrase", ALG_AES256, PERIOD).unwrap().1;
+        let cryptor = Cryptor::new(&load.volume_key, PERIOD, SECTOR_SIZE as usize).unwrap();
+        assert_eq!(cryptor.data_offset(), PERIOD);
+        assert_eq!(cryptor.raw_offset(0), Ok(PERIOD));
+        assert_eq!(cryptor.raw_offset(4096), Ok(PERIOD + 4096));
         // Encrypt a range spanning two sectors, then decrypt it back.
         let mut data = vec![0u8; 8192];
         for (i, b) in data.iter_mut().enumerate() {
@@ -1337,7 +1731,7 @@ mod tests {
     #[test]
     fn ciphertext_does_not_depend_on_request_segmentation() {
         for sector in [512, 4096] {
-            let cryptor = Cryptor::new(&[7; 64], DATA_OFFSET, sector).unwrap();
+            let cryptor = Cryptor::new(&[7; 64], PERIOD, sector).unwrap();
             let plain = vec![23; sector * 3];
             let mut whole = plain.clone();
             cryptor.encrypt(&mut whole, sector as u64).unwrap();
@@ -1360,7 +1754,7 @@ mod tests {
     #[test]
     fn sparse_units_distinguish_holes_and_allocated_zero_ciphertext() {
         for unit in [512, 4096] {
-            let cryptor = Cryptor::new(&[7; 64], DATA_OFFSET, unit).unwrap();
+            let cryptor = Cryptor::new(&[7; 64], PERIOD, unit).unwrap();
             let plain: Vec<u8> = (0..unit).map(|i| (i % 251) as u8).collect();
             let mut stored = plain.clone();
             cryptor.encrypt(&mut stored, 0).unwrap();
@@ -1400,7 +1794,7 @@ mod tests {
 
     #[test]
     fn sparse_fragments_respect_crypto_boundaries_and_zero_ciphertext() {
-        let cryptor = Cryptor::new(&[7; 64], DATA_OFFSET, 4096).unwrap();
+        let cryptor = Cryptor::new(&[7; 64], PERIOD, 4096).unwrap();
         let offset = 3584u64;
         let mut fragment = vec![0xaau8; 1536];
         fragment[16..32].fill(0);
@@ -1425,7 +1819,7 @@ mod tests {
         for key_len in [32, 64] {
             for unit in [512, 4096] {
                 let key: Vec<u8> = (0..key_len).map(|v| v as u8).collect();
-                let cryptor = Cryptor::new(&key, DATA_OFFSET, unit).unwrap();
+                let cryptor = Cryptor::new(&key, PERIOD, unit).unwrap();
                 let original: Vec<u8> = (0..unit * 3).map(|i| (i % 251) as u8).collect();
                 let offset = unit as u64 * 5;
                 let mut reference = original.clone();
@@ -1538,7 +1932,7 @@ mod tests {
             "segments": {
                 "0": {
                     "type": "crypt",
-                    "offset": DATA_OFFSET.to_string(),
+                    "offset": PERIOD.to_string(),
                     "size": "dynamic",
                     "encryption": "aes-xts-plain64",
                     "iv_tweak": "0",
@@ -1548,7 +1942,7 @@ mod tests {
             "digests": {},
             "config": {
                 "json_size": (HEADER_SIZE - 4096).to_string(),
-                "keyslots_size": (DATA_OFFSET as usize - 2 * HEADER_SIZE).to_string(),
+                "keyslots_size": (PERIOD as usize - 2 * HEADER_SIZE).to_string(),
             }
         })
     }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -123,6 +123,10 @@ pub struct WatchLifecycle {
     /// The owner can address the target now; while false (homeless/map wait) no control operation is created.
     routable: bool,
     valid_through: Option<u64>,
+    /// Stock `last_error`: set by a failed control or a server disconnect, cleared only by a
+    /// successful RECONNECT. The registration is kept and notifications continue to arrive; a
+    /// pending error pauses pings (a failed PING only records health, the tick stops refreshing).
+    last_error: Option<WatchLifecycleError>,
     next_ping: u64,
     paused: bool,
 }
@@ -159,6 +163,7 @@ impl WatchLifecycle {
             setup_deadline: time::timer(deadline),
             routable: true,
             valid_through: None,
+            last_error: None,
             next_ping: now,
             paused: false,
         })
@@ -172,6 +177,10 @@ impl WatchLifecycle {
     /// First handoff time of last acknowledged control; excludes caller event processing.
     pub fn valid_through(&self) -> Option<u64> {
         self.valid_through
+    }
+    /// Unacknowledged watch error, as stock's `last_error`: cleared by a successful RECONNECT.
+    pub fn last_error(&self) -> Option<WatchLifecycleError> {
+        self.last_error
     }
     pub fn pending_action(&self) -> Option<WatchAction> {
         self.pending.map(|p| p.action)
@@ -200,7 +209,8 @@ impl WatchLifecycle {
         }
         self.pending.is_some()
             || !self.routable
-            || (self.state == WatchLifecycleState::Connected && (paused || now < self.next_ping))
+            || (self.state == WatchLifecycleState::Connected
+                && (paused || self.last_error.is_some() || now < self.next_ping))
     }
     pub fn next_timer(&self) -> Option<u64> {
         self.next_timer_for(self.paused)
@@ -227,8 +237,9 @@ impl WatchLifecycle {
             (self.state == WatchLifecycleState::Connected
                 && self.pending.is_none()
                 && self.routable
-                && !paused)
-                .then_some(self.next_ping),
+                && !paused
+                && self.last_error.is_none())
+            .then_some(self.next_ping),
         )
         .min()
     }
@@ -292,7 +303,9 @@ impl WatchLifecycle {
         let kind = match self.state {
             WatchLifecycleState::Registering => WatchActionKind::Register,
             WatchLifecycleState::Reconnecting => WatchActionKind::Reconnect,
-            WatchLifecycleState::Connected if !paused && now >= self.next_ping => {
+            WatchLifecycleState::Connected
+                if !paused && self.last_error.is_none() && now >= self.next_ping =>
+            {
                 WatchActionKind::Ping
             }
             _ => return None,
@@ -371,11 +384,22 @@ impl WatchLifecycle {
             return true;
         };
         if result != 0 {
-            self.fail(if matches!(result, -2 | -107) {
+            let error = if matches!(result, -2 | -107) {
                 WatchLifecycleError::Disconnected
             } else {
                 WatchLifecycleError::Remote(result)
-            });
+            };
+            // A rejected initial WATCH fails the start. Once registered, stock keeps the linger:
+            // the error is recorded, the registration and its notifies survive, and the next
+            // route/session loss (map change) reconnects; a failed control alone does not retry
+            // (a persistent rejection would otherwise spin against the OSD).
+            if p.action.kind == WatchActionKind::Register {
+                self.fail(error);
+                return true;
+            }
+            self.last_error = Some(error);
+            self.pending = None;
+            self.state = WatchLifecycleState::Connected;
             return true;
         }
         let Ok(next) = time::add_us(sent, self.timing.ping_interval_us) else {
@@ -385,7 +409,19 @@ impl WatchLifecycle {
         self.pending = None;
         self.state = WatchLifecycleState::Connected;
         self.setup_deadline = None;
-        self.valid_through = Some(sent);
+        // Stock stamps watch_valid_thru only from a successful registration or ping; a RECONNECT
+        // re-establishes the watch on the new session but does not refresh the reported age.
+        if matches!(
+            p.action.kind,
+            WatchActionKind::Register | WatchActionKind::Ping
+        ) {
+            self.valid_through = Some(sent);
+        }
+        // Stock clears last_error only through a successful reconnect; a successful PING updates
+        // its stamp but leaves an existing error in place.
+        if p.action.kind == WatchActionKind::Reconnect {
+            self.last_error = None;
+        }
         self.next_ping = next;
         true
     }
@@ -399,10 +435,18 @@ impl WatchLifecycle {
         }
         self.pending = None;
     }
+    /// Server DISCONNECT: stock records ENOTCONN and keeps the linger, reconnecting on the next map.
     pub fn disconnected(&mut self, now: u64) {
-        if self.advance(now) {
-            self.fail(WatchLifecycleError::Disconnected);
+        if !self.advance(now) {
+            return;
         }
+        self.last_error = Some(WatchLifecycleError::Disconnected);
+        self.pending = None;
+        self.state = WatchLifecycleState::Reconnecting;
+    }
+    /// Terminal owner decision: the registration cannot be sustained (registry fault, rejected policy).
+    pub fn fault(&mut self, error: WatchLifecycleError) {
+        self.fail(error);
     }
     pub fn stop(&mut self) {
         if !matches!(self.state, WatchLifecycleState::Failed(_)) {
@@ -448,6 +492,39 @@ mod tests {
         assert!(lifecycle.complete(reconnect, 0, 45_000_003));
         assert_eq!(lifecycle.state(), WatchLifecycleState::Connected);
     }
+    /// RADOS-9: only a successful registration or ping refreshes the reported confirmation time; a
+    /// reconnect restores the watch but leaves the age of the last confirmation (stock watch_valid_thru).
+    #[test]
+    fn reconnect_success_keeps_the_pre_reconnect_ping_age() {
+        let mut registry = crate::WatchRegistry::new(1, 1, 1024).unwrap();
+        let handle = registry
+            .reserve_unbound_watch(crate::Target {
+                pool: 7,
+                object: b"reconnect".to_vec(),
+                namespace: vec![],
+                locator: vec![],
+            })
+            .unwrap();
+        let mut lifecycle = WatchLifecycle::new(handle, WatchTiming::default(), 0).unwrap();
+        let register = lifecycle.poll_action(1, false).unwrap();
+        assert!(lifecycle.sent(register, 1));
+        assert!(lifecycle.complete(register, 0, 2));
+        assert_eq!(lifecycle.valid_through(), Some(1));
+        let ping = lifecycle.poll_action(5_000_003, false).unwrap();
+        assert_eq!(ping.kind(), WatchActionKind::Ping);
+        assert!(lifecycle.sent(ping, 5_000_004));
+        assert!(lifecycle.complete(ping, 0, 5_000_005));
+        let confirmed = lifecycle.valid_through();
+        assert_eq!(confirmed, Some(5_000_004));
+        lifecycle.transport_lost(6_000_000);
+        let reconnect = lifecycle.poll_action(6_000_001, false).unwrap();
+        assert_eq!(reconnect.kind(), WatchActionKind::Reconnect);
+        assert!(lifecycle.sent(reconnect, 6_000_002));
+        assert!(lifecycle.complete(reconnect, 0, 6_000_003));
+        assert_eq!(lifecycle.state(), WatchLifecycleState::Connected);
+        assert_eq!(lifecycle.valid_through(), confirmed);
+    }
+
     #[test]
     fn wide_and_unlimited_setup_keep_original_bounds_without_timer_sentinels() {
         let mut registry = crate::WatchRegistry::new(1, 1, 1024).unwrap();

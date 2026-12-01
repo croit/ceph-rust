@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Native RBD image primitives. The transport and application ABI are separate layers.
@@ -18,6 +18,7 @@ mod group_query;
 mod head_observation;
 mod head_refresh;
 mod header_query;
+mod hex;
 mod journal_append;
 mod journal_backend;
 mod journal_client;
@@ -65,9 +66,9 @@ pub use admin_request::{
     AdminRequestEvent, AdminRequests,
 };
 pub use children_query::{
-    ChildImageSpec, ChildrenReplyError, TrashEntry, child_link_input, children_list_input,
+    ChildImageSpec, ChildrenReplyError, child_link_input, children_list_input,
     decode_children_list_reply, decode_children_set_reply, decode_trash_get_reply,
-    decode_trash_list_reply, get_children_input, trash_list_input,
+    get_children_input,
 };
 pub use data_read::{
     DataLocator, PlannedRead, RawReadResult, ReadPayload, ReadResolution,
@@ -140,7 +141,7 @@ pub use legacy_header::{
     LegacyDirectoryEntry, LegacyDirectoryError, LegacyHeader, LegacyHeaderError, LegacySnapshot,
     RBD_HEADER_TEXT, RBD_MIGRATE_HEADER_TEXT, apply_tmap_commands, build_legacy_header,
     decode_legacy_directory, decode_legacy_snap_list, encode_tmap_remove, encode_tmap_set,
-    encode_tmap_set_and_remove, legacy_block_prefix, set_legacy_image_size,
+    encode_tmap_set_and_remove, legacy_block_prefix, legacy_header_magic, set_legacy_image_size,
 };
 pub use lock_takeover::{
     HolderReportError, LOCK_NAME, LockHolder, ManagedHolderError, ManagedLockHolder, Takeover,
@@ -154,7 +155,9 @@ pub use name_lookup::{
     decode_image_id_query, decode_image_name_query, image_id_query, image_name_query,
 };
 pub use object_diff::{ObjectDiff, ObjectDiffExtent};
-pub use object_map::{LoadedObjectMap, MAX_OBJECT_MAP_OBJECTS, ObjectMapDecodeError, ObjectState};
+pub use object_map::{
+    LoadedObjectMap, MAX_OBJECT_MAP_OBJECTS, ObjectMapDecodeError, ObjectMapDiff, ObjectState,
+};
 pub use object_map_rebuild::ObjectMapRebuild;
 pub use parent_query::{
     ParentSpec, decode_parent_completion, decode_parent_overlap_completion,

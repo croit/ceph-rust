@@ -39,7 +39,13 @@ fn plain(r: &Report, color: bool) -> String {
     for s in &r.sections {
         let _ = writeln!(o, "\n== {} ==", s.name);
         for c in &s.checks {
-            let _ = writeln!(o, "{} {}: {}", tag(c.status, color), c.title, c.value);
+            // a check whose whole finding is its title (no measured value) has no value separator
+            let head = if c.value.is_empty() {
+                c.title.clone()
+            } else {
+                format!("{}: {}", c.title, c.value)
+            };
+            let _ = writeln!(o, "{} {head}", tag(c.status, color));
             if !c.why.is_empty() {
                 let _ = writeln!(o, "     why: {}", c.why);
             }

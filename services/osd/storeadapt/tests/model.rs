@@ -29,7 +29,7 @@ fn run(seed: u64, shards: u32, ntxn: usize, remount_every: usize) {
             ops: vec![StoreOp::CreatePg],
         };
         mem.submit(s, &t);
-        ad.submit(s, &t);
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     }
     for i in 0..ntxn {
         let pi = r.below(3) as usize;
@@ -65,6 +65,7 @@ fn run(seed: u64, shards: u32, ntxn: usize, remount_every: usize) {
                     t.push(StoreOp::LogTrim {
                         to,
                         dups_from: from,
+                        skipped: None,
                         tail_up: r.pct(50),
                     });
                 }
@@ -139,11 +140,11 @@ fn run(seed: u64, shards: u32, ntxn: usize, remount_every: usize) {
             }
             91..=92 => {
                 // delete the PG and recreate it
-                t.push(StoreOp::RemovePg);
+                t.push(StoreOp::RemovePg { pool_gone: false });
                 exist[pi].clear();
                 g.ver = 0;
                 mem.submit(s, &t);
-                ad.submit(s, &t);
+                ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
                 assert_same(&mem, &ad, s, "after removal");
                 assert!(mem.load_pg(s).is_none() && ad.load_pg(s).is_none());
                 assert_eq!(ad.list_pgs().contains(&s), false);
@@ -158,7 +159,7 @@ fn run(seed: u64, shards: u32, ntxn: usize, remount_every: usize) {
             }
         }
         mem.submit(s, &t);
-        ad.submit(s, &t);
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
         if i % 7 == 6 || i + 1 == ntxn {
             for (k, p) in pgs.iter().enumerate() {
                 assert_same(&mem, &ad, *p, &format!("seed {seed} txn {i} pg {k}"));
@@ -167,7 +168,7 @@ fn run(seed: u64, shards: u32, ntxn: usize, remount_every: usize) {
             assert_eq!(mem.list_pgs(), ad.list_pgs());
         }
         if remount_every > 0 && i % remount_every == remount_every - 1 {
-            ad.with_store(|st| st.checkpoint().unwrap());
+            ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()).unwrap());
             let img = disk.image();
             drop(ad);
             let (d, a) = open(&img, &sim, &store::obj::StoreCfg::default());
@@ -210,7 +211,7 @@ fn adapter_matches_memstore_omap_lsm() {
 }
 
 #[test]
-#[ignore = "soak"]
+#[ignore = "T4: soak"]
 fn adapter_matches_memstore_soak() {
     for seed in 100..130 {
         run(seed, if seed % 2 == 0 { 4 } else { 1 }, 500, 120);
@@ -218,7 +219,7 @@ fn adapter_matches_memstore_soak() {
 }
 
 /// Review 2026-11-03 #10: a mutation of a PG the store does not hold is dropped (counted like `MemStore`) and fails the
-/// store: the synchronous form reports it through `failure()`, never as applied.
+/// store: the store reports it through `failure()` once the write's ack is polled, never as applied.
 #[test]
 fn orphan_writes_fail_the_store() {
     let s = spg(1, 0);
@@ -228,17 +229,21 @@ fn orphan_writes_fail_the_store() {
     let (_d, mut ad, _) = new_adapter(32, 1, 1);
     let mut mem = MemStore::new();
     mem.submit(s, &epoch(7));
-    ad.submit(s, &epoch(7));
+    // the daemon's path: the orphan write is refused when its txn is built and fails the store, the ack poll reaps it
+    let _ = ad.queue(s, &epoch(7), 1);
+    ad.poll_store(&mut Vec::new());
     assert_eq!(ad.orphan_writes.get(), mem.orphan_writes);
     assert!(ad.load_pg(s).is_none());
     assert!(ad.failure().is_some(), "orphan write applied silently");
     // create -> remove -> late write must not resurrect it
     let (_d, mut ad, _) = new_adapter(32, 1, 2);
-    for t in [StoreOp::CreatePg, StoreOp::RemovePg] {
-        ad.submit(s, &StoreTxn { ops: vec![t] });
+    for t in [StoreOp::CreatePg, StoreOp::RemovePg { pool_gone: false }] {
+        ad.try_submit(&store::Mounting::for_tests(), s, &StoreTxn { ops: vec![t] })
+            .unwrap();
     }
     assert!(ad.failure().is_none());
-    ad.submit(s, &epoch(9));
+    let _ = ad.queue(s, &epoch(9), 2);
+    ad.poll_store(&mut Vec::new());
     assert!(ad.load_pg(s).is_none());
     assert!(ad.list_pgs().is_empty());
     assert!(ad.failure().is_some(), "late write applied silently");
@@ -254,7 +259,11 @@ fn orphan_writes_fail_the_store() {
         },
     ] {
         let (_d, ad, _) = new_adapter(32, 1, 3);
-        let r = ad.try_submit(s, &StoreTxn { ops: vec![op] });
+        let r = ad.try_submit(
+            &store::Mounting::for_tests(),
+            s,
+            &StoreTxn { ops: vec![op] },
+        );
         assert!(r.is_err(), "structural op on a missing PG: {r:?}");
         assert_eq!(ad.orphan_writes.get(), 1);
     }
@@ -263,27 +272,29 @@ fn orphan_writes_fail_the_store() {
 #[test]
 #[should_panic(expected = "epoch")]
 fn comparison_is_not_vacuous_meta() {
-    let (_d, mut ad, _) = new_adapter(32, 1, 1);
+    let (_d, ad, _) = new_adapter(32, 1, 1);
     let mut mem = MemStore::new();
     let s = spg(1, 0);
     let t = StoreTxn {
         ops: vec![StoreOp::CreatePg],
     };
     mem.submit(s, &t);
-    ad.submit(s, &t);
-    ad.submit(
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
+    ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::PutEpoch(3)],
         },
-    );
+    )
+    .unwrap();
     assert_same(&mem, &ad, s, "x");
 }
 
 #[test]
 fn model_exercises_enough() {
     // a fixed run must end with a populated PG: objects, omap, log entries, missing items
-    let (_d, mut ad, _) = new_adapter(64, 1, 5);
+    let (_d, ad, _) = new_adapter(64, 1, 5);
     let mut mem = MemStore::new();
     let s = spg(1, 0);
     let mut g = PgGen::new(s, 5);
@@ -292,7 +303,7 @@ fn model_exercises_enough() {
         ops: vec![StoreOp::CreatePg],
     };
     mem.submit(s, &t);
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     for _ in 0..60 {
         let mut t = StoreTxn::default();
         let e = g.entry(LogOp::MODIFY);
@@ -304,7 +315,7 @@ fn model_exercises_enough() {
         });
         t.push(StoreOp::Missing(g.missing_items()));
         mem.submit(s, &t);
-        ad.submit(s, &t);
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     }
     let objs = ad.objects(s);
     assert!(objs.len() >= 5, "{} objects", objs.len());

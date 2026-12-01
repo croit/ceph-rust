@@ -121,7 +121,6 @@ modprobe uio_pci_generic
 
 Set `flashstore_driver = uio_pci_generic` in the OSD configuration. `croit-flashstore-prep` then binds the controller to uio instead of vfio. Device addresses are physical, and there is no DMA isolation. Use this only in the lab.
 
-
 ## 6. Emulated NVMe
 
 Without a physical controller, QEMU can emulate one (`-device nvme`). Emulated controllers are not a production configuration.

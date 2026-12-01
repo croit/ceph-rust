@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -35,7 +35,7 @@ use cephx::{
     CryptoKey,
     modes::{AUTH_CEPHX, AUTH_NONE, CON_MODE_CRC, CON_MODE_SECURE},
 };
-use denc::types::{EntityAddrVec, Uuid};
+use denc::types::{EntityAddrVec, Time, Uuid};
 use monc::{IoCmd, MonClient, MonEvent};
 use osdmap::OsdMap;
 use std::{collections::VecDeque, time::Duration};
@@ -48,7 +48,20 @@ pub enum MessengerMode {
     PreferCrc,
 }
 impl MessengerMode {
-    pub(crate) fn modes(self) -> Vec<u32> {
+    /// The mode of one `ms_*_mode` option value (`crc`, `secure`, `crc secure`,
+    /// `secure crc`; words separated by whitespace), `None` for any other text.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["crc"] => Some(Self::Crc),
+            ["secure"] => Some(Self::Secure),
+            ["crc", "secure"] => Some(Self::PreferCrc),
+            ["secure", "crc"] => Some(Self::PreferSecure),
+            _ => None,
+        }
+    }
+    /// Ceph connection modes this policy offers, in preference order (the
+    /// `CON_MODE_CRC` / `CON_MODE_SECURE` values of `cephx::modes`).
+    pub fn modes(self) -> Vec<u32> {
         match self {
             Self::Crc => vec![CON_MODE_CRC],
             Self::Secure => vec![CON_MODE_SECURE],
@@ -56,7 +69,9 @@ impl MessengerMode {
             Self::PreferCrc => vec![CON_MODE_CRC, CON_MODE_SECURE],
         }
     }
-    pub(crate) fn accepts(self, mode: u32) -> bool {
+    /// Whether this policy accepts a connection that negotiated `mode`, the
+    /// same rule the offering side applies to its own list.
+    pub fn accepts(self, mode: u32) -> bool {
         match self {
             Self::Crc => mode == CON_MODE_CRC,
             Self::Secure => mode == CON_MODE_SECURE,
@@ -360,7 +375,7 @@ impl Bootstrap {
         if config.expected_fsid == Some(Uuid::default()) {
             return Err(BootstrapError::InvalidFsid);
         }
-        if config.wall_origin_unix > u64::from(u32::MAX) {
+        if i64::try_from(config.wall_origin_unix).is_err() {
             return Err(BootstrapError::InvalidClock);
         }
         let methods = auth.methods;
@@ -436,7 +451,7 @@ impl Bootstrap {
         mode: MessengerMode,
         wall_origin_unix: u64,
     ) -> Result<Self, BootstrapError> {
-        if wall_origin_unix > u64::from(u32::MAX) {
+        if i64::try_from(wall_origin_unix).is_err() {
             return Err(BootstrapError::InvalidClock);
         }
         Ok(Self {
@@ -608,6 +623,10 @@ impl Bootstrap {
     pub fn has_monitor_session(&self) -> bool {
         self.monitor.is_some()
     }
+    /// The published view this follower owner follows ([`Self::new_follower`]); `None` for a leader.
+    pub fn followed_view(&self) -> Option<&std::sync::Arc<crate::ViewCell>> {
+        self.follower.as_ref().map(|f| &f.cell)
+    }
     pub fn identity(&self) -> Option<u64> {
         self.identity
     }
@@ -630,6 +649,23 @@ impl Bootstrap {
             return f.map_generation;
         }
         self.monitor.as_ref().map_or(0, |m| m.osdmap_generation())
+    }
+    /// An MOSDMap an OSD sent on one of this owner's sessions ([`MonClient::on_peer_osdmap`]). A follower has no
+    /// monitor client and ignores it: its leader's map reaches it through the published view. Nothing is lost by
+    /// that: a leader with a one-time OSDMap subscription ([`Self::configure_daemon_monitor`], the MDS) serves every
+    /// OSD session itself (its hub assigns all OSDs to the leader), so OSD-shared maps reach the leader directly;
+    /// followers that own OSD sessions (sharded librados owners, a sole view) follow a leader with a continuous
+    /// OSDMap subscription, which receives every newer epoch from the monitor anyway.
+    /// The installed map takes the same path as one from the monitor: map barriers progress and
+    /// the leader publishes it to its followers at once (their requests ride its sessions and were dropped too).
+    pub fn on_peer_osdmap(&mut self, m: messages::MOSDMap) {
+        if self.follower.is_some() || self.state == BootstrapState::New {
+            return;
+        }
+        if let Some(monitor) = self.monitor.as_mut() {
+            monitor.on_peer_osdmap(m);
+            self.advance();
+        }
     }
     /// Follow `pg` of a request sent with map `epoch` through every applied map epoch (interval resend rule).
     pub fn track_pg(&mut self, pg: denc::types::PgT, epoch: u32) {
@@ -784,10 +820,18 @@ impl Bootstrap {
         }
         true
     }
-    fn valid_clock(&self, now: Duration) -> bool {
+    /// The client's wall clock at monotonic `now` as internal POSIX time. Only a
+    /// clock that is not representable as signed 64-bit seconds is invalid: a
+    /// clock past 2106 is a normal time, and the u32 wire value saturates.
+    fn wall_clock(&self, now: Duration) -> Option<Time> {
         self.wall_origin_unix
             .checked_add(now.as_secs())
-            .is_some_and(|unix| unix <= u64::from(u32::MAX))
+            .and_then(|unix| i64::try_from(unix).ok())
+            .map(|sec| Time::new(sec, now.subsec_nanos()))
+    }
+    fn valid_clock(&self, now: Duration) -> bool {
+        // The bounded control queues read the monotonic clock in microseconds.
+        self.wall_clock(now).is_some() && crate::time::clock_us(now).is_ok()
     }
     /// Follower time step: no monitor timer, but the same monotonic, wire-representable clock domain the control
     /// queues compute with. A terminal owner keeps its cause, like the leader path that drops its monitor.
@@ -812,7 +856,7 @@ impl Bootstrap {
     /// Monotonic bootstrap time in microseconds for the bounded control queues.
     fn control_now(&self) -> u64 {
         crate::time::clock_us(self.last_now)
-            .expect("bootstrap time is validated against the narrower Unix wire clock")
+            .expect("bootstrap time is validated against the microsecond clock")
     }
     pub fn on_connected(&mut self, conn: u64, now: Duration) {
         if self.time(now) {
@@ -931,10 +975,11 @@ impl Bootstrap {
         {
             return false;
         }
+        let monitor_ready = self.state == BootstrapState::Ready;
         if self
             .commands
             .as_ref()
-            .is_some_and(|control| !control.queue.can_wait())
+            .is_some_and(|control| !control.queue.can_wait(monitor_ready))
         {
             return false;
         }
@@ -968,7 +1013,7 @@ impl Bootstrap {
         };
         self.snapshots
             .as_ref()
-            .is_none_or(|s| s.queue.can_wait(now, map.epoch))
+            .is_none_or(|s| s.queue.can_wait(now, map.epoch, monitor_ready))
             && [self.map_barriers.as_ref(), self.pool_checks.as_ref()]
                 .into_iter()
                 .flatten()
@@ -1408,6 +1453,21 @@ fn has_v2(a: &EntityAddrVec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mode_option_values_parse_like_ceph_conf() {
+        for (text, want) in [
+            ("crc", MessengerMode::Crc),
+            ("secure", MessengerMode::Secure),
+            ("crc secure", MessengerMode::PreferCrc),
+            (" secure\tcrc ", MessengerMode::PreferSecure),
+        ] {
+            assert_eq!(MessengerMode::parse(text), Some(want), "{text:?}");
+        }
+        for text in ["", "crc crc", "plain", "secure,crc"] {
+            assert_eq!(MessengerMode::parse(text), None, "{text:?}");
+        }
+    }
+
     #[test]
     fn daemon_events_remain_in_monitor_until_pulled() {
         let mut b = Bootstrap::new(config()).unwrap();
@@ -2211,22 +2271,28 @@ mod tests {
         assert_eq!(b.state(), BootstrapState::Closed);
     }
     #[test]
-    fn invalid_wall_clock_and_late_overflow_never_enter_monc() {
+    fn wall_clock_past_2106_is_accepted_and_only_an_unrepresentable_one_fails() {
         let mut cfg = config();
         cfg.wall_origin_unix = u64::MAX;
         assert_eq!(
             Bootstrap::new(cfg).unwrap_err(),
             BootstrapError::InvalidClock
         );
+        // 2106 + 1 s is a normal internal clock; the u32 wire value saturates.
         let mut cfg = config();
-        cfg.wall_origin_unix = u64::from(u32::MAX);
+        cfg.wall_origin_unix = u64::from(u32::MAX) + 1;
         let mut b = Bootstrap::new(cfg).unwrap();
         b.start(Duration::ZERO).unwrap();
         b.on_timer(Duration::from_secs(1));
-        assert_eq!(
+        assert_ne!(
             b.state(),
             BootstrapState::Failed(BootstrapError::InvalidClock)
         );
+        assert_eq!(
+            b.wall_clock(Duration::from_secs(1)),
+            Some(Time::new(4_294_967_297, 0))
+        );
+        // A clock that is not representable as signed 64-bit seconds still fails.
         let mut b = Bootstrap::new(config()).unwrap();
         assert_eq!(
             b.start(Duration::from_secs(u64::MAX - 1)),

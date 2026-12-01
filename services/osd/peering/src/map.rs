@@ -25,9 +25,16 @@ pub trait PgMapView: OsdMapView {
         let m = self.pg_mapping(pg);
         (m.acting.iter().position(|&o| o == osd), m.acting_primary)
     }
+    /// `removed_snaps_queue[pool]` as the map holds it: the op engine's removed-snaps view borrows it (no copy per
+    /// op). `None` = the map holds no queue for the pool.
+    fn removed_snaps_queue_ref(&self, _pool: u64) -> Option<&crate::snaps::Ivs> {
+        None
+    }
     /// `removed_snaps_queue[pool]` (ids removed at the mon, not yet pruned): input of the snap trimmer.
-    fn removed_snaps_queue(&self, _pool: u64) -> crate::snaps::Ivs {
-        Default::default()
+    fn removed_snaps_queue(&self, pool: u64) -> crate::snaps::Ivs {
+        self.removed_snaps_queue_ref(pool)
+            .cloned()
+            .unwrap_or_default()
     }
     /// `osd_state & FULL` (classic `OSDMap::isfull`): the mon flagged the OSD full.
     fn is_full(&self, osd: i32) -> bool;
@@ -54,6 +61,10 @@ pub trait PgMapView: OsdMapView {
     }
     /// `require_osd_release` (osdmap::consts::release); 0 = unknown (no encoding newer than the oldest peer's).
     fn require_osd_release(&self) -> u8 {
+        0
+    }
+    /// Features OSD `osd` advertised at boot (`osd_xinfo`); 0 = unknown (the dedup linking classic guard).
+    fn osd_features(&self, _osd: i32) -> u64 {
         0
     }
 }
@@ -354,12 +365,8 @@ impl PgMapView for RealMap {
     fn map_full(&self) -> bool {
         self.0.flags & osdmap::consts::map_flags::FULL != 0
     }
-    fn removed_snaps_queue(&self, pool: u64) -> crate::snaps::Ivs {
-        self.0
-            .removed_snaps_queue
-            .get(&(pool as i64))
-            .map(|s| s.0.clone())
-            .unwrap_or_default()
+    fn removed_snaps_queue_ref(&self, pool: u64) -> Option<&crate::snaps::Ivs> {
+        self.0.removed_snaps_queue.get(&(pool as i64)).map(|s| &s.0)
     }
     fn nosnaptrim(&self) -> bool {
         self.0.flags & osdmap::consts::map_flags::NOSNAPTRIM != 0
@@ -385,6 +392,9 @@ impl PgMapView for RealMap {
     }
     fn require_osd_release(&self) -> u8 {
         self.0.require_osd_release
+    }
+    fn osd_features(&self, osd: i32) -> u64 {
+        self.0.osd_features(osd)
     }
     fn pg_mapping(&self, pg: PgT) -> Mapping {
         self.with_mapping(pg, Mapping::clone)
@@ -450,6 +460,8 @@ pub mod synth {
         pub full: bool,
         pub pg_temp: BTreeMap<PgT, Vec<i32>>,
         pub up_override: BTreeMap<PgT, Vec<i32>>,
+        /// `osd_xinfo` features per OSD (absent = 0).
+        pub features: BTreeMap<i32, u64>,
         /// `pgp_num` per pool (placement input); absent = pg_num. Split children keep the parent's placement while
         /// pg_num > pgp_num.
         pub pgp: BTreeMap<u64, u32>,
@@ -562,8 +574,8 @@ pub mod synth {
         fn map_full(&self) -> bool {
             self.full
         }
-        fn removed_snaps_queue(&self, pool: u64) -> crate::snaps::Ivs {
-            self.removed_queue.get(&pool).cloned().unwrap_or_default()
+        fn removed_snaps_queue_ref(&self, pool: u64) -> Option<&crate::snaps::Ivs> {
+            self.removed_queue.get(&pool)
         }
         fn nosnaptrim(&self) -> bool {
             self.nosnaptrim
@@ -576,6 +588,9 @@ pub mod synth {
         }
         fn pg_nums(&self) -> Vec<(u64, u32)> {
             self.pools.iter().map(|(id, p)| (*id, p.pg_num)).collect()
+        }
+        fn osd_features(&self, osd: i32) -> u64 {
+            self.features.get(&osd).copied().unwrap_or(0)
         }
         fn pg_mapping(&self, pg: PgT) -> Mapping {
             let Some(pool) = self.pools.get(&pg.pool) else {

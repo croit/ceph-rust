@@ -119,6 +119,31 @@ fn attrs(mut b: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     })
 }
 
+/// One generic-netlink reply buffer `b` for request `seq`: `None` = not ours (other sequence), else the payload after the
+/// genl header or the kernel's error. Only the first message is read (one request, one reply). Short or truncated
+/// buffers are `InvalidData`, never an index past `b`.
+fn reply(b: &[u8], seq: u32) -> Option<io::Result<Vec<u8>>> {
+    if b.len() < 16 {
+        return Some(Err(io::ErrorKind::InvalidData.into()));
+    }
+    if u32::from_ne_bytes([b[8], b[9], b[10], b[11]]) != seq {
+        return None;
+    }
+    Some(match u16::from_ne_bytes([b[4], b[5]]) {
+        NLMSG_ERROR => match b.get(16..20) {
+            Some(e) => Err(io::Error::from_raw_os_error(-i32::from_ne_bytes([
+                e[0], e[1], e[2], e[3],
+            ]))),
+            None => Err(io::ErrorKind::InvalidData.into()),
+        },
+        NLMSG_DONE => Err(io::ErrorKind::NotFound.into()),
+        _ => {
+            let mlen = (u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize).min(b.len());
+            Ok(b.get(20..mlen).unwrap_or_default().to_vec())
+        }
+    })
+}
+
 fn u32_of(v: &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(v.get(..4)?.try_into().ok()?))
 }
@@ -197,25 +222,8 @@ impl Genl {
                 }
                 return Err(e);
             }
-            let b = &buf[..n as usize];
-            if b.len() < 16 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let ty = u16::from_ne_bytes([b[4], b[5]]);
-            let seq = u32::from_ne_bytes([b[8], b[9], b[10], b[11]]);
-            if seq != self.seq {
-                continue;
-            }
-            match ty {
-                NLMSG_ERROR => {
-                    let err = i32::from_ne_bytes([b[16], b[17], b[18], b[19]]);
-                    return Err(io::Error::from_raw_os_error(-err));
-                }
-                NLMSG_DONE => return Err(io::ErrorKind::NotFound.into()),
-                _ => {
-                    let mlen = (u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize).min(b.len());
-                    return Ok(b.get(20..mlen).unwrap_or_default().to_vec());
-                }
+            if let Some(r) = reply(&buf[..n as usize], self.seq) {
+                return r;
             }
         }
     }
@@ -446,6 +454,27 @@ pub fn steering(name: &str) -> io::Result<Steering> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 16..19-byte NLMSG_ERROR (no errno field) is malformed data, never a panic; a full one carries the errno.
+    #[test]
+    fn short_netlink_error_reply_is_invalid_data() {
+        let mut b = vec![0u8; 20];
+        b[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        b[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        b[8..12].copy_from_slice(&7u32.to_ne_bytes());
+        b[16..20].copy_from_slice(&(-libc::ENODEV).to_ne_bytes());
+        assert_eq!(
+            reply(&b, 7).unwrap().unwrap_err().raw_os_error(),
+            Some(libc::ENODEV)
+        );
+        for n in 16..20 {
+            assert_eq!(
+                reply(&b[..n], 7).unwrap().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert!(reply(&b, 8).is_none(), "other sequence: not ours");
+    }
 
     #[test]
     fn attrs_roundtrip() {

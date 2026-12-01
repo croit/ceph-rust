@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! The `file` stream: a local path opened read-only.
@@ -9,14 +9,16 @@
 //! against the process working directory. The size is the `SEEK_END`
 //! offset (a directory fd may fail it `-EINVAL`, kernel dependent); reads
 //! are exact-length at each extent's position, so a directory fails its
-//! first read with `-EISDIR`.
+//! first read with `-EISDIR`. Holes are reported through
+//! `SEEK_HOLE`/`SEEK_DATA`, so a sparse file imports sparsely.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
 use crate::journal_backend::{EINVAL, EIO, ERANGE};
-use crate::migration_source::SourceStream;
+use crate::migration_source::{SourceStream, merge_intervals};
 
 /// A read-only stream on one literal path.
 #[derive(Debug)]
@@ -74,9 +76,73 @@ impl SourceStream for FileStream {
         result
     }
 
+    /// The `SEEK_HOLE`/`SEEK_DATA` holes of every requested extent, merged
+    /// and offset ascending. A filesystem that does not track holes reports
+    /// none (every queried extent is data up to its end), and a failed
+    /// query is `-errno`, which the `raw` codec turns into "all DATA".
+    fn list_sparse(&self, extents: &[(u64, u64)]) -> Result<Vec<(u64, u64)>, i32> {
+        let file = self.file.as_ref().ok_or(EINVAL)?;
+        let mut holes = Vec::new();
+        for &(offset, length) in extents {
+            let end = offset.checked_add(length).ok_or(EINVAL)?;
+            holes.extend(holes_of(file, offset, end)?);
+        }
+        Ok(merge_intervals(&holes))
+    }
+
     fn close(&mut self) -> i32 {
         self.file = None;
         0
+    }
+}
+
+/// The holes in `[start, end)` of one open file, offset ascending.
+///
+/// `SEEK_DATA` moves to the next data byte, `SEEK_HOLE` to the next hole;
+/// `-ENXIO` from `SEEK_DATA` means "no data at or after `start`", so the
+/// rest of the range is a hole. A filesystem that reports the current
+/// offset for `SEEK_HOLE` (no hole support) ends the walk, leaving the rest
+/// DATA.
+fn holes_of(file: &File, start: u64, end: u64) -> Result<Vec<(u64, u64)>, i32> {
+    let fd = file.as_raw_fd();
+    let mut holes = Vec::new();
+    let mut at = start;
+    while at < end {
+        let data = match seek(fd, at, libc::SEEK_DATA) {
+            Ok(data) => data,
+            Err(errno) if errno == -libc::ENXIO => {
+                holes.push((at, end));
+                break;
+            }
+            Err(errno) => return Err(errno),
+        };
+        if data >= end {
+            holes.push((at, end));
+            break;
+        }
+        if data > at {
+            holes.push((at, data));
+        }
+        match seek(fd, data, libc::SEEK_HOLE) {
+            // A hole that starts at the data byte means the filesystem has
+            // no hole information for it; everything left is DATA.
+            Ok(hole) if hole <= data => break,
+            Ok(hole) => at = hole.min(end),
+            Err(errno) => return Err(errno),
+        }
+    }
+    Ok(holes)
+}
+
+/// One `lseek` as a byte offset; an offset beyond `off_t` is `-EINVAL`, any
+/// other failure its `-errno`.
+fn seek(fd: std::os::fd::RawFd, offset: u64, whence: libc::c_int) -> Result<u64, i32> {
+    let offset = libc::off_t::try_from(offset).map_err(|_| EINVAL)?;
+    let result = unsafe { libc::lseek(fd, offset, whence) };
+    if result < 0 {
+        Err(errno(&std::io::Error::last_os_error(), EIO))
+    } else {
+        Ok(result as u64)
     }
 }
 
@@ -157,5 +223,80 @@ mod tests {
         stream.open().expect("directory open");
         assert_eq!(stream.read(&[(0, 1)], &mut [0]), Err(-21));
         stream.close();
+    }
+
+    /// Write `bytes` at `offset`, leaving everything before it a hole.
+    fn write_at(file: &File, offset: u64, bytes: &[u8]) {
+        file.write_all_at(bytes, offset).expect("write fixture");
+    }
+
+    /// One sparse fixture: 4096 bytes of data, a hole, then data again.
+    fn sparse_stream(name: &str) -> (testutil::TempDir, FileStream, u64) {
+        let dir = testutil::temp_dir(name);
+        let path = dir.as_ref().join("sparse.bin");
+        let file = File::create(&path).expect("fixture");
+        write_at(&file, 0, &[0x41u8; 4096]);
+        write_at(&file, 65536, &[0x42u8; 4096]);
+        file.set_len(69632).expect("truncate");
+        let mut stream = FileStream::new(path.to_str().expect("utf-8 path"));
+        stream.open().expect("open");
+        (dir, stream, 69632)
+    }
+
+    #[test]
+    fn list_sparse_reports_the_holes_of_a_sparse_file() {
+        let (_dir, mut stream, size) = sparse_stream("file-holes");
+        assert_eq!(stream.size(), Ok(size));
+        let holes = stream.list_sparse(&[(0, size)]).expect("listing");
+        if holes.is_empty() {
+            // A filesystem that does not track holes (observed on APFS)
+            // reports the whole range as data; the codec then imports it
+            // thick, which is content-identical.
+            assert_eq!(stream.list_sparse(&[(2048, 2048)]), Ok(Vec::new()));
+            return;
+        }
+        // The interior hole only: the trailing bytes are allocated data.
+        assert_eq!(holes, vec![(4096, 65536)]);
+        // Clipped to the requested extents, in list order.
+        assert_eq!(stream.list_sparse(&[(2048, 2048)]), Ok(Vec::new()));
+        assert_eq!(stream.list_sparse(&[(0, 8192)]), Ok(vec![(4096, 8192)]));
+        assert_eq!(
+            stream.list_sparse(&[(0, 4096), (65536, 4096)]),
+            Ok(Vec::new())
+        );
+        // A zero-length extent asks nothing.
+        assert_eq!(stream.list_sparse(&[(4096, 0)]), Ok(Vec::new()));
+        assert_eq!(stream.list_sparse(&[]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn list_sparse_reports_an_all_hole_file_and_none_for_a_dense_one() {
+        let dir = testutil::temp_dir("file-holes-edge");
+        let hole_path = dir.as_ref().join("hole.bin");
+        let hole = File::create(&hole_path).expect("hole fixture");
+        hole.set_len(8192).expect("truncate");
+        let mut hole_stream = FileStream::new(hole_path.to_str().expect("utf-8 path"));
+        hole_stream.open().expect("open");
+        // Hole tracking is filesystem dependent; a filesystem without it
+        // reports no hole (the `file-holes` test covers the tracked case).
+        let all_hole = hole_stream.list_sparse(&[(0, 8192)]).expect("listing");
+        assert!(
+            all_hole.is_empty() || all_hole == vec![(0, 8192)],
+            "{all_hole:?}"
+        );
+        if all_hole == vec![(0, 8192)] {
+            assert_eq!(
+                hole_stream.list_sparse(&[(1024, 1024)]),
+                Ok(vec![(1024, 2048)])
+            );
+        }
+
+        let dense = testutil::write(&dir, "dense.bin", &[7u8; 8192]);
+        let mut dense_stream = FileStream::new(&dense);
+        dense_stream.open().expect("open");
+        assert_eq!(dense_stream.list_sparse(&[(0, 8192)]), Ok(Vec::new()));
+        // After close there is no descriptor to ask.
+        dense_stream.close();
+        assert_eq!(dense_stream.list_sparse(&[(0, 1)]), Err(-22));
     }
 }

@@ -513,7 +513,7 @@ pub fn init_part<C: ClsCtx>(c: &mut C, input: &[u8]) -> R {
         min_ofs: PART_HEADER_SIZE,
         last_ofs: 0,
         next_ofs: PART_HEADER_SIZE,
-        max_time: c.now(),
+        max_time: c.now().to_wire(),
         ..Default::default()
     };
     write_part_header(c, &h)?;
@@ -554,7 +554,7 @@ fn push_part_inner<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<i32, Errno> {
         return Err(EIO);
     }
     let now = c.now();
-    let eh = entry_header_bytes(now)?;
+    let eh = entry_header_bytes(now.to_wire())?;
     let write_ofs = h.next_ofs;
     let mut all = Vec::new();
     let mut pushed = 0i32;
@@ -575,7 +575,7 @@ fn push_part_inner<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<i32, Errno> {
         h.max_index += 1;
         pushed += 1;
     }
-    h.max_time = now;
+    h.max_time = now.to_wire();
     if pushed == 0 {
         return Err(EFAULT);
     }

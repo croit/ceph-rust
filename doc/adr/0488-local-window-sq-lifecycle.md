@@ -47,7 +47,7 @@ increment and avoids weakening the advertised-window contract.
 - + The default feature set has no marker storage or window operations.
 - - Opt-in SQ slots retain additional completion metadata.
 - - Abandoning an unfinished binding quarantines resources until process exit.
-- - No end-to-end, GPU or NIXL support follows from this provider increment.
+- - No end-to-end or GPU support follows from this provider increment.
 
 ## Alternatives
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Signalled host RDMA READ with exact CQ identity on the existing RC SQ.
@@ -13,9 +13,6 @@ use std::{
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
 };
-
-pub(super) mod buffer;
-pub use buffer::{PendingReadBuffer, PreparedReadBuffer, ReadBufferPostError, SharedReadBuffer};
 
 #[cfg(all(test, feature = "fault-inject"))]
 mod tests;
@@ -131,8 +128,8 @@ impl ReadHandle {
     }
 }
 
-/// The posted target and its completion state, without the QP identity (owners that never abandon a READ onto a QP,
-/// e.g. [`PendingReadBuffer`], keep only this). Dropped before success = quarantined for good (counted).
+/// The posted target and its completion state, without the QP identity. Dropped before success = quarantined for good
+/// (counted).
 #[derive(Debug)]
 pub(super) struct PendingRead {
     target: Option<ReadTarget>,

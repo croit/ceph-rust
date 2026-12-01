@@ -488,8 +488,62 @@ fn run<'a>(f: impl FnOnce(&mut Vec<TOp<'a>>, &mut u32) -> Result<(), ObjError>) 
 
 fn same(what: &str, seed: u64, old: Res<'_>, new: Res<'_>) {
     assert_eq!(old.0, new.0, "{what} seed {seed}: verdict");
-    assert_eq!(old.1, new.1, "{what} seed {seed}: store ops");
+    assert_eq!(
+        joined(&old.1),
+        joined(&new.1),
+        "{what} seed {seed}: store ops"
+    );
     assert_eq!(old.2, new.2, "{what} seed {seed}: hints");
+}
+
+/// A translated op list as a comparable form: consecutive writes of one object are joined. The stream translator emits
+/// one store write per block-disjoint wire part ([`push_write`]), the oracle one per wire write; both must write the
+/// same bytes at the same offsets in the same order.
+#[derive(PartialEq, Debug)]
+enum Norm<'a> {
+    Write {
+        cid: CollT,
+        oid: Ghobject,
+        off: u64,
+        data: Vec<u8>,
+    },
+    Op(TOp<'a>),
+}
+
+fn joined<'a>(ops: &[TOp<'a>]) -> Vec<Norm<'a>> {
+    let mut out: Vec<Norm<'a>> = Vec::with_capacity(ops.len());
+    for op in ops {
+        let TOp::Write {
+            cid,
+            oid,
+            off,
+            data,
+        } = op
+        else {
+            out.push(Norm::Op(op.clone()));
+            continue;
+        };
+        if let Some(Norm::Write {
+            cid: c,
+            oid: o,
+            off: o0,
+            data: d,
+        }) = out.last_mut()
+            && c == cid
+            && o == oid
+            && *o0 + d.len() as u64 == *off
+        {
+            d.extend_from_slice(data.as_ref());
+            continue;
+        }
+        out.push(Norm::Write {
+            cid: *cid,
+            oid: oid.clone(),
+            off: *off,
+            data: data.as_ref().to_vec(),
+        });
+    }
+    out
 }
 
 /// Same verdict, ops and hints for the wire forms (v9, v10) and their byte mutations.
@@ -713,9 +767,21 @@ fn uncounted_operand_is_refused_not_emptied() {
     assert!(take(&mut objs, &mut uses, replwire::Ox(1)).is_err());
 }
 
+/// Every wire part becomes one store write that borrows its slice: the payload is never flattened, and the parts are
+/// written in order at consecutive offsets.
 #[test]
-fn single_piece_write_payloads_remain_borrowed() {
+fn every_write_part_keeps_its_wire_slice_borrowed() {
     let pieces = [&b"head"[..], &b"middle"[..], &b"tail"[..]];
+    let spg = SpgT {
+        pgid: PgT::new(1, 0),
+        shard: ShardId::NO_SHARD,
+    };
+    let cid = CollT::Pg(spg);
+    let oid = Ghobject::new(
+        Hobject::new(b"w", SnapId(1), 1, 1, b""),
+        Ghobject::NO_GEN,
+        ShardId::NO_SHARD,
+    );
     for mask in 0u8..8 {
         let parts =
             core::array::from_fn::<_, 3, _>(|i| if mask & (1 << i) != 0 { pieces[i] } else { &[] });
@@ -724,18 +790,29 @@ fn single_piece_write_payloads_remain_borrowed() {
             mid: parts[1],
             tail: parts[2],
         };
-        let translated = write_bytes(data);
-        assert_eq!(&translated[..], data.to_vec());
-        if mask.count_ones() <= 1 {
-            let store::obj::txn::Bytes::Borrowed(b) = translated else {
-                panic!("single-piece payload copied: mask={mask}");
+        let mut out: Vec<TOp<'_>> = Vec::new();
+        push_write(&mut out, cid, oid.clone(), 4096, data);
+        assert_eq!(
+            out.len(),
+            mask.count_ones().max(1) as usize,
+            "one store write per wire part: mask={mask}"
+        );
+        let mut bytes = Vec::new();
+        let mut at = 4096u64;
+        for op in &out {
+            let TOp::Write {
+                off,
+                data: store::obj::txn::Bytes::Borrowed(b),
+                ..
+            } = op
+            else {
+                panic!("payload copied: mask={mask}");
             };
-            let expected = parts
-                .into_iter()
-                .find(|p| !p.is_empty())
-                .unwrap_or(parts[0]);
-            assert_eq!(b.as_ptr(), expected.as_ptr());
+            assert_eq!(*off, at, "consecutive offsets: mask={mask}");
+            bytes.extend_from_slice(b);
+            at += b.len() as u64;
         }
+        assert_eq!(bytes, data.to_vec(), "same bytes: mask={mask}");
     }
 }
 
@@ -788,10 +865,71 @@ fn aligned_v10_write_translation_copies_zero_payload_bytes() {
     }
 }
 
+/// The wire parts of one write cover pairwise disjoint 4096-byte blocks, in order ([`push_write`] relies on it: no two
+/// store writes read-modify-write the same block, and the aligned middle is whole blocks only).
+#[test]
+fn wire_write_parts_are_block_disjoint() {
+    let spg = SpgT {
+        pgid: PgT::new(1, 3),
+        shard: ShardId::NO_SHARD,
+    };
+    for (off, len) in [
+        (512u64, 8192u64),
+        (1, 4096),
+        (0, 1),
+        (4095, 12_288),
+        (100, 100_000),
+        (4096, 8192),
+    ] {
+        let payload = vec![0x3cu8; len as usize];
+        let mut txn = Transaction::new();
+        txn.data_features = replwire::txn::SERVER_TENTACLE;
+        let cid = txn.coll(&CollT::Pg(spg));
+        let oid = txn.obj(&Ghobject::new(
+            Hobject::new(b"split", SnapId(u64::MAX - 1), 9, 1, b""),
+            Ghobject::NO_GEN,
+            spg.shard,
+        ));
+        txn.push(
+            cid,
+            TxnOp::Write {
+                oid,
+                off,
+                data: Data::new(&payload),
+            },
+        );
+        let (middle, data) = txn.encode_v10(replwire::DEFAULT_PAGE).unwrap();
+        let decoded = Transaction::decode(&middle, &data, replwire::DEFAULT_PAGE).unwrap();
+        let TxnOp::Write { data: source, .. } = decoded.ops[0].op else {
+            panic!("not a write")
+        };
+        let (mut at, mut end_block) = (off, None);
+        for p in source.parts().into_iter().filter(|p| !p.is_empty()) {
+            let start = at / 4096;
+            if let Some(e) = end_block {
+                assert!(start >= e, "off {off} len {len}: parts share block {start}");
+            }
+            end_block = Some((at + p.len() as u64).div_ceil(4096));
+            at += p.len() as u64;
+        }
+        assert_eq!(at, off + len, "off {off} len {len}: parts cover the write");
+        if !source.mid.is_empty() {
+            assert!(
+                source.mid.len().is_multiple_of(4096),
+                "off {off} len {len}: mid not whole blocks"
+            );
+            assert!(
+                (off + source.head.len() as u64).is_multiple_of(4096),
+                "off {off} len {len}: the middle starts off a block"
+            );
+        }
+    }
+}
+
 /// Oracle vs stream on a typical client 4 KiB write txn (data + object_info): `cargo test --release -p storeadapt --lib
 /// translate_microbench -- --ignored --nocapture` (2026-10-15 Mac, system allocator: 199 -> 168 ns).
 #[test]
-#[ignore]
+#[ignore = "T4: microbench of the oracle versus stream translation of a 4 KiB write"]
 fn translate_microbench() {
     let spg = SpgT {
         pgid: PgT::new(1, 2),

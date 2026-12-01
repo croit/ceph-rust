@@ -208,7 +208,7 @@ fn attribution_controls_preserve_binary_vectors_capacity_and_continuations() {
 }
 
 #[test]
-#[ignore = "bounded offline allocation/CPU diagnostic; run alone with --release --nocapture"]
+#[ignore = "T4: bounded offline allocation/CPU diagnostic; run alone with --release --nocapture"]
 fn offline_scan_construction_attribution() {
     // Runtime refusal keeps the ignored diagnostic compilable in debug without
     // presenting debug timings as release evidence.

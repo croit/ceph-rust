@@ -19,14 +19,14 @@
 //! transport's data crc: `pass` = a crc32c pass over the payload (old), `hint` = the store-derived value (new),
 //! `none` = nothing. Reports IOPS, MB/s and busy ns/op (wall time of loop iterations that did work; a blocking
 //! read counts as busy = CPU lost).
-use crate::bench::{fill_pattern, obj, pgc, pgmeta, pgs_arg};
+use crate::bench::{fill_pattern, obj, pgc, pgs_arg, sim_store};
 use crate::{arg, flag, fnum, num, num_opt};
 use denc::types::Ghobject;
 use std::collections::VecDeque;
 use std::time::Instant;
-use store::dev::{MonoClock, SimClock, SimConfig, SimDisk};
-use store::layout::{MkfsParams, mkfs};
-use store::obj::{OTxn, Store, StoreCfg, TOp};
+use store::dev::{SimConfig, SimDisk};
+use store::layout::MkfsParams;
+use store::obj::{OTxn, StoreCfg};
 use store::rng::Rng;
 
 pub fn run(a: &[String]) -> i32 {
@@ -84,36 +84,15 @@ fn inner(a: &[String]) -> Result<(), String> {
         None => sim.read_ns / 10,
     };
     let disk = SimDisk::new(sim.clone());
-    {
-        let mut dev = disk.queue();
-        let mut clk = SimClock::default();
-        let p = MkfsParams {
-            shards: 4,
-            wal_blocks: 4096,
-            align_blocks: 1,
-            meta_pct: 8,
-            node_size: 8192,
-            ..Default::default()
-        };
-        mkfs(&mut dev, &mut clk, &p).map_err(|e| format!("mkfs: {e:?}"))?;
-    }
-    let d2 = disk.clone();
-    let (mut st, _) = Store::mount(
-        move || d2.queue(),
-        MonoClock::default(),
-        StoreCfg::default(),
-    )
-    .map_err(|e| format!("mount: {e:?}"))?;
-    for pg in 0..pgs {
-        let mut t = OTxn::new();
-        t.push(TOp::MkColl {
-            cid: pgc(pg),
-            bits: 0,
-            exist_ok: true,
-        });
-        t.touch(pgc(pg), &pgmeta(pg));
-        st.commit(&t).map_err(|e| e.to_string())?;
-    }
+    let p = MkfsParams {
+        shards: 4,
+        wal_blocks: 4096,
+        align_blocks: 1,
+        meta_pct: 8,
+        node_size: 8192,
+        ..Default::default()
+    };
+    let mut st = sim_store(&disk, &p, StoreCfg::default(), 0..pgs)?;
     let mut data = vec![0u8; size];
     fill_pattern(&mut data, 7);
     let name = |i: u64| format!("rbd_data.{:016x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -122,9 +101,11 @@ fn inner(a: &[String]) -> Result<(), String> {
         data[..8].copy_from_slice(&i.to_le_bytes());
         let mut t = OTxn::new();
         t.write(pgc(pg), &obj(&name(i), pg), 0, &data);
-        st.commit(&t).map_err(|e| e.to_string())?;
+        st.commit(&store::Mounting::new(), &t)
+            .map_err(|e| e.to_string())?;
     }
-    st.checkpoint().map_err(|e| e.to_string())?;
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
 
     let mut rng = Rng::new(3);
     let mut gates: Vec<VecDeque<Op>> = (0..pgs).map(|_| VecDeque::new()).collect();

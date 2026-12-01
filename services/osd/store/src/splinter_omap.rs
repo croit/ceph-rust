@@ -7,8 +7,8 @@ use crate::foreign_mem::{Memtable, ObjMem};
 use crate::layout::Superblock;
 use crate::olsm::mem::{MKey, Probe};
 use bytes::Bytes;
-use rtrb::{Consumer, Producer, RingBuffer};
 pub use splinterdb_lib::IoMode;
+use spsc::{Consumer, Producer};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -893,7 +893,7 @@ impl Database {
                         if let Some(r) = view
                             .iter()
                             .flatten()
-                            .find_map(|o| crate::olsm::ranges_find(&o.ranges, *id, &raw[9..]))
+                            .find_map(|o| o.covering_range(*id, &raw[9..]))
                         {
                             let end = r
                                 .end
@@ -940,7 +940,7 @@ impl Database {
                             answer = Probe::Hit(v.clone());
                             break;
                         }
-                        if crate::olsm::ranges_find(&o.ranges, *id, &k).is_some() {
+                        if o.covering_range(*id, &k).is_some() {
                             answer = Probe::Covered;
                             break;
                         }
@@ -1616,7 +1616,7 @@ fn push_completion(tx: &mut Producer<Completion>, mut c: Completion, hints: &Wor
     loop {
         match tx.push(c) {
             Ok(()) => break,
-            Err(rtrb::PushError::Full(v)) => c = v,
+            Err(v) => c = v,
         }
         if hints.stop.load(Ordering::Acquire) {
             return false;
@@ -1664,8 +1664,8 @@ fn worker(
             }
         }
         let req = match rx.pop() {
-            Ok(r) => r,
-            Err(_) => {
+            Some(r) => r,
+            None => {
                 std::thread::park_timeout(Duration::from_millis(10));
                 continue;
             }
@@ -1890,8 +1890,8 @@ impl Client {
             space: space.clone(),
             bytes,
         };
-        let (tx, req) = RingBuffer::new(QUEUE);
-        let (out, rx) = RingBuffer::new(QUEUE);
+        let (tx, req) = spsc::channel(QUEUE);
+        let (out, rx) = spsc::channel(QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let pressure = Arc::new(AtomicBool::new(false));
@@ -2183,6 +2183,15 @@ impl Client {
     pub fn busy(&self) -> bool {
         !self.can_flush() || self.durable_pending
     }
+    /// A pipelined flush is applied (its frozen table already dropped) but not
+    /// yet durable: the native WAL must keep its records.
+    pub fn durable_pending(&self) -> bool {
+        self.durable_pending
+    }
+    #[cfg(test)]
+    pub(crate) fn test_durable_pending(&mut self, pending: bool) {
+        self.durable_pending = pending;
+    }
     pub fn needs_poll(&self) -> bool {
         self.busy() || self.waiting
     }
@@ -2210,11 +2219,15 @@ impl Client {
     /// Reserve incoming growth before native acceptance. Deletes use the recovery
     /// headroom already withheld by `logical_available`/the worker filesystem lease.
     pub fn reserve(&self, ops: &[crate::state::Op], pending: usize) -> Result<Option<Arc<Lease>>> {
-        let growth = ops.iter().fold(0u64, |sum, op| match op {
-            crate::state::Op::Omap(crate::olsm::wire::OOp::Put { n, blob, .. }) => sum
-                .saturating_add(blob.len() as u64)
-                .saturating_add(u64::from(*n) * 64),
-            _ => sum,
+        let growth = ops.iter().fold(0u64, |sum, op| {
+            if let crate::state::Op::Omap(op) = op
+                && let Some((_, n, blob)) = op.put()
+            {
+                sum.saturating_add(blob.len() as u64)
+                    .saturating_add(u64::from(n) * 64)
+            } else {
+                sum
+            }
         });
         if growth == 0 {
             return Ok(None);
@@ -2325,7 +2338,7 @@ impl Client {
         if self.hold_completions {
             return wake;
         }
-        while let Ok(c) = self.rx.pop() {
+        while let Some(c) = self.rx.pop() {
             wake = true;
             match c {
                 Completion::Applied(lsn, ids) => {

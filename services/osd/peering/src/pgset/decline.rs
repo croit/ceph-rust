@@ -123,9 +123,19 @@ impl PgSet {
                     ));
                     return;
                 }
+                let Ok(entries) = denc::from_slice::<Vec<pgwire::LogEntry>>(&w.op.logbl) else {
+                    // a declined shard never acknowledges a log it cannot decode: the reply's last_complete would
+                    // claim data we do not hold
+                    self.decline_count("sub-write with an undecodable log NOT acknowledged");
+                    self.notices.push(format!(
+                        "pg {spg}: declined EC shard got a sub-write with an undecodable log from osd.{from} (tid {}); not acknowledged",
+                        w.op.tid
+                    ));
+                    return;
+                };
                 let hw = self.declined.entry(spg).or_default();
-                if let Some(e) = w.op.log_entries.last() {
-                    *hw = (*hw).max(e.version);
+                if let Some(v) = entries.last().map(|e| e.version) {
+                    *hw = (*hw).max(v);
                 }
                 let last_complete = *hw;
                 let reply = ecwire::MOSDECSubOpWriteReply {

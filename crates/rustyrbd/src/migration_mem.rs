@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! In-memory [`MigrationStore`] executing the real `cls_rbd` handlers.
@@ -32,11 +32,10 @@ use denc::{Decode, Decoder, Encode, Encoder};
 use rustyrados::diag;
 
 use crate::fault_plan::FaultPlan;
-use crate::journal_backend::{EEXIST, EINVAL, EIO, ENOENT, EOPNOTSUPP};
+use crate::journal_backend::{EEXIST, EINVAL, EIO, ENOENT};
 use crate::legacy_header::{
-    LegacyDirectoryError, LegacyHeader, RBD_HEADER_TEXT, RBD_MIGRATE_HEADER_TEXT,
-    apply_tmap_commands, build_legacy_header, decode_legacy_directory, encode_tmap_remove,
-    encode_tmap_set,
+    LegacyDirectoryError, LegacyHeader, LegacyHeaderError, apply_tmap_commands,
+    build_legacy_header, decode_legacy_directory, encode_tmap_remove, encode_tmap_set,
 };
 use crate::migration_store::{
     ChildRef, DestinationImage, MigrationAbortStore, MigrationCommitStore, MigrationImportStore,
@@ -72,6 +71,7 @@ pub struct MigrationMemStore {
     revert_errno: Option<i32>,
     mirror_enables: Vec<(ImageRef, u8)>,
     mirror_errno: Option<i32>,
+    legacy_remove_errno: Option<i32>,
 }
 
 impl MigrationMemStore {
@@ -89,6 +89,7 @@ impl MigrationMemStore {
             revert_errno: None,
             mirror_enables: Vec::new(),
             mirror_errno: None,
+            legacy_remove_errno: None,
         }
     }
 
@@ -127,12 +128,18 @@ impl MigrationMemStore {
         self.mirror_errno = errno;
     }
 
+    /// Make the next format-1 removal fail at its header-object step with
+    /// `errno` (K3, the V1-3 error-reporting tests).
+    pub fn set_legacy_remove_errno(&mut self, errno: Option<i32>) {
+        self.legacy_remove_errno = errno;
+    }
+
     /// Create an image header, its `rbd_id.<name>` object and its directory
     /// entry, mirroring the format-2 create order.
     pub fn create_image(&mut self, image: &ImageRef, features: u64) -> Result<(), i32> {
         self.plan.record()?;
         let header = header_oid(image)?;
-        let prefix = format!("rbd_data.{}", hex::encode(&image.id));
+        let prefix = format!("rbd_data.{}", crate::hex::encode(&image.id));
         let input = encoded(|e| {
             e.u64(1 << 20)?;
             e.u8(22)?;
@@ -218,6 +225,33 @@ impl MigrationMemStore {
         let namespace = SnapNs::Trash {
             original_name: name.to_vec(),
             original_namespace_type: 0,
+        };
+        let input = encoded(|e| {
+            name.to_vec().encode(e)?;
+            e.u64(id)?;
+            namespace.encode(e)
+        });
+        self.call(&header_oid(image)?, "snapshot_add", &input)?;
+        Ok(())
+    }
+
+    /// Add a primary mirror-namespace snapshot: the revision a snapshot-mode
+    /// mirror enable leaves on the source, which prepare refuses with `-EBUSY`.
+    pub fn add_mirror_snapshot(
+        &mut self,
+        image: &ImageRef,
+        id: u64,
+        name: &[u8],
+    ) -> Result<(), i32> {
+        self.plan.record()?;
+        let namespace = SnapNs::Mirror {
+            state: 0, // primary
+            complete: false,
+            peer_uuids: BTreeSet::new(),
+            primary_mirror_uuid: Vec::new(),
+            primary_snap_id: u64::MAX,
+            last_copied_object_number: 0,
+            snap_seqs: BTreeMap::new(),
         };
         let input = encoded(|e| {
             name.to_vec().encode(e)?;
@@ -339,18 +373,43 @@ impl MigrationMemStore {
         }
     }
 
-    /// The header `size` key (source HEAD geometry) through `get_size`; a
-    /// format-1 image carries its size in the header object's data bytes.
-    fn head_size(&mut self, image: &ImageRef) -> Result<u64, i32> {
+    /// The image's object order and HEAD size. A format-2 image answers
+    /// `get_size` (order byte plus size); a format-1 image reads both from its
+    /// header object's data bytes.
+    pub fn image_geometry(&mut self, image: &ImageRef) -> Result<(u8, u64), i32> {
         if image.is_v1() {
             return match self.legacy_header_of(image)? {
-                Some(header) => Ok(header.image_size),
+                Some(header) => Ok((header.order, header.image_size)),
                 None => Err(ENOENT),
             };
         }
         let out = self.call(&header_oid(image)?, "get_size", &enc(&opwire::NOSNAP))?;
+        let order = *out.first().ok_or(EIO)?;
         let bytes: [u8; 8] = out.get(1..9).ok_or(EIO)?.try_into().map_err(|_| EIO)?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok((order, u64::from_le_bytes(bytes)))
+    }
+
+    /// The header `size` key (source HEAD geometry).
+    fn head_size(&mut self, image: &ImageRef) -> Result<u64, i32> {
+        self.image_geometry(image).map(|(_, size)| size)
+    }
+
+    /// The raw `<name>.rbd` bytes of a format-1 image (testkit: the marker and
+    /// snapshot-array invariants).
+    pub fn legacy_header_bytes(&mut self, image: &ImageRef) -> Result<Option<Vec<u8>>, i32> {
+        let mem = self.mem.lock().expect("migration mem store lock");
+        Ok(mem
+            .obj(&header_oid(image)?)
+            .map(|object| object.data.clone()))
+    }
+
+    /// Replace the raw `<name>.rbd` bytes (testkit: malformed-header
+    /// refusals).
+    pub fn set_legacy_header_bytes(&mut self, image: &ImageRef, bytes: &[u8]) -> Result<(), i32> {
+        let oid = header_oid(image)?;
+        let mut mem = self.mem.lock().expect("migration mem store lock");
+        mem.objects.entry(oid).or_default().data = bytes.to_vec();
+        Ok(())
     }
 
     /// One snapshot's recorded parent overlap (`None`: the revision has no
@@ -415,23 +474,20 @@ impl MigrationMemStore {
     }
 
     /// The decoded format-1 header of `image`, `None` when the object is
-    /// absent. The migration marker is decoded like the ordinary magic: a v1
-    /// source keeps its header and stays readable for the whole migration
-    /// (spec "Identity and detection").
+    /// absent. A header with the migration marker decodes with
+    /// [`LegacyHeader::migrating`] set: a v1 source keeps its header and stays
+    /// readable for the whole migration (spec "Identity and detection").
     fn legacy_header_of(&mut self, image: &ImageRef) -> Result<Option<LegacyHeader>, i32> {
-        let mut data = {
+        let data = {
             let mem = self.mem.lock().expect("migration mem store lock");
             match mem.obj(&header_oid(image)?) {
                 Some(object) => object.data.clone(),
                 None => return Ok(None),
             }
         };
-        if data.len() >= RBD_HEADER_TEXT.len()
-            && &data[..RBD_HEADER_TEXT.len()] == RBD_MIGRATE_HEADER_TEXT
-        {
-            data[..RBD_HEADER_TEXT.len()].copy_from_slice(RBD_HEADER_TEXT);
-        }
-        LegacyHeader::decode(&data).map(Some).map_err(|_| EIO)
+        LegacyHeader::decode(&data)
+            .map(Some)
+            .map_err(LegacyHeaderError::errno)
     }
 
     /// The pool's format-1 names, in stored (ascending) order.
@@ -817,7 +873,7 @@ impl MigrationImportStore for MigrationMemStore {
         }
         self.mirror_enables.push((image.clone(), mode));
         let mirror = MirrorImage {
-            global_image_id: format!("gid-{}", hex::encode(&image.id)).into_bytes(),
+            global_image_id: format!("gid-{}", crate::hex::encode(&image.id)).into_bytes(),
             state: IMG_ENABLED,
             mode,
         };
@@ -843,17 +899,38 @@ impl MigrationImportStore for MigrationMemStore {
     }
 
     fn remove_snapshot(&mut self, image: &ImageRef, id: u64) -> Result<(), i32> {
-        // A format-1 snapshot is an entry of the header object's data bytes;
-        // rewriting that array is the WP-7 S4 removal path (WP-5 S6/D2).
+        // A format-1 snapshot is an entry of the header object's data bytes.
+        // K2 uses the same class call the RADOS path makes
+        // ([`remove_legacy_snapshot`]): `snap_remove` takes the snapshot NAME,
+        // so the header record goes first and the pool snapshot ID is released
+        // afterwards (WP-5 D2). The in-memory pool has no self-managed
+        // snapshot model, so the class call is the whole durable mutation.
         if image.is_v1() {
-            return Err(EOPNOTSUPP);
+            let name = self
+                .snapshots(image)?
+                .into_iter()
+                .find(|snapshot| snapshot.id == id)
+                .map(|snapshot| snapshot.name)
+                .ok_or(ENOENT)?;
+            self.plan.record()?;
+            self.call(
+                &header_oid(image)?,
+                "snap_remove",
+                &encoded(|e| name.encode(e)),
+            )?;
+            return Ok(());
         }
         self.plan.record()?;
-        let input = encoded(|e| {
-            e.u64(id)?;
-            e.u8(PROTECTION_UNPROTECTED)
-        });
-        self.call_ignore_enoent(&header_oid(image)?, "set_protection_status", &input)?;
+        // "with unprotect": a featureless destination (a format-1 source's
+        // destination, OPEN-3) has no LAYERING, so none of its snapshots can be
+        // protected and the unprotect class call would answer `-ENOEXEC`.
+        if self.image_features(image)? & crate::FEATURE_LAYERING != 0 {
+            let input = encoded(|e| {
+                e.u64(id)?;
+                e.u8(PROTECTION_UNPROTECTED)
+            });
+            self.call_ignore_enoent(&header_oid(image)?, "set_protection_status", &input)?;
+        }
         self.call_ignore_enoent(&header_oid(image)?, "snapshot_remove", &enc(&id))
     }
 
@@ -865,24 +942,46 @@ impl MigrationImportStore for MigrationMemStore {
     ) -> Result<(), i32> {
         self.plan.record()?;
         if image.is_v1() {
-            // K3 of a format-1 source: trim with the caller progress, then
-            // remove `<name>.rbd` (a missing object is the completed step),
-            // then the TMAP key; the TMAP result is the call result (spec K3).
-            // An absent key is the completed unlink (V1-2/D1). There is no
+            // K3 of a format-1 source: the WP-5 direct removal steps 4-8. A
+            // remaining snapshot refuses `-ENOTEMPTY` before any deletion; the
+            // trim reports the caller progress; the header object goes before
+            // the TMAP key, and a header error is returned even though the key
+            // removal still runs (V1-3, the WP-5 S8 precedence). There is no
             // trash entry, ID object, object map or journal.
-            let status = progress(0, 1);
-            if status < 0 {
-                return Err(status);
+            let Some(header) = self.legacy_header_of(image)? else {
+                // The header vanished: only the directory key can remain, and
+                // an absent key is the completed removal (V1-2/D1).
+                return self.tmap_remove(&image.name);
+            };
+            if !header.snapshots.is_empty() {
+                return Err(-libc::ENOTEMPTY);
             }
-            let status = progress(1, 1);
-            if status < 0 {
-                return Err(status);
+            for (done, total) in [(0, 1), (1, 1)] {
+                let status = progress(done, total);
+                if status < 0 {
+                    return Err(status);
+                }
             }
-            {
-                let mut mem = self.mem.lock().expect("migration mem store lock");
-                mem.objects.remove(&header_oid(image)?);
+            let header_status = match self.legacy_remove_errno {
+                Some(errno) => errno,
+                None => {
+                    let mut mem = self.mem.lock().expect("migration mem store lock");
+                    mem.objects.remove(&header_oid(image)?);
+                    0
+                }
+            };
+            let directory_status = match self.tmap_remove(&image.name) {
+                Ok(()) => 0,
+                Err(status) => status,
+            };
+            if header_status != 0 && header_status != -libc::ENOENT {
+                return Err(header_status);
             }
-            return self.tmap_remove(&image.name);
+            return if directory_status == 0 || directory_status == -libc::ENOENT {
+                Ok(())
+            } else {
+                Err(directory_status)
+            };
         }
         if !from_trash {
             // B9 is not from-trash: the directory entry and the ID object go
@@ -902,9 +1001,9 @@ impl MigrationImportStore for MigrationMemStore {
                 mem.objects.remove(&id_oid(image));
             }
             mem.objects
-                .remove(&format!("rbd_object_map.{}", hex::encode(&image.id)));
+                .remove(&format!("rbd_object_map.{}", crate::hex::encode(&image.id)));
             mem.objects
-                .remove(&format!("journal.{}", hex::encode(&image.id)));
+                .remove(&format!("journal.{}", crate::hex::encode(&image.id)));
         }
         // Model the trim of one logical object: start, then final 100%.
         let status = progress(0, 1);
@@ -927,9 +1026,9 @@ impl MigrationCommitStore for MigrationMemStore {
             // D7: K3 removed the header object; its by-ID objects survive it.
             let mut mem = self.mem.lock().expect("migration mem store lock");
             mem.objects
-                .remove(&format!("rbd_object_map.{}", hex::encode(&image.id)));
+                .remove(&format!("rbd_object_map.{}", crate::hex::encode(&image.id)));
             mem.objects
-                .remove(&format!("journal.{}", hex::encode(&image.id)));
+                .remove(&format!("journal.{}", crate::hex::encode(&image.id)));
         }
         Ok(())
     }
@@ -1040,11 +1139,10 @@ impl MigrationAbortStore for MigrationMemStore {
         boundary: Option<u64>,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<(), i32> {
-        // Reverting into a format-1 source writes under the v1 SnapContext and
-        // its 12-hex data-object names: the WP-7 S4 copier.
-        if source.is_v1() {
-            return Err(EOPNOTSUPP);
-        }
+        // The revert is opaque: the store records the call. A format-1 source
+        // reverts through the same contract as a format-2 one — the RADOS
+        // copier opens `<name>.rbd`, writes the 12-hex object names under the
+        // source's own SnapContext and never resizes it.
         self.plan.record()?;
         if let Some(errno) = self.revert_errno {
             return Err(errno);
@@ -1075,7 +1173,7 @@ impl MigrationStore for MigrationMemStore {
         }
         self.plan.record()?;
         let mirror = MirrorImage {
-            global_image_id: format!("gid-{}", hex::encode(&image.id)).into_bytes(),
+            global_image_id: format!("gid-{}", crate::hex::encode(&image.id)).into_bytes(),
             state: IMG_DISABLING,
             mode: state.mode,
         };
@@ -1132,7 +1230,7 @@ impl MigrationStore for MigrationMemStore {
         self.plan.record()?;
         self.create_id_object_unchecked(destination)?;
         self.plan.record()?;
-        let prefix = format!("rbd_data.{}", hex::encode(&destination.id));
+        let prefix = format!("rbd_data.{}", crate::hex::encode(&destination.id));
         let input = encoded(|e| {
             e.u64(image.size)?;
             e.u8(image.order)?;
@@ -1241,7 +1339,7 @@ fn header_oid(image: &ImageRef) -> Result<String, i32> {
 }
 
 fn id_oid(image: &ImageRef) -> String {
-    format!("rbd_id.{}", hex::encode(&image.name))
+    format!("rbd_id.{}", crate::hex::encode(&image.name))
 }
 
 /// Encode a format-1 header object: the 112-byte fixed header, then the packed
@@ -1282,7 +1380,7 @@ fn legacy_header_bytes(
 }
 
 fn group_oid(group: &GroupRef) -> String {
-    format!("rbd_group_header.{}", hex::encode(&group.group_id))
+    format!("rbd_group_header.{}", crate::hex::encode(&group.group_id))
 }
 
 fn enc<T: Encode + ?Sized>(value: &T) -> Vec<u8> {
@@ -1340,8 +1438,9 @@ mod tests {
     use super::*;
     use crate::fault_plan::CRASH_ERRNO;
     use crate::journal_backend::ESTALE;
+    use crate::legacy_header::{RBD_HEADER_TEXT, RBD_MIGRATE_HEADER_TEXT};
     use crate::migration_terminal::{
-        HEADER_TYPE_SRC, MIRROR_MODE_SNAPSHOT, STATE_PREPARED, STATE_PREPARING,
+        HEADER_TYPE_SRC, MIRROR_MODE_SNAPSHOT, STATE_EXECUTED, STATE_PREPARED, STATE_PREPARING,
         TRASH_SOURCE_MIGRATION, TRASH_STATE_MOVING, TRASH_STATE_NORMAL,
     };
     use cls::rbd::types::feature;
@@ -2027,21 +2126,92 @@ mod tests {
     }
 
     #[test]
-    fn legacy_snapshot_removal_and_revert_are_left_to_s4() {
+    fn legacy_snapshot_removal_uses_the_named_class_call() {
+        // K2 of a format-1 source: `snap_remove` takes the snapshot NAME, so
+        // the header array loses that record; HEAD keeps its size and the
+        // magic. An unknown ID is `-ENOENT` (K2's error row).
+        let mut store = store();
+        let image = legacy("legacy");
+        store
+            .create_legacy_image(
+                &image,
+                22,
+                4 << 20,
+                &[(11, b"one", 1 << 20), (12, b"two", 2 << 20)],
+            )
+            .unwrap();
+        store
+            .write_record(&image, &record(HEADER_TYPE_SRC, STATE_EXECUTED, "d"))
+            .unwrap();
+        store.remove_snapshot(&image, 12).unwrap();
+        assert_eq!(
+            store
+                .snapshots(&image)
+                .unwrap()
+                .iter()
+                .map(|snapshot| snapshot.id)
+                .collect::<Vec<_>>(),
+            vec![11]
+        );
+        assert_eq!(store.image_geometry(&image).unwrap(), (22, 4 << 20));
+        assert_eq!(
+            header_magic(&store, &image),
+            RBD_MIGRATE_HEADER_TEXT.to_vec()
+        );
+        assert_eq!(store.remove_snapshot(&image, 12), Err(ENOENT));
+        assert_eq!(store.snapshots(&image).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_removal_refuses_remaining_snapshots_and_reports_a_header_error() {
+        // K3 refuses `-ENOTEMPTY` while a source snapshot remains (K2 did not
+        // run), before any deletion.
+        let mut store = store();
+        let image = legacy("legacy");
+        store
+            .create_legacy_image(&image, 22, 1 << 20, &[(11, b"one", 1 << 20)])
+            .unwrap();
+        assert_eq!(
+            store.remove_image(&image, true, &mut |_, _| 0),
+            Err(-libc::ENOTEMPTY)
+        );
+        assert!(store.header_present(&image).unwrap());
+        assert!(store.name_listed(&image).unwrap());
+
+        // V1-3: a header-removal error is returned even though the directory
+        // key removal still runs, so the name is gone and only the leftover
+        // header object stays behind (the WP-5 S8 precedence).
+        store.remove_snapshot(&image, 11).unwrap();
+        store.set_legacy_remove_errno(Some(EIO));
+        assert_eq!(store.remove_image(&image, true, &mut |_, _| 0), Err(EIO));
+        assert!(store.header_present(&image).unwrap());
+        assert!(!store.name_listed(&image).unwrap());
+    }
+
+    #[test]
+    fn legacy_revert_is_an_opaque_recorded_call() {
         let mut store = store();
         let source = legacy("legacy");
         let destination = image("d1", "delta");
         store
             .create_legacy_image(&source, 22, 1 << 20, &[(11, b"one", 1 << 20)])
             .unwrap();
-        assert_eq!(store.remove_snapshot(&source, 11), Err(EOPNOTSUPP));
+        let before = store.legacy_header_bytes(&source).unwrap().unwrap();
+        store
+            .revert_data(&source, &destination, Some(11), &mut |_, _| {})
+            .unwrap();
+        // B5 writes the destination delta; it never resizes or re-lists the
+        // source (the RADOS copier keeps the header size and the snapshots).
         assert_eq!(
-            store.revert_data(&source, &destination, Some(11), &mut |_, _| {}),
-            Err(EOPNOTSUPP)
+            store.reverts(),
+            &[RevertCall {
+                source: source.clone(),
+                destination,
+                boundary: Some(11),
+            }]
         );
-        // The refused calls mutated nothing.
-        assert!(store.snapshot_exists(&source, 11).unwrap());
-        assert!(store.reverts().is_empty());
+        assert_eq!(store.legacy_header_bytes(&source).unwrap().unwrap(), before);
+        assert_eq!(store.image_geometry(&source).unwrap(), (22, 1 << 20));
     }
 
     #[test]

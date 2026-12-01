@@ -9,7 +9,7 @@ mod common;
 use common::*;
 use denc::types::*;
 use peering::snaps::MapOp;
-use peering::store::{MemStore, PgStoreOps, StoreOp, StoreTxn};
+use peering::store::{MemStore, PgStoreOps, StoreOp, StoreReadError, StoreTxn};
 use replwire::txn::*;
 use replwire::{ObjectInfo, SnapSet};
 use std::collections::BTreeSet;
@@ -91,13 +91,19 @@ fn maintenance_ops_next_get_update_remove() {
     let s = spg(1, 0);
     create_pg(&ad, s);
     let (a, b) = (clone_h("a", 8), clone_h("b", 8));
-    ad.try_submit(s, &create_clone(s, &a, &[5, 7])).unwrap();
-    ad.try_submit(s, &create_clone(s, &b, &[7])).unwrap();
+    ad.try_submit(
+        &store::Mounting::for_tests(),
+        s,
+        &create_clone(s, &a, &[5, 7]),
+    )
+    .unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &create_clone(s, &b, &[7]))
+        .unwrap();
     assert_eq!(ad.snapmap_next(s, 7, 10).unwrap().len(), 2);
     assert_eq!(ad.snapmap_next(s, 5, 10).unwrap(), vec![a.clone()]);
     assert_eq!(ad.snapmap_next(s, 7, 1).unwrap().len(), 1, "max honoured");
     assert!(ad.snapmap_next(s, 6, 10).unwrap().is_empty());
-    assert_eq!(ad.snapmap_get(s, &a), Some(vec![5, 7]));
+    assert_eq!(ad.snapmap_get_checked(s, &a).unwrap(), Some(vec![5, 7]));
     // the forward index walked in pieces: one snap per entry, ascending, resumable from the returned key
     let start = peering::snaps::fwd_prefix(0);
     let (first, more) = ad.snapmap_scan(s, &start, 2).unwrap();
@@ -112,6 +118,7 @@ fn maintenance_ops_next_get_update_remove() {
     );
     // MODIFY entry: shrink to [5]
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::SnapMap(vec![MapOp::Set {
@@ -123,12 +130,18 @@ fn maintenance_ops_next_get_update_remove() {
     .unwrap();
     assert_eq!(ad.snapmap_next(s, 7, 10).unwrap(), vec![b.clone()]);
     // DELETE entry (object + mapping)
-    ad.try_submit(s, &drop_clone(s, &a)).unwrap();
-    assert!(ad.snapmap_get(s, &a).is_none() && ad.snapmap_next(s, 5, 10).unwrap().is_empty());
+    ad.try_submit(&store::Mounting::for_tests(), s, &drop_clone(s, &a))
+        .unwrap();
+    assert!(
+        ad.snapmap_get_checked(s, &a).unwrap().is_none()
+            && ad.snapmap_next(s, 5, 10).unwrap().is_empty()
+    );
     // removing again / a never-mapped clone is fine (ENOENT tolerated on replicas)
-    ad.try_submit(s, &drop_clone(s, &a)).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &drop_clone(s, &a))
+        .unwrap();
     // RemoveObject (recovery delete, backfill remove, divergent rewind) drops the mapping too
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::RemoveObject(b.clone())],
@@ -138,6 +151,7 @@ fn maintenance_ops_next_get_update_remove() {
     assert!(ad.map_all(s).is_empty());
     // heads never enter the mapper through RemoveObject
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::RemoveObject(head_h("a"))],
@@ -157,6 +171,7 @@ fn later_ops_of_one_txn_see_earlier_ones() {
         snaps: v.to_vec(),
     };
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::SnapMap(vec![
@@ -209,7 +224,7 @@ fn differential_against_the_memory_model() {
         let t = StoreTxn {
             ops: vec![StoreOp::SnapMap(vec![op])],
         };
-        ad.try_submit(s, &t).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
         mem.submit(s, &t);
     }
     let mut want = mem.pgs[&s].snapmap.all();
@@ -231,9 +246,15 @@ fn removing_the_pg_removes_the_mapper() {
     create_pg(&ad, s);
     for i in 0..20u64 {
         let c = clone_h(&format!("o{i}"), 5);
-        ad.try_submit(s, &create_clone(s, &c, &[3, 4])).unwrap();
+        ad.try_submit(
+            &store::Mounting::for_tests(),
+            s,
+            &create_clone(s, &c, &[3, 4]),
+        )
+        .unwrap();
     }
-    ad.remove_pg(s).unwrap();
+    ad.remove_pg_async(s, false).unwrap();
+    ad.finish_removals().unwrap();
     assert!(
         !ad.with_store(|st| st.coll_exists(&CollType(s))).unwrap(),
         "collection gone"
@@ -255,7 +276,12 @@ fn migration_carries_the_mapper() {
     create_pg(&src, s);
     for i in 0..30u64 {
         let c = clone_h(&format!("m{i}"), 6);
-        src.try_submit(s, &create_clone(s, &c, &[4, 5])).unwrap();
+        src.try_submit(
+            &store::Mounting::for_tests(),
+            s,
+            &create_clone(s, &c, &[4, 5]),
+        )
+        .unwrap();
     }
     let mut cur = ExportCursor::default();
     let mut ops = Vec::new();
@@ -314,6 +340,7 @@ fn scrub_check_finds_missing_and_wrong_entries() {
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -324,28 +351,44 @@ fn scrub_check_finds_missing_and_wrong_entries() {
     )
     .unwrap();
     let (c8, c12) = (clone_h("o", 8), clone_h("o", 12));
-    ad.try_submit(s, &create_clone(s, &c8, &[7])).unwrap(); // wrong: expected [5,7]
-    ad.try_submit(s, &create_clone(s, &c12, &[10])).unwrap();
     ad.try_submit(
+        &store::Mounting::for_tests(),
+        s,
+        &create_clone(s, &c8, &[7]),
+    )
+    .unwrap(); // wrong: expected [5,7]
+    ad.try_submit(
+        &store::Mounting::for_tests(),
+        s,
+        &create_clone(s, &c12, &[10]),
+    )
+    .unwrap();
+    ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::SnapMap(vec![MapOp::Remove { clone: c12.clone() }])],
         },
     )
     .unwrap(); // missing
-    let (ops, msgs) = ad.snapmap_check(s, &Hobject::MIN(), &Hobject::MAX());
+    let (ops, msgs) = ad
+        .snapmap_check(s, &Hobject::MIN(), &Hobject::MAX())
+        .expect("scrub store read");
     assert_eq!(ops.len(), 2, "{msgs:?}");
     assert_eq!(msgs.len(), 2);
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::SnapMap(ops)],
         },
     )
     .unwrap();
-    assert_eq!(ad.snapmap_get(s, &c8), Some(vec![5, 7]));
-    assert_eq!(ad.snapmap_get(s, &c12), Some(vec![10]));
-    let (again, _) = ad.snapmap_check(s, &Hobject::MIN(), &Hobject::MAX());
+    assert_eq!(ad.snapmap_get_checked(s, &c8).unwrap(), Some(vec![5, 7]));
+    assert_eq!(ad.snapmap_get_checked(s, &c12).unwrap(), Some(vec![10]));
+    let (again, _) = ad
+        .snapmap_check(s, &Hobject::MIN(), &Hobject::MAX())
+        .expect("scrub store read");
     assert!(again.is_empty());
 }
 
@@ -370,7 +413,7 @@ fn crash_keeps_object_and_mapping_atomic() {
         disk.arm_crash(disk.events() + k);
         let mut acked = 0;
         for t in &txns {
-            match ad.try_submit(s, t) {
+            match ad.try_submit(&store::Mounting::for_tests(), s, t) {
                 Ok(()) => acked += 1,
                 Err(_) if disk.crashed() => break,
                 Err(e) => panic!("submit: {e}"),
@@ -435,7 +478,8 @@ fn snapmap_next_distinguishes_empty_from_damaged() {
     let s = spg(1, 0);
     create_pg(&ad, s);
     let a = clone_h("a", 8);
-    ad.try_submit(s, &create_clone(s, &a, &[7])).unwrap();
+    ad.try_submit(&store::Mounting::for_tests(), s, &create_clone(s, &a, &[7]))
+        .unwrap();
     assert_eq!(ad.snapmap_next(s, 7, 10).unwrap(), vec![a.clone()]);
     assert!(
         ad.snapmap_next(s, 9, 10).unwrap().is_empty(),
@@ -454,7 +498,8 @@ fn snapmap_next_distinguishes_empty_from_damaged() {
         &key,
         &[0xde, 0xad],
     );
-    ad.with_store(|st| st.commit(&t)).unwrap();
+    ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     assert!(
         ad.snapmap_next(s, 7, 10).is_err(),
         "undecodable entry must be an error, not skipped"
@@ -473,7 +518,12 @@ fn rollback_mapping_read_distinguishes_absence_from_corruption() {
     create_pg(&ad, s);
     let clone = clone_h("rollback-mapping", 8);
     assert_eq!(ad.snapmap_get_checked(s, &clone), Ok(None));
-    ad.try_submit(s, &create_clone(s, &clone, &[7])).unwrap();
+    ad.try_submit(
+        &store::Mounting::for_tests(),
+        s,
+        &create_clone(s, &clone, &[7]),
+    )
+    .unwrap();
     assert_eq!(ad.snapmap_get_checked(s, &clone), Ok(Some(vec![7])));
     for value in [
         vec![0xde, 0xad],
@@ -487,10 +537,58 @@ fn rollback_mapping_read_distinguishes_absence_from_corruption() {
             &key,
             &value,
         );
-        ad.with_store(|st| st.commit(&t)).unwrap();
+        ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+            .unwrap();
         assert_eq!(
             ad.snapmap_get_checked(s, &clone),
             Err(StoreReadError::Corrupt)
         );
     }
+}
+
+/// adr 0037 am. 3 / spec 7.3: one ordered-prefix seek answers the smallest snap at or above `x` that has a clone in
+/// this PG, `None` when no mapped snap is at or above it. An undecodable entry is an error, never "no clone above"
+/// (the caller purges every snap below the answer).
+#[test]
+fn seek_snap_answers_the_next_mapped_snap() {
+    let (_d, ad, _) = new_adapter(64, 1, 1);
+    let s = spg(1, 0);
+    create_pg(&ad, s);
+    for (name, snap) in [("a", 8u64), ("b", 20), ("c", 42)] {
+        ad.try_submit(
+            &store::Mounting::for_tests(),
+            s,
+            &create_clone(s, &clone_h(name, snap), &[snap]),
+        )
+        .unwrap();
+    }
+    // exact, between two, at the last, above the last, below the first
+    assert_eq!(ad.snapmap_seek_snap(s, 0), Ok(Some(8)));
+    assert_eq!(ad.snapmap_seek_snap(s, 8), Ok(Some(8)));
+    assert_eq!(ad.snapmap_seek_snap(s, 9), Ok(Some(20)));
+    assert_eq!(ad.snapmap_seek_snap(s, 20), Ok(Some(20)));
+    assert_eq!(ad.snapmap_seek_snap(s, 21), Ok(Some(42)));
+    assert_eq!(ad.snapmap_seek_snap(s, 43), Ok(None));
+    // an empty PG (no mapper object): none
+    let s2 = spg(1, 1);
+    create_pg(&ad, s2);
+    assert_eq!(ad.snapmap_seek_snap(s2, 0), Ok(None));
+    // an undecodable entry at or above the start: an error, never "nothing mapped above"
+    let bad = clone_h("bad", 60);
+    let key = peering::snaps::fwd_key(60, &bad);
+    let mut t = store::obj::OTxn::new();
+    t.omap_set(
+        CollT::Pg(s),
+        &storeadapt::snapmap::mapper_obj(s),
+        &key,
+        b"\xde\xad",
+    );
+    ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
+    assert_eq!(
+        ad.snapmap_seek_snap(s, 50),
+        Err(StoreReadError::Corrupt),
+        "an undecodable entry is not 'no clone above'"
+    );
+    assert_eq!(ad.snapmap_seek_snap(s, 61), Ok(None));
 }

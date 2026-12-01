@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Run block cache of one shard (adr 0610 (5), phase 2): device reads of run pages / chunks as the owner's reads
-//! requested them, kept whole (a later read of a sub-range is a slice, no copy), evicted oldest first above the
-//! capacity. Reads in flight are tracked so a missing range is requested once; the store answers a miss with
+//! Run block cache of one shard (adr 0610 (5), phase 2): device reads of run pages / chunks and of the run meta pages
+//! (bloom words, page starts, page crcs: adr 0759) as the owner's reads requested them, kept whole
+//! (a later read of a sub-range is a slice, no copy), evicted above the limit in insertion order with a second chance
+//! (CLOCK) for an extent hit again by a later operation, so a hot set (a run's filter and index pages) stays while
+//! one-off reads pass through.
+//!
+//! Limit: the capacity minus the reserve ([`RunCache::set_reserve`]): the resident run metadata and the open output
+//! builders of the shard's jobs come out of the same share (adr 0175). Reads in flight are tracked so a missing range is requested once; the store answers a miss with
 //! [`crate::StoreError::Miss`] and parks the operation like a tree page miss (non-blocking callers re-run it after the
 //! wake, blocking callers wait for it).
 //!
@@ -54,6 +59,8 @@ struct Ext {
     spec_seq: u64,
     /// Its first demand arrived before the speculative read completed.
     late: bool,
+    /// Hit by an operation after the one that last used it: the eviction scan passes it over once (second chance).
+    refd: bool,
 }
 
 impl Ext {
@@ -171,8 +178,20 @@ struct Speculative {
     late: bool,
 }
 
+/// Lookups of the run block cache, classified for the checked-page (crc skip) rate: `hits` = cached and every page
+/// already crc-checked (the check is skipped), `partial` = cached but some page still needs its check, `misses` = not
+/// cached (a device read follows).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckedStats {
+    pub hits: u64,
+    pub partial: u64,
+    pub misses: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct RunCache {
+    /// Lookup classification ([`CheckedStats`]).
+    pub checked_stats: CheckedStats,
     /// Cached extents by first block; extents may overlap (a page and its chunk).
     ext: HashMap<u64, Ext, FxBuild>,
     /// First blocks of `ext`, ordered.
@@ -188,6 +207,8 @@ pub struct RunCache {
     /// Current-generation demanded bytes; speculative extents never contribute.
     protected_bytes: usize,
     cap: usize,
+    /// Bytes of the share held outside the cache ([`RunCache::set_reserve`]).
+    reserve: usize,
     /// Longest cached extent in blocks (bounds the backward search for a covering extent).
     max_nblk: u64,
     /// Reads in flight: token -> range; a completion of a forgotten range is dropped.
@@ -206,7 +227,8 @@ impl RunCache {
         }
     }
 
-    /// Bytes cached (demanded and speculative extents).
+    /// Bytes of cached extents (memory held by the cache, at most its limit plus the extents of the running
+    /// operation).
     pub fn bytes(&self) -> usize {
         self.bytes
     }
@@ -220,7 +242,20 @@ impl RunCache {
     /// smaller one evicts down to it at once, so a cache with no insertion of its own gives its lend back.
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
-        self.evict_to_cap();
+        self.evict();
+    }
+
+    /// The share's bytes held outside the cache (resident run metadata, output builders): the cache keeps at most
+    /// `cap - reserve`, evicting down to it now. A reserve above the capacity leaves only the running operation's
+    /// extents (memory targets are soft, adr 0175: reads continue, from the device).
+    pub fn set_reserve(&mut self, reserve: usize) {
+        self.reserve = reserve;
+        self.evict();
+    }
+
+    /// Bytes the cache may hold.
+    fn limit(&self) -> usize {
+        self.cap.saturating_sub(self.reserve)
     }
 
     /// First block of the cached extent covering `[blk, blk + nblk)`.
@@ -240,28 +275,57 @@ impl RunCache {
     /// Cached bytes of `[blk, blk + nblk)` (a slice of one cached extent covering it) and whether all of its pages
     /// were checked ([`RunCache::checked`]).
     pub fn get_checked(&mut self, blk: u64, nblk: u32) -> Option<(Bytes, bool)> {
+        let Some(s) = self.find(blk, nblk) else {
+            self.checked_stats.misses += 1;
+            return None;
+        };
+        let (e, off, ok) = self.hit(s, blk, nblk);
+        Some((e.data.slice(off..off + nblk as usize * BLK), ok))
+    }
+
+    /// [`RunCache::get_checked`] lent to `f`: no reference to the extent is taken.
+    pub fn with_checked<R>(
+        &mut self,
+        blk: u64,
+        nblk: u32,
+        f: impl FnOnce(&[u8], bool) -> R,
+    ) -> Option<R> {
+        let Some(s) = self.find(blk, nblk) else {
+            self.checked_stats.misses += 1;
+            return None;
+        };
+        let (e, off, ok) = self.hit(s, blk, nblk);
+        Some(f(&e.data[off..off + nblk as usize * BLK], ok))
+    }
+
+    /// A hit on the extent starting at `s` for `[blk, blk + nblk)`: second chance, speculative promotion. Returns the
+    /// extent, the byte offset of `blk` in it and whether all requested pages were checked.
+    fn hit(&mut self, s: u64, blk: u64, nblk: u32) -> (&Ext, usize, bool) {
         let g = self.generation;
-        self.find(blk, nblk).map(|s| {
-            let e = self.ext.get_mut(&s).expect("found");
-            if e.spec_seq != 0 || e.used != g {
-                self.protected_bytes += e.data.len();
+        let e = self.ext.get_mut(&s).expect("found");
+        if e.spec_seq != 0 || e.used != g {
+            self.protected_bytes += e.data.len();
+            e.refd |= e.spec_seq == 0;
+        }
+        e.used = g;
+        if e.spec_seq != 0 {
+            self.spec_order.remove(&e.spec_seq);
+            e.spec_seq = 0;
+            self.order.push_back(s);
+            self.prefetch_stats.useful += 1;
+            self.prefetch_stats.useful_bytes += e.data.len() as u64;
+            if e.late {
+                self.prefetch_stats.useful_late_bytes += e.data.len() as u64;
             }
-            e.used = g;
-            if e.spec_seq != 0 {
-                self.spec_order.remove(&e.spec_seq);
-                e.spec_seq = 0;
-                self.order.push_back(s);
-                self.prefetch_stats.useful += 1;
-                self.prefetch_stats.useful_bytes += e.data.len() as u64;
-                if e.late {
-                    self.prefetch_stats.useful_late_bytes += e.data.len() as u64;
-                }
-                self.prefetch_stats.resident_bytes -= e.data.len() as u64;
-            }
-            let off = (blk - s) as usize * BLK;
-            let ok = page_bits(blk - s, nblk).is_some_and(|m| e.checked & m == m);
-            (e.data.slice(off..off + nblk as usize * BLK), ok)
-        })
+            self.prefetch_stats.resident_bytes -= e.data.len() as u64;
+        }
+        let ok = page_bits(blk - s, nblk).is_some_and(|m| e.checked & m == m);
+        if ok {
+            self.checked_stats.hits += 1;
+        } else {
+            self.checked_stats.partial += 1;
+        }
+        (e, (blk - s) as usize * BLK, ok)
     }
 
     /// Cached bytes of `[blk, blk + nblk)` (a slice of one cached extent covering it).
@@ -312,16 +376,16 @@ impl RunCache {
         let need = self
             .bytes
             .saturating_add(reserved + n)
-            .saturating_sub(self.cap);
-        if n > self.cap / 4
-            || reserved + n > self.cap / 4
+            .saturating_sub(self.limit());
+        if n > self.limit() / 4
+            || reserved + n > self.limit() / 4
             || self.bytes - self.protected_bytes < need
         {
             self.prefetch_stats.throttled += 1;
             return None;
         }
         // Replace older hints only when their own share is exhausted, retaining independent next chunks.
-        while self.prefetch_stats.resident_bytes as usize + reserved + n > self.cap / 4 {
+        while self.prefetch_stats.resident_bytes as usize + reserved + n > self.limit() / 4 {
             let s = *self.spec_order.first_key_value().expect("resident hint").1;
             self.drop_ext(s);
         }
@@ -365,12 +429,15 @@ impl RunCache {
     /// Demand's protected working set leaves no room for a target hint, discounting speculative reservations.
     /// Quota exhaustion by speculative buffers alone is ordinary admission, not controller pressure.
     pub(crate) fn demand_pressure(&self, n: usize) -> bool {
-        self.protected_bytes.saturating_add(n) > self.cap
+        self.protected_bytes.saturating_add(n) > self.limit()
     }
 
     /// Make room without evicting data protected by the current operation. No side effects on failure.
     fn prefetch_room(&mut self, reserve: usize) -> bool {
-        let need = self.bytes.saturating_add(reserve).saturating_sub(self.cap);
+        let need = self
+            .bytes
+            .saturating_add(reserve)
+            .saturating_sub(self.limit());
         if need == 0 {
             return true;
         }
@@ -378,21 +445,18 @@ impl RunCache {
             return false;
         }
         // Keep independently useful next chunks inside their share. Reclaim old demanded data first; a full
-        // cold cache normally needs just its first FIFO entry, and an all-protected cache was rejected above.
-        let mut left = self.order.len();
-        while self.bytes.saturating_add(reserve) > self.cap
+        // cold cache normally needs just its first FIFO entry, and an all-protected cache was rejected above. Two
+        // passes: the first may only clear second chances.
+        let mut left = 2 * self.order.len();
+        while self.bytes.saturating_add(reserve) > self.limit()
             && left > 0
             && self.bytes - self.protected_bytes > self.prefetch_stats.resident_bytes as usize
         {
             left -= 1;
             let s = self.order.pop_front().expect("left <= len");
-            if self.ext[&s].used != self.generation {
-                self.drop_ext(s);
-            } else {
-                self.order.push_back(s);
-            }
+            self.evict_or_keep(s);
         }
-        while self.bytes.saturating_add(reserve) > self.cap {
+        while self.bytes.saturating_add(reserve) > self.limit() {
             let s = *self
                 .spec_order
                 .first_key_value()
@@ -459,6 +523,7 @@ impl RunCache {
             checked: 0,
             spec_seq,
             late: hint.unwrap_or(false),
+            refd: false,
         };
         match self.ext.insert(blk, e) {
             // a replaced extent keeps its place in the eviction order
@@ -491,27 +556,36 @@ impl RunCache {
             self.spec_order.insert(spec_seq, blk);
             self.prefetch_stats.resident_bytes += n as u64;
         }
-        // Demand inserts reclaim unused hints before any demanded extent, without walking the demand FIFO.
-        self.evict_to_cap();
+        self.evict();
     }
 
-    /// Evict down to [`RunCache::cap`]: unused hints first, then the oldest demanded extents not used by the operation
-    /// in progress. O(evicted); one pass over the order at most.
-    fn evict_to_cap(&mut self) {
-        while self.bytes > self.cap && !self.spec_order.is_empty() {
+    /// Evict down to the limit: unused hints first (without walking the demand FIFO), then demanded extents oldest
+    /// first, skipping the extents of the operation in progress and giving a referenced extent a second chance (two
+    /// passes over the order at most).
+    fn evict(&mut self) {
+        while self.bytes > self.limit() && !self.spec_order.is_empty() {
             let s = *self.spec_order.first_key_value().expect("not empty").1;
             self.drop_ext(s);
         }
-        // oldest first, skipping the extents of the operation in progress
-        let mut left = self.order.len();
-        while self.bytes > self.cap && left > 0 {
+        let mut left = 2 * self.order.len();
+        while self.bytes > self.limit() && left > 0 {
             left -= 1;
             let s = self.order.pop_front().expect("left <= len");
-            if self.ext.get(&s).is_some_and(|e| e.used == self.generation) {
+            self.evict_or_keep(s);
+        }
+    }
+
+    /// Eviction scan step for the extent at `s` (popped from the order): drop it, or requeue it when the running
+    /// operation uses it or it has a second chance left (cleared now).
+    fn evict_or_keep(&mut self, s: u64) {
+        let g = self.generation;
+        match self.ext.get_mut(&s) {
+            Some(e) if e.used == g => self.order.push_back(s),
+            Some(e) if e.refd => {
+                e.refd = false;
                 self.order.push_back(s);
-            } else {
-                self.drop_ext(s);
             }
+            _ => self.drop_ext(s),
         }
     }
 
@@ -947,6 +1021,59 @@ mod tests {
             0
         );
     }
+    #[test]
+    fn reserve_lowers_the_limit_and_evicts_at_once() {
+        let mut c = RunCache::new(16 * BLK);
+        for i in 0..4u64 {
+            let t = c.start(i * 10, 4);
+            c.done(t, Some(blocks(4, 1)));
+            c.op_done();
+        }
+        assert_eq!(c.bytes(), 16 * BLK);
+        c.set_reserve(8 * BLK);
+        assert_eq!(c.bytes(), 8 * BLK, "evicted down to cap - reserve");
+        assert!(
+            c.get(0, 4).is_none() && c.get(30, 4).is_some(),
+            "oldest first"
+        );
+        // a reserve above the capacity keeps only the running operation's extents
+        c.op_done();
+        let t = c.start(100, 4);
+        c.done(t, Some(blocks(4, 2)));
+        c.set_reserve(64 * BLK);
+        assert_eq!(c.bytes(), 4 * BLK);
+        assert!(c.get(100, 4).is_some());
+        c.op_done();
+        c.set_reserve(64 * BLK);
+        assert_eq!(c.bytes(), 0);
+    }
+
+    #[test]
+    fn an_extent_hit_by_a_later_operation_outlives_one_off_reads() {
+        let mut c = RunCache::new(8 * BLK);
+        let t = c.start(0, 1);
+        c.done(t, Some(blocks(1, 1)));
+        c.op_done();
+        // a hot page (a run's bloom words): hit by every later operation, while one-off pages stream through
+        for i in 1..100u64 {
+            assert!(
+                c.get(0, 1).is_some(),
+                "hot page evicted after {i} one-off reads"
+            );
+            let t = c.start(i * 10, 1);
+            c.done(t, Some(blocks(1, 2)));
+            c.op_done();
+        }
+        assert!(c.bytes() <= 8 * BLK);
+        // not hit again: it ages out like the rest
+        for i in 100..120u64 {
+            let t = c.start(i * 10, 1);
+            c.done(t, Some(blocks(1, 2)));
+            c.op_done();
+        }
+        assert!(c.get(0, 1).is_none());
+    }
+
     #[test]
     fn adaptive_growth_requires_usefulness_and_lateness_thresholds() {
         for (useful, late, grows) in [

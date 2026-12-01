@@ -110,12 +110,16 @@ impl NativeReads {
             .try_into()
             .expect("monotonic runtime below u64 microseconds")
     }
+    /// Arm the finite deadline of `token`; `limit_us` is the configured request limit the
+    /// loud expiry line prints (`rustyrados::time::NO_DEADLINE` enrolls an unlimited
+    /// request and never fires).
     pub fn set_deadline_us(
         &mut self,
         token: RequestToken,
         absolute_us: u64,
+        limit_us: u64,
     ) -> Result<(), rustyrados::DriverError> {
-        self.queue.set_deadline_us(token, absolute_us)
+        self.queue.set_deadline_us(token, absolute_us, limit_us)
     }
     pub fn monotonic_us(&self) -> u64 {
         self.now_us()
@@ -476,11 +480,10 @@ impl NativeReads {
             self.parked.push_back(dispatch);
             return Ok(());
         }
-        if let Err(e) = self.probe.send(
-            r.osd,
-            &ClientMsg::Op(dispatch.message.into_owned_identity()),
-            wire_tid,
-        ) {
+        // `DispatchMessage` derefs to the retained message: the wire form owns a copy of the
+        // identity bytes and a clone of the op vector, while every payload byte stays shared.
+        let message = ClientMsg::Op((*dispatch.message).clone().into_owned_identity());
+        if let Err(e) = self.probe.send(r.osd, &message, wire_tid) {
             let _ = self.queue.cancel(t);
             return Err(e);
         }

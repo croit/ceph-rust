@@ -5,8 +5,10 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Peer session health (adr 0071): the OSD reports msgr faults / resets / connects of the cluster session to a peer.
 //! A peer whose session was lost gets the outstanding peering requests of every PG sent again (`Pg::redrive_peering`)
-//! with a per-peer exponential back-off. Until the session is back (READY or a message from the peer), new queries to
-//! it are held: the redrive carries them, so map churn cannot flood a peer that does not answer.
+//! with a per-peer exponential back-off; that covers a RESET and a new session, where queued messages are lost. New
+//! peering messages are not held: they go to the messenger at once, which wakes and re-dials a lossless session
+//! (spec msgr2.md 10.7), so a reachable peer answers without waiting for the back-off. An entry dies with the peer down
+//! in the map or a new `up_from` (`peer_due` / `peer_fault` drop it): the new interval starts peering over.
 
 use super::*;
 
@@ -19,15 +21,13 @@ pub const PEER_BACKOFF_MAX: Mono = 30 * SEC;
 pub(super) struct PeerLink {
     /// Losses since the peer was last heard.
     faults: u32,
-    /// Session lost and not back yet: queries to the peer are held.
+    /// Session lost and not back yet: the redrive is paced by the back-off.
     lost: bool,
     /// Redrive pending at `retry_at`.
     due: bool,
     retry_at: Mono,
     /// The peer's incarnation (`up_from`) the entry is about.
     up_from: u32,
-    /// The batch being finished is a redrive: its queries pass the hold.
-    probe: bool,
 }
 
 fn backoff(faults: u32) -> Mono {
@@ -65,12 +65,13 @@ impl PgSet {
         self.finish_at(now, store)
     }
 
-    /// A cluster session to `osd` reached READY: held queries flow again. After a single loss the redrive goes out at
-    /// once; a peer that keeps failing stays on its back-off.
+    /// A cluster session to `osd` reached READY: the pending redrive goes out at once, whatever the fault count before
+    /// it. The back-off paces a peer that is still lost; it must not keep a live session waiting. `faults` stays: a peer
+    /// that faults again backs off from where it was, so flapping stays paced.
     pub fn peer_connected(&mut self, osd: i32, now: Mono, store: &impl PgStoreOps) -> Vec<Action> {
         if let Some(e) = self.peer_links.get_mut(&osd) {
             e.lost = false;
-            if e.due && e.faults <= 1 {
+            if e.due {
                 e.retry_at = e.retry_at.min(now);
             }
         }
@@ -113,7 +114,6 @@ impl PgSet {
                 self.peer_links.remove(&osd);
                 continue;
             };
-            e.probe = true;
             if e.lost {
                 // not back yet: probe again later, slower
                 e.faults = e.faults.saturating_add(1);
@@ -145,21 +145,6 @@ impl PgSet {
             .min()
     }
 
-    /// `finish`: a query to a peer whose session is not back is held (the redrive sends it).
-    pub(super) fn peer_holds(&self, s: &Send) -> bool {
-        matches!(&s.body, Body::Peering(PeeringMsg::MOSDPGQuery2(_)))
-            && self
-                .peer_links
-                .get(&s.to)
-                .is_some_and(|e| e.lost && !e.probe)
-    }
-
-    pub(super) fn peer_probe_done(&mut self) {
-        for e in self.peer_links.values_mut() {
-            e.probe = false;
-        }
-    }
-
     fn peer_incarnation(&self, osd: i32) -> Option<u32> {
         let cur = self.cur.as_ref()?;
         cur.is_up(osd).then(|| cur.up_from(osd))
@@ -175,6 +160,4 @@ pub struct PeerStats {
     pub redrives: u64,
     /// Messages those rounds sent again.
     pub redriven_msgs: u64,
-    /// Queries held for a peer whose session is not back.
-    pub held_queries: u64,
 }

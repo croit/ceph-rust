@@ -32,7 +32,7 @@ fn go(pg: &mut TPg, eng: &mut opexec::Engine, tid: u64, op: opwire::MOSDOp) {
 
 fn with_snapc(mut op: opwire::MOSDOp, seq: u64, snaps: &[u64]) -> opwire::MOSDOp {
     op.snap_seq = seq;
-    op.snaps = snaps.to_vec();
+    op.snaps = snaps.into();
     op
 }
 

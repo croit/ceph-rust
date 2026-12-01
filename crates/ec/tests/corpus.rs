@@ -3,10 +3,10 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
-//! TEMPORARY dev-time parity oracle (adr 0048): set `EC_CORPUS=<ceph-erasure-code-corpus>/v0.92-988` (any of its
+//! TEMPORARY dev-time parity oracle (adr 0048): set `EC_CORPUS=<external erasure-code corpus>/v0.92-988` (any of its
 //! version dirs) to compare our encoder byte-for-byte with the upstream corpus and to decode erasure patterns back from
 //! the corpus chunks. The test is `#[ignore]`d (run `crates/ec/tests/oracle/corpus-oracle.sh <dir>`). Permanent tests are the frozen vectors in
-//! `src/gf.rs`, `src/bitmat.rs` and `tests/frozen.rs`.
+//! `src/gf.rs`, `upstream` and `tests/frozen.rs`.
 
 use ec::Code;
 use ec::lrc::LrcCodec;
@@ -62,10 +62,10 @@ fn chunk_size(p: &BTreeMap<String, String>, code: &Code, w_: usize) -> Option<us
 }
 
 #[test]
-#[ignore = "needs EC_CORPUS: run via crates/ec/tests/oracle/corpus-oracle.sh"]
+#[ignore = "T3: needs EC_CORPUS: an external erasure-code corpus, run via crates/ec/tests/oracle/corpus-oracle.sh"]
 fn corpus_oracle() {
     let root =
-        std::env::var("EC_CORPUS").expect("EC_CORPUS=<ceph-erasure-code-corpus>/<version dir>");
+        std::env::var("EC_CORPUS").expect("EC_CORPUS=<external erasure-code corpus>/<version dir>");
     let only = std::env::var("EC_CORPUS_ONLY").ok();
     let (mut checked, mut skipped, mut decoded) = (0, 0, 0);
     let mut ents: Vec<_> = std::fs::read_dir(root)

@@ -15,6 +15,7 @@
 //! Every client thread owns one `Probe` (no shared locks on the hot path); chains of dependent messages (prepare then
 //! complete, page after page) run in the slots of a pipelined `drive` loop.
 
+use crate::Failure;
 use crate::client::{Done, Opts, Probe};
 use crate::omapbench::{
     Hist, MAX_CLIENTS, MAX_QD, ObjState, Rng, flag, num, num_max, secs, splitmix, take, target,
@@ -98,6 +99,9 @@ oneobj -p POOL --scenario S [options]   single-object access: N clients (each it
   --batch N (1)  --page N (100)  --val-len N (300)  --read-pct N (70)  --app-min B (4096)  --app-max B (65536)  --app-roll B (67108864)
   --setup-only (create + populate, keep)  --skip-setup (objects exist)  --cleanup-only  --keep  --op-timeout S (60)
   --op-log FILE (one TSV line per op, slowest first: trace_id (16 hex, joins the OSD dump_op_traces), gid, tid (joins classic op descriptions client.GID.0:TID), submit_unix_ns, lat_us, ok)
+  --pending-dump FILE (global: TSV of the ops still in flight when the run ends; on SIGTERM/SIGINT the ops of ALL
+  clients of the process, an op timeout or the deadline: tid, osd, pg, oid, attempts, last_send_age_ms, backoff_id,
+  backoff_begin, backoff_end, state)
   --seed N  --format plain|json|json-pretty|jsonl
 exit 0 ok, 1 errors counted, 2 usage.
 ";
@@ -407,8 +411,7 @@ struct Conn {
 fn connect(o: &Opts, pool: &str, timeout: Duration) -> Result<Conn, String> {
     let mut o = o.clone();
     o.timeout = timeout;
-    let mut p = Probe::connect(o)?;
-    p.idle_sleep = Duration::from_micros(100);
+    let p = Probe::connect(o)?;
     let id = p
         .osdmap()
         .pool_id_by_name(pool)
@@ -470,6 +473,10 @@ fn drive<W: Work>(c: &mut Conn, qd: usize, deadline: Instant, w: &mut W, out: &m
                 submit(p, &mut jobs, &mut free, next, out);
             }
         }
+    }
+    // the run's own deadline ended the loop with ops still in flight: they cannot complete any more
+    if p.in_flight() > 0 {
+        p.dump_pending("deadline");
     }
 }
 
@@ -1070,7 +1077,7 @@ impl Rgw {
 }
 
 /// Entry point of `oprobe rgwindex ...`.
-pub fn rgw_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn rgw_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, a) = outfmt::extract(&a, true)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1080,13 +1087,14 @@ pub fn rgw_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
     let names: Arc<Vec<String>> = Arc::new(if c.spread {
         spread_names(&o, &c.pool, c.buckets * sh, |i, salt| {
             format!("{pre}{salt:x}.dir.{:04}.{}", i / sh, i % sh)
-        })?
+        })
+        .map_err(Failure::Runtime)?
     } else {
         (0..c.buckets * sh)
             .map(|i| format!("{pre}.dir.{:04}.{}", i / sh, i % sh))
             .collect()
     });
-    let (obj_pgs, obj_prims) = placement(&o, &c.pool, &names)?;
+    let (obj_pgs, obj_prims) = placement(&o, &c.pool, &names).map_err(Failure::Runtime)?;
     let (pop, pop_s) = populate(
         &o,
         &c.pool,
@@ -1248,7 +1256,7 @@ pub fn rgw_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
     all.merge(pop);
     all.merge(out);
     all.merge(del);
-    report(fmt, &summary, &all, dur, Some(shard_rows), errs)
+    report(fmt, &summary, &all, dur, Some(shard_rows), errs).map_err(Failure::Runtime)
 }
 
 // ------------------------------------------------------------------ dirfrag
@@ -1452,7 +1460,7 @@ fn fetch_phase(o: &Opts, c: &Dir, names: &Arc<Vec<String>>) -> Out {
 }
 
 /// Entry point of `oprobe dirfrag ...`.
-pub fn dir_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn dir_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, true)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1493,7 +1501,9 @@ pub fn dir_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
         pop_from: num(&mut a, "--pop-from", 0u64)?,
     };
     if let Some(x) = a.first() {
-        return Err(format!("dirfrag: unknown argument '{x}'\n{HELP_DIR}"));
+        return Err(Failure::Usage(format!(
+            "dirfrag: unknown argument '{x}'\n{HELP_DIR}"
+        )));
     }
     if !c.mode.populates() {
         c.pop_from = c.entries;
@@ -1509,11 +1519,12 @@ pub fn dir_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
         format!("{pre}{s}.{:011x}.00000000", 0x0100_0000_0000_u64 + d as u64)
     };
     let names: Arc<Vec<String>> = Arc::new(if c.spread {
-        spread_names(&o, &c.pool, c.dirs, |d, salt| dname_of(d, salt + 1))?
+        spread_names(&o, &c.pool, c.dirs, |d, salt| dname_of(d, salt + 1))
+            .map_err(Failure::Runtime)?
     } else {
         (0..c.dirs).map(|d| dname_of(d, 0)).collect()
     });
-    let (obj_pgs, obj_prims) = placement(&o, &c.pool, &names)?;
+    let (obj_pgs, obj_prims) = placement(&o, &c.pool, &names).map_err(Failure::Runtime)?;
     let (pop, pop_s) = populate(
         &o,
         &c.pool,
@@ -1588,7 +1599,7 @@ pub fn dir_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
         "populate_s": pop_s, "populate_dentries_s": keys_total as f64 / pop_s.max(1e-9),
         "phases": phase_rows, "cleanup_s": del_s, "errors": errs,
     });
-    report(fmt, &summary, &all, c.phase.as_secs_f64(), None, errs)
+    report(fmt, &summary, &all, c.phase.as_secs_f64(), None, errs).map_err(Failure::Runtime)
 }
 
 // ------------------------------------------------------------------ oneobj (single-object access)
@@ -1825,7 +1836,7 @@ fn write_op_log(path: &str, log: &mut [OpLog]) -> Result<(), String> {
 }
 
 /// Entry point of `oprobe oneobj ...`.
-pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, true)?;
     let pool = pool.ok_or("oneobj: -p POOL required")?;
     let scenario = take(&mut a, "--scenario")?.ok_or("oneobj: --scenario required")?;
@@ -1834,7 +1845,9 @@ pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
     ]
     .contains(&scenario.as_str())
     {
-        return Err(format!("oneobj: unknown --scenario {scenario}\n{HELP_ONE}"));
+        return Err(Failure::Usage(format!(
+            "oneobj: unknown --scenario {scenario}\n{HELP_ONE}"
+        )));
     }
     let prefix = take(&mut a, "--prefix")?.unwrap_or_else(|| "oneobj".into());
     let clients = num_max(&mut a, "--clients", MAX_CLIENTS, 1usize)?.max(1);
@@ -1866,7 +1879,9 @@ pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
         seed: num(&mut a, "--seed", 1u64)?,
     };
     if let Some(x) = a.first() {
-        return Err(format!("oneobj: unknown argument '{x}'\n{HELP_ONE}"));
+        return Err(Failure::Usage(format!(
+            "oneobj: unknown argument '{x}'\n{HELP_ONE}"
+        )));
     }
     // the object set depends on the scenario family (data / omap / meta) and the object count, never on the client count
     let fam = if scenario.starts_with("omap") {
@@ -1878,7 +1893,8 @@ pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
     };
     let base = format!("{prefix}-{fam}-{nobj}");
     c.names = Arc::new(if spread && nobj > 1 {
-        spread_names(&o, &pool, nobj, |i, salt| format!("{base}.{i}.{salt:x}"))?
+        spread_names(&o, &pool, nobj, |i, salt| format!("{base}.{i}.{salt:x}"))
+            .map_err(Failure::Runtime)?
     } else {
         (0..nobj).map(|i| format!("{base}.{i}")).collect()
     });
@@ -1887,27 +1903,28 @@ pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
         let errs = del.errors();
         let summary =
             json!({"mode": "oneobj-cleanup", "objects": nobj, "cleanup_s": del_s, "errors": errs});
-        return report(fmt, &summary, &Out::default(), 1.0, None, errs);
+        return report(fmt, &summary, &Out::default(), 1.0, None, errs).map_err(Failure::Runtime);
     }
     let setup_s = if skip_setup {
         0.0
     } else {
-        one_setup(&o, &pool, &c, op_timeout)?
+        one_setup(&o, &pool, &c, op_timeout).map_err(Failure::Runtime)?
     };
-    let (obj_pgs, obj_prims) = placement(&o, &pool, &c.names)?;
+    let (obj_pgs, obj_prims) = placement(&o, &pool, &c.names).map_err(Failure::Runtime)?;
     if scenario == "append" && !setup_only {
         // every timed append cell starts from empty objects, outside the measurement
-        let mut cn = connect(&o, &pool, op_timeout)?;
+        let mut cn = connect(&o, &pool, op_timeout).map_err(Failure::Runtime)?;
         let mut rs = Out::default();
         for n in c.names.iter() {
-            one_msg(&mut cn, n, vec![OsdOp::truncate(0)], "reset", &mut rs)?;
+            one_msg(&mut cn, n, vec![OsdOp::truncate(0)], "reset", &mut rs)
+                .map_err(Failure::Runtime)?;
         }
     }
     let mut summary = json!({"mode": "oneobj", "scenario": scenario, "pool": pool, "clients": clients, "qd": qd,
         "objects": nobj, "spread": spread, "objects_pgs": obj_pgs, "objects_primaries": obj_prims, "setup_s": setup_s,
         "keys_per_object": if fam == "omap" { c.keys_of() } else { 0 }, "batch": c.batch, "page": c.page});
     if setup_only {
-        return report(fmt, &summary, &Out::default(), 1.0, None, 0);
+        return report(fmt, &summary, &Out::default(), 1.0, None, 0).map_err(Failure::Runtime);
     }
     let deadline = Instant::now() + duration;
     let start = Instant::now();
@@ -1937,7 +1954,7 @@ pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
     join_all(hs, &mut out);
     let dur = start.elapsed().as_secs_f64().max(1e-9);
     if let Some(path) = &op_log {
-        write_op_log(path, &mut out.log)?;
+        write_op_log(path, &mut out.log).map_err(Failure::Runtime)?;
     }
     let all = out.stats.get("all").map_or(0, |x| x.0.n);
     let (del_s, del) = if keep {
@@ -1951,7 +1968,7 @@ pub fn one_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode
     summary["ops_s"] = json!(all as f64 / dur);
     summary["cleanup_s"] = json!(del_s);
     summary["errors"] = json!(errs);
-    report(fmt, &summary, &out, dur, None, errs)
+    report(fmt, &summary, &out, dur, None, errs).map_err(Failure::Runtime)
 }
 
 // ------------------------------------------------------------------ omapscan / omaprm (one object, sequential)
@@ -2024,7 +2041,7 @@ fn removal_page(
 }
 
 /// Entry point of `oprobe omapscan ...`.
-pub fn scan_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn scan_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, true)?;
     let pool = pool.ok_or("omapscan: -p POOL required")?;
     let name = take(&mut a, "--object")?.ok_or("omapscan: --object NAME required")?;
@@ -2032,9 +2049,11 @@ pub fn scan_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCod
     let max_pages = num(&mut a, "--max-pages", 0u64)?;
     let tmo = secs(&mut a, "--op-timeout", 120.0)?;
     if let Some(x) = a.first() {
-        return Err(format!("omapscan: unknown argument '{x}'\n{HELP_SCAN}"));
+        return Err(Failure::Usage(format!(
+            "omapscan: unknown argument '{x}'\n{HELP_SCAN}"
+        )));
     }
-    let mut c = connect(&o, &pool, tmo)?;
+    let mut c = connect(&o, &pool, tmo).map_err(Failure::Runtime)?;
     let mut out = Out::default();
     let (mut keys, mut bytes, mut pages, mut after) = (0u64, 0u64, 0u64, Vec::new());
     let t = Instant::now();
@@ -2068,11 +2087,11 @@ pub fn scan_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCod
     let errs = out.errors();
     let summary = json!({"mode": "omapscan", "pool": pool, "object": name, "page": page, "pages": pages,
         "keys": keys, "bytes": bytes, "duration_s": dur, "keys_s": keys as f64 / dur, "errors": errs});
-    report(fmt, &summary, &out, dur, None, errs)
+    report(fmt, &summary, &out, dur, None, errs).map_err(Failure::Runtime)
 }
 
 /// Entry point of `oprobe omaprm ...`.
-pub fn rm_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn rm_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, true)?;
     let pool = pool.ok_or("omaprm: -p POOL required")?;
     let name = take(&mut a, "--object")?.ok_or("omaprm: --object NAME required")?;
@@ -2086,12 +2105,14 @@ pub fn rm_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode,
     let batch = num(&mut a, "--batch", 1000u64)?.max(1);
     let tmo = secs(&mut a, "--op-timeout", 900.0)?;
     if let Some(x) = a.first() {
-        return Err(format!("omaprm: unknown argument '{x}'\n{HELP_RM}"));
+        return Err(Failure::Usage(format!(
+            "omaprm: unknown argument '{x}'\n{HELP_RM}"
+        )));
     }
     if mode != "range" && mode != "keys" {
-        return Err(format!("omaprm: --by {mode} (range|keys)"));
+        return Err(Failure::Usage(format!("omaprm: --by {mode} (range|keys)")));
     }
-    let mut c = connect(&o, &pool, tmo)?;
+    let mut c = connect(&o, &pool, tmo).map_err(Failure::Runtime)?;
     let mut out = Out::default();
     let (mut removed, mut batches) = (0u64, 0u64);
     let t = Instant::now();
@@ -2101,7 +2122,7 @@ pub fn rm_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode,
             begin: begin.clone(),
             end: end.clone(),
         })
-        .map_err(|e| e.to_string())?
+        .map_err(|e| Failure::Runtime(e.to_string()))?
         .into();
         let _ = one_msg(&mut c, &name, vec![op], "rm_range", &mut out);
         batches = 1;
@@ -2113,7 +2134,7 @@ pub fn rm_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode,
             let r = one_msg(
                 &mut c,
                 &name,
-                removal_page_ops(&after, batch, first)?,
+                removal_page_ops(&after, batch, first).map_err(Failure::Runtime)?,
                 "list",
                 &mut out,
             );
@@ -2151,7 +2172,7 @@ pub fn rm_cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode,
         "begin": String::from_utf8_lossy(&begin), "end": String::from_utf8_lossy(&end), "batch": batch,
         "batches": batches, "removed_keys": removed, "duration_s": dur,
         "keys_s": if removed > 0 { removed as f64 / dur } else { 0.0 }, "errors": errs});
-    report(fmt, &summary, &out, dur, None, errs)
+    report(fmt, &summary, &out, dur, None, errs).map_err(Failure::Runtime)
 }
 
 // ------------------------------------------------------------------ report

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -213,4 +213,46 @@ fn serialized_sends_reuse_drained_priority_queue_storage() {
         assert_eq!(count, 0, "tracked priority queue admission allocates");
         c.poll_output_chunks();
     }
+}
+
+/// The transport's send queue takes the runs of a send batch without an allocation of its own: a steady 4 KiB send
+/// loop hands every batch of shared runs into the caller's queue with 0 allocations after warm-up (`poll_output_chunks`
+/// built a `Vec<Bytes>` per batch for the OSD to copy from; MSGR-6). Framing the batch in the encoder buffer is msgr2's
+/// own cost, so the frame is staged before the measured drain.
+#[test]
+fn send_output_into_the_transport_queue_allocates_nothing_per_batch() {
+    use common::*;
+    use denc::types::EntityName;
+    use std::collections::VecDeque;
+    let mut a = Node::new(EntityName::CLIENT, 1, 1, PolicyTable::osd_cluster());
+    let mut b = Node::new(EntityName::OSD, 2, 2, PolicyTable::osd_cluster());
+    let mut c = a.dial(&b, t(0));
+    let mut s = b.accept(1, t(0));
+    let mut rng = Rng(11);
+    exchange(&mut c, &mut s, t(1), &mut rng, 512);
+    events(&mut c);
+    events(&mut s);
+    let body = bytes::Bytes::from(vec![0xa5; 4096]);
+    let mut out = VecDeque::new();
+    let mut batches = 0;
+    for i in 0..64u64 {
+        assert!(
+            c.send_message(Message {
+                tid: i,
+                data: body.clone(),
+                ..Default::default()
+            }),
+            "batch {i} refused"
+        );
+        // Frame the 4 KiB message and keep its runs staged (one byte handed out, dropped): not part of the queue.
+        let _ = c.poll_output_chunks_bounded(1);
+        let ((), allocs) = measure(|| c.poll_output_chunks_into(&mut out));
+        assert!(!out.is_empty(), "the staged runs reach the caller's queue");
+        if i >= 8 {
+            assert_eq!(allocs, 0, "one allocation per send batch");
+            batches += 1;
+        }
+        out.clear();
+    }
+    assert!(batches >= 8, "{batches} measured batches");
 }

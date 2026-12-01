@@ -9,6 +9,7 @@ mod metrics;
 mod model;
 #[cfg(test)]
 mod tests;
+use crate::Failure;
 use crate::client::{Done, Opts, Probe, Target};
 use crate::script::ScriptMsg;
 use config::{Config, Op};
@@ -53,8 +54,7 @@ struct Wire {
 }
 impl Wire {
     fn connect(o: Opts, c: &Config) -> Result<Self, String> {
-        let mut probe = Probe::connect(o)?;
-        probe.idle_sleep = Duration::ZERO;
+        let probe = Probe::connect(o)?;
         let pool = probe
             .osdmap()
             .pool_id_by_name(&c.pool)
@@ -770,10 +770,10 @@ pub fn cli(
     namespace: String,
     locator: String,
     out: Option<String>,
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode, Failure> {
     let c = Config::parse(args, pool, namespace, locator, out)?;
     if !matches!(o.mode.as_str(), "crc" | "secure" | "auto") {
-        return Err("--mode must be crc, secure or auto".into());
+        return Err(Failure::Usage("--mode must be crc, secure or auto".into()));
     }
     if o.timeout.is_zero()
         || Instant::now()
@@ -781,10 +781,12 @@ pub fn cli(
             .and_then(|t| t.checked_add(Duration::from_secs(15)))
             .is_none()
     {
-        return Err("invalid RPC timeout".into());
+        return Err(Failure::Usage("invalid RPC timeout".into()));
     }
     if o.resend_lost {
-        return Err("omap-workload refuses --resend: mutation outcomes must not be guessed".into());
+        return Err(Failure::Usage(
+            "omap-workload refuses --resend: mutation outcomes must not be guessed".into(),
+        ));
     }
     let mut manifest = c.document();
     manifest["connection"] = connection(&o);
@@ -793,7 +795,7 @@ pub fn cli(
         if c.format == "plain" {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&d).map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&d).map_err(|e| Failure::Runtime(e.to_string()))?
             );
         } else if c.format == "json-pretty" {
             println!("{d:#}");
@@ -802,9 +804,10 @@ pub fn cli(
         }
         return Ok(ExitCode::SUCCESS);
     }
-    std::fs::create_dir(&c.output).map_err(|e| format!("fresh output directory required: {e}"))?;
+    std::fs::create_dir(&c.output)
+        .map_err(|e| Failure::Runtime(format!("fresh output directory required: {e}")))?;
     std::fs::write(c.output.join("manifest.json"), format!("{manifest:#}\n"))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Failure::Runtime(e.to_string()))?;
     let mut result=execute(&c,o).unwrap_or_else(|e|json!({"schema":1,"kind":"omap-workload","ok":false,"config":c.document(),"errors":[e],"verification":{"ok":false,"reason":"setup/workload/verification failed; unknown mutation outcome"}}));
     if let Some(clients) = result.get("clients") {
         manifest["negotiated_osd_modes_by_client"] = json!(
@@ -818,9 +821,9 @@ pub fn cli(
     }
     result["config"] = manifest.clone();
     std::fs::write(c.output.join("manifest.json"), format!("{manifest:#}\n"))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Failure::Runtime(e.to_string()))?;
     std::fs::write(c.output.join("summary.json"), format!("{result:#}\n"))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Failure::Runtime(e.to_string()))?;
     if c.format == "plain" {
         println!(
             "ok={} requests={} elapsed_s={} metrics={} output={}",

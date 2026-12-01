@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Caller-side preparation of ordinary object operations (rustyrados redesign, step 2).
 //!
 //! The submitting thread validates, places the object from the published [`ClusterView`] (one `Arc` load), builds
-//! the MOSDOp with the same builder the data owner uses and encodes it. The data owner receives a ready
+//! the MOSDOp with the same builder the data owner uses and encodes it from the retained request's own op vector and
+//! snapshots (the owner's retry clones them, the frame borrows them). The data owner receives a ready
 //! [`PreparedFrame`] and only frames and sends it. The frame carries a [`FrameKey`], the exact attempt it was
 //! built for (epoch, PG, shard, hash, target OSD, peer features, flags, incarnation, retry number). The owner's
 //! first dispatch keeps the frame only when its own attempt has the same key; on any difference (a newer map, a
@@ -19,7 +20,7 @@
 //! its copy ([`crc::CrcHint`] on the operation's input), and the frame forwards it unchanged.
 
 use super::{
-    CompoundRequest, MessageInputs, PoolRoute, ReadRoute, Request, build_message,
+    CompoundRequest, MessageInputs, PoolRoute, ReadRoute, Request, build_message_fields,
     identity::IdentityField, request_flags,
 };
 use crate::ClusterView;
@@ -51,15 +52,12 @@ impl Default for PeerFeatures {
 }
 
 impl PeerFeatures {
-    /// Record the features `osd` negotiated on its newest connection.
+    /// Record the features `osd` negotiated on its newest connection. Cold (once per owner connection), so it takes
+    /// the grow lock even when the slot exists: a lock-free store could land in a table another thread is replacing.
     pub fn record(&self, osd: i32, features: u64) {
         let Ok(index) = usize::try_from(osd) else {
             return;
         };
-        if let Some(slot) = self.table.load().get(index) {
-            slot.store(features, Ordering::Release);
-            return;
-        }
         let _grow = self.grow.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.table.load_full();
         if let Some(slot) = current.get(index) {
@@ -180,7 +178,10 @@ fn primary_of(
 ) -> Option<osdmap::PrimaryDestination> {
     MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if !Weak::ptr_eq(&memo.view, &Arc::downgrade(view)) || memo.primaries.len() >= MEMO_PGS {
+        // Identity by address, not `Weak::ptr_eq(&memo.view, &Arc::downgrade(view))`: the stored `Weak` keeps the
+        // allocation alive, so no other view can take its address while it is memoized, and `Weak::new()` dangles.
+        if !std::ptr::eq(memo.view.as_ptr(), Arc::as_ptr(view)) || memo.primaries.len() >= MEMO_PGS
+        {
             memo.view = Arc::downgrade(view);
             memo.primaries.clear();
         }
@@ -330,18 +331,26 @@ impl Preparer {
             direct_read: false,
             base_flags: flags,
         };
-        let message = build_message(request, &inputs, |field: IdentityField| {
+        let message = build_message_fields(request, &inputs, |field: IdentityField| {
             field.bytes(request)
         });
         let version = opwire::mosdop_version_for(features);
-        let (segments, data_crc, data_more) =
-            message.encode_parts_version(version, features).ok()?;
+        // The retained request owns the op vector and the snapshots (the owner's retry clones them into its own
+        // message): encode them by reference, so the submitting thread clones neither.
+        let (segments, data_crc, data_more) = message
+            .encode_parts_version_borrowed(
+                &compound.operations,
+                &compound.context.snapshots,
+                version,
+                features,
+            )
+            .ok()?;
         let data_crc = if data_crc.of(&segments.data).is_some() {
             data_crc
         } else {
             Default::default()
         };
-        let watch_ping = matches!(message.ops.as_slice(), [o]
+        let watch_ping = matches!(compound.operations.as_slice(), [o]
             if o.op == op::WATCH && o.watch().op == opwire::consts::watch_op::PING);
         Some(PreparedFrame {
             key: FrameKey {
@@ -356,8 +365,8 @@ impl Preparer {
             base_flags: flags,
             pausing: crate::pausing_flags(message.flags, watch_ping),
             reply_front: opwire::MOSDOpReply::normal_front_len(
-                message.oid.len(),
-                message.ops.len(),
+                compound.target.object.len(),
+                compound.operations.len(),
             ),
             version,
             segments,
@@ -483,6 +492,88 @@ mod tests {
         );
         table.record(3, 8);
         assert_eq!(table.get(3), 8);
+    }
+
+    /// R2-4: every `record` takes the grow lock, so a slot update can never land in a table another thread is
+    /// replacing while it grows (a lost update read back as 0 or as a stale mask).
+    #[test]
+    fn concurrent_peer_feature_records_across_a_grow_are_never_lost() {
+        const THREADS: i32 = 8;
+        const ROUNDS: i32 = 64;
+        let table = Arc::new(PeerFeatures::default());
+        let recorders: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let table = table.clone();
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        let osd = thread + round * THREADS;
+                        table.record(osd, osd as u64 + 1);
+                    }
+                })
+            })
+            .collect();
+        for recorder in recorders {
+            recorder.join().unwrap();
+        }
+        for thread in 0..THREADS {
+            for round in 0..ROUNDS {
+                let osd = thread + round * THREADS;
+                assert_eq!(table.get(osd), osd as u64 + 1, "osd {osd}");
+            }
+        }
+    }
+
+    /// The placement group of the fixture's object.
+    fn object_pg(f: &Fixture) -> PgT {
+        let pool = f.map.pool(f.pool).unwrap();
+        let raw = f
+            .map
+            .object_to_raw_pg(f.pool, b"prepared-object", &[], &[], -1)
+            .unwrap();
+        pool.raw_pg_to_pg(raw)
+    }
+
+    /// R2-5: the placement memo is keyed by the view allocation: a new view recomputes its primaries, the same view
+    /// reuses the memo. `Weak::as_ptr` compares the same pointer `Weak::ptr_eq` did, without the two refcount RMWs.
+    #[test]
+    fn the_placement_memo_follows_the_view_allocation() {
+        let f = fixture();
+        let pg = object_pg(&f);
+        let mapping = f.map.pg_to_up_acting(pg);
+        let first = primary_of(&f.cell.load().unwrap(), &f.map, pg).map(|p| p.osd);
+        assert_eq!(first, Some(mapping.acting_primary));
+        let (Some(primary), Some(second)) = (mapping.acting.first(), mapping.acting.get(1)) else {
+            panic!("the fixture PG has two acting members");
+        };
+        let a = f.cell.load().unwrap();
+        let mut moved = (*f.map).clone();
+        moved.epoch += 1;
+        moved.pg_temp.insert(pg, vec![*second, *primary]);
+        let moved = Arc::new(moved);
+        let entity = cephx::none::ByteEntityName {
+            ty: cephx::none::ENTITY_CLIENT,
+            id: b"client".to_vec(),
+        };
+        f.cell.publish(crate::ViewInput {
+            map: Some(&moved),
+            osd_ticket: None,
+            identity: 9,
+            entity: &entity,
+            method: cephx::modes::AUTH_NONE,
+            fsid: None,
+        });
+        let b = f.cell.load().unwrap();
+        assert!(!Arc::ptr_eq(&a, &b), "a publication makes a new view");
+        assert_eq!(
+            primary_of(&b, &moved, pg).map(|p| p.osd),
+            Some(*second),
+            "the new view recomputes"
+        );
+        assert_eq!(
+            primary_of(&a, &f.map, pg).map(|p| p.osd),
+            Some(*primary),
+            "the old view keeps its own primaries"
+        );
     }
 
     #[test]

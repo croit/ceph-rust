@@ -19,11 +19,11 @@ workspace = true
 knet = ["dep:rt", "rt/knet"]
 spdk = []
 mimalloc = []
-elastic = []
 lab = []
 
 [dependencies]
 outfmt = { path = "../outfmt" }
+cephconf = { path = "../cephconf" }
 osddir = { path = "../../services/osd/osddir" }
 serde_json = "1.0.151"
 rt = { path = "../rt", optional = true }
@@ -33,6 +33,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+# The host libibverbs.so.1 that RDMA artifacts load at run time (adr 0809): the row reports its absence as a WARN.
+[target.'cfg(target_os = "linux")'.dependencies]
+rdma = { path = "../rdma", features = ["verbs"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

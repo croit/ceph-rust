@@ -78,7 +78,8 @@ pub(crate) fn run(st: &mut St, cn: &Counters, a: &[String]) -> Result<(), String
         ShardId::NO_SHARD,
     );
     t.touch(c, &o);
-    st.commit(&t).map_err(|e| e.to_string())?;
+    st.commit(&store::Mounting::new(), &t)
+        .map_err(|e| e.to_string())?;
     let mut vr = Rng::new(45);
     if rgw {
         // the class dictionary: trained at the DICT_SAMPLES-th tree-path value, installed by the next one
@@ -92,10 +93,12 @@ pub(crate) fn run(st: &mut St, cn: &Counters, a: &[String]) -> Result<(), String
                     rgw_entry(&mut vr, i).into(),
                 )],
             });
-            st.commit(&t).map_err(|e| e.to_string())?;
+            st.commit(&store::Mounting::new(), &t)
+                .map_err(|e| e.to_string())?;
         }
     }
-    st.sync().map_err(|e| e.to_string())?;
+    st.sync(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     let base = st.statfs().used_bytes;
     let wr_base = cn.wr_lbas.get();
     let mut rng = Rng::new(44);
@@ -381,7 +384,8 @@ pub(crate) fn run(st: &mut St, cn: &Counters, a: &[String]) -> Result<(), String
         &mut prev,
         qns,
     );
-    st.sync().map_err(|e| e.to_string())?;
+    st.sync(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     // omap runs (adr 0476): the merges still owed run now; the sustained rate includes them (the space below is the
     // merged tree, not the runs' page charge)
     // `--idle-drain`: no drain request; the shards' own idle-object merges must take every run (adr 0476)
@@ -446,8 +450,10 @@ pub(crate) fn run(st: &mut St, cn: &Counters, a: &[String]) -> Result<(), String
         (el + dr) * 1e6 / n as f64,
         ((el + dr) * 1e9 - hns as f64) / 1e3 / n as f64
     );
-    st.checkpoint().map_err(|e| e.to_string())?;
-    st.checkpoint().map_err(|e| e.to_string())?;
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     let used = st.statfs().used_bytes.saturating_sub(base);
     let ts = st.tree_stats();
     println!(
@@ -517,10 +523,7 @@ fn cpu_s() -> f64 {
 
 fn pct(v: &mut [u64], p: f64) -> f64 {
     v.sort_unstable();
-    v.get(((v.len() as f64 * p) as usize).min(v.len().saturating_sub(1)))
-        .copied()
-        .unwrap_or(0) as f64
-        / 1e3
+    outfmt::percentile(v, p).unwrap_or(0) as f64 / 1e3
 }
 
 /// `--omap-reads` after `--omapfill` (spike surrealkv, doc/perf/spike-surrealkv-*.md): on the freshly remounted store
@@ -619,11 +622,15 @@ pub(crate) fn reads(st: &mut St, cn: &Counters, a: &[String]) -> Result<(), Stri
         first: b"0".as_slice().into(),
         last: b"8".as_slice().into(),
     });
-    st.commit(&t).map_err(|e| e.to_string())?;
-    st.sync().map_err(|e| e.to_string())?;
+    st.commit(&store::Mounting::new(), &t)
+        .map_err(|e| e.to_string())?;
+    st.sync(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     let el_ack = t0.elapsed().as_secs_f64();
-    st.checkpoint().map_err(|e| e.to_string())?;
-    st.checkpoint().map_err(|e| e.to_string())?;
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
+    st.checkpoint(&store::Mounting::new())
+        .map_err(|e| e.to_string())?;
     let el = t0.elapsed().as_secs_f64();
     let (l, _) = st.omap_iter(&c, &o, b"0", 1).map_err(|e| e.to_string())?;
     println!(

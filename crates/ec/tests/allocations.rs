@@ -207,20 +207,41 @@ fn clay_encode_scratch_is_reused() {
     assert_eq!(allocs, 0, "a warmed decode must reuse its work area");
 }
 
-/// EC-7: `encode_all` writes the layers into the caller's buffers; its scratch must not scale with the chunk size.
+/// EC-6 + item 3 (spec ec-parity.md 8): clay has no fixed sub-chunk cap, and neither parsing nor codec construction
+/// may allocate anything sized from S. (40,2,41) is S = 2^21 and (100,27,126) is S = 27^5 = 14348907, both above
+/// 2^20; the codec's tables are the mds matrix (m x (k+nu)) and the 64 pft coefficients, i.e. constant in S.
 #[test]
-fn lrc_encode_all_has_no_chunk_sized_scratch() {
+fn clay_geometry_above_two_pow_20_allocates_constantly() {
+    for (k, m, d) in [("40", "2", "41"), ("100", "27", "126")] {
+        let map = pm(&[("plugin", "clay"), ("k", k), ("m", m), ("d", d)]);
+        let (parsed, _, bytes) = measure(|| ClayProfile::parse(&map));
+        let p = parsed.unwrap_or_else(|e| panic!("({k},{m},{d}): {e}"));
+        assert!(p.s > 1 << 20, "({k},{m},{d}): S = {}", p.s);
+        assert!(
+            bytes < 1 << 16,
+            "({k},{m},{d}) parse allocated {bytes} bytes for S={}",
+            p.s
+        );
+        let (codec, _, bytes) = measure(|| ClayCodec::new(&p));
+        assert!(codec.is_some(), "({k},{m},{d}): no codec");
+        assert!(
+            bytes < 1 << 20,
+            "({k},{m},{d}) codec allocated {bytes} bytes, sized from S={}",
+            p.s
+        );
+    }
+}
+
+/// EC-7: LRC encodes the layers into the caller's parity buffers without chunk-sized scratch.
+#[test]
+fn lrc_encode_has_no_chunk_sized_scratch() {
     let code = LrcCodec::new(&LrcSpec::generate(4, 2, 3).unwrap(), "isa").unwrap();
     let run = |len: usize| {
         let data: Vec<Vec<u8>> = (0..code.k()).map(|i| pattern(len, i as u32 + 1)).collect();
-        let mut out = vec![vec![0u8; len]; code.k() + code.m()];
+        let mut parity = vec![vec![0u8; len]; code.m()];
         let d: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-        let mut o: Vec<&mut [u8]> = out.iter_mut().map(Vec::as_mut_slice).collect();
-        code.encode_all(&d, &mut o);
-        let (_, allocs, bytes) = measure(|| {
-            let mut o: Vec<&mut [u8]> = out.iter_mut().map(Vec::as_mut_slice).collect();
-            code.encode_all(black_box(&d), &mut o);
-        });
+        let mut p: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+        let (_, allocs, bytes) = measure(|| code.encode(black_box(&d), &mut p));
         (allocs, bytes)
     };
     let (a16k, b16k) = run(16384);
@@ -228,36 +249,23 @@ fn lrc_encode_all_has_no_chunk_sized_scratch() {
     assert_eq!(
         (a16k, b16k),
         (a1m, b1m),
-        "encode_all scratch must not grow with the chunk size"
+        "LRC encode scratch must not grow with the chunk size"
     );
 }
 
-/// EC-8: the placed (non-identity mapping) encode borrows its zero/parity work area instead of allocating a
-/// chunk-sized buffer per call.
+/// EC-8: a data-preserving legacy mapping reorders references without allocating chunk-sized buffers.
 #[test]
 fn placed_encode_has_no_chunk_sized_scratch() {
-    let code = Code::from_profile(&pm(&[
-        ("plugin", "isa"),
-        ("k", "2"),
-        ("m", "1"),
-        ("mapping", "_DD"),
-    ]))
-    .unwrap()
-    .placed(&[1, 2, 0])
-    .unwrap();
+    let code = Code::from_profile(&pm(&[("plugin", "isa"), ("k", "2"), ("m", "1")]))
+        .unwrap()
+        .placed(&[1, 0, 2])
+        .unwrap();
     let run = |len: usize| {
         let data: Vec<Vec<u8>> = (0..code.k()).map(|i| pattern(len, i as u32 + 1)).collect();
         let mut parity = vec![vec![0u8; len]; code.m()];
         let d: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-        {
-            // warm up: the borrowed work area grows once per chunk size
-            let mut p: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
-            code.encode(&d, &mut p);
-        }
-        let (_, allocs, bytes) = measure(|| {
-            let mut p: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
-            code.encode(black_box(&d), &mut p);
-        });
+        let mut p: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+        let (_, allocs, bytes) = measure(|| code.encode(black_box(&d), &mut p));
         (allocs, bytes)
     };
     let (a16k, b16k) = run(16384);

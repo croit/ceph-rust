@@ -7,14 +7,23 @@
 //! depending on the store); re-exported here together with the simulator and clocks.
 
 pub mod cow;
+pub mod encrypted;
 pub mod sim;
 
 pub use cow::{CowDev, Overlay};
+pub use encrypted::{EncryptedDev, PLAINTEXT_BYTES, PlainSuper};
 pub use nvme::{
-    BlockDev, Completion, DeallocLimits, Geometry, IoBuf, IoError, Nanos, Op, Rejected, Submit,
-    SubmitError,
+    BlockDev, Completion, DeallocLimits, Geometry, IoBuf, IoError, Nanos, OldestIo, Op, Rejected,
+    Submit, SubmitError,
 };
 pub use sim::{CrashPolicy, InflightInfo, Persist, SimConfig, SimDev, SimDisk, SimImage};
+
+/// How a shard reaches the device below an at-rest transform for its two plaintext superblock copies (adr 0763
+/// point 4): `Some` hands back the queue's [`PlainSuper`], the device below the [`EncryptedDev`]; `None` at the use
+/// site ([`Shard::super_read`](crate::shard::Shard::super_read)) means a plain store, whose shard device is the raw
+/// device already. The store installs it at the encrypted mount, the one place that builds the decorator and so still
+/// has the device it wraps.
+pub type PlainRoute<D> = fn(&mut D) -> &mut dyn PlainSuper<Buf = <D as BlockDev>::Buf>;
 
 /// The LBA size the store's block arithmetic needs: one that divides [`crate::BLK`] (as `mkfs` requires), so
 /// [`lbas_per_blk`] is >= 1. Device input: a namespace outside it fails the mount with

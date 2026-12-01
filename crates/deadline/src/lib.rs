@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 mod heap;
 mod slot;
 pub use slot::SlotIndex;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 
 /// Project-wide loud timeout line: `WARNING TIMEOUT <operation> exceeded <limit>s (<context>)`. The limit is
 /// printed in seconds with 3 decimals (`as_secs_f64`, so sub-second limits are exact, e.g. 50 ms -> `0.050s`);

@@ -8,7 +8,7 @@ Date: 2026-10-28
 ## Context
 
 Ceph's reference vstart has no backend provisioning extension hook.
-The Ceph submodule is reference-only. Existing benchmark tooling already
+Existing benchmark tooling already
 bootstraps mon/mgr separately from croit-flashstore-osd preparation and startup.
 
 ## Decision
@@ -59,5 +59,4 @@ foreign-content checks, formatting and OSD directory creation.
 
 ## Alternatives
 
-- Modify the reference-only Ceph submodule: violates repository ownership rules.
 - Select a daemon binary through config alone: cannot implement provisioning.

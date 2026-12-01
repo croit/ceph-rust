@@ -140,7 +140,7 @@ fn snapshot_read_reports_the_clone() {
     );
     let mut w = mkop(b"s", vec![OsdOp::write(0, vec![2; 64])]);
     w.snap_seq = 3;
-    w.snaps = vec![3];
+    w.snaps = vec![3].into();
     let mut out = run(&mut pg, &mut eng, 1, 2, client(7), w);
     assert_eq!(reply_of(&mut out, 1, 2).unwrap().result, 0);
     let r = go(&mut pg, &mut eng, 3, b"s", 3, vec![OsdOp::mapext(0, 100)]);

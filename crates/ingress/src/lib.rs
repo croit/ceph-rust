@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Bounded cross-core ingress ownership. Moving an envelope does not return its reservation.
 pub mod order;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -130,8 +131,8 @@ struct Pool {
     stalls: AtomicU64,
     /// Connections whose message frame waits for space (see [`FrameGate::admit`]).
     waiters: AtomicU32,
-    /// Tickets of the waiting frames ([`Waiter`]), oldest first: only the oldest is admitted, whichever core retries
-    /// first, so the links of all cores take turns in arrival order ([`FrameGate::admit`]).
+    /// Places of the waiting frames ([`Ticket`]), oldest first: the oldest is granted first, whichever core releases
+    /// the space ([`Pool::grant_waiting`]).
     queue: Mutex<Tickets>,
     /// The oldest waiting ticket ([`NO_TICKET`]: none), written under `queue`: the admit path's one load.
     head: AtomicU64,
@@ -186,9 +187,10 @@ impl Pool {
         fence(Ordering::SeqCst);
     }
 
-    /// Space was freed (or a queue place left) by a SeqCst RMW just before: wake every parked core. One load when
-    /// nobody waits; no fence (see [`try_or_park`](Self::try_or_park)).
+    /// Space was freed (or a queue place left) by a SeqCst RMW just before: grant it to the waiting frames that fit
+    /// now, then wake every parked core. One load when nobody waits; no fence (see [`try_or_park`](Self::try_or_park)).
     fn released(&self) {
+        self.grant_waiting();
         if self.parked_len.load(Ordering::SeqCst) == 0 {
             return;
         }
@@ -200,6 +202,47 @@ impl Pool {
         for w in woken {
             w.wake();
         }
+    }
+
+    /// Grant the oldest waiting frames the reservations they wait for while they fit (see [`FrameGate::admit`]): the
+    /// core that frees the space charges it, so a waiting frame goes on as soon as there is room, even while the core
+    /// that holds it is inside a long step (a blocking store read). That core only picks the reservation up at its next
+    /// admission attempt; meanwhile the queue has moved past it. Arrival order holds: only the oldest frame is granted,
+    /// and one that does not fit yet keeps its place and holds back the younger ones.
+    fn grant_waiting(&self) {
+        if self.waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(_reserving) = Reserving::begin() else {
+            return;
+        };
+        while self.grant_head() {}
+    }
+
+    /// Grant the place at the head of the queue and leave it (`false`: nothing waits, or the oldest frame does not fit).
+    ///
+    /// The queue is held over the charge: no other core can take the place, and the frame's own core cannot reserve it
+    /// meanwhile. A charge that rolls a provisional reservation back re-enters [`released`](Self::released), which finds
+    /// this thread [`Reserving`] and leaves the grant to it; that release wakes the parked cores right after.
+    fn grant_head(&self) -> bool {
+        let mut t = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(head) = t.q.front().cloned() else {
+            return false;
+        };
+        let Some(lease) = head.window.reserve(head.bytes, head.alone) else {
+            return false;
+        };
+        *head.grant.lock().unwrap_or_else(PoisonError::into_inner) = Some(lease);
+        t.q.pop_front();
+        self.head
+            .store(t.q.front().map_or(NO_TICKET, |x| x.id), Ordering::SeqCst);
+        true
+    }
+
+    /// May a frame that does not wait yet be admitted now: only while no frame waits (a stream of small frames cannot
+    /// starve a large waiting one).
+    fn open(&self) -> bool {
+        self.head.load(Ordering::SeqCst) == NO_TICKET
     }
 
     /// SOFT limit (osd_memory_target is a target, not a hard cap): an input is admitted while the pool is below its
@@ -216,13 +259,7 @@ impl Pool {
         bytes == 0 || (used & ALONE == 0 && used < self.limit)
     }
 
-    /// May a frame be admitted now: a newcomer (`None`) only while no frame waits, a waiting frame only as the oldest.
-    /// A departing head stores the next one before its `released` (SeqCst both): a core that parked after it saw an
-    /// older head is woken by that release (see [`try_or_park`](Self::try_or_park)).
-    fn turn(&self, wait: Option<&Waiter>) -> bool {
-        self.head.load(Ordering::SeqCst) == wait.map_or(NO_TICKET, |w| w.ticket)
-    }
-
+    /// Add `bytes` to the pool while it is below its limit: the lease's charge.
     fn take(&self, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -301,41 +338,123 @@ pub struct PoolStat {
     pub waiters: u32,
     /// Frames that waited at their header since start.
     pub waits: u64,
+    /// The oldest queued frame's wait (`None`: no frame waits): who waits, since when and on which core.
+    pub head_wait: Option<HeadWait>,
+}
+
+/// Wait of the oldest frame parked at its header in one pool: it is diagnostic only (the OSD names a pool that holds a
+/// frame for long), never used by admission, ordering or wake-ups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadWait {
+    /// Wait start on the caller's clock at [`FrameGate::admit`], nanoseconds.
+    pub since_ns: u64,
+    /// Core that owns the connection whose frame waits ([`FrameGate::with_core`]).
+    pub core: u32,
 }
 
 /// Waiting frames of a pool in arrival order.
 #[derive(Debug, Default)]
 struct Tickets {
     next: u64,
-    q: std::collections::VecDeque<u64>,
+    q: std::collections::VecDeque<Arc<Ticket>>,
+}
+
+/// One waiting frame's place in its pool's arrival order. The pool's queue holds it until a release grants the frame
+/// the reservation it waits for ([`Pool::grant_waiting`]); the frame's connection takes that reservation at its next
+/// admission attempt, and drops it with the [`Waiter`] when it goes away first.
+#[derive(Debug)]
+struct Ticket {
+    /// Position in the pool's arrival order ([`Pool::head`]).
+    id: u64,
+    window: Arc<Window>,
+    bytes: usize,
+    /// The frame takes its pool as the single oversized reservation ([`Pool::take_alone`]).
+    alone: bool,
+    /// The caller's clock when the frame started to wait ([`HeadWait::since_ns`]).
+    since_ns: u64,
+    /// The core owning the waiting connection ([`HeadWait::core`]).
+    core: u32,
+    /// The reservation a release charged for this frame; `None` until one grants it, or already taken.
+    grant: Mutex<Option<IngressLease>>,
 }
 
 /// A connection waiting for pool space, with its place in the pool's arrival order; newcomers queue behind it and older
-/// waiters go first ([`FrameGate::admit`]). Dropping it (admitted, or the connection went away) releases the place.
+/// waiters go first ([`FrameGate::admit`]). Dropping it (admitted, or the connection went away) releases the place and a
+/// reservation the pool granted it in the meantime.
 #[derive(Debug)]
 pub struct Waiter {
     pool: Arc<Pool>,
-    ticket: u64,
+    ticket: Arc<Ticket>,
 }
 
 impl Waiter {
-    fn new(pool: &Arc<Pool>) -> Self {
+    fn new(window: &Arc<Window>, bytes: usize, alone: bool, now_ns: u64, core: u32) -> Self {
+        let pool = window.pool.clone();
         let ticket = {
             let mut t = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            let ticket = t.next;
+            let id = t.next;
             t.next += 1;
-            t.q.push_back(ticket);
+            let ticket = Arc::new(Ticket {
+                id,
+                window: window.clone(),
+                bytes,
+                alone,
+                since_ns: now_ns,
+                core,
+                grant: Mutex::new(None),
+            });
+            t.q.push_back(ticket.clone());
             if t.q.len() == 1 {
-                pool.head.store(ticket, Ordering::SeqCst);
+                pool.head.store(id, Ordering::SeqCst);
             }
             ticket
         };
         pool.waiters.fetch_add(1, Ordering::AcqRel);
         pool.waits.fetch_add(1, Ordering::Relaxed);
-        Self {
-            pool: pool.clone(),
-            ticket,
+        Self { pool, ticket }
+    }
+
+    /// Would this waiting frame be admitted now: a release granted it the reservation, or it is next in line and the
+    /// pool has room for it.
+    fn ready(&self) -> bool {
+        self.ticket
+            .grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+            || (self.pool.head.load(Ordering::SeqCst) == self.ticket.id
+                && self
+                    .ticket
+                    .window
+                    .ready(self.ticket.bytes, self.ticket.alone))
+    }
+
+    /// This frame's admission at its next attempt: the reservation a release granted it, else its own reservation when
+    /// it is next in line (`None`: it still waits). The pool's queue serializes it with the grant path.
+    fn admit(&self) -> Option<IngressLease> {
+        let pool = &self.pool;
+        let _reserving = Reserving::begin()?;
+        let mut t = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lease) = self
+            .ticket
+            .grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Some(lease);
         }
+        if t.q.front().map(|x| x.id) != Some(self.ticket.id) {
+            return None;
+        }
+        let lease = self
+            .ticket
+            .window
+            .reserve(self.ticket.bytes, self.ticket.alone)?;
+        t.q.pop_front();
+        pool.head
+            .store(t.q.front().map_or(NO_TICKET, |x| x.id), Ordering::SeqCst);
+        Some(lease)
     }
 }
 
@@ -347,26 +466,59 @@ impl Drop for Waiter {
                 .queue
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if t.q.front() == Some(&self.ticket) {
+            if t.q.front().map(|x| x.id) == Some(self.ticket.id) {
                 t.q.pop_front();
-                let next = t.q.front().copied().unwrap_or(NO_TICKET);
+                let next = t.q.front().map_or(NO_TICKET, |x| x.id);
                 self.pool.head.store(next, Ordering::SeqCst);
-            } else if let Some(i) = t.q.iter().position(|&x| x == self.ticket) {
+            } else if let Some(i) = t.q.iter().position(|x| x.id == self.ticket.id) {
                 t.q.remove(i);
             }
         }
         self.pool.waiters.fetch_sub(1, Ordering::SeqCst);
+        // a reservation the pool granted this frame and nobody took goes back before the turn is handed on
+        let unclaimed = self
+            .ticket
+            .grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(unclaimed);
         // the next waiter's turn (or the newcomers' when none is left): wake the cores that hold them
         self.pool.released();
+    }
+}
+
+// A reservation for a waiting frame is in flight on this thread: it holds its pool's queue, and a release from the
+// reservation's own rollback (a provisional charge given back, `Pool::undo`) must not start a grant pass. One at a time
+// is per thread, not per pool: two cores granting one pool serialize on its queue.
+thread_local! {
+    static RESERVING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`RESERVING`], cleared when the reservation ends (on a panic too: a stuck flag would stop every later grant).
+struct Reserving(());
+
+impl Reserving {
+    fn begin() -> Option<Reserving> {
+        RESERVING.with(|r| (!r.replace(true)).then_some(Reserving(())))
+    }
+}
+
+impl Drop for Reserving {
+    fn drop(&mut self) {
+        RESERVING.with(|r| r.set(false));
     }
 }
 
 /// Admission of message frames at their header, before any body byte is assembled (doc/design/memory-envelope.md,
 /// G1): a frame's front is reserved in the frame window of its pool group once its preamble is parsed. A full pool
 /// refuses; the connection stops reading and retries. While any connection waits, newcomers wait too (a stream of
-/// small frames cannot starve a large one), and the waiting frames are admitted oldest first across all cores: a
-/// release wakes every core that holds a waiter, and without the order the first core to retry won, so links shared a
-/// core's turns instead of getting their own (doc/perf/w4m-gap-20261102.md: 20 vs 30 % of the ops per connection).
+/// small frames cannot starve a large one), and the waiting frames are admitted oldest first across all cores: the core
+/// that frees the space grants them the reservations in arrival order itself, so a core that is inside a long step (a
+/// blocking store read) holds back neither its own links nor the links of the others; a granted frame picks its
+/// reservation up at its next attempt and the queue behind it moves on at once. The order is what keeps the links of
+/// every core from sharing one core's turns instead of getting their own (doc/perf/w4m-gap-20261102.md: 20 vs 30 % of
+/// the ops per connection).
 ///
 /// A frame above its pool's capacity or above the link's admission cap is never refused for its size: it waits until
 /// nothing else of the pool is in flight and is then admitted alone, the pool overshooting to the frame's size. It
@@ -380,12 +532,21 @@ impl Drop for Waiter {
 pub struct FrameGate {
     window: Arc<Window>,
     parker: Option<Arc<Parker>>,
+    /// Core that owns the connections using this gate ([`HeadWait::core`]); 0 when the caller sets none.
+    core: u32,
 }
 
 impl FrameGate {
     /// The core that owns the connections using this gate: woken when a refused frame may fit.
     pub fn with_parker(mut self, p: Arc<Parker>) -> Self {
         self.parker = Some(p);
+        self
+    }
+
+    /// The core that owns the connections using this gate, named with a frame that waits at its header
+    /// ([`HeadWait::core`]).
+    pub fn with_core(mut self, core: u32) -> Self {
+        self.core = core;
         self
     }
 
@@ -399,28 +560,42 @@ impl FrameGate {
     /// it blocks)? `alone`: the frame is above its pool capacity or the link's admission cap and takes the pool by
     /// itself (spec msgr2.md 8.2).
     pub fn ready(&self, bytes: usize, alone: bool, wait: Option<&Waiter>) -> bool {
-        self.window.pool.turn(wait) && self.window.ready(bytes, alone)
+        match wait {
+            // a waiting frame: a release may have granted it its reservation already
+            Some(w) => w.ready(),
+            None => self.window.pool.open() && self.window.ready(bytes, alone),
+        }
     }
 
     /// The frame's one admission decision: `bytes` = its whole declared size, `alone` = the frame is above the pool or the link cap and takes the pool as its single
-    /// reservation, decided from its whole declared size.
+    /// reservation, decided from its whole declared size. `now_ns` is the caller's clock: the wait start of a frame that
+    /// has to queue ([`HeadWait::since_ns`]), read only on that slow path.
     pub fn admit(
         &self,
         bytes: usize,
         alone: bool,
         wait: &mut Option<Waiter>,
+        now_ns: u64,
     ) -> Option<IngressLease> {
         let w = &self.window;
-        let lease = w.pool.try_or_park(self.parker.as_ref(), || {
-            // a newcomer queues behind the waiting connections, a waiting one behind the older ones
-            if !w.pool.turn(wait.as_ref()) {
-                return None;
-            }
-            w.reserve(bytes, alone)
-        });
+        let alone = w.alone(bytes as u64, alone);
+        let lease = w
+            .pool
+            .try_or_park(self.parker.as_ref(), || match wait.as_ref() {
+                // a waiting frame: a release may have granted it the reservation it waits for
+                Some(wt) => {
+                    debug_assert!(
+                        (wt.ticket.bytes, wt.ticket.alone) == (bytes, alone),
+                        "the waiting frame is not the frame that waits"
+                    );
+                    wt.admit()
+                }
+                // a newcomer queues behind every waiting frame
+                None => w.pool.open().then(|| w.reserve(bytes, alone)).flatten(),
+            });
         match lease {
             Some(_) => *wait = None,
-            None if wait.is_none() => *wait = Some(Waiter::new(&w.pool)),
+            None if wait.is_none() => *wait = Some(Waiter::new(w, bytes, alone, now_ns, self.core)),
             None => {}
         }
         lease
@@ -523,22 +698,28 @@ impl Window {
     /// Would a reservation of `bytes` be admitted now: window allowance and its pool?
     fn ready(&self, bytes: usize, alone: bool) -> bool {
         let bytes = bytes as u64;
-        let alone = alone || (self.frames && bytes > self.pool.limit);
+        let alone = self.alone(bytes, alone);
         self.fits(self.used.load(Ordering::Acquire), bytes, alone) && self.pool.fits(bytes, alone)
+    }
+
+    /// A frame larger than the pool itself can only be alone, whoever asks: it waits until it is everything the pool
+    /// holds and keeps it as its single reservation ([`Pool::take_alone`]).
+    fn alone(&self, bytes: u64, alone: bool) -> bool {
+        alone || (self.frames && bytes > self.pool.limit)
     }
 
     /// Grow `slot`'s reservation by `bytes` with no allowance check, for a charge that was decided with the input
     /// itself (a frame's admitted data segment, a retained relay frame): the caller guarantees the bytes belong to it
     /// and the pool may overshoot by them (adr 0175 am. 1, am. 3).
-    fn extend(&self, slot: usize, bytes: usize) {
+    fn extend(&self, slot: usize, bytes: usize) -> Result<(), u64> {
         let bytes = bytes as u64;
         let mut used = self.used.load(Ordering::Acquire);
         loop {
-            // The byte field must never carry into the count field: refuse before the add.
-            assert!(
-                (used & BYTE_MASK) + bytes < COUNT,
-                "ingress byte counter exhausted"
-            );
+            // The byte field must never carry into the count field: refuse before the add, with what still fits.
+            let room = BYTE_MASK - (used & BYTE_MASK);
+            if bytes > room {
+                return Err(room);
+            }
             match self.used.compare_exchange_weak(
                 used,
                 used + bytes,
@@ -551,14 +732,14 @@ impl Window {
         }
         self.pool.used.fetch_add(bytes, Ordering::AcqRel);
         self.charges[slot].fetch_add(bytes, Ordering::Release);
+        Ok(())
     }
 
     /// Reserve `bytes` (the frame's front: its one admission decision decided the frame, adr 0175 am. 3); the caller
-    /// checked the order ([`Pool::turn`]).
+    /// checked the order ([`Pool::open`] for a newcomer, the queue for a waiting frame).
     fn reserve(self: &Arc<Self>, bytes: usize, alone: bool) -> Option<IngressLease> {
         let bytes = bytes as u64;
-        // a frame larger than the pool itself can only be alone, whoever asks
-        let alone = alone || (self.frames && bytes > self.pool.limit);
+        let alone = self.alone(bytes, alone);
         // Refuse without publishing a provisional window charge when the pool
         // already rules admission out. A racing change is checked by take below.
         let pool_used = self.pool.used.load(Ordering::Acquire);
@@ -683,7 +864,9 @@ impl IngressCredits {
         Self::with_limits(1, 32, 1 << 36)
     }
 
-    fn with_limits(shards: usize, count: usize, input_limit: u64) -> Self {
+    /// Like [`with_count`](Self::with_count) with an explicit per-input byte limit (a reservation or a retained frame
+    /// above it is refused, see [`IngressLease::retain_frame`]).
+    pub fn with_limits(shards: usize, count: usize, input_limit: u64) -> Self {
         Self::grouped(&[(shards, u64::MAX)], count, input_limit)
     }
 
@@ -721,6 +904,7 @@ impl IngressCredits {
         FrameGate {
             window: self.windows[self.shard_windows + group].clone(),
             parker: None,
+            core: 0,
         }
     }
 
@@ -741,16 +925,26 @@ impl IngressCredits {
         }
     }
 
-    /// Occupancy of every group pool, in group order.
+    /// Occupancy of every group pool, in group order; the head wait of each pool's oldest queued frame.
     pub fn pool_stats(&self) -> Vec<PoolStat> {
         self.pools
             .iter()
-            .map(|p| PoolStat {
-                used: p.used.load(Ordering::Acquire) & BYTE_MASK,
-                limit: p.limit,
-                stalls: p.stalls.load(Ordering::Relaxed),
-                waiters: p.waiters.load(Ordering::Acquire),
-                waits: p.waits.load(Ordering::Relaxed),
+            .map(|p| {
+                let head_wait = {
+                    let q = p.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    q.q.front().map(|t| HeadWait {
+                        since_ns: t.since_ns,
+                        core: t.core,
+                    })
+                };
+                PoolStat {
+                    used: p.used.load(Ordering::Acquire) & BYTE_MASK,
+                    limit: p.limit,
+                    stalls: p.stalls.load(Ordering::Relaxed),
+                    waiters: p.waiters.load(Ordering::Acquire),
+                    waits: p.waits.load(Ordering::Relaxed),
+                    head_wait,
+                }
             })
             .collect()
     }
@@ -826,15 +1020,31 @@ impl Drop for IngressLease {
 impl IngressLease {
     /// Conservatively charge completed frames as well as the raw fragment that owns their reservation.
     /// Only the connection owner grows relay charges; clones in other actors release the final aggregate charge.
-    pub fn retain_frame(&self, bytes: usize) {
-        assert!(bytes as u64 <= self.window.input_limit);
-        self.window.extend(self.slot, bytes);
+    ///
+    /// A frame size is peer-controlled: one above [`frame_allowance`](Self::frame_allowance) is refused with
+    /// `Err(allowance)` and charges nothing; the caller faults that connection (a peer never aborts the core).
+    pub fn retain_frame(&self, bytes: usize) -> Result<(), u64> {
+        let bytes = bytes as u64;
+        if bytes > self.window.input_limit {
+            return Err(self.window.input_limit);
+        }
+        self.window.extend(self.slot, bytes as usize)
+    }
+
+    /// Largest frame [`retain_frame`](Self::retain_frame) accepts now: the window's per-input limit, bounded by what is
+    /// left of the lease's byte counter.
+    pub fn frame_allowance(&self) -> u64 {
+        let used = self.window.used.load(Ordering::Acquire) & BYTE_MASK;
+        self.window.input_limit.min(BYTE_MASK - used)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The caller's clock in tests: a wait start, never a real clock.
+    const T0: u64 = 1_000_000_000;
 
     #[derive(Debug, Default)]
     struct Count(AtomicU32);
@@ -934,60 +1144,153 @@ mod tests {
         let credits = IngressCredits::with_frames(&[(1, 100)], 4);
         let w = Arc::new(Count::default());
         let gate = credits.frame_gate(0).with_parker(Parker::new(w.clone()));
-        let full = gate.admit(100, false, &mut None).unwrap();
+        let full = gate.admit(100, false, &mut None, T0).unwrap();
         let mut first = None;
-        assert!(gate.admit(1, false, &mut first).is_none() && first.is_some());
+        assert!(gate.admit(100, false, &mut first, T0).is_none() && first.is_some());
         let mut second = None;
-        assert!(gate.admit(1, false, &mut second).is_none());
-        assert!(!gate.ready(1, false, first.as_ref()));
+        assert!(gate.admit(100, false, &mut second, T0).is_none());
+        assert!(!gate.ready(100, false, first.as_ref()));
         drop(full);
         assert!(
             w.0.load(Ordering::SeqCst) >= 1,
             "the release wakes the core"
         );
-        assert!(gate.ready(1, false, first.as_ref()));
+        assert!(gate.ready(100, false, first.as_ref()));
         assert!(
-            !gate.ready(1, false, second.as_ref()),
-            "the second waits for the first"
+            !gate.ready(100, false, second.as_ref()),
+            "the second waits for the space the first holds"
         );
-        assert!(!gate.ready(1, false, None), "a newcomer waits behind both");
+        assert!(
+            !gate.ready(100, false, None),
+            "a newcomer waits behind both"
+        );
     }
 
-    /// Two cores (gates with their own parkers) share a pool: the waiting frames go in arrival order, whichever core
-    /// retries first, and each admission wakes the cores so the next in line can go (doc/perf/w4m-gap-20261102.md:
-    /// without the order the first core to retry won, so links shared their core's turns).
+    /// A frame parked at its header is the pool's head waiter: the pool reports its wait start and its core, a younger
+    /// waiter does not change the head, and the head moves on (or to `None`) once it is admitted or dropped (NET-3: the
+    /// tick that names a stuck pool reads this).
+    #[test]
+    fn head_wait_names_the_oldest_waiter_until_it_leaves() {
+        let credits = IngressCredits::with_frames(&[(1, 100)], 4);
+        let core0 = credits.frame_gate(0).with_core(0);
+        let core1 = credits.frame_gate(0).with_core(1);
+        assert_eq!(credits.pool_stats()[0].head_wait, None);
+        let full = core0.admit(100, false, &mut None, T0).unwrap();
+        let mut first = None;
+        let mut second = None;
+        assert!(core1.admit(100, false, &mut first, T0 + 5).is_none() && first.is_some());
+        assert_eq!(
+            credits.pool_stats()[0].head_wait,
+            Some(HeadWait {
+                since_ns: T0 + 5,
+                core: 1
+            })
+        );
+        // a younger frame queues behind: the head stays the oldest frame of the pool
+        assert!(core0.admit(100, false, &mut second, T0 + 9).is_none() && second.is_some());
+        assert_eq!(
+            credits.pool_stats()[0].head_wait,
+            Some(HeadWait {
+                since_ns: T0 + 5,
+                core: 1
+            }),
+            "the younger waiter does not change the head"
+        );
+        // the head is admitted: the next waiter becomes the head with its own wait start
+        drop(full);
+        let lease = core1
+            .admit(100, false, &mut first, T0 + 20)
+            .expect("the head goes first");
+        assert_eq!(
+            credits.pool_stats()[0].head_wait,
+            Some(HeadWait {
+                since_ns: T0 + 9,
+                core: 0
+            })
+        );
+        // the head goes away: nobody waits
+        drop(second.take());
+        assert_eq!(credits.pool_stats()[0].head_wait, None);
+        drop(lease);
+        assert!(credits.idle());
+    }
+
+    /// Two cores (gates with their own parkers) share a pool: the release grants the waiting frames in arrival order,
+    /// whichever core retries first, and it wakes every core that holds one so the frame goes on without its own core
+    /// (doc/perf/w4m-gap-20261102.md: without the order the first core to retry won, so links shared their core's turns).
     #[test]
     fn frame_waiters_are_admitted_in_arrival_order_across_cores() {
         let credits = IngressCredits::with_frames(&[(1, 100)], 64);
         let (w0, w1) = (Arc::new(Count::default()), Arc::new(Count::default()));
         let core0 = credits.frame_gate(0).with_parker(Parker::new(w0.clone()));
         let core1 = credits.frame_gate(0).with_parker(Parker::new(w1.clone()));
-        let full = core0.admit(100, false, &mut None).unwrap();
-        // arrival: a (core 1), b (core 0), c (core 0)
-        let (mut a, mut b, mut c) = (None, None, None);
-        assert!(core1.admit(50, false, &mut a).is_none());
-        assert!(core0.admit(50, false, &mut b).is_none());
-        assert!(core0.admit(50, false, &mut c).is_none());
+        let full = core0.admit(100, false, &mut None, T0).unwrap();
+        // arrival: a (core 1), b (core 0)
+        let (mut a, mut b) = (None, None);
+        assert!(core1.admit(100, false, &mut a, T0).is_none() && a.is_some());
+        assert!(core0.admit(100, false, &mut b, T0).is_none() && b.is_some());
         drop(full);
-        // core 0 retries first: neither of its links is at its turn
-        assert!(core0.admit(50, false, &mut b).is_none() && b.is_some());
-        assert!(core0.admit(50, false, &mut c).is_none() && c.is_some());
-        let woken0 = w0.0.load(Ordering::SeqCst);
-        let la = core1.admit(50, false, &mut a).expect("a is the oldest");
-        assert!(a.is_none());
-        assert!(
-            w0.0.load(Ordering::SeqCst) > woken0,
-            "a's admission wakes core 0 for b"
+        // one frame fits: it is the oldest, charged by the release although the core that holds it never ran
+        assert_eq!(
+            credits.pool_stats()[0].used,
+            100,
+            "a's reservation is charged"
         );
-        assert!(core0.ready(50, false, b.as_ref()) && !core0.ready(50, false, c.as_ref()));
-        let lb = core0.admit(50, false, &mut b).expect("b after a");
-        // the pool is at its limit: c is at its turn but waits for space
-        assert!(!core0.ready(50, false, c.as_ref()));
-        assert!(core0.admit(50, false, &mut c).is_none());
+        assert!(w1.0.load(Ordering::SeqCst) > 0, "a's core is woken");
+        assert!(
+            core0.admit(100, false, &mut b, T0).is_none(),
+            "the space went to the older frame, not to the core that retried first"
+        );
+        let la = core1
+            .admit(100, false, &mut a, T0)
+            .expect("a is the oldest");
+        assert!(a.is_none());
+        // the pool holds it: b is next in line and waits for that space, not for another core
+        assert!(!core0.ready(100, false, b.as_ref()));
+        assert!(core0.admit(100, false, &mut b, T0).is_none());
         drop(la);
-        let lc = core0.admit(50, false, &mut c).expect("c after space frees");
+        let lb = core0
+            .admit(100, false, &mut b, T0)
+            .expect("b after space frees");
         assert_eq!(credits.pool_stats()[0].waiters, 0);
-        drop((lb, lc));
+        drop(lb);
+        assert!(credits.idle());
+    }
+
+    /// A release grants the waiting frames itself, in arrival order and as far as they fit, so the connections of the
+    /// other cores go on while the core that owns the oldest frame is inside a long step and never ran: turn() moved on
+    /// with the grant, and no core waits for another core's scheduling (rev6 NET-1).
+    #[test]
+    fn a_release_grants_the_head_waiter_without_its_core_running() {
+        let credits = IngressCredits::with_frames(&[(1, 100)], 64);
+        let (w0, w1) = (Arc::new(Count::default()), Arc::new(Count::default()));
+        let core0 = credits.frame_gate(0).with_parker(Parker::new(w0.clone()));
+        let core1 = credits.frame_gate(0).with_parker(Parker::new(w1.clone()));
+        let full = core0.admit(100, false, &mut None, T0).unwrap();
+        // A waits on core 0 (the head), B on core 1 behind it
+        let (mut a, mut b) = (None, None);
+        assert!(core0.admit(40, false, &mut a, T0).is_none() && a.is_some());
+        assert!(core1.admit(40, false, &mut b, T0).is_none() && b.is_some());
+        assert_eq!(credits.pool_stats()[0].waiters, 2);
+        drop(full);
+        // the release charged both reservations itself; core 0 never ran
+        assert_eq!(credits.pool_stats()[0].used, 80);
+        assert!(w1.0.load(Ordering::SeqCst) > 0, "core 1 is woken");
+        let lb = core1
+            .admit(40, false, &mut b, T0)
+            .expect("B waits for space, not for core 0");
+        assert!(b.is_none());
+        assert_eq!(
+            credits.pool_stats()[0].waiters,
+            1,
+            "A still waits for its own core"
+        );
+        let la = core0
+            .admit(40, false, &mut a, T0)
+            .expect("A takes the granted reservation");
+        assert_eq!(credits.pool_stats()[0].waiters, 0);
+        drop((la, lb));
+        assert_eq!(credits.pool_stats()[0].used, 0);
         assert!(credits.idle());
     }
 
@@ -998,29 +1301,34 @@ mod tests {
         let credits = IngressCredits::with_frames(&[(1, 100)], 64);
         let w = Arc::new(Count::default());
         let gate = credits.frame_gate(0).with_parker(Parker::new(w.clone()));
-        let full = gate.admit(100, false, &mut None).unwrap();
+        let full = gate.admit(100, false, &mut None, T0).unwrap();
         let (mut a, mut b, mut c, mut d) = (None, None, None, None);
         for x in [&mut a, &mut b, &mut c, &mut d] {
-            assert!(gate.admit(10, false, x).is_none() && x.is_some());
+            assert!(gate.admit(100, false, x, T0).is_none() && x.is_some());
         }
         drop(b.take());
         drop(full);
-        assert!(gate.ready(10, false, a.as_ref()) && !gate.ready(10, false, c.as_ref()));
+        assert!(gate.ready(100, false, a.as_ref()) && !gate.ready(100, false, c.as_ref()));
         // c's core retries (refused, parks), then the head goes away: c takes the turn and its core is woken
-        assert!(gate.admit(10, false, &mut c).is_none());
+        assert!(gate.admit(100, false, &mut c, T0).is_none());
         let woken = w.0.load(Ordering::SeqCst);
         drop(a.take());
         assert!(
             w.0.load(Ordering::SeqCst) > woken,
             "the departure wakes the core"
         );
-        assert!(gate.ready(10, false, c.as_ref()) && !gate.ready(10, false, d.as_ref()));
-        let lc = gate.admit(10, false, &mut c).expect("c's turn");
-        assert!(gate.ready(10, false, d.as_ref()) && !gate.ready(10, false, None));
-        drop(d.take());
-        assert!(gate.ready(10, false, None), "nobody waits: newcomers go");
-        assert_eq!(credits.pool_stats()[0].waiters, 0);
+        assert!(gate.ready(100, false, c.as_ref()) && !gate.ready(100, false, d.as_ref()));
+        let lc = gate.admit(100, false, &mut c, T0).expect("c's turn");
+        assert!(!gate.ready(100, false, d.as_ref()) && !gate.ready(100, false, None));
         drop(lc);
+        assert!(gate.ready(100, false, d.as_ref()), "the space is free now");
+        assert!(
+            !gate.ready(100, false, None),
+            "d still waits, so a newcomer does too"
+        );
+        drop(d.take());
+        assert!(gate.ready(100, false, None), "nobody waits: newcomers go");
+        assert_eq!(credits.pool_stats()[0].waiters, 0);
         assert!(credits.idle());
     }
 
@@ -1061,7 +1369,7 @@ mod tests {
         drop(a);
         assert!(credits.ready(0, 60 * mb));
         // retained frame bytes count against the pool until the last clone is gone
-        b.retain_frame(50 * mb);
+        b.retain_frame(50 * mb).unwrap();
         assert_eq!(credits.pool_stats()[0].used, 110 << 20);
         drop(b);
         drop(c);
@@ -1076,29 +1384,29 @@ mod tests {
         assert_eq!(credits.windows(), 2);
         let gate = credits.frame_gate(0);
         let (mut a, mut b, mut c) = (None, None, None);
-        let big = gate.admit(100 * mb, false, &mut a).unwrap();
-        assert!(gate.admit(60 * mb, false, &mut b).is_none());
+        let big = gate.admit(100 * mb, false, &mut a, T0).unwrap();
+        assert!(gate.admit(60 * mb, false, &mut b, T0).is_none());
         assert_eq!(credits.pool_stats()[0].waiters, 1);
         // a small newcomer queues behind the waiting large frame (no starvation of large frames)
-        assert!(gate.admit(mb, false, &mut c).is_none());
+        assert!(gate.admit(mb, false, &mut c, T0).is_none());
         assert_eq!(credits.pool_stats()[0].waiters, 2);
         drop(big);
-        let second = gate.admit(60 * mb, false, &mut b).unwrap();
+        let second = gate.admit(60 * mb, false, &mut b, T0).unwrap();
         assert!(b.is_none());
-        let third = gate.admit(mb, false, &mut c).unwrap();
+        let third = gate.admit(mb, false, &mut c, T0).unwrap();
         assert_eq!(credits.pool_stats()[0].waiters, 0);
         // many more frames than a shard window holds (128) are fine in the frame window
         drop((second, third));
         let held: Vec<_> = (0..1000)
-            .map(|_| gate.admit(1024, false, &mut None).unwrap())
+            .map(|_| gate.admit(1024, false, &mut None, T0).unwrap())
             .collect();
         assert_eq!(credits.pool_stats()[0].used, 1000 * 1024);
         drop(held);
         assert!(credits.idle());
         // a connection that goes away while waiting releases its place
-        let held = gate.admit(100 * mb, false, &mut None).unwrap();
+        let held = gate.admit(100 * mb, false, &mut None, T0).unwrap();
         let mut gone = None;
-        assert!(gate.admit(mb, false, &mut gone).is_none());
+        assert!(gate.admit(mb, false, &mut gone, T0).is_none());
         drop(gone);
         assert_eq!(credits.pool_stats()[0].waiters, 0);
         drop(held);
@@ -1111,17 +1419,17 @@ mod tests {
         let mb = 1usize << 20;
         let credits = IngressCredits::with_frames(&[(1, 4 * mb as u64)], 8);
         let gate = credits.frame_gate(0);
-        let small = gate.admit(mb, false, &mut None).unwrap();
+        let small = gate.admit(mb, false, &mut None, T0).unwrap();
         // above the capacity while another frame is in flight: it waits (refused, no fault)
         let mut wait = None;
-        assert!(gate.admit(8 * mb, false, &mut wait).is_none() && wait.is_some());
+        assert!(gate.admit(8 * mb, false, &mut wait, T0).is_none() && wait.is_some());
         assert!(!gate.ready(8 * mb, false, wait.as_ref()));
         // a newcomer queues behind it, so the pool can drain
         let mut second = None;
-        assert!(gate.admit(1, false, &mut second).is_none() && second.is_some());
+        assert!(gate.admit(1, false, &mut second, T0).is_none() && second.is_some());
         drop(small);
         let big = gate
-            .admit(8 * mb, false, &mut wait)
+            .admit(8 * mb, false, &mut wait, T0)
             .expect("alone in the empty pool");
         assert_eq!(credits.pool_stats()[0].used, 8 * mb as u64);
         assert!(
@@ -1130,7 +1438,7 @@ mod tests {
         );
         drop(big);
         let next = gate
-            .admit(1, false, &mut second)
+            .admit(1, false, &mut second, T0)
             .expect("the waiter after it");
         drop(next);
         assert!(credits.idle());
@@ -1144,11 +1452,11 @@ mod tests {
         let credits = IngressCredits::with_frames(&[(1, 100)], 8);
         let w = Arc::new(Count::default());
         let gate = credits.frame_gate(0).with_parker(Parker::new(w.clone()));
-        let alone = gate.admit(20, true, &mut None).expect("empty pool");
+        let alone = gate.admit(20, true, &mut None, T0).expect("empty pool");
         assert_eq!(credits.pool_stats()[0].used, 20, "the tag is not a byte");
         // 20 of 100 bytes are held: an ordinary input still waits for the whole lease to go
         let mut wait = None;
-        assert!(gate.admit(5, false, &mut wait).is_none() && wait.is_some());
+        assert!(gate.admit(5, false, &mut wait, T0).is_none() && wait.is_some());
         assert!(!gate.ready(5, false, wait.as_ref()));
         assert_eq!(w.0.load(Ordering::SeqCst), 0, "nothing was released yet");
         drop(alone);
@@ -1158,7 +1466,9 @@ mod tests {
         );
         drop(wait);
         assert_eq!(credits.pool_stats()[0].used, 0);
-        let next = gate.admit(5, false, &mut None).expect("the pool is free");
+        let next = gate
+            .admit(5, false, &mut None, T0)
+            .expect("the pool is free");
         drop(next);
         assert!(credits.idle());
     }
@@ -1168,7 +1478,7 @@ mod tests {
     fn a_zero_byte_alone_lease_keeps_and_releases_exclusivity() {
         let credits = IngressCredits::with_frames(&[(1, 100)], 8);
         let gate = credits.frame_gate(0);
-        let alone = gate.admit(0, true, &mut None).expect("empty pool");
+        let alone = gate.admit(0, true, &mut None, T0).expect("empty pool");
         // A second window shares the pool, independently of the first window's slot count.
         assert!(credits.reserve(0, 1).is_none());
         assert!(
@@ -1181,7 +1491,7 @@ mod tests {
         assert!(credits.idle());
 
         // Dropping a fresh zero-byte lease must also clear exactly the tag it took.
-        drop(gate.admit(0, true, &mut None).expect("empty pool"));
+        drop(gate.admit(0, true, &mut None, T0).expect("empty pool"));
         drop(credits.reserve(0, 1).expect("zero-byte lease released"));
         assert!(credits.idle());
     }
@@ -1191,16 +1501,18 @@ mod tests {
     fn shrinking_an_alone_lease_keeps_the_pool_exclusive() {
         let credits = IngressCredits::with_frames(&[(1, 100)], 8);
         let gate = credits.frame_gate(0);
-        let alone = gate.admit(20, true, &mut None).expect("empty pool");
+        let alone = gate.admit(20, true, &mut None, T0).expect("empty pool");
         gate.shrink(&alone, 5);
         assert_eq!(credits.pool_stats()[0].used, 15);
         let mut wait = None;
         assert!(!gate.ready(5, false, None));
-        assert!(gate.admit(5, false, &mut wait).is_none() && wait.is_some());
+        assert!(gate.admit(5, false, &mut wait, T0).is_none() && wait.is_some());
         drop(wait);
         drop(alone);
         assert_eq!(credits.pool_stats()[0].used, 0);
-        let next = gate.admit(5, false, &mut None).expect("the pool is free");
+        let next = gate
+            .admit(5, false, &mut None, T0)
+            .expect("the pool is free");
         drop(next);
         assert!(credits.idle());
     }
@@ -1212,13 +1524,13 @@ mod tests {
         let mb = 1usize << 20;
         let credits = IngressCredits::with_frames(&[(1, 4 * mb as u64)], 8);
         let gate = credits.frame_gate(0);
-        let frame = gate.admit(9 * mb, true, &mut None).expect("empty pool");
+        let frame = gate.admit(9 * mb, true, &mut None, T0).expect("empty pool");
         assert_eq!(credits.pool_stats()[0].used, 9 * mb as u64);
         assert!(!gate.ready(1, false, None), "the pool holds it alone");
-        assert!(gate.admit(1, false, &mut None).is_none());
+        assert!(gate.admit(1, false, &mut None, T0).is_none());
         drop(frame);
         assert_eq!(credits.pool_stats()[0].used, 0);
-        drop(gate.admit(1, false, &mut None));
+        drop(gate.admit(1, false, &mut None, T0));
         assert!(credits.idle());
     }
 
@@ -1227,7 +1539,7 @@ mod tests {
     fn no_ordinary_admission_passes_an_alone_lease_under_contention() {
         let credits = IngressCredits::with_frames(&[(1, 100)], 8);
         let gate = credits.frame_gate(0);
-        let alone = gate.admit(20, true, &mut None).expect("empty pool");
+        let alone = gate.admit(20, true, &mut None, T0).expect("empty pool");
         let released = AtomicBool::new(false);
         let refusals = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -1235,7 +1547,7 @@ mod tests {
             scope.spawn(move || {
                 while !rel.load(Ordering::SeqCst) {
                     assert!(
-                        g.admit(5, false, &mut None).is_none(),
+                        g.admit(5, false, &mut None, T0).is_none(),
                         "ordinary input admitted next to an alone lease"
                     );
                     n.fetch_add(1, Ordering::SeqCst);
@@ -1250,7 +1562,7 @@ mod tests {
         assert!(refusals.load(Ordering::SeqCst) > 0);
         drop(alone);
         let next = gate
-            .admit(5, false, &mut None)
+            .admit(5, false, &mut None, T0)
             .expect("the pool is free after the alone lease");
         drop(next);
         assert!(credits.idle());
@@ -1290,10 +1602,10 @@ mod tests {
         let small = credits.reserve(0, 1 << 20).unwrap();
         let gate = credits.frame_gate(0);
         assert!(!gate.ready(32 << 20, false, None));
-        assert!(gate.admit(32 << 20, false, &mut None).is_none());
+        assert!(gate.admit(32 << 20, false, &mut None, T0).is_none());
         drop(small);
         assert!(gate.ready(32 << 20, false, None));
-        let big = gate.admit(32 << 20, false, &mut None).unwrap();
+        let big = gate.admit(32 << 20, false, &mut None, T0).unwrap();
         assert!(!gate.ready(1, false, None));
         drop(big);
         assert!(credits.idle());
@@ -1321,13 +1633,13 @@ mod tests {
         let credits = IngressCredits::relay();
         let raw = credits.reserve(0, 4096).unwrap();
         let actor = raw.clone();
-        raw.retain_frame(WINDOW_BYTES as usize);
+        raw.retain_frame(WINDOW_BYTES as usize).unwrap();
         let queued = actor.clone();
         assert!(!credits.ready(0, 1));
         drop(raw);
         drop(actor);
         assert!(!credits.ready(0, 1));
-        queued.retain_frame(8192);
+        queued.retain_frame(8192).unwrap();
         assert!(!credits.ready(0, 1));
         drop(queued);
         assert!(credits.idle());
@@ -1338,7 +1650,10 @@ mod tests {
     #[test]
     fn formatting_a_held_lease_stays_compact() {
         let credits = IngressCredits::with_frames(&[(1, 1 << 20)], 4096);
-        let lease = credits.frame_gate(0).admit(1, false, &mut None).unwrap();
+        let lease = credits
+            .frame_gate(0)
+            .admit(1, false, &mut None, T0)
+            .unwrap();
         let printed = format!("{:?}", InputGuard(Some(lease)));
         assert!(printed.len() < 1024, "{printed}");
     }
@@ -1348,7 +1663,12 @@ mod tests {
     #[test]
     fn a_frame_window_takes_the_largest_slot_count_the_count_field_holds() {
         let credits = IngressCredits::with_frames(&[(1, 1 << 20)], MAX_WINDOW_SLOTS as usize);
-        assert!(credits.frame_gate(0).admit(1, false, &mut None).is_some());
+        assert!(
+            credits
+                .frame_gate(0)
+                .admit(1, false, &mut None, T0)
+                .is_some()
+        );
     }
 
     #[test]
@@ -1370,18 +1690,30 @@ mod tests {
         let credits = IngressCredits::relay();
         let lease = credits.reserve(0, 1).unwrap();
         let limit = lease.window.input_limit as usize;
-        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for _ in 0..COUNT / limit as u64 {
-                lease.retain_frame(limit);
-            }
-        }));
+        let refused = (0..=COUNT / limit as u64).find_map(|_| lease.retain_frame(limit).err());
         assert!(
-            refused.is_err(),
-            "a charge beyond the byte field is refused"
+            refused.is_some_and(|room| room < limit as u64),
+            "a charge beyond the byte field is refused with what is left"
         );
+        assert!(lease.frame_allowance() < limit as u64);
         drop(lease);
         assert!(credits.idle());
         assert!(credits.pool_stats().iter().all(|p| p.used == 0));
+    }
+
+    /// A peer-sized frame above the lease's input limit is refused, never an abort, and charges nothing.
+    #[test]
+    fn a_retained_frame_above_the_input_limit_is_refused_and_charges_nothing() {
+        let credits = IngressCredits::with_limits(1, 4, 1000);
+        let lease = credits.reserve(0, 100).unwrap();
+        assert_eq!(lease.frame_allowance(), 1000);
+        assert_eq!(lease.retain_frame(1001), Err(1000));
+        assert_eq!(lease.retain_frame(usize::MAX), Err(1000));
+        assert_eq!(credits.pool_stats()[0].used, 100);
+        assert_eq!(lease.retain_frame(1000), Ok(()));
+        assert_eq!(credits.pool_stats()[0].used, 1100);
+        drop(lease);
+        assert!(credits.idle());
     }
 
     /// `fits` rejects an impossible size; the charge packed from it is only formed after that check.

@@ -282,3 +282,40 @@ fn acked_write_is_visible_to_every_shard_at_once() {
     }
     assert!(served > 0, "no shard ever answered");
 }
+
+/// The primary as shard refuses a direct read of a dedup link (`dedup_link` on its shard, adr
+/// 0777-ec-dedup-source-linking): its bytes are not the object's. Another attr changes nothing.
+#[test]
+fn the_primary_refuses_a_direct_read_of_a_link() {
+    let mut s = cluster(78);
+    let lead = s.lead_spg(POOL, 0);
+    let data = payload(3, 2 * (K * C) as usize);
+    for (name, attr, linked) in [("u", "_u", false), ("l", "dedup_link", true)] {
+        let tid = s
+            .write_ops(
+                POOL,
+                0,
+                name,
+                &[EcOp::Touch, EcOp::Write(0, data.clone())],
+                Some(data.len() as u64),
+            )
+            .expect("accepted");
+        s.wait_writes(&[tid], lead);
+        s.run_for(3000 * MS);
+        assert!(all(&s, name, 0, 100)[0].1.is_ok(), "{name}: served before");
+        let tid = s
+            .write_ops(
+                POOL,
+                0,
+                name,
+                &[EcOp::Attr(attr, b"L".to_vec())],
+                Some(data.len() as u64),
+            )
+            .expect("accepted");
+        s.wait_writes(&[tid], lead);
+        s.run_for(3000 * MS);
+        let (sh, r) = &all(&s, name, 0, 100)[0];
+        assert_eq!(*sh, 0);
+        assert_eq!(r.as_ref().err().copied(), linked.then_some(11), "{name}");
+    }
+}

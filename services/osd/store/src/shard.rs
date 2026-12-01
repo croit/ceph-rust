@@ -36,13 +36,14 @@ fn splinter_replay_ops(
 
 use crate::admit::{ADM_OFF, ADM_TAGS, Admit, Stop};
 use crate::alloc::MetaExtent;
-use crate::codec::{Enc, blk_crc, crc};
-use crate::dev::{BlockDev, Clock, Completion, IoBuf, IoError, Nanos, SubmitError};
+use crate::codec::{Enc, blk_crc, crc, crc_chain};
+use crate::dev::{BlockDev, Clock, Completion, IoBuf, IoError, Nanos, PlainRoute, SubmitError};
 use crate::error::{Result, StoreError};
 use crate::layout::{
     FEAT_ELASTIC_META, MetaGeom, RootSlot, ShardDir, Superblock, read_meta_image_checked,
     read_root, wal_store_id,
 };
+use crate::obj::keys::{OmapId, omap_key_arr, omap_range};
 use crate::runs::is_tomb;
 use crate::sio::{Sio, Stall};
 use crate::state::{Extent, Op, Record, State};
@@ -52,6 +53,7 @@ use crate::wal::{
     FLAG_END, FLAG_PAD, FLAG_PART, HDR_LEN, REC_HDR_LEN, ReplayCfg, ReplayStats, RingUnit,
     UnitHeader, encode_record, replay,
 };
+use crate::wal_tail_loss::{self, Fence};
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 
@@ -62,14 +64,34 @@ const K_ROOT: u64 = 4 << 56;
 const K_READ: u64 = 5 << 56;
 const K_CKPT: u64 = 6 << 56;
 const K_PAGE: u64 = 7 << 56;
+/// Listing leaf reads a new one is compared with for adjacency (`TreeStats::scan_reads_next`): one per object listing
+/// a shard serves at once, a few.
+const SCAN_READS_SEEN: usize = 4;
 /// Deallocate of freed data blocks (adr 0642, [`crate::trim`]): one per shard in flight, its runs held until the completion.
 const K_TRIM: u64 = 8 << 56;
 /// Pre-write of a payload piece (adr 0477; id = slot of `pre`).
 const K_PRE: u64 = 9 << 56;
+/// One copy of the superblock on behalf of the store's feature gate (adr 0756 step 11; id = copy). Runs on this shard's
+/// queue because the store has no queue of its own; a completion never fails the shard (the gate decides). The two
+/// superblock copies are the only plaintext blocks on a device (adr 0763 point 4), so the command is submitted through
+/// the queue's [`PlainSuper`](crate::dev::PlainSuper), the device below an at-rest transform, and never through the
+/// transform itself.
+const K_SUPER: u64 = 12 << 56;
 const K_MASK: u64 = 0xff << 56;
+
+/// A completed superblock command of the store's feature gate (adr 0756 step 11), taken by the store:
+/// `Read(copy, bytes)`, `Written(copy)`, or a failure that aborts the gate (never the shard).
+#[derive(Debug)]
+pub enum SuperDone {
+    Read(u64, Vec<u8>),
+    Written(u64),
+    Failed(u64, IoError),
+}
 
 #[path = "shard_olsm.rs"]
 mod olsm_drv;
+#[path = "shard_pile.rs"]
+mod pile_drv;
 #[cfg(feature = "rocksdb")]
 #[path = "shard_rocks.rs"]
 mod rocks_drv;
@@ -79,6 +101,7 @@ mod splinter_drv;
 pub(crate) use olsm_drv::SioRead;
 use olsm_drv::{K_OLSM, K_OREAD};
 pub use olsm_drv::{LSM_RUN_PREFIX, OlsmJob, OlsmStats, T_LSM};
+use pile_drv::{K_PREAD, K_PWRITE};
 
 #[cfg(test)]
 #[path = "shard_admit_tests.rs"]
@@ -145,12 +168,17 @@ const MERGE_ENTS: usize = 4096;
 const MERGE_SLICE_NS: u64 = 500_000;
 /// Input entries a run compaction merges per poll (adr 0476 step 4).
 const COMPACT_ENTS: usize = 4096;
+/// Compactions of one object picked and under way at a time (adr 0815 am. 15).
+const COMPACT_OBJ_JOBS: usize = 8;
+/// Landed pile requests one poll reports one by one ([`Event::PileChunk`]); more wake every operation (adr 0815 am. 19).
+const PILE_CHUNK_EVENTS: usize = 16;
 
 /// Maximum foreground listing look-ahead window (target chunks per active run); shared admission stays bounded.
 pub const OMAP_SCAN_PREFETCH_MAX_CHUNKS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct ShardCfg {
+    pub olsm_debt: crate::debt::Config,
     #[cfg(feature = "rocksdb")]
     pub rocksdb: Option<crate::rocks_omap::Config>,
     #[cfg(feature = "splinterdb")]
@@ -179,6 +207,10 @@ pub struct ShardCfg {
     pub omap_scan_prefetch: bool,
     /// Adapt the per-shard listing window within `omap_scan_prefetch_max_chunks`; requires scan prefetch.
     pub omap_scan_prefetch_adaptive: bool,
+    /// Foreground/idle tombstone flush and rate-limited routine density GC (adr 0782).
+    pub olsm_tombstone_cleanup: bool,
+    /// Bounded read-driven consolidation independent of garbage cleanup.
+    pub olsm_read_consolidation: bool,
     /// Logical next chunks per active cursor: 1..=16, default 1. See [`Self::omap_scan_prefetch`].
     pub omap_scan_prefetch_chunks: usize,
     /// Adaptive ceiling in logical future chunks: 1..=16, default 16. See [`Self::omap_scan_prefetch`].
@@ -205,8 +237,50 @@ pub struct ShardCfg {
     /// Run compaction fan-in (2..=64): the newest `run_fan` runs of an object of one size tier (entries in
     /// `[run_fan^t, run_fan^(t+1))`) are merged into one run in memory (adr 0476 step 4).
     pub run_fan: usize,
+    /// `run_max` and `run_fan` of a store with the pile tier (adr 0815): its runs are spilled whole, merged per key
+    /// by the spill, so compactions only bound the runs a read probes until the next spill; a wider fan rewrites each
+    /// entry fewer times (fan 4: about 3.9 rewrites per key between spills in the Phase1 write cells), but fan 16 / max
+    /// 48 made spills smaller and more frequent and lost overall (adr 0815 am. 8): default 4 / 24.
+    pub pile_run_max: usize,
+    pub pile_run_fan: usize,
     /// Opt-in immutable run compaction on other daemon cores (standalone stores stay inline).
     pub run_helpers: bool,
+    /// Pile tier (store with `FEAT_OMAP_PILE`, adr 0815): data bytes of pile runs above which objects are filed into the
+    /// tree (the one with the most waiting entries first).
+    pub pile_budget_bytes: u64,
+    /// Pile runs a shard holds before tiered merges start (adr 0815 am. 5); above `max(24, 2 * pile_merge_runs)` the
+    /// newest window merges whatever its tiers. Below it runs wait for their filing: a merge rewrites (and reads back)
+    /// entries the next filing reads anyway. 3 (default, am. 6): a merge as soon as four runs of a tier exist; more runs
+    /// cost point reads more than the merges they save.
+    pub pile_merge_runs: usize,
+    /// Run entries a pile spill builds per poll (adr 0815 am. 10): a spill of the whole run budget built in one step held
+    /// the owner core 20-130 ms (lab sp90, 145k entries); 2048 entries are about a millisecond. 0: one step.
+    pub pile_spill_slice: usize,
+    /// Entries per filing record and records per poll (adr 0815 am. 11): one record of at most this many entries per
+    /// poll. Up to 8 records of about 4,000 entries per poll held the owner core 5-10 ms (lab sp90, s52). 0: up to 8
+    /// records of a quarter of the txn page budget each.
+    pub pile_file_slice: usize,
+    /// Smallest omap batch that becomes a run on a pile store (adr 0815 am. 13; stores without the pile keep the stage's
+    /// `run_min`, 64). A run is a blind WAL write; a batch on the tree path reads its leaf (a parked txn on a miss) and
+    /// rewrites it whole at the next checkpoint. omap-real hot index (1-2 keys per write): the hybrid wrote no run and
+    /// parked 1.9 M txns in 120 s, as the plain B+tree. 1: every batch.
+    pub pile_run_min: usize,
+    /// Pile chunks per pile run an overlay scan reads ahead of a window that reads (adr 0815 am. 14), bounded by the
+    /// entries the scan budget still takes. A cold listing of a piled object read one chunk boundary per device round
+    /// trip (omap-real dirfrag fetch: 0.40x the plain B+tree). 0: the window's chunks only.
+    pub pile_scan_ahead: usize,
+    /// Idle filing (adr 0815 am. 4): a shard without client txns, reads and object-layer device reads for
+    /// 500 ms (`PILE_IDLE_NS`; device quiet too) files piled objects below the budget, the one with the most
+    /// waiting entries first, each holding at least 1/64 of the budget.
+    pub pile_idle_file: bool,
+    /// A merge drops the removals of objects whose oldest live pile entries it reads when the tree lacks their keys (adr
+    /// 0815 am. 21). Off: removals leave only with a filing.
+    pub pile_merge_drop_removals: bool,
+    /// Client omap listing windows that walk more removals of a piled object than they return entries count them, unless
+    /// a run of the object is in RAM; once they walked as many as the object has waiting entries since its last spill (at
+    /// least 4,096), it is queued for an unpressed filing after the pressed ones and the budget's (adr 0815 am. 23). Off:
+    /// such an object waits for the budget or an idle filing.
+    pub pile_scan_file: bool,
     /// Run budget the shard shares with others (`None` = its own): the soft and hard sizes then apply to the pool total, a
     /// shard merges for size only while over its own soft size as well.
     pub run_pool: Option<std::sync::Arc<crate::runs::RunPool>>,
@@ -258,10 +332,16 @@ pub struct ShardCfg {
     /// the cheapest cell-sized window group whatever its fill, splitting plain extents over small holes. Needs `defrag`.
     /// Always on in prod; the am. 51 fixtures build their blocked-meta state with it off.
     pub defrag_cells: bool,
+    /// Shared-run moves (adr 0853, OQ 59): defrag and evacuation move a run shared by several extent records
+    /// (`EXT_SHARED`) when their extent pass found every owner. Needs `defrag` (defrag) or the pool (evacuation).
+    pub shared_move: bool,
     /// Hole-first allocation (adr 0021 am. 51): with at most this many whole free 1 MiB windows left, short data runs
     /// (<= `WIN / 8` blocks) fill holes in partly used windows before next-fit may break a whole one (kept for meta
     /// cells). Elastic meta and shards of at least 4 x this many windows only. 0 = kill switch (plain next-fit).
     pub keep_windows: u32,
+    /// Runtime deallocate of freed whole free windows in device idle gaps (adr 0642; config `flashstore_store_trim`).
+    /// false = no runtime deallocate at all (`trim=off(flashstore_store_trim=false)`); mkfs is unchanged.
+    pub trim: bool,
     /// Size-segregated placement (adr 0475): data runs of at most this many blocks fill holes in partly used windows first
     /// (`Alloc::reserve_dense`), so next-fit keeps long free runs for large writes (16 = 64 KiB). 0 = kill switch.
     pub small_dense: u32,
@@ -308,27 +388,22 @@ pub struct ShardCfg {
     pub val_dict_samples: u32,
     /// Elastic pool (adr 0021 am. 52; chunked store): the shard asks the pool owner for chunks (below `lend_wm_pct` percent of a chunk
     /// of free space above the user reserve, in its poll; fallback at the allocation gate) and counts the lendable space in
-    /// its checkpoint trigger and admission. false = step 2 behavior (chunks only by `Store::grant_chunk`).
-    #[cfg(feature = "elastic")]
+    /// its checkpoint trigger and admission. false = the shard never borrows on its own (chunks only by
+    /// `Store::grant_chunk`, adr 0756 step 11).
     pub lend_auto: bool,
-    #[cfg(feature = "elastic")]
     pub lend_wm_pct: u32,
     /// Pause before a shard asks again after the pool answered empty.
-    #[cfg(feature = "elastic")]
     pub lend_retry_ms: u64,
     /// This store may own the pool (writes the lending table, answers requests). Only the store that mounts shard 0 does
     /// (one writer per device by construction). Default true.
-    #[cfg(feature = "elastic")]
     pub lend_owner: bool,
     /// Reclaim (adr 0021 am. 57, am. 61: always on with `lend_auto`; am. 82: on demand): a borrowed chunk that became
     /// empty since a durable checkpoint goes back to the pool; while another shard waits for a chunk (pool dry), the
     /// cheapest borrowed chunk is evacuated (fenced, live extents moved into holes by paced background txns, drained by
     /// checkpoints) and returned while the shard keeps `lend_wm_pct` of a chunk plus `reclaim_hyst_pct` % of its base in
     /// whole free windows without it, else kept as that headroom.
-    #[cfg(feature = "elastic")]
     pub reclaim_hyst_pct: u32,
     /// Evacuation move rate in MB/s.
-    #[cfg(feature = "elastic")]
     pub reclaim_mbps: u32,
     /// Queue state of every shard of the device (adr 0533): background work runs as under client IO
     /// while another shard's queue is busy. `None` = the shard's store shares one table among its own shards
@@ -352,8 +427,11 @@ impl Default for ShardCfg {
             ready_cap: 32,
             replay: ReplayCfg::default(),
             cache_pages: 16384, // 128 MiB of 8 KiB pages; txn budget = half (a 10 MiB dirfrag batch needs ~2-4k pages)
+            olsm_debt: Default::default(),
             omap_scan_prefetch: true,
             omap_scan_prefetch_adaptive: true,
+            olsm_tombstone_cleanup: true,
+            olsm_read_consolidation: true,
             omap_scan_prefetch_chunks: 1,
             omap_scan_prefetch_max_chunks: 16,
             omap_delete_range_threshold: 0,
@@ -365,7 +443,18 @@ impl Default for ShardCfg {
             run_soft_bytes: 16 << 20,
             run_max: 24,
             run_fan: 4,
+            pile_run_max: 24,
+            pile_run_fan: 4,
             run_helpers: false,
+            pile_budget_bytes: 2 << 30,
+            pile_merge_runs: 3,
+            pile_spill_slice: 2048,
+            pile_file_slice: 2048,
+            pile_run_min: 1,
+            pile_scan_ahead: 8,
+            pile_idle_file: true,
+            pile_merge_drop_removals: true,
+            pile_scan_file: true,
             run_pool: None,
             data_reserve_pct: 2,
             auto_ckpt: true,
@@ -381,7 +470,9 @@ impl Default for ShardCfg {
             bg_compact: true,
             defrag: true,
             defrag_cells: true,
+            shared_move: false,
             keep_windows: 8,
+            trim: true,
             small_dense: 16,
             pf_retain: true,
             data_floor_blocks: crate::obj::DATA_FLOOR_BYTES / crate::BLK as u64,
@@ -393,17 +484,11 @@ impl Default for ShardCfg {
             val_ext_min: 2048,
             val_comp_min: 64,
             val_dict_samples: crate::obj::onode::DICT_SAMPLES as u32,
-            #[cfg(feature = "elastic")]
             lend_auto: false,
-            #[cfg(feature = "elastic")]
             lend_wm_pct: 25,
-            #[cfg(feature = "elastic")]
             lend_retry_ms: 100,
-            #[cfg(feature = "elastic")]
             lend_owner: true,
-            #[cfg(feature = "elastic")]
             reclaim_hyst_pct: 10,
-            #[cfg(feature = "elastic")]
             reclaim_mbps: 64,
             dev_idle: None,
             page_pool: None,
@@ -412,8 +497,17 @@ impl Default for ShardCfg {
 }
 
 /// Chunk under evacuation: `(engine block, blocks, fenced runs)` (adr 0021 am. 57).
-#[cfg(feature = "elastic")]
 type EvacFence = (u64, u64, Vec<(u64, u32)>);
+
+/// WAL admission purpose. Extent ownership (`Txn::olsm`) is independent of publication privilege.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxnClass {
+    Foreground,
+    System,
+    RunMaintenance,
+    OlsmMerge,
+    FloorFlush,
+}
 
 /// A transaction handed to `submit` (also the KV txn builder: `put`/`del`/`delrange`).
 #[derive(Debug)]
@@ -426,7 +520,9 @@ pub struct Txn<B> {
     pub data: Vec<(u64, B)>,
     /// Optional per-block crcs of `data` (`blk_crc`), same order. Only trusted when `len == data.len()` (the object
     /// layer already hashed while copying); otherwise `submit` hashes the buffers itself.
-    pub data_crcs: Vec<Vec<u32>>,
+    pub data_crcs: Vec<crate::state::Crcs>,
+    /// Candidate id and its new physical run; local cache hint, never persisted.
+    pub written: Vec<(u64, u64, u32, crate::obj::DataVersion)>,
     /// New data whose copy into a device buffer waits for the submit (the DMA budget refused the staging copy, adr 0175
     /// am. 4): like `data`, reserved via `Shard::alloc`, with its block crcs; written after the `data` runs.
     pub copies: Vec<CopyRun>,
@@ -441,12 +537,21 @@ pub struct Txn<B> {
     /// System txn (osdmaps, PG state, replica applies, removes): stop at a third of the user reserves (adr 0021
     /// am. 4/6/21).
     pub sys: bool,
+    /// Eligible native op indices, independent of object allocation/shrink privileges.
+    /// Object staging always supplies `Some`, including empty for internal work.
+    /// `None` retains the raw shard API's class-based default.
+    pub(crate) debt_ops: Option<Vec<usize>>,
     /// Pure shrink (removes, truncates, no writes; adr 0021 am. 21): may use every reserve down to zero, the last
     /// headroom is for deletes only. Implies `sys`.
     pub shrink: bool,
     /// Already-durable extents (omap LSM manifest publication, or offline false-free allocation).
     /// Reserved, with checksums of immutable bytes. Allocated with the record like `data`, without payload writes.
     pub olsm: Option<Vec<Extent>>,
+    /// Set only by the native manifest driver, including while its engine is detached.
+    pub(crate) manifest_admission: Option<(TxnClass, u64)>,
+    /// Mount-only combined replay publication; physical admission still applies.
+    pub(crate) replay_flush: bool,
+    pub(crate) debt_wait: crate::debt::Wait,
 }
 
 /// A data run of a [`Txn`] staged without a device buffer: the DMA budget refused the staging copy (adr 0175 am. 4).
@@ -460,7 +565,7 @@ pub struct CopyRun {
     /// The bytes (whole blocks, at most the device transfer limit).
     pub src: bytes::Bytes,
     /// Block crcs (`blk_crc`) of `src` at `blk`.
-    pub crcs: Vec<u32>,
+    pub crcs: crate::state::Crcs,
     /// The run ends in the partial last block of an object (`Txn::tails` of a run in `data`).
     pub tail: bool,
 }
@@ -468,10 +573,103 @@ pub struct CopyRun {
 /// KV transaction (design 2.2): same type as `Txn`; read-your-writes via `Shard::txn_get`.
 pub type KvTxn<B> = Txn<B>;
 
+/// Emptied data containers of a staged txn, kept by the shard for the next one: a 4K write allocates neither its data
+/// nor its crc, copy, tail, free or pre-write vector again. A container is taken (the shard is left without it) until
+/// the commit of its txn hands it back, so it has exactly one owner; a staging that is discarded takes it with it.
+#[derive(Debug)]
+pub(crate) struct TxnRuns<B> {
+    pub data: Vec<(u64, B)>,
+    pub data_crcs: Vec<crate::state::Crcs>,
+    pub copies: Vec<CopyRun>,
+    pub tails: Vec<u32>,
+    pub frees: Vec<(u64, u32)>,
+    pub pre: Vec<crate::pre::PreClaim>,
+}
+
+impl<B> Default for TxnRuns<B> {
+    fn default() -> Self {
+        TxnRuns {
+            data: Vec::new(),
+            data_crcs: Vec::new(),
+            copies: Vec::new(),
+            tails: Vec::new(),
+            frees: Vec::new(),
+            pre: Vec::new(),
+        }
+    }
+}
+
+/// Emptied containers of a committed txn, kept by the shard for the next one ([`Shard::txn_ops`],
+/// [`Shard::txn_runs`]).
+#[derive(Debug)]
+pub(crate) struct TxnContainers<B> {
+    ops: Vec<Op>,
+    runs: TxnRuns<B>,
+}
+
+impl<B> Default for TxnContainers<B> {
+    fn default() -> Self {
+        TxnContainers {
+            ops: Vec::new(),
+            runs: TxnRuns::default(),
+        }
+    }
+}
+
+/// Containers the shard keeps for the next txn (entries, not bytes): a txn of a huge batch (a big omap batch, a PG
+/// removal) drops its vectors instead of pinning their capacity for the shard's lifetime.
+const KEEP_CONTAINERS: usize = 256;
+
+/// Keep `v` (emptied) for the next txn when it is small enough (see [`KEEP_CONTAINERS`]).
+fn keep<T>(slot: &mut Vec<T>, mut v: Vec<T>) {
+    if v.capacity() <= KEEP_CONTAINERS {
+        v.clear();
+        *slot = v;
+    }
+}
+
+impl<B> TxnContainers<B> {
+    /// Keep the containers of a committed txn: its ops and frees come back through the record, the runs were drained
+    /// into the device writes and only need clearing.
+    fn give(&mut self, mut txn: Txn<B>, rec: crate::state::Record) {
+        let (ops, frees) = rec.recycle();
+        keep(&mut self.ops, ops);
+        keep(&mut self.runs.frees, frees);
+        keep(&mut self.runs.data, std::mem::take(&mut txn.data));
+        keep(&mut self.runs.data_crcs, std::mem::take(&mut txn.data_crcs));
+        keep(&mut self.runs.copies, std::mem::take(&mut txn.copies));
+        keep(&mut self.runs.tails, std::mem::take(&mut txn.tails));
+        keep(&mut self.runs.pre, std::mem::take(&mut txn.pre));
+    }
+}
+
 impl<B> Txn<B> {
+    pub(crate) fn debt_eligible(&self) -> bool {
+        self.debt_ops.as_ref().map_or_else(
+            || self.class() == TxnClass::Foreground,
+            |ops| !ops.is_empty(),
+        )
+    }
+
+    pub(crate) fn class(&self) -> TxnClass {
+        self.manifest_admission.map_or_else(
+            || {
+                if self.token == MERGE_TOKEN {
+                    TxnClass::RunMaintenance
+                } else if self.sys {
+                    TxnClass::System
+                } else {
+                    TxnClass::Foreground
+                }
+            },
+            |(class, _)| class,
+        )
+    }
+
     pub fn new(token: u64) -> Txn<B> {
         Txn {
             token,
+            written: Vec::new(),
             ops: Vec::new(),
             data: Vec::new(),
             data_crcs: Vec::new(),
@@ -480,8 +678,12 @@ impl<B> Txn<B> {
             frees: Vec::new(),
             pre: Vec::new(),
             sys: false,
+            debt_ops: None,
             shrink: false,
             olsm: None,
+            manifest_admission: None,
+            replay_flush: false,
+            debt_wait: Default::default(),
         }
     }
     pub fn put(&mut self, k: &[u8], v: &[u8]) -> &mut Self {
@@ -515,6 +717,12 @@ pub enum Event<B> {
     /// Tree page `addr` was loaded: only operations that missed exactly that page may run (the page-load part of
     /// [`Event::Wake`], adr 0043 am. 9; counts as a wake for blocking waiters).
     Page(u64),
+    /// Pile point-read pages landed (adr 0815 am. 3): only operations that missed a pile page may run (counts as a wake
+    /// for blocking waiters).
+    PileRead,
+    /// The pile point-read request at this block landed (adr 0815 am. 19): only the overlay scans that wait for it may run
+    /// (counts as a wake for blocking waiters).
+    PileChunk(u64),
     /// Fatal; the shard accepts nothing more.
     Failed(StoreError),
 }
@@ -534,10 +742,53 @@ enum UState {
     InFlight,
 }
 
+/// Appendable grouped records, or an immutable slice of a multipart encoding.
+#[derive(Debug)]
+enum UnitPayload {
+    Owned(Vec<u8>),
+    Part { bytes: bytes::Bytes, charge: usize },
+}
+
+impl Default for UnitPayload {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl std::ops::Deref for UnitPayload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Part { bytes, .. } => bytes,
+        }
+    }
+}
+
+impl UnitPayload {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.capacity(),
+            Self::Part { charge, .. } => *charge,
+        }
+    }
+    fn recycle(self, pool: &mut Vec<Vec<u8>>) {
+        if let Self::Owned(mut v) = self
+            && pool.len() < 8
+            && v.capacity() <= 64 * 1024
+        {
+            v.clear();
+            pool.push(v);
+        }
+    }
+}
+
 struct Unit {
     seq: u64,
     st: UState,
-    payload: Vec<u8>,
+    payload: UnitPayload,
+    /// [`crc`] of `payload`, chained as the records are appended (no second scan at seal): `crc(&[])` while empty.
+    payload_crc: u32,
     first_lsn: u64,
     ntxn: u32,
     /// `FLAG_PART` / `FLAG_END` for the units of a multi-part txn (ADR 0028), else 0.
@@ -638,7 +889,6 @@ pub struct Statfs {
     /// Blocks of empty meta cells the next checkpoint gives back (adr 0021 am. 21): free capacity like `data_held`.
     pub data_reclaim: u64,
     /// Free blocks of the shared pool the shard may still get (elastic pool, adr 0021 am. 52; last reported by the owner).
-    #[cfg(feature = "elastic")]
     pub data_lendable: u64,
     pub data_reserved: u64,
     /// User floors (adr 0021 am. 4/21): user txns leave these blocks / meta pages free; sys txns a third of them,
@@ -832,7 +1082,6 @@ mod statfs_fill_tests {
         };
         let own = at_base.fill_ratio();
         assert!((own - 0.9).abs() < 1e-9);
-        #[cfg(feature = "elastic")]
         {
             // 4 shards x 1000 base, pool 12000 free
             let pooled = Statfs {
@@ -920,10 +1169,7 @@ impl Statfs {
     /// Fullness of a pooled store is judged here (adr 0021 S4): one shard at its floor with a dry pool is full even
     /// while the base of idle shards keeps the device sum low.
     pub fn pooled_fill_ratio(&self) -> f64 {
-        #[cfg(feature = "elastic")]
         let lendable = self.data_lendable;
-        #[cfg(not(feature = "elastic"))]
-        let lendable = 0;
         let blocks = self.data_blocks.max(1) as f64;
         let fill = self.fill_ratio() * blocks / (blocks + lendable as f64);
         #[cfg(any(feature = "rocksdb", feature = "splinterdb"))]
@@ -956,6 +1202,12 @@ pub struct ShardMem {
     /// Omap runs (adr 0476): entries and heap bytes.
     pub run_entries: u64,
     pub run_bytes: u64,
+    /// Omap LSM engine (adr 0610): both memtables ([`crate::olsm::Memtable::bytes`], as charged), the run block cache, and
+    /// the resident run metadata (fences, page starts, crcs, bloom words; [`crate::olsm::run::RunMeta::ram`], as of the
+    /// last driver pass). 0 on a store without the engine.
+    pub olsm_memtable_bytes: u64,
+    pub olsm_cache_bytes: u64,
+    pub olsm_meta_bytes: u64,
 }
 
 /// One shard on one queue handle.
@@ -963,11 +1215,9 @@ pub struct ShardMem {
 pub struct Shard<D: BlockDev> {
     dev: D,
     /// Borrower side of the elastic pool (adr 0021 am. 52).
-    #[cfg(feature = "elastic")]
     pub lend: crate::lend::Ctl,
     /// Borrowed chunk being evacuated (adr 0021 am. 57): `(engine block, blocks, fenced runs)`. Blocks released inside it
     /// (checkpoint, reader epochs) are fenced again at once, so no allocation lands there before it is returned.
-    #[cfg(feature = "elastic")]
     evac_fence: Option<EvacFence>,
     cfg: ShardCfg,
     dir: ShardDir,
@@ -975,6 +1225,11 @@ pub struct Shard<D: BlockDev> {
     store_id: u32,
     lpb: u64,
     max_xfer_blk: usize,
+    /// Wire bytes of omap key payload up to which the intrinsic publication limit cannot bind (see
+    /// [`Shard::omap_publication_bytes`]): computed at mount from the ring and unit geometry.
+    omap_pub_bytes: usize,
+    #[cfg(debug_assertions)]
+    encrypted: bool,
     state: State,
     /// Acked frees awaiting a checkpoint: `(unit last_lsn, blocks)`, ascending.
     free_q: VecDeque<(u64, Vec<(u64, u32)>)>,
@@ -1020,6 +1275,9 @@ pub struct Shard<D: BlockDev> {
     /// polls it took so far (its window: `ckpt_fz_polls`).
     ck_start: Option<CkStart>,
     ck_start_polls: usize,
+    /// When the running sliced start began (`now` of its first slice): what the start phase (fold, chunks) has taken so
+    /// far, before the freeze begin that `ck_t0` measures from.
+    ck_start_t0: Nanos,
     /// When the running checkpoint began (`now` of its freeze begin): checkpoint duration stats.
     ck_t0: Option<Nanos>,
     bm_cur: Option<(u64, u32, u32)>,
@@ -1028,7 +1286,6 @@ pub struct Shard<D: BlockDev> {
     /// system floors (nothing but the copy, which releases it batch by batch, and pure shrinks may use it).
     mig_hold: u64,
     /// Elastic pool: blocks a deferred move needs here; the shard borrows chunks until its room covers them.
-    #[cfg(feature = "elastic")]
     mig_want: u64,
     meta_reserve: u32,
     /// Elastic meta space (adr 0021 am. 12): cell size in blocks (0 = legacy fixed region), cells reserved from the
@@ -1040,6 +1297,9 @@ pub struct Shard<D: BlockDev> {
     /// Cells reserved while a sliced freeze runs: the freeze writes the image of the cell set at its lsn, so they join
     /// the meta space (and `pending_cells`) when it ends; admission counts their pages at once ([`Shard::meta_free`]).
     fz_cells: Vec<Vec<MetaExtent>>,
+    /// Image bytes of the extent maps in `fz_cells` ([`MetaAlloc::added_cell_blob_len`] of each), kept incrementally so
+    /// admission reads them in O(1).
+    fz_bytes: usize,
     /// Cells given back since the last checkpoint started (moved into its job).
     shrunk: Vec<(u64, u32)>,
     /// Elastic meta growth failed (no contiguous cell-sized run, data full or image at its limit) with this many
@@ -1082,13 +1342,28 @@ pub struct Shard<D: BlockDev> {
     want_buf: Vec<Want>,
     page_dma_wait: bool,
     page_dma_submits: u64,
+    /// Start (block address) of the last `SCAN_READS_SEEN` listing leaf reads submitted, newest at `scan_read_at`
+    /// ([`TreeStats::scan_reads_next`]): listings of several objects on one shard interleave their reads.
+    scan_read_starts: [u64; SCAN_READS_SEEN],
+    scan_read_at: usize,
     wake: bool,
+    /// A pile point-read page landed this poll ([`Event::PileRead`]).
+    pile_landed: bool,
+    /// Blocks of the pile point-read requests that landed this poll ([`Event::PileChunk`], adr 0815 am. 19).
+    pile_landed_reqs: Vec<u64>,
+    /// The last operation since [`Shard::miss_log_clear`] missed a pile page (named by [`crate::toks::tok_pile`]).
+    pile_missed: bool,
+    /// The overlay scan since [`Shard::miss_log_clear`] waits for these pile requests: the data and crc blocks of its last
+    /// missing chunk ([`crate::toks::tok_pile_req`], adr 0815 am. 19).
+    pile_scan_wait: Option<(u64, u64)>,
     // WAL ring
     ring: VecDeque<RingUnit>,
     ring_used: u64,
     head_pos: u64,
     head_crc: u32,
     root_seq: u64,
+    /// Mounted incident state, consumed by the OSD store adapter.
+    wal_tail_loss: crate::wal_tail_loss::Snapshot,
     /// WAL tail of the newest durable root slot (position, crc of the unit before it): an idle checkpoint (nothing
     /// logged since the last one, only lazily freed pages to persist) writes the same tail again.
     tail: (u64, u32, u64),
@@ -1104,6 +1379,9 @@ pub struct Shard<D: BlockDev> {
     read_only: bool,
     failed_at: Option<&'static std::panic::Location<'static>>,
     scratch: Enc,
+    /// Emptied containers of the last committed txn, taken by the next one ([`TxnContainers`]): a 4K write's staging
+    /// allocates none of them in steady state.
+    txn_containers: TxnContainers<D::Buf>,
     /// Recycled unit buffers (payload bytes, ack tokens): a unit allocates nothing in steady state.
     pool_payload: Vec<Vec<u8>>,
     pool_tokens: Vec<Vec<u64>>,
@@ -1113,9 +1391,13 @@ pub struct Shard<D: BlockDev> {
     /// their range (adr 0643-device-admission-fifo), counted in their unit's `pending_data` from the start (the unit is
     /// acked only once all landed, replay validates their crcs).
     data_backlog: Backlog<D::Buf>,
+    data_write_wait: Option<WriteWait>,
     /// This shard's side of the device admission window (adr 0643-device-admission-fifo).
     adm: Admit,
     comps: Vec<Completion<D::Buf>>,
+    /// Completion of the superblock command the store's feature gate has in flight (adr 0756 step 11), taken by the
+    /// store; one command at a time.
+    super_done: Option<SuperDone>,
     /// Background compaction pacing (adr 0021 am. 33): earliest next step while busy; tree loads when a step last missed
     /// (it waits until something was loaded since).
     bg_next_ns: u64,
@@ -1127,7 +1409,7 @@ pub struct Shard<D: BlockDev> {
     /// mount returns (its foreground checkpoint). Reported by `Store::repair` ([`Self::take_repaired_meta`]).
     repaired_meta: Vec<(u64, u32)>,
     /// Omap run merge in progress (adr 0476): object, its runs up to this lsn, next slice start.
-    mg: Option<(u64, u64, Vec<u8>)>,
+    mg: Option<(OmapId, u64, Vec<u8>)>,
     /// Run compactions in progress (adr 0476 step 4), on disjoint windows of runs.
     cps: Vec<crate::runs::Compaction>,
     /// Helper cores with room for a job of this core at this poll (0 = inline only).
@@ -1135,7 +1417,7 @@ pub struct Shard<D: BlockDev> {
     /// Jobs prepared for helpers, not yet taken (at most `compact_available`).
     compact_ready: Vec<RunCompactionJob>,
     /// Jobs prepared or out on a helper: identity, object, run window (busy for new compactions), reserved bytes.
-    compact_remote: Vec<(CompactionId, u64, (u64, u64), usize)>,
+    compact_remote: Vec<(CompactionId, OmapId, (u64, u64), usize)>,
     compact_incarnation: u64,
     compact_serial: u64,
     /// Idle merges: time of the last mark (one per checkpoint interval) and `runs.inserted()` at it and at the mark
@@ -1147,6 +1429,9 @@ pub struct Shard<D: BlockDev> {
     mg_drain: bool,
     mg_want: bool,
     mg_full: bool,
+    /// Exit checkpoint of a pile store (adr 0815 am. 15): the runs spill now, so the final checkpoint closes the run
+    /// window and the next mount replays none of it.
+    exit_spill: bool,
     /// A re-log moved the floor: the next one waits for the checkpoint that releases the units it freed.
     rl_wait: bool,
     /// The last merge slice missed tree pages: the next one is built once the page reads completed.
@@ -1172,6 +1457,13 @@ pub struct Shard<D: BlockDev> {
     mg_pace: (u64, u64, u64),
     /// Txns other than run merges in the pipeline (logged, not yet acked): client and PG-state work the core still owes.
     fg_inflight: u32,
+    /// Client txns (not run merges or engine manifests) and object-layer device reads submitted so far: with the omap
+    /// engine's own signature, the foreground activity the LSM idle cleanup waits out (adr 0782).
+    pub(crate) fg_txns: u64,
+    pub(crate) fg_dev_reads: u64,
+    /// Point reads and range iterator steps served so far ([`Shard::get`], [`Shard::scan`]): with the above, the
+    /// foreground activity idle filing waits out (adr 0815 am. 4).
+    pub(crate) fg_reads: u64,
     /// Membership in the run budget (`ShardCfg::run_pool`).
     pool: crate::runs::PoolShare,
     /// Device busy time (adr 0474): start of the current busy period (>= 1 command in flight); `dev_clk` is read only
@@ -1196,15 +1488,23 @@ pub struct Shard<D: BlockDev> {
     pre_out: Vec<(u64, u32)>,
     /// Omap LSM driver (store with `FEAT_OMAP_LSM`, adr 0610).
     ol: Option<olsm_drv::OlsmDrv>,
+    /// Omap pile tier (store with `FEAT_OMAP_PILE`, adr 0815).
+    pile: Option<crate::pile::Pile>,
     /// Bytes the object layer's data cache and prefetch table hold above their floor ([`Shard::set_data_cache_held`]):
     /// what the run block cache leaves of the lendable tree budget to it.
     dc_held: u64,
+    /// Bytes of the data cache floor the data cache does not hold ([`Shard::set_data_cache_floor_free`]): the run block
+    /// cache may borrow them until the data cache fills its floor (adr 0633 am. 6).
+    dc_floor_free: u64,
     #[cfg(feature = "rocksdb")]
     rocks: Option<rocks_drv::RocksDrv>,
     #[cfg(feature = "splinterdb")]
     splinter: Option<splinter_drv::SplinterDrv>,
     /// An ordinary client data batch waits for read admission; speculative LSM hints yield its slots.
     read_admission_waiting: bool,
+    /// `flashstore_slow_io_ms` in ns: a device command whose proven device-latency lower bound reaches it is a
+    /// slow command ([`SlowIo`], adr 0785). 0 = off. Runtime option, set by [`Shard::set_slow_io_ns`].
+    slow_io_ns: u64,
     pub stats: ShardStats,
 }
 
@@ -1267,10 +1567,128 @@ impl RunCompactionJob {
     }
 }
 
+/// One slow observation: store observation time, operation, first LBA, proven device-latency lower bound and
+/// observed latency. For an in-flight command the bound ends at the latest CQ check, not the first stall scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlowIoRec {
+    pub at: u64,
+    pub op: crate::dev::Op,
+    pub lba: u64,
+    /// Proven device-latency lower bound, ns.
+    pub ns: u64,
+    /// Observed submit-to-reap latency (in-flight observation: age at the scan), ns.
+    pub observed_ns: u64,
+}
+
+/// Slow device commands of a shard (`flashstore_slow_io_ms`, adr 0785): lifetime count, the worst latency seen, and the
+/// most recent observation for `perf dump` (`slow_io_count`, `slow_io_max_ns`, `slow_io_last_op`/`_lba`/`_ns`). A
+/// command counts at completion when its proven lower bound reached the threshold, and — while still in flight — the
+/// first time the device-stall check judges it older than the threshold, so a command that stalls and completes late
+/// is one observation per path.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SlowIo {
+    pub count: u64,
+    pub max_ns: u64,
+    pub last: Option<SlowIoRec>,
+}
+
+impl SlowIo {
+    /// Count one in-flight observation with proven age `ns` at store time `at`.
+    #[inline]
+    pub fn note(&mut self, op: crate::dev::Op, lba: u64, ns: u64, at: u64) {
+        self.note_observed(op, lba, ns, ns, at);
+    }
+
+    /// Count a completion whose proven lower bound is `ns`, retaining its full observed latency separately.
+    #[inline]
+    pub fn note_observed(
+        &mut self,
+        op: crate::dev::Op,
+        lba: u64,
+        ns: u64,
+        observed_ns: u64,
+        at: u64,
+    ) {
+        self.count += 1;
+        self.max_ns = self.max_ns.max(ns);
+        if self.last.is_none_or(|l| at >= l.at) {
+            self.last = Some(SlowIoRec {
+                at,
+                op,
+                lba,
+                ns,
+                observed_ns,
+            });
+        }
+    }
+
+    /// Add `o` (count and worst add, the newer observation wins).
+    pub fn merge(&mut self, o: &SlowIo) {
+        self.count += o.count;
+        self.max_ns = self.max_ns.max(o.max_ns);
+        if let Some(l) = o.last
+            && self.last.is_none_or(|m| l.at >= m.at)
+        {
+            self.last = Some(l);
+        }
+    }
+}
+
+/// What a shard says about itself when a store commit of its core is reported slow (`slow store commit`): plain
+/// numbers read then (`Copy`, no allocation), printed when the line is logged; a core's shards fold into one state
+/// ([`crate::obj::Store::commit_state`]). Empty (`wal_cap` 0) = no WAL / checkpoint bookkeeping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitState {
+    /// A checkpoint runs (sliced start, freeze or writes); `ckpt_ms` since its first start slice (the start phase, e.g.
+    /// a delta fold, counts: it is where a post-mount checkpoint spent seconds before its freeze began).
+    pub ckpt: bool,
+    pub ckpt_ms: u64,
+    /// Units left in the sliced freeze (0 = none), leaf delta chain bytes and their cap.
+    pub freeze_left: u64,
+    pub delta_bytes: u64,
+    pub delta_cap: u64,
+    /// WAL ring blocks used and the ring capacity, of the fullest shard.
+    pub wal_used: u64,
+    pub wal_cap: u64,
+    /// A txn waits on a checkpoint (`ck_fg`: admission refused for ring, meta, data space or dirty pages).
+    pub wal_wait: bool,
+    /// Device commands in flight (with completions missing = device stall), txns parked in the store's FIFO.
+    pub dev_inflight: u64,
+    pub parked: u64,
+}
+
+/// The `slow store commit` suffix, one parenthesised line: whole seconds, MiB, percent.
+impl std::fmt::Display for CommitState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (age, fz) = (self.ckpt_ms / 1000, self.freeze_left);
+        let (db, dc) = (self.delta_bytes >> 20, self.delta_cap >> 20);
+        let (dev, pk) = (self.dev_inflight, self.parked);
+        if self.ckpt {
+            write!(f, "ckpt running {age} s")?;
+        } else {
+            f.write_str("ckpt off")?;
+        }
+        if fz > 0 {
+            write!(f, ", freeze left {fz}")?;
+        }
+        write!(f, ", deltas {db}/{dc} MiB")?;
+        match (self.wal_used * 100).checked_div(self.wal_cap) {
+            Some(pct) => write!(f, ", wal {pct} %")?,
+            None => f.write_str(", wal n/a")?,
+        }
+        if self.wal_wait {
+            f.write_str(" (a txn waits on the ckpt)")?;
+        }
+        write!(f, ", dev inflight {dev}, parked {pk}")
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ShardStats {
     /// Actual device completions; waiting staging retries only after progress, never every core poll.
     pub io_completions: u64,
+    /// Device commands that reached `flashstore_slow_io_ms` (adr 0785), per `perf dump` logger `flashstore_store_<core>`.
+    pub slow_io: SlowIo,
     /// Bytes the device could not write by reference from their memory ([`Shard::view_buf`] refused: memory not
     /// aligned as the device needs, adr 0061 am. 11) and that were therefore copied into a device buffer (`perf dump`
     /// `view_copy_bytes`; ~0 when senders place payloads, spec msgr2.md 3.1).
@@ -1392,6 +1810,9 @@ pub struct ShardStats {
     pub ckpt_deferred: u64,
     /// Sliced checkpoint start (adr 0021 am. 80): start slices, incl. the one that begins the freeze.
     pub ckpt_start_slices: u64,
+    /// Longest sliced start (first start slice to freeze begin: delta fold, bitmap chunks), ns; `ckpt_max_ns` starts
+    /// only at the freeze begin.
+    pub ckpt_start_max_ns: u64,
     /// Checkpoint wall time from freeze begin to durable root (sum, longest), ns (adr 0021 am. 43).
     pub ckpt_ns: u64,
     pub ckpt_max_ns: u64,
@@ -1434,6 +1855,7 @@ impl ShardStats {
         macro_rules! max {
             ($($f:ident),* $(,)?) => { $( self.$f = self.$f.max(o.$f); )* };
         }
+        self.slow_io.merge(&o.slow_io);
         add!(
             io_completions,
             view_copy_bytes,
@@ -1521,6 +1943,7 @@ impl ShardStats {
         );
         max!(
             ckpt_sync_max_ns,
+            ckpt_start_max_ns,
             ckpt_max_ns,
             ckpt_max_pages,
             wal_hw_blocks,
@@ -1573,6 +1996,34 @@ struct FzStart {
 /// See `Shard::data_backlog`.
 struct Backlog<B>(VecDeque<(u64, Wr<B>, u64, Option<u64>)>, Stop);
 
+/// Progress needed before retrying a refused write.
+#[derive(Debug)]
+enum WriteWait {
+    Memory(Option<u64>),
+    Queue { completions: u64, space: usize },
+}
+
+impl WriteWait {
+    fn for_rejection(err: SubmitError, completions: u64, space: usize) -> Option<Self> {
+        match err {
+            SubmitError::NoIoBuffer(epoch) => Some(Self::Memory(epoch)),
+            SubmitError::QueueFull => Some(Self::Queue { completions, space }),
+            _ => None,
+        }
+    }
+
+    fn ready<D: BlockDev>(&self, sh: &Shard<D>) -> bool {
+        sh.dev.is_dead()
+            || match *self {
+                Self::Memory(Some(epoch)) => Some(epoch) != sh.dev.io_buf_release_epoch(),
+                Self::Memory(None) => true,
+                Self::Queue { completions, space } => {
+                    completions != sh.stats.io_completions || space < sh.dev.queue_space()
+                }
+            }
+    }
+}
+
 /// Memory of a read's buffer ([`Shard::submit_read`], [`Shard::submit_io_read`]).
 #[derive(Clone, Copy)]
 enum Mem {
@@ -1618,6 +2069,16 @@ impl<D: BlockDev> Shard<D> {
     }
     pub fn miss_log_clear(&mut self) {
         self.state.tree.miss_log_clear();
+        self.pile_missed = false;
+        self.pile_scan_wait = None;
+    }
+    /// The overlay scan since [`Shard::miss_log_clear`] waits for these pile requests (adr 0815 am. 19).
+    pub fn pile_scan_wait(&self) -> Option<(u64, u64)> {
+        self.pile_scan_wait
+    }
+    /// The operation since [`Shard::miss_log_clear`] missed a pile page: it waits for [`crate::toks::tok_pile`].
+    pub fn pile_missed(&self) -> bool {
+        self.pile_missed
     }
     /// Residency lease page pins (adr 0043 am. 18, see [`crate::tree::Tree::pin_log`]).
     pub fn pin_log(&mut self, buf: Option<Vec<u64>>) -> Option<Vec<u64>> {
@@ -1646,6 +2107,7 @@ impl<D: BlockDev> Shard<D> {
         mut cfg: ShardCfg,
         read_only: bool,
     ) -> Result<(Shard<D>, ReplayStats)> {
+        cfg.olsm_debt.validate()?;
         if !(1..=OMAP_SCAN_PREFETCH_MAX_CHUNKS).contains(&cfg.omap_scan_prefetch_chunks) {
             return Err(StoreError::Invalid(
                 "omap_scan_prefetch_chunks must be an integer in 1..=16",
@@ -1675,11 +2137,11 @@ impl<D: BlockDev> Shard<D> {
         // preserving whole-transaction atomicity through the existing PART/END chain.
         let max_xfer_blk = crate::dev::max_xfer_blks(&g);
         cfg.max_unit_blocks = cfg.max_unit_blocks.min(max_xfer_blk as u32);
+        let store_id = wal_store_id(sb, dir.shard);
         let root = read_root(&mut dev, clk, dir)?;
         let tree_root = root
             .tree_ref()
             .map_err(|m| StoreError::Corrupt(format!("root slot: {m}")))?;
-        let store_id = wal_store_id(sb, dir.shard);
         let geom = MetaGeom::new(dir, sb.node_size)?;
         let elastic = sb.features & FEAT_ELASTIC_META != 0;
         let img = read_meta_image_checked(&mut dev, clk, sb, &geom, &root, !cfg.repair_counters)?;
@@ -1735,6 +2197,7 @@ impl<D: BlockDev> Shard<D> {
             psz: sb.node_size as usize,
             shard: dir.shard,
             cache_pages: cfg.cache_pages,
+            dirty_hard: cfg.dirty_hard_pages,
             max_walk: cfg.max_walk_pages,
             compact_int: sb.features & crate::layout::FEAT_COMPACT_INT != 0,
             bg_compact: cfg.bg_compact,
@@ -1757,16 +2220,21 @@ impl<D: BlockDev> Shard<D> {
         );
         tree.set_delta_leaf_max(cfg.ckpt_delta_leaves);
         let mut state = State::new(tree, dir.new_alloc());
+        // placement of data runs on the device's indirection unit (a 16 KiB unit on QLC), decided once here
+        state.alloc.set_iu_bytes(g.iu_bytes);
         if cfg.alloc_pool_chunks > 0 {
             state.alloc.set_pool_target(cfg.alloc_pool_chunks);
         }
         state.lsn = root.ckpt_lsn;
         state.repair_fence = cfg.repair_fence;
+        state.pile = sb.features & crate::layout::FEAT_OMAP_PILE != 0 && ol.is_none();
+        state.pile_ref = state.pile && sb.features & crate::layout::FEAT_PILE_FILE_REF != 0;
         if ol.is_some() {
             state.olsm_replay = Some(Vec::new());
         }
         let mut repaired_meta = Vec::new();
-        let out = {
+        let mut pile = None;
+        let (out, fence, wal_tail_loss) = {
             let mut io = Sio::new(&mut dev, clk);
             // leaf deltas: the chains of the checkpointed state, before anything reads (or replays onto) a leaf - the
             // bitmap chunks live in leaves too
@@ -1779,6 +2247,9 @@ impl<D: BlockDev> Shard<D> {
                 }
             }
             state.load_alloc(&mut io)?;
+            // leaf deltas: chains of a base page this image no longer holds are dropped here, before the first checkpoint
+            // (they never apply again and would be relogged with every checkpoint, adr 0021 S5)
+            state.tree.drop_stale_chains();
             // A census that fails (structural damage) fences nothing: the repair refuses on its own census, and the
             // writable repair mount only follows a clean dry pass over the same bytes.
             if cfg.repair_fence
@@ -1811,7 +2282,6 @@ impl<D: BlockDev> Shard<D> {
                     }
                 }
             }
-            #[cfg(feature = "elastic")]
             if !state.alloc.holes_clear() {
                 return Err(StoreError::Corrupt(
                     "bitmap bits in a returned (unowned) chunk slot".into(),
@@ -1837,7 +2307,26 @@ impl<D: BlockDev> Shard<D> {
                 }
                 prev_end = start + u64::from(blocks);
             }
-            let out = replay(&mut io, dir, &root, store_id, &mut state, &cfg.replay)?;
+            let mut out = replay(&mut io, dir, &root, store_id, &mut state, &cfg.replay)?;
+            let fence = if read_only {
+                None
+            } else if let Some(cut) = &out.stats.tail_dropped {
+                Some(wal_tail_loss::record(&mut io, &mut state, store_id, cut)?)
+            } else if let Some((lsn, _)) = out.stats.lost {
+                // Keep the accepted boundary in the checkpoint without creating an incident.
+                let fence = Fence {
+                    pos: out.head_pos,
+                    lsn,
+                    prev_crc: out.head_crc,
+                    generation: root.epoch,
+                    zeroed: false,
+                };
+                wal_tail_loss::record_fence(&mut io, &mut state, &fence)?;
+                Some(fence)
+            } else {
+                out.pending_fence.take()
+            };
+            let incidents = wal_tail_loss::snapshot(&mut io, &mut state, dir.shard)?;
             if let Some(d) = &ol {
                 #[cfg(feature = "rocksdb")]
                 let rocks_ops =
@@ -1892,17 +2381,49 @@ impl<D: BlockDev> Shard<D> {
                 };
                 state.olsm = Some(engine);
             }
-            out
+            // omap pile tier (adr 0815): the manifest of the replayed tree and the runs' metas
+            if sb.features & crate::layout::FEAT_OMAP_PILE != 0 && ol.is_none() {
+                let mut p = crate::pile::mount(&mut io, &mut state, cfg.pile_budget_bytes)?;
+                p.file_ref = state.pile_ref;
+                p.stats.replayed_refs = out.stats.pile_refs;
+                pile = Some(p);
+            }
+            (out, fence, incidents)
         };
         // no page read is in flight at mount: what the replay freed by address needs no reaping
         state.tree.take_gone(&mut Vec::new());
         let epoch = root.epoch.max(out.max_epoch) + 1;
         let replayed = out.last_lsn > root.ckpt_lsn;
+        let new_cut = out.stats.tail_dropped.is_some() || out.stats.lost.is_some();
         let ring_used = out.ring.iter().map(|u| u.blocks).sum();
         // user floors = 1.5 x the in-flight window `R`; sys txns stop at R/2 (= floor/3), pure shrinks at 0 (am. 21)
         let data_reserve = dir.data_total() * cfg.data_reserve_pct as u64 / 100 * 3 / 2;
         let meta_reserve = (state.tree.meta.len() / 32).max(12) * 3 / 2;
-        let trim = Trim::new(dev.dealloc_limits(), lpb);
+        let lim = dev.dealloc_limits();
+        let mut trim = Trim::new(lim, lpb);
+        if lim.is_on() && !trim.on() && dir.shard == 0 {
+            let lba = BLK as u64 / lpb;
+            eprintln!(
+                "WARNING store: runtime trim {} ({}: ranges={} range_max={}B max={}B gran={}B, one window={}B); freed \
+                 blocks are not deallocated at run time",
+                trim.via(),
+                lim.via,
+                lim.max_ranges,
+                u64::from(lim.range_lbas) * lba,
+                lim.max_lbas.saturating_mul(lba),
+                lim.gran_lbas.saturating_mul(lba),
+                crate::alloc::WIN * BLK as u64
+            );
+        }
+        if !cfg.trim {
+            trim.turn_off("off(flashstore_store_trim=false)");
+        }
+        if dir.shard == 0 {
+            crate::trim::set_status(trim.via());
+            if !cfg.trim {
+                eprintln!("store: runtime trim {}", trim.via());
+            }
+        }
         let ckpt_phase = ckpt_phase(&sb.osd_fsid, dir.shard, sb.shards, cfg.ckpt_interval_ns);
         let free_q: VecDeque<(u64, Vec<(u64, u32)>)> = out.frees.into_iter().collect();
         let free_q_blocks = free_q
@@ -1915,6 +2436,10 @@ impl<D: BlockDev> Shard<D> {
             store_id,
             lpb,
             max_xfer_blk: max_xfer_blk as usize,
+            // set below, once the shard exists: the publication limit depends on the engine and the ring geometry
+            omap_pub_bytes: usize::MAX,
+            #[cfg(debug_assertions)]
+            encrypted: sb.features & crate::layout::FEAT_ENCRYPTED != 0,
             free_q,
             free_q_blocks,
             limbo: VecDeque::new(),
@@ -1939,13 +2464,12 @@ impl<D: BlockDev> Shard<D> {
             ck_defer: None,
             ck_start: None,
             ck_start_polls: 0,
+            ck_start_t0: 0,
             ck_t0: None,
             bm_cur,
             data_reserve,
             mig_hold: 0,
-            #[cfg(feature = "elastic")]
             mig_want: 0,
-            #[cfg(feature = "elastic")]
             lend: crate::lend::Ctl {
                 on: cfg.lend_auto && dir.chunk_blocks != 0,
                 chunk: dir.chunk_blocks,
@@ -1957,12 +2481,12 @@ impl<D: BlockDev> Shard<D> {
                 ..Default::default()
             },
             meta_reserve,
-            #[cfg(feature = "elastic")]
             evac_fence: None,
             cell_blocks: if elastic { cell_blocks } else { 0 },
             pending_cells: Vec::new(),
             pending_cell_chunks: Vec::new(),
             fz_cells: Vec::new(),
+            fz_bytes: 0,
             shrunk: Vec::new(),
             meta_blocked: None,
             last_meta_growth_failure: None,
@@ -1981,12 +2505,19 @@ impl<D: BlockDev> Shard<D> {
             want_buf: Vec::new(),
             page_dma_wait: false,
             page_dma_submits: 0,
+            scan_read_starts: [u64::MAX; SCAN_READS_SEEN],
+            scan_read_at: 0,
             wake: false,
+            pile_landed: false,
+            pile_landed_reqs: Vec::new(),
+            pile_missed: false,
+            pile_scan_wait: None,
             ring: out.ring,
             ring_used,
             head_pos: out.head_pos,
             head_crc: out.head_crc,
             root_seq: root.seq,
+            wal_tail_loss,
             tail: (root.wal_tail_pos, root.wal_tail_prev_crc, root.tail_lsn()),
             pipeline: VecDeque::new(),
             next_unit_seq: 1,
@@ -1996,19 +2527,22 @@ impl<D: BlockDev> Shard<D> {
             read_only,
             failed_at: None,
             scratch: Enc::new(),
+            txn_containers: TxnContainers::default(),
             pool_payload: Vec::new(),
             pool_tokens: Vec::new(),
             data_backlog: Backlog(VecDeque::new(), Stop::Empty),
+            data_write_wait: None,
             adm: Admit::new(
                 sb.shards as usize,
                 max_xfer_blk * BLK as u64,
                 dev.queue_depth() - wal_floor(cfg.max_inflight_units, dev.queue_depth()),
             ),
             comps: Vec::new(),
+            super_done: None,
             bg_next_ns: 0,
             bg_miss_loads: None,
             // Like background tree work, cell repair changes checkpoint state without advancing the WAL lsn.
-            bg_dirty: !repaired_meta.is_empty(),
+            bg_dirty: !repaired_meta.is_empty() || new_cut,
             repaired_meta,
             mg: None,
             cps: Vec::new(),
@@ -2022,6 +2556,7 @@ impl<D: BlockDev> Shard<D> {
             mg_drain: false,
             mg_want: false,
             mg_full: false,
+            exit_spill: false,
             rl_wait: false,
             mg_loads: false,
             mg_slice: None,
@@ -2034,6 +2569,9 @@ impl<D: BlockDev> Shard<D> {
             lab_merge_ps: 0,
             mg_pace: (0, 0, 0),
             fg_inflight: 0,
+            fg_txns: 0,
+            fg_dev_reads: 0,
+            fg_reads: 0,
             pool: crate::runs::PoolShare::join(
                 cfg.run_pool.clone().unwrap_or_default(),
                 cfg.run_soft_bytes,
@@ -2057,18 +2595,24 @@ impl<D: BlockDev> Shard<D> {
             pre: Default::default(),
             pre_out: Vec::new(),
             ol,
+            pile,
             dc_held: 0,
+            dc_floor_free: 0,
             #[cfg(feature = "rocksdb")]
             rocks,
             #[cfg(feature = "splinterdb")]
             splinter,
             read_admission_waiting: false,
+            slow_io_ns: 0,
             stats: ShardStats::default(),
             state,
             dir: dir.clone(),
             cfg,
             dev,
         };
+        // the ring and unit geometry never change after the mount: the size preflight's publication bound is derived
+        // once here, never per txn
+        sh.omap_pub_bytes = sh.olsm_publication_budget();
         // a slot left busy by an earlier mount in this process: nothing is in flight now
         sh.dev_idle.edge(dir.shard as usize, false);
         // and its share of the device's checkpoint write budget (adr 0021 am. 76), the deallocate turn (adr 0642) and its
@@ -2087,7 +2631,6 @@ impl<D: BlockDev> Shard<D> {
             // post-replay checkpoint, no reclaim checkpoint, no trim marks and no chunk lending (nothing may reach the
             // device; `read_only` keeps the shard from submitting any write later). Reads work on the in-memory tree.
             sh.ck_requested = false;
-            #[cfg(feature = "elastic")]
             {
                 sh.lend.on = false;
             }
@@ -2095,13 +2638,27 @@ impl<D: BlockDev> Shard<D> {
             sh.state.alloc.clear_pool_misses();
             return Ok((sh, out.stats));
         }
-        // persist the new epoch before anything else is written (`wal.rs` epoch rule): the checkpoint below may seal
-        // units (merges, relogs) before its own root lands
-        {
+
+        if let Some(mut fence) = fence {
+            // R1 preserves the cut and any incident before the WAL block is changed. A mount
+            // resuming from R1 already has this checkpoint.
+            if new_cut {
+                sh.mount_checkpoint::<true, C>(clk, false)?;
+            }
+            let mut io = Sio::new(&mut sh.dev, clk);
+            io.write_one(dir.wal_start + fence.pos, &[0; BLK])?;
+            fence.zeroed = true;
+            wal_tail_loss::record_fence(&mut io, &mut sh.state, &fence)?;
+            // R2 records the durable zeroing before any background work can write a new WAL unit.
+            sh.bg_dirty = true;
+            sh.mount_checkpoint::<true, C>(clk, false)?;
+        } else {
+            // Persist the new epoch before anything else is written (`wal.rs` epoch rule): the checkpoint below may seal
+            // units (merges, relogs) before its own root lands
             let new_root = RootSlot {
                 seq: root.seq + 1,
                 epoch,
-                ..root.clone()
+                ..root
             };
             let slot = if new_root.seq & 1 == 0 {
                 dir.root_a
@@ -2112,45 +2669,19 @@ impl<D: BlockDev> Shard<D> {
             io.write_one(slot, &new_root.encode())?;
             sh.root_seq = new_root.seq;
         }
-        if replayed || !sh.repaired_meta.is_empty() {
-            // make the replayed state durable; WAL becomes empty (the mount waits for it: foreground)
-            sh.ck_requested = true;
-            sh.ck_fg = true;
-            let mut ev = Vec::new();
-            // No abort on a stall: the checkpoint has no bound of its own (a large replay writes many pages, a slow or
-            // recovering device may pause), and failing the mount would only turn a slow start into a down OSD. A
-            // stretch without progress is reported every Stall period instead of hanging the start silently; a
-            // failed shard or a dead device still ends the wait.
-            let mut stall = Stall::new("mount checkpoint");
-            loop {
-                let ios = sh.stats.io_completions;
-                sh.poll(clk.now(), &mut ev);
-                // progress, or a reported stall (then the next period starts: report, never abort)
-                if !ev.is_empty()
-                    || sh.stats.io_completions != ios
-                    || stall.expired(format_args!(
-                        "shard {}, after WAL replay; still waiting",
-                        dir.shard
-                    ))
-                {
-                    stall.progress();
-                }
-                if let Some(e) = ev.iter().find_map(|e| match e {
-                    Event::Failed(e) => Some(e.clone()),
-                    _ => None,
-                }) {
-                    return Err(e);
-                }
-                if ev.iter().any(|e| matches!(e, Event::Released { .. })) {
-                    break;
-                }
-                ev.clear();
-                if sh.dev.is_dead() {
-                    return Err(StoreError::Io(IoError::Aborted));
-                }
-                let h = sh.dev.next_deadline();
-                clk.idle(h);
-            }
+        // Publish combined native replay before clients can consume its reserved credit.
+        // It may contain both runtime generations. The half-ring policy is per
+        // generation, whereas physical admission can safely reserve the whole chain.
+        let replay_flush = sh.state.olsm.as_ref().is_some_and(|o| !o.active.is_empty());
+        if replay_flush && let Some(d) = &mut sh.ol {
+            d.mount_flush = true;
+            d.want_freeze = true;
+        }
+        if replay_flush || (!sh.ckpt_clean() && (replayed || !sh.repaired_meta.is_empty())) {
+            sh.mount_checkpoint::<false, C>(clk, replay_flush)?;
+        }
+        if let Some(d) = &mut sh.ol {
+            d.mount_flush = false;
         }
         // the free map is durable, what the device deallocated is not (no format change): every whole free window is
         // trimmed once (after the replay and its checkpoint: what replayed records allocate or free awaits no longer)
@@ -2159,6 +2690,70 @@ impl<D: BlockDev> Shard<D> {
         sh.state.alloc.maintain();
         sh.state.alloc.clear_pool_misses();
         Ok((sh, out.stats))
+    }
+
+    fn mount_checkpoint<const CUT: bool, C: Clock>(
+        &mut self,
+        clk: &mut C,
+        replay_flush: bool,
+    ) -> Result<()> {
+        // make the replayed state durable; WAL becomes empty (the mount waits for it: foreground)
+        self.ck_requested = true;
+        self.ck_fg = true;
+        let mut ev = Vec::new();
+        // No abort on a stall: the checkpoint has no bound of its own (a large replay writes many pages, a slow or
+        // recovering device may pause), and failing the mount would only turn a slow start into a down OSD. A
+        // stretch without progress is reported every Stall period instead of hanging the start silently; a
+        // failed shard or a dead device still ends the wait.
+        let mut stall = Stall::new("mount checkpoint");
+        let mut released = false;
+        loop {
+            let ios = self.stats.io_completions;
+            self.poll_inner::<CUT>(clk.now(), &mut ev);
+            // progress, or a reported stall (then the next period starts: report, never abort)
+            if !ev.is_empty()
+                || self.stats.io_completions != ios
+                || stall.expired(format_args!(
+                    "shard {}, after WAL replay; still waiting",
+                    self.shard
+                ))
+            {
+                stall.progress();
+            }
+            if let Some(e) = ev.iter().find_map(|e| match e {
+                Event::Failed(e) => Some(e.clone()),
+                _ => None,
+            }) {
+                return Err(e);
+            }
+            if ev.iter().any(|e| matches!(e, Event::Released { .. })) {
+                if !replay_flush || (self.olsm_flushed() && self.ckpt_lsn >= self.next_lsn - 1) {
+                    released = true;
+                } else {
+                    self.request_checkpoint();
+                }
+            }
+            // The cut mount may use this queue for blocking I/O after the checkpoint.
+            if released && (!CUT || self.dev.in_flight() == 0) {
+                break;
+            }
+            ev.clear();
+            if self.dev.is_dead() {
+                return Err(StoreError::Io(IoError::Aborted));
+            }
+            let h = self.dev.next_deadline();
+            clk.idle(h);
+        }
+        Ok(())
+    }
+
+    /// Replay incidents, including entries already present in the mounted root.
+    pub fn wal_tail_loss(&self) -> &crate::wal_tail_loss::Snapshot {
+        &self.wal_tail_loss
+    }
+
+    pub(crate) fn take_wal_tail_loss(&mut self) -> crate::wal_tail_loss::Snapshot {
+        std::mem::take(&mut self.wal_tail_loss)
     }
 
     /// Cache point lookups of the given key tags (first byte); coherent with every applied record.
@@ -2187,9 +2782,69 @@ impl<D: BlockDev> Shard<D> {
     pub fn ckpt_lsn(&self) -> u64 {
         self.ckpt_lsn
     }
+    /// One-line state for a blocking wait's stall report (adr 0754-store-waits-drive-the-core): lsns, the data backlog and
+    /// why it stopped, the device window (adr 0643) and this shard's part of it, device commands in flight.
+    pub(crate) fn wait_state(&self) -> impl std::fmt::Display + '_ {
+        struct S<'a, D: BlockDev>(&'a Shard<D>);
+        impl<D: BlockDev> std::fmt::Display for S<'_, D> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let s = self.0;
+                let a = &s.dev_idle.admit;
+                write!(
+                    f,
+                    "lsn durable {} next {} ckpt {}, backlog {} ({:?}), window {} outstanding {} own {} off {}, \
+                     in flight {}{}",
+                    s.durable_lsn,
+                    s.next_lsn,
+                    s.ckpt_lsn,
+                    s.data_backlog.0.len(),
+                    s.data_backlog.1,
+                    a.window(),
+                    a.outstanding(),
+                    s.adm.inflight,
+                    s.adm.off,
+                    s.dev.in_flight(),
+                    if s.failed.is_some() { ", failed" } else { "" }
+                )
+            }
+        }
+        S(self)
+    }
+    /// Fold this shard's part into `s` for a slow store commit report ([`CommitState`]): pure reads, no allocation.
+    pub(crate) fn commit_state(&self, s: &mut CommitState) {
+        let (used, cap) = (self.ring_used, self.dir.wal_blocks);
+        // age of the running checkpoint: from its freeze begin, or from the first slice of a start still in progress
+        let t0 = self
+            .ck_t0
+            .or(self.ck_start.is_some().then_some(self.ck_start_t0));
+        let run = t0.map_or(0, |t0| self.poll_now.saturating_sub(t0)) / 1_000_000;
+        s.ckpt |= self.ckpt_active() || self.ckpt_starting();
+        s.ckpt_ms = s.ckpt_ms.max(run);
+        s.freeze_left += self.state.tree.fz_left() as u64;
+        s.delta_bytes += self.state.tree.delta_chain_bytes() as u64;
+        s.delta_cap += self.state.tree.delta_cap() as u64;
+        s.wal_wait |= self.ck_fg;
+        s.dev_inflight += self.dev.in_flight() as u64;
+        // the fuller shard's used/capacity pair, cross-multiplied: no division
+        if cap > 0 && (s.wal_cap == 0 || s.wal_used * cap < used * s.wal_cap) {
+            (s.wal_used, s.wal_cap) = (used, cap);
+        }
+    }
     pub fn dev(&mut self) -> &mut D {
         &mut self.dev
     }
+    /// Identity the device reports for diagnostics (`BlockDev::name`) and its LBA size in bytes: what the lab
+    /// `object_blocks` command reports with the block addresses it hands out (device LBA = block x `BLK / lba_size`).
+    #[cfg(feature = "lab-object-blocks")]
+    pub fn dev_ident(&self) -> (&str, u32) {
+        (self.dev.name(), (crate::BLK as u64 / self.lpb) as u32)
+    }
+    /// Device commands of this shard in flight (submitted, not completed): a stretch without a completion while this is
+    /// positive is a device stall ([`Shard::wait_state`], the parked head's only failure, adr 0754 am. 1).
+    pub(crate) fn device_in_flight(&self) -> usize {
+        self.dev.in_flight()
+    }
+
     pub fn dir(&self) -> &ShardDir {
         &self.dir
     }
@@ -2228,12 +2883,10 @@ impl<D: BlockDev> Shard<D> {
     }
     /// Elastic pool: blocks the deferred moves into this shard need (0 = none). The shard borrows chunks until its room
     /// covers them and keeps them from reclaim; the owner of the deferrals sets and clears it.
-    #[cfg(feature = "elastic")]
     pub fn set_mig_want(&mut self, n: u64) {
         self.mig_want = n;
     }
     /// A deferred move wants more room than the shard has and the pool may still lend: keep polling (asking).
-    #[cfg(feature = "elastic")]
     #[inline]
     fn mig_wanting(&self) -> bool {
         self.mig_want > self.mig_room() && self.lend.may_wait()
@@ -2267,6 +2920,10 @@ impl<D: BlockDev> Shard<D> {
     /// Defrag may run cell sweeps (adr 0021 am. 51).
     pub fn defrag_cells(&self) -> bool {
         self.cfg.defrag_cells
+    }
+    /// Defrag and evacuation may move shared runs (adr 0853).
+    pub fn shared_move(&self) -> bool {
+        self.cfg.shared_move
     }
     /// Take one elastic meta cell now (end of a cell sweep, adr 0021 am. 51): the window the sweep emptied becomes tree
     /// space before any data allocation can break it again. Durable with the next checkpoint like any grown cell. False
@@ -2399,25 +3056,44 @@ impl<D: BlockDev> Shard<D> {
     /// progress (adr 0476 step 4): the merge's inputs are being retired and leave at its last slice, so they never hold
     /// back new runs (counted, they left a few slots for the merge's whole duration: every new run waited for a forced
     /// compaction or the merge's end, doc/perf/bfill-rate-20261026.md).
-    pub fn run_room_obj(&self, id: u64) -> bool {
+    /// Runs one object may hold ([`ShardCfg::run_max`]; [`ShardCfg::pile_run_max`] on a store with the pile tier).
+    pub fn run_max(&self) -> usize {
+        if self.pile.is_some() {
+            self.cfg.pile_run_max
+        } else {
+            self.cfg.run_max
+        }
+    }
+    /// Run compaction fan-in ([`ShardCfg::run_fan`]; [`ShardCfg::pile_run_fan`] on a store with the pile tier).
+    pub fn run_fan(&self) -> usize {
+        if self.pile.is_some() {
+            self.cfg.pile_run_fan
+        } else {
+            self.cfg.run_fan
+        }
+    }
+    pub fn run_room_obj(&self, id: OmapId) -> bool {
         let barrier = self.merge_barrier(id);
         self.state
             .runs
             .obj(id)
-            .is_none_or(|o| o.runs.iter().filter(|r| r.lsn > barrier).count() < self.cfg.run_max)
+            .is_none_or(|o| o.runs.iter().filter(|r| r.lsn > barrier).count() < self.run_max())
     }
     /// A queued run of `bytes` WAL op bytes of object `id` has to wait for merges: the object holds `run_max` runs, or the
     /// pool has no room while merges are under way. The one admission test of [`Stage::run_admit`], also asked of a
     /// parked txn that waits on it (`Store::resume_queue`): only a change of this answer lets it proceed.
-    pub fn run_admit_blocks(&self, id: u64, bytes: usize) -> bool {
+    pub fn run_admit_blocks(&self, id: OmapId, bytes: usize) -> bool {
         !self.run_room_obj(id) || (!self.run_room_for(bytes) && self.run_drains())
     }
-    /// Order lsn up to which a tree merge in progress of object `id` takes its runs (0: none).
-    fn merge_barrier(&self, id: u64) -> u64 {
-        match &self.mg {
+    /// Order lsn up to which a tree merge in progress of object `id` takes its runs, or a pile spill under way takes the
+    /// runs of every object (adr 0815 am. 10; 0: none). Compactions stay above it: one across a spill's cutoff would
+    /// lift older entries above it, out of the spill, while the replayed spill record still drops their runs.
+    fn merge_barrier(&self, id: OmapId) -> u64 {
+        let mg = match &self.mg {
             Some((m, upto, _)) if *m == id => *upto,
             _ => 0,
-        }
+        };
+        mg.max(self.pile_spill_upto())
     }
     /// Lab timeline gauges (`diag::TL_NAMES`): run pool bytes, its soft size, this shard's run memory, live run entries,
     /// a merge in progress.
@@ -2561,10 +3237,17 @@ impl<D: BlockDev> Shard<D> {
         let p = self.pool.pool();
         self.run_mem() >= self.cfg.run_soft_bytes && p.bytes() >= p.soft()
     }
-    /// Merge every run into the tree now (the following polls run the slices) instead of waiting for a trigger.
+    /// Merge every run into the tree now (the following polls run the slices) instead of waiting for a trigger. A pile
+    /// store (adr 0815) spills the runs and files every object with pile entries.
     pub fn drain_runs(&mut self) {
         if !self.state.runs.is_empty() {
             self.mg_drain = true;
+        }
+        if let Some(p) = &mut self.pile {
+            let ids: Vec<OmapId> = p.waiting.keys().copied().collect();
+            for id in ids {
+                p.press(id);
+            }
         }
     }
     /// Merges are under way and make run room (a queued txn may wait for them instead of taking the tree path).
@@ -2626,6 +3309,12 @@ impl<D: BlockDev> Shard<D> {
         !self.deferred.is_empty() || self.page_reads.iter().any(Option::is_some)
     }
 
+    /// Queued or in-flight tree reads that will wake the gate. Detached-subtree
+    /// reads drain silently, so a gated op cannot wait for their completion.
+    pub(crate) fn wake_loads_pending(&self) -> bool {
+        self.deferred.iter().any(|w| !w.dead) || self.page_reads.iter().flatten().any(|w| !w.dead)
+    }
+
     /// Tree page reads submitted to the device and not completed yet (tests, readahead depth).
     pub fn page_reads_inflight(&self) -> usize {
         self.page_reads.iter().flatten().count()
@@ -2638,8 +3327,7 @@ impl<D: BlockDev> Shard<D> {
     pub(crate) fn page_dma_waiting(&self) -> bool {
         let deps = &self.state.tree.dependencies;
         self.page_dma_wait
-            && (self.dev.queue_space() == self.dev.queue_depth()
-                || self.deferred.iter().any(|w| deps.tracks(w.addr)))
+            && (self.dev.in_flight() == 0 || self.deferred.iter().any(|w| deps.tracks(w.addr)))
     }
 
     pub(crate) fn page_dma_submits(&self) -> u64 {
@@ -2658,6 +3346,11 @@ impl<D: BlockDev> Shard<D> {
 
     pub fn tree_stats(&self) -> crate::tree::TreeStats {
         self.state.tree.stats
+    }
+
+    /// Mean entries and entry bytes per listing leaf ([`crate::tree::Tree::listing_leaf`]).
+    pub fn listing_leaf(&self) -> Option<(usize, usize)> {
+        self.state.tree.listing_leaf()
     }
 
     /// RAM held by this shard (operator memory accounting).
@@ -2688,6 +3381,11 @@ impl<D: BlockDev> Shard<D> {
                 + self.state.tree.spare_arena_bytes() as u64,
             run_entries: self.state.runs.entries() as u64,
             run_bytes: self.run_mem() as u64,
+            olsm_memtable_bytes: self.state.olsm.as_ref().map_or(0, |o| {
+                (o.active.bytes() + o.frozen.as_ref().map_or(0, |f| f.bytes())) as u64
+            }),
+            olsm_cache_bytes: self.ol.as_ref().map_or(0, |d| d.cache.bytes() as u64),
+            olsm_meta_bytes: self.ol.as_ref().map_or(0, |d| d.stats.mem_bytes),
         }
     }
 
@@ -2731,7 +3429,6 @@ impl<D: BlockDev> Shard<D> {
             data_free: a.n_free() + self.trim.held(),
             data_held: a.n_held() - self.trim.held(),
             data_reclaim: self.reclaim,
-            #[cfg(feature = "elastic")]
             data_lendable: self.lend.lendable(),
             data_reserved: a.n_reserved(),
             data_reserve: self.data_reserve,
@@ -2769,6 +3466,7 @@ impl<D: BlockDev> Shard<D> {
         self.dev_idle.trim_give(self.dir.shard as usize);
         self.dev_idle.admit.reset(self.dir.shard as usize);
         if self.failed.is_none() {
+            self.olsm_manual_fail(&e);
             self.failed = Some(e);
             self.failed_at = Some(std::panic::Location::caller());
         }
@@ -2847,7 +3545,6 @@ impl<D: BlockDev> Shard<D> {
             0
         };
         let data_free = a.n_free() + a.n_held() + self.reclaim;
-        #[cfg(feature = "elastic")]
         let data_free = data_free + self.lend.lendable();
         RoomView {
             data_floor,
@@ -2965,7 +3662,6 @@ impl<D: BlockDev> Shard<D> {
         // elastic pool (adr 0021 am. 52): no space in the shard is not the device being full while the pool may have a chunk
         // or another shard could give one back (am. 82): ask now (the next `Store::poll` sends it) and park the txn (Busy)
         // until the answer
-        #[cfg(feature = "elastic")]
         if self.lend.may_wait() {
             self.lend.want = true;
             return Err(StoreError::Busy);
@@ -2977,7 +3673,6 @@ impl<D: BlockDev> Shard<D> {
     /// blocks goes through here or [`Self::release_held`]: the part inside a chunk under evacuation is fenced again.
     pub fn unreserve(&mut self, blk: u64, n: u32) {
         self.state.alloc.unreserve(blk, n);
-        #[cfg(feature = "elastic")]
         self.evac_refence(blk, n);
         self.trim.unbusy(&self.state.alloc, blk, u64::from(n));
     }
@@ -2986,7 +3681,6 @@ impl<D: BlockDev> Shard<D> {
     /// are dirty (adr 0642).
     fn release_held(&mut self, blk: u64, n: u32) {
         self.state.alloc.release_held(blk, n);
-        #[cfg(feature = "elastic")]
         self.evac_refence(blk, n);
         if self.trim.on() {
             self.trim.freed(&self.state.alloc, blk, u64::from(n));
@@ -3079,7 +3773,8 @@ impl<D: BlockDev> Shard<D> {
             .submit_write(blk * self.lpb, buf, K_PRE | probe | u64::from(idx))
             .is_err()
         {
-            self.adm.unsubmitted(&self.dev_idle.admit, me, len, probe);
+            self.adm.unsubmitted(len, probe);
+            self.dev_idle.admit.give(me, len);
             self.pre.abort_insert(id);
             self.unreserve(blk, n as u32);
             self.pre.stats.skipped += 1;
@@ -3135,6 +3830,10 @@ impl<D: BlockDev> Shard<D> {
         self.pre.claim(ptr, max)
     }
 
+    pub(crate) fn pre_bytes(&self, id: crate::pre::PreId) -> Option<&[u8]> {
+        self.pre.bytes(id)
+    }
+
     /// A claiming txn is discarded before submit: the piece is released.
     pub(crate) fn pre_unclaim(&mut self, id: crate::pre::PreId) {
         if let Some((b, n)) = self.pre.unclaim(id) {
@@ -3169,7 +3868,6 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// A chunk granted durably (adr 0021 am. 49) becomes borrowed slot `slot` of this shard (allocator + directory).
-    #[cfg(feature = "elastic")]
     pub fn lend_add(&mut self, slot: u32, phys: u64) {
         let k = slot as usize;
         self.state.alloc.lend_add(k, phys);
@@ -3188,20 +3886,16 @@ impl<D: BlockDev> Shard<D> {
     /// (bench rw64k: 5x fewer checkpoints, 1.2 GB held, +19 % cpu/op).
     #[inline]
     fn lend_coming(&self) -> u64 {
-        #[cfg(feature = "elastic")]
-        return if self.lend.inflight {
+        if self.lend.inflight {
             self.lend.pool_hint()
         } else {
             0
-        };
-        #[cfg(not(feature = "elastic"))]
-        0
+        }
     }
 
     /// Should this shard send a pool request now (called from the store poll, never per write)? Marks it in flight.
     /// `Some(short)`: send it; short = the allocation gate failed or a deferred move lacks room (am. 82: with the pool
     /// dry it waits for a chunk given back on demand).
-    #[cfg(feature = "elastic")]
     pub fn lend_wants(&mut self, now: Nanos) -> Option<bool> {
         // headroom = whole free windows (1 MiB runs), not free blocks: scattered holes of a churned shard count as free
         // blocks but cannot take a long write (adr 0021 am. 56)
@@ -3213,7 +3907,6 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// The pool owner answered: a durable grant becomes a borrowed slot, a denial closes the pool for a while.
-    #[cfg(feature = "elastic")]
     pub fn lend_answer(&mut self, grant: Option<(u32, u64)>, pool: u64, now: Nanos) {
         if let Some((slot, phys)) = grant {
             self.lend_add(slot, phys);
@@ -3231,15 +3924,11 @@ impl<D: BlockDev> Shard<D> {
     /// Pool answers received so far (progress marker of parked txns).
     #[inline]
     pub fn lend_epoch(&self) -> u64 {
-        #[cfg(feature = "elastic")]
-        return self.lend.epoch;
-        #[cfg(not(feature = "elastic"))]
-        0
+        self.lend.epoch
     }
 
     /// Take borrowed slot `slot` out of use before its return is written (adr 0021 am. 49). False = the chunk holds
     /// allocated, reserved or held blocks (a checkpoint has not passed its last free yet): nothing changed.
-    #[cfg(feature = "elastic")]
     pub fn lend_remove(&mut self, slot: u32) -> bool {
         if !self.state.alloc.lend_remove(slot as usize) {
             return false;
@@ -3249,21 +3938,18 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// The pool grew after this shard was denied (adr 0021 am. 57): open again, parked txns retry.
-    #[cfg(feature = "elastic")]
     pub fn lend_grew(&mut self, pool: u64) {
         self.lend.grew(pool);
     }
 
     /// Reclaim runs (adr 0021 am. 57, am. 61): the pool in use and no request of this shard pending (a shard that asks
     /// gives nothing back).
-    #[cfg(feature = "elastic")]
     pub fn reclaim_on(&self) -> bool {
         self.lend.on && !self.lend.inflight && !self.lend.want
     }
 
     /// Could the shard give back an empty chunk holding `whole` blocks in whole free windows (adr 0021 am. 57)? It keeps
     /// `reclaim_keep` in whole free windows without it.
-    #[cfg(feature = "elastic")]
     pub fn reclaim_room(&self, whole: u64) -> bool {
         (self.free_windows() * crate::alloc::WIN).saturating_sub(whole) >= self.reclaim_keep()
     }
@@ -3271,7 +3957,6 @@ impl<D: BlockDev> Shard<D> {
     /// Blocks in whole free windows a shard keeps when it gives a chunk back (adr 0021 am. 57): measured like the request
     /// watermark (`lend_wants`: whole free windows above the user floor), the watermark plus the hysteresis
     /// (`reclaim_hyst_pct` % of the base): no ping-pong between return and request.
-    #[cfg(feature = "elastic")]
     pub fn reclaim_keep(&self) -> u64 {
         let hyst = self.state.alloc.base_blocks() * self.cfg.reclaim_hyst_pct as u64 / 100;
         self.user_floor() + self.mig_want + self.lend.wm + hyst
@@ -3279,7 +3964,6 @@ impl<D: BlockDev> Shard<D> {
 
     /// Borrowed slot `slot`: `(engine block or HOLE, busy blocks)`, blocks the deallocate in flight holds counted free
     /// (adr 0642: back at its completion; `lend_remove` refuses the chunk until then).
-    #[cfg(feature = "elastic")]
     pub fn lent_slot(&self, slot: u32) -> (u64, u64) {
         let (p, busy) = self.state.alloc.lent_slot(slot as usize);
         if p == crate::alloc::HOLE || self.trim.held() == 0 {
@@ -3296,7 +3980,6 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// Blocks in whole free windows of borrowed slot `slot` (0 for a hole), deallocate-held blocks counted free.
-    #[cfg(feature = "elastic")]
     pub fn slot_whole_free(&self, slot: u32) -> u64 {
         let a = &self.state.alloc;
         let (p, _) = a.lent_slot(slot as usize);
@@ -3312,14 +3995,12 @@ impl<D: BlockDev> Shard<D> {
 
     /// Evacuation move pacing (am. 82: evacuations run only while another shard waits for the chunk): ns per block at
     /// `reclaim_mbps`, client load or not.
-    #[cfg(feature = "elastic")]
     pub fn reclaim_ns_per_block(&self) -> u64 {
         BLK as u64 * 1000 / self.cfg.reclaim_mbps.max(1) as u64
     }
 
     /// Fence borrowed slot `slot` for its evacuation (adr 0021 am. 57): every free block of the chunk is reserved, and stays
     /// so as blocks inside come free. Returns the chunk's window range. None = a hole or a fence is already set.
-    #[cfg(feature = "elastic")]
     pub fn evac_fence(&mut self, slot: u32) -> Option<std::ops::Range<usize>> {
         let (p, _) = self.state.alloc.lent_slot(slot as usize);
         if p == crate::alloc::HOLE || self.evac_fence.is_some() {
@@ -3337,7 +4018,6 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// Give the fence back (end or abort of an evacuation).
-    #[cfg(feature = "elastic")]
     pub fn evac_unfence(&mut self) {
         if let Some((_, _, runs)) = self.evac_fence.take() {
             for (b, n) in runs {
@@ -3347,7 +4027,6 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// Blocks `[b, b+n)` came free: fence the part inside the chunk under evacuation (one Option check otherwise).
-    #[cfg(feature = "elastic")]
     #[inline]
     fn evac_refence(&mut self, b: u64, n: u32) {
         let Some((s, len, runs)) = self.evac_fence.as_mut() else {
@@ -3368,7 +4047,6 @@ impl<D: BlockDev> Shard<D> {
     /// Evacuation destination (adr 0021 am. 57): `n` blocks anywhere but the fenced chunk, above the user floor; a hole
     /// of a partly used window first (`Alloc::reserve_hole`, am. 82: the move keeps the whole free windows the shard
     /// counts as its headroom), a whole free window last. No checkpoint forced, no pool request. `NoSpace` = not now.
-    #[cfg(feature = "elastic")]
     pub fn alloc_evac(&mut self, n: u32) -> Result<u64> {
         if self.failed.is_some() {
             return Err(StoreError::Failed);
@@ -3416,7 +4094,8 @@ impl<D: BlockDev> Shard<D> {
         .min(a.free_windows() / 2 * crate::alloc::WIN)
     }
 
-    /// Free blocks, those the deallocate in flight holds included (back at its completion).
+    /// Free blocks in the current base and borrowed chunks, including deallocate-held blocks (back at completion).
+    /// Reservations and checkpoint/reader-held frees are excluded; pool space counts only after a grant.
     pub fn free_blocks(&self) -> u64 {
         self.state.alloc.n_free() + self.trim.held()
     }
@@ -3466,6 +4145,19 @@ impl<D: BlockDev> Shard<D> {
         true
     }
 
+    /// A deallocate needs a queue slot beyond the WAL floor and one foreground data write, so it never takes the minimal
+    /// data/WAL overlap of the shard's next commit; a queue without that headroom issues none.
+    fn trim_queue_room(&self) -> bool {
+        self.dev.queue_space() > self.data_floor() + 1
+    }
+
+    /// Queue room for foreground admission: the deallocate's slot comes back without any foreground progress, so it
+    /// never turns an otherwise admissible txn `Busy`; data that cannot issue yet waits in the wave backlog, and every
+    /// submission still checks the physical room.
+    fn foreground_queue_space(&self) -> usize {
+        self.dev.queue_space() + usize::from(self.trim.in_flight())
+    }
+
     /// Send the next deallocate. Called only from a poll of an idle shard (nothing queued, in flight or due: the
     /// quiescent return of [`Self::poll`]), so no client IO of this shard ever waits behind one. One command per device:
     /// the shard takes the device's turn (`DevIdle::trim_take`) once every queue of the device, its own included, was
@@ -3490,10 +4182,13 @@ impl<D: BlockDev> Shard<D> {
             return;
         }
         let cap = self.trim_cap();
-        if cap < crate::alloc::WIN || !self.dev_idle.trim_take(me) {
+        if cap < crate::alloc::WIN || !self.trim_queue_room() || !self.dev_idle.trim_take(me) {
             return;
         }
-        if !self.trim.build(&self.state.alloc, cap) {
+        let budget = self
+            .trim
+            .budget(self.dev_idle.trim_unit_ns(), BG_BUSY_GAP_NS);
+        if !self.trim.build(&self.state.alloc, cap, budget) {
             self.dev_idle.trim_give(me);
             return;
         }
@@ -3509,9 +4204,11 @@ impl<D: BlockDev> Shard<D> {
             }
             Err(e) => {
                 // not sent: the windows are free again and candidates for the next command
-                for (b, n) in self.trim.unbuilt() {
+                let runs = self.trim.unbuilt();
+                for &(b, n) in &runs {
                     self.trim_release(b, n);
                 }
+                self.trim.recycle(runs);
                 self.dev_idle.trim_give(me);
                 match e.err {
                     // a dead device fails the shard through its data and WAL paths
@@ -3522,6 +4219,7 @@ impl<D: BlockDev> Shard<D> {
                             self.shard
                         );
                         self.trim.turn_off("off(refused at runtime)");
+                        crate::trim::set_status(self.trim.via());
                     }
                     err => {
                         self.stats.trim_errors += 1;
@@ -3534,14 +4232,17 @@ impl<D: BlockDev> Shard<D> {
 
     /// The deallocate in flight was reaped at store clock `now` (the shard is polled while it is in flight): its windows
     /// are allocatable again, failed or not (their contents are undefined either way and nothing refers to them); the
-    /// next command's size and pause follow from its latency.
+    /// pause follows from its latency, and its latency per unit raises the device's slowest (the size of every shard's
+    /// next command, adr 0642 am. 1).
     fn trim_done(&mut self, r: std::result::Result<(), IoError>, now: Nanos) {
-        let (lat, runs) = self.trim.completed(now, BG_BUSY_GAP_NS);
+        let (lat, per_unit, runs) = self.trim.completed(now, BG_BUSY_GAP_NS);
+        self.dev_idle.trim_unit_note(per_unit);
         self.stats.trim_lat_ns += lat;
         self.stats.trim_lat_max_ns = self.stats.trim_lat_max_ns.max(lat);
-        for (b, n) in runs {
+        for &(b, n) in &runs {
             self.trim_release(b, n);
         }
+        self.trim.recycle(runs);
         if let Err(e) = r {
             self.stats.trim_errors += 1;
             self.trim_warn(format_args!("completed with {e:?}"));
@@ -3551,8 +4252,55 @@ impl<D: BlockDev> Shard<D> {
     /// Blocks of a deallocate back to the allocator (not dirty: they are trimmed or the command failed).
     fn trim_release(&mut self, b: u64, n: u32) {
         self.state.alloc.release_held(b, n);
-        #[cfg(feature = "elastic")]
+        // a granule sharing an edge window with the run (misaligned granularity) may have lost its candidate bit while
+        // the run held that window: whole free now, its dirty windows are candidates again
+        self.trim.unbusy(&self.state.alloc, b, u64::from(n));
         self.evac_refence(b, n);
+    }
+
+    /// Queue the read of superblock copy `copy` (engine block 0 or 1) for the store's feature gate (adr 0756 step 11).
+    /// `plain` = the device below an at-rest transform (`None`: this shard's device is the raw device), so the byte
+    /// range of the copies never goes through the transform (adr 0763 point 4).
+    /// `false` = not submitted now (no device queue slot or no IO memory): the store retries at a later poll.
+    /// The device domain of the superblock read-modify-write lock ([`crate::layout::SuperRmw`]).
+    pub fn rmw_domain(&self) -> u64 {
+        self.dev.rmw_domain()
+    }
+
+    pub fn super_read(&mut self, plain: Option<PlainRoute<D>>, copy: u64) -> bool {
+        let Some(buf) = self.dev.try_alloc_io_uninit(BLK) else {
+            return false;
+        };
+        let lba = copy * self.lpb;
+        let tag = K_SUPER | copy;
+        match plain {
+            Some(route) => route(&mut self.dev)
+                .submit_plain_read(lba, buf, tag)
+                .is_ok(),
+            None => self.dev.submit_read(lba, buf, tag).is_ok(),
+        }
+    }
+
+    /// Queue the write of superblock copy `copy` (`bytes` = one block) for the store's feature gate. Same retry
+    /// contract as [`Shard::super_read`]; durable on its completion (PLP, adr 0008).
+    pub fn super_write(&mut self, plain: Option<PlainRoute<D>>, copy: u64, bytes: &[u8]) -> bool {
+        let Some(mut buf) = self.dev.try_alloc_io_uninit(BLK) else {
+            return false;
+        };
+        buf.copy_from_slice(bytes);
+        let lba = copy * self.lpb;
+        let tag = K_SUPER | copy;
+        match plain {
+            Some(route) => route(&mut self.dev)
+                .submit_plain_write(lba, buf, tag)
+                .is_ok(),
+            None => self.dev.submit_write(lba, buf, tag).is_ok(),
+        }
+    }
+
+    /// The completion of the superblock command the store's feature gate had in flight, if it landed.
+    pub fn take_super_done(&mut self) -> Option<SuperDone> {
+        self.super_done.take()
     }
 
     /// One `WARNING` line per shard for failed deallocates; the rest are counted (`trim_errors`).
@@ -3603,6 +4351,10 @@ impl<D: BlockDev> Shard<D> {
 
     /// Point lookup in the applied state (includes txns not yet acked). `Miss`: pages queued, retry after `Wake`.
     pub fn get(&mut self, key: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        self.fg_reads += 1;
+        if let Some(r) = self.pile_get(key, out) {
+            return r;
+        }
         let r = self.state.get(key, out);
         self.after_tree_op(&r);
         r
@@ -3624,11 +4376,22 @@ impl<D: BlockDev> Shard<D> {
         r
     }
 
-    /// [`Tree::prefetch_some`] in the applied state.
+    /// [`Tree::prefetch_some`] in the applied state. A range over its bound returns `Ok` with the reads of its start
+    /// queued: they are issued now (a readahead), not left for the next miss.
     pub fn prefetch(&mut self, a: &[u8], b: &[u8]) -> Result<()> {
+        self.prefetch_counted(a, b).0
+    }
+
+    /// [`Shard::prefetch`], and how many page reads the walk asked for (new ones and ones asked for earlier).
+    pub fn prefetch_counted(&mut self, a: &[u8], b: &[u8]) -> (Result<()>, usize) {
+        let w0 = self.state.tree.wants_len();
         let r = self.state.tree.prefetch_some(a, b);
+        let asked = self.state.tree.wants_len().saturating_sub(w0);
+        if r.is_ok() && self.state.tree.has_wants() {
+            self.pump_wants();
+        }
         self.after_tree_op(&r);
-        r
+        (r, asked)
     }
 
     /// Non-blocking probes (`Miss` = reads queued): the pages a `DelRange(a, b)` of a txn visits ([`Tree::probe_range`]),
@@ -3691,6 +4454,22 @@ impl<D: BlockDev> Shard<D> {
     /// Range iterator step: emits up to the budget, resumable (`cur` keeps the position). Sees the applied
     /// state, not the txn's pending ops.
     pub fn scan(
+        &mut self,
+        cur: &mut ScanCursor,
+        max_entries: usize,
+        max_bytes: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<ScanStatus> {
+        self.fg_reads += 1;
+        // pile tier (adr 0815): a range over objects with pile entries merges their pile runs (overlay scan)
+        if !cur.done && self.pile_scan_due(&cur.next, &cur.end) {
+            return self.pile_scan(cur, max_entries, max_bytes, f);
+        }
+        self.scan_inner(cur, max_entries, max_bytes, f)
+    }
+
+    /// [`Shard::scan`] of the tree and the runs (no pile).
+    pub(super) fn scan_inner(
         &mut self,
         cur: &mut ScanCursor,
         max_entries: usize,
@@ -3846,6 +4625,22 @@ impl<D: BlockDev> Shard<D> {
                             .dependencies
                             .submitted_after_memory(w.addr, self.poll_now);
                     }
+                    if w.scan {
+                        let (bpp, seen) = (bpp as u64, &self.scan_read_starts);
+                        let next = seen.iter().any(|&a| a.wrapping_add(bpp) == w.addr);
+                        let prev = !next && seen.contains(&(w.addr + bpp));
+                        let near = !next
+                            && !prev
+                            && seen
+                                .iter()
+                                .any(|&a| a != u64::MAX && a.abs_diff(w.addr) <= 8 * bpp);
+                        let st = &mut self.state.tree.stats;
+                        st.scan_reads_next += u64::from(next);
+                        st.scan_reads_prev += u64::from(prev);
+                        st.scan_reads_near += u64::from(near);
+                        self.scan_read_at = (self.scan_read_at + 1) % SCAN_READS_SEEN;
+                        self.scan_read_starts[self.scan_read_at] = w.addr;
+                    }
                     self.page_reads[slot] = Some(w);
                     self.page_stale[slot] = false;
                     slot_from = slot + 1;
@@ -3962,7 +4757,12 @@ impl<D: BlockDev> Shard<D> {
         for _ in 0..1_000_000 {
             ev.clear();
             self.poll(clk.now(), &mut ev);
-            if ev.iter().any(|e| matches!(e, Event::Wake | Event::Page(_))) {
+            if ev.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Wake | Event::Page(_) | Event::PileRead | Event::PileChunk(_)
+                )
+            }) {
                 return Ok(());
             }
             if let Some(Event::Failed(e)) = ev.iter().find(|e| matches!(e, Event::Failed(_))) {
@@ -4016,6 +4816,8 @@ impl<D: BlockDev> Shard<D> {
         };
         let mut dt = crate::diag::t0();
         let v = self.validate(&mut txn, &mut rec);
+        let debt_charge = (txn.debt_eligible() && self.state.olsm.is_some())
+            .then_some((txn.debt_wait.bytes, txn.debt_wait.since));
         crate::diag::lap(34, &mut dt);
         let r = match v {
             Ok(()) => self.commit(txn, rec),
@@ -4025,6 +4827,14 @@ impl<D: BlockDev> Shard<D> {
         self.dev_note();
         match r {
             Ok(lsn) => {
+                if self.pile.is_some() {
+                    self.pile_submitted();
+                }
+                if let Some((bytes, since)) = debt_charge
+                    && let Some(d) = &mut self.ol
+                {
+                    d.debt.accepted(bytes, since, self.poll_now, d.mt_soft);
+                }
                 #[cfg(feature = "splinterdb")]
                 if let Some(lease) = foreign_lease {
                     self.splinter
@@ -4069,34 +4879,6 @@ impl<D: BlockDev> Shard<D> {
         }
     }
 
-    /// Would `txn` pass the hard (size) limits of `submit`: record vs ring (ADR 0028), distinct tree pages vs the
-    /// per-txn budget (data extents: no limit, adr 0066)? Same checks as `validate`, no state change except queued page
-    /// reads (`Miss`: retry after `Wake`). Returns the distinct tree pages the txn needs resident. Transient
-    /// conditions (`Busy`, `WalFull`, space) are not checked.
-    pub fn check_fits(&mut self, txn: &mut Txn<D::Buf>) -> Result<usize> {
-        if self.failed.is_some() {
-            return Err(StoreError::Failed);
-        }
-        let rec = Record {
-            lsn: self.next_lsn,
-            ops: std::mem::take(&mut txn.ops),
-            data: txn
-                .data
-                .iter()
-                .map(|(b, buf)| Extent {
-                    blk: *b,
-                    nblk: (buf.len() / BLK) as u32,
-                    crcs: vec![0; buf.len() / BLK],
-                })
-                .collect(),
-            frees: std::mem::take(&mut txn.frees),
-        };
-        let r = self.check_record_fits(&rec);
-        txn.ops = rec.ops;
-        txn.frees = rec.frees;
-        r
-    }
-
     /// Size-only object preflight and prepared txns share the exact record/page checks. Never applies the record.
     pub(crate) fn check_record_fits(&mut self, rec: &Record) -> Result<usize> {
         if rec.data.iter().any(|e| e.nblk as usize > self.max_xfer_blk) {
@@ -4108,6 +4890,15 @@ impl<D: BlockDev> Shard<D> {
         if multi > 0 && multi + 2 * self.cfg.max_unit_blocks as u64 > self.dir.wal_blocks / 2 {
             return Err(StoreError::TxnTooLarge);
         }
+        // The same intrinsic publication limit admission judges ([`Self::olsm_wal_res`]): the flush of the
+        // memtable this txn's own omap growth lands in can never fit half the ring, whatever the memtables hold
+        // now. Refuse it here, before the PG log claims the txn; a refusal of the applied txn later is a fail-stop.
+        if self.state.olsm.is_some() {
+            let (growth, count) = Self::olsm_growth(rec);
+            if self.olsm_publication_over_limit(self.mem_credit(growth, count)) {
+                return Err(StoreError::TxnTooLarge);
+            }
+        }
         if let Err(e) = self.state.prepare(rec) {
             if e == StoreError::Miss {
                 self.pump_wants();
@@ -4118,11 +4909,33 @@ impl<D: BlockDev> Shard<D> {
         Ok(self.state.probe_pages())
     }
 
+    /// The encounter vector of the next txn: the emptied one of the last committed txn (see [`TxnContainers`]).
+    pub(crate) fn txn_ops(&mut self) -> Vec<Op> {
+        std::mem::take(&mut self.txn_containers.ops)
+    }
+
+    /// The data containers of the next txn: the emptied ones of the last committed txn (see [`TxnContainers`]).
+    pub(crate) fn txn_runs(&mut self) -> TxnRuns<D::Buf> {
+        std::mem::take(&mut self.txn_containers.runs)
+    }
+
     /// Set the LSM range-delete policy for future staging attempts on this owner shard.
     /// Already built transactions retain their selected operations. This changes no cache,
     /// on-disk metadata or in-flight IO and is called only by the shard's owner core.
     pub fn set_omap_delete_range_threshold(&mut self, threshold: u64) {
         self.cfg.omap_delete_range_threshold = threshold;
+    }
+
+    /// `flashstore_slow_io_ms` (ns, 0 = off): a device command whose latency reaches this counts as slow
+    /// ([`ShardStats::slow_io`]) and is reported once by the store's rate-limited `WARNING SLOW IO` line (adr 0785).
+    /// One field write, read as one compare per device completion (`Shard::poll`).
+    pub fn set_slow_io_ns(&mut self, ns: u64) {
+        self.slow_io_ns = ns;
+    }
+
+    /// The slow-command threshold of this shard (see [`Shard::set_slow_io_ns`]).
+    pub fn slow_io_ns(&self) -> u64 {
+        self.slow_io_ns
     }
 
     /// Current LSM range-delete threshold of this owner shard; zero always selects native ranges.
@@ -4135,8 +4948,8 @@ impl<D: BlockDev> Shard<D> {
         self.dir.wal_blocks * BLK as u64
     }
 
-    /// Size-only guard for optional point-range expansion. Unlike `check_fits`, this never reads
-    /// tree pages or changes allocator state. Include planned extents for object preflight.
+    /// Size-only guard for optional point-range expansion. Unlike `check_record_fits`, this never
+    /// reads tree pages or changes allocator state. Include planned extents for object preflight.
     pub(crate) fn point_ranges_fit(&mut self, txn: &mut Txn<D::Buf>, planned: &[Extent]) -> bool {
         let mut rec = Record {
             lsn: self.next_lsn,
@@ -4149,7 +4962,7 @@ impl<D: BlockDev> Shard<D> {
                     Extent {
                         blk: *blk,
                         nblk: nblk as u32,
-                        crcs: vec![0; nblk],
+                        crcs: smallvec::smallvec![0; nblk],
                     }
                 })
                 .chain(txn.pre.iter().map(|p| Extent {
@@ -4198,9 +5011,7 @@ impl<D: BlockDev> Shard<D> {
         if u.seq + 1 == self.next_unit_seq {
             self.next_unit_seq = u.seq;
         }
-        if self.pool_payload.len() < 8 && u.payload.capacity() <= 64 * 1024 {
-            self.pool_payload.push(u.payload);
-        }
+        u.payload.recycle(&mut self.pool_payload);
         if self.pool_tokens.len() < 8 {
             self.pool_tokens.push(u.tokens);
         }
@@ -4209,6 +5020,12 @@ impl<D: BlockDev> Shard<D> {
     /// Validation + admission; no state change except possibly closing the open unit (benign) and queueing
     /// page reads.
     fn validate(&mut self, txn: &mut Txn<D::Buf>, rec: &mut Record) -> Result<()> {
+        txn.debt_wait.reason = None;
+        // pile tier (adr 0815): client tree ops of objects with pile entries wait for their filing; the run and pile
+        // maintenance records pass with their own cutoffs
+        if self.pile.is_some() {
+            self.pile_gate(rec, !(txn.sys && txn.token == MERGE_TOKEN))?;
+        }
         #[cfg(feature = "rocksdb")]
         if !txn.shrink
             && let Some(r) = &self.rocks
@@ -4248,7 +5065,7 @@ impl<D: BlockDev> Shard<D> {
             if !self.state.alloc.is_reserved(*blk, nblk) {
                 return Err(StoreError::Invalid("data block not reserved via alloc()"));
             }
-            let crcs: Vec<u32> = if pre {
+            let crcs: crate::state::Crcs = if pre {
                 debug_assert!(
                     txn.data_crcs[di].len() == nblk as usize
                         && s.chunks(BLK)
@@ -4346,9 +5163,12 @@ impl<D: BlockDev> Shard<D> {
         encode_record(rec, &mut self.scratch);
         let max_payload = self.cfg.max_unit_blocks as usize * BLK - HDR_LEN;
         let multi_blocks = self.multi_blocks(self.scratch.b.len());
-        if multi_blocks > 0
-            && multi_blocks + 2 * self.cfg.max_unit_blocks as u64 > self.dir.wal_blocks / 2
-        {
+        let record_limit = if txn.replay_flush && txn.class() == TxnClass::FloorFlush {
+            self.dir.wal_blocks
+        } else {
+            self.dir.wal_blocks / 2
+        };
+        if multi_blocks > 0 && multi_blocks + 2 * self.cfg.max_unit_blocks as u64 > record_limit {
             // would not fit the ring even when empty (ring sizing: max txn ~ ring / 2, ADR 0028)
             return Err(StoreError::TxnTooLarge);
         }
@@ -4359,6 +5179,9 @@ impl<D: BlockDev> Shard<D> {
             #[cfg(feature = "rocksdb")]
             self.rocks_note_blocked();
             self.busy(10);
+            return Err(StoreError::Busy);
+        }
+        if self.olsm_debt_check(txn, rec).is_some() {
             return Err(StoreError::Busy);
         }
         // tree/allocator preconditions + page residency
@@ -4379,10 +5202,16 @@ impl<D: BlockDev> Shard<D> {
         // a run re-log (adr 0476) dirties no page: it keeps the ring moving whatever the meta space
         let freeing = txn.shrink
             || rec.data.is_empty()
-                && rec
-                    .ops
-                    .iter()
-                    .all(|o| !matches!(o, Op::Put(..) | Op::RunPut(..) | Op::RunMerge { .. }))
+                && rec.ops.iter().all(|o| match o {
+                    // a pile cutoff the gate added to a removal (adr 0815) keeps it freeing
+                    Op::Put(k, _) => self.pile.is_some() && k.first() == Some(&crate::pile::T_PILE),
+                    Op::RunPut(..)
+                    | Op::RunMerge { .. }
+                    | Op::PileFile(_)
+                    | Op::PileFileRef(_)
+                    | Op::PileSpill { .. } => false,
+                    _ => true,
+                })
             || txn.token == MERGE_TOKEN && matches!(rec.ops.first(), Some(Op::RunPut(..)));
         // run merges (sys) leave the sys part of the reserve to PG-state and replica txns: their room is the page charge
         // user txns keep free for the runs (adr 0476)
@@ -4465,7 +5294,6 @@ impl<D: BlockDev> Shard<D> {
                 Err(StoreError::Busy)
             } else {
                 // elastic pool (adr 0021 am. 52): meta cells grow out of the data region, which a chunk extends
-                #[cfg(feature = "elastic")]
                 if self.lend.may_wait() {
                     self.lend.want = true;
                     return Err(StoreError::Busy);
@@ -4479,6 +5307,8 @@ impl<D: BlockDev> Shard<D> {
         // Claimed pre-writes are already on the device (or in flight): only `data` needs slots.
         // A backlog that waits for the device window does not hold the txn back: its ticket is its place in the device's
         // arrival order (adr 0643-device-admission-fifo).
+        // A deallocate's slot comes back without this txn's progress: admission counts it as free, the data waves and
+        // the PAD/WAL submission use the physical room.
         let writes = txn.data.len() + txn.copies.len();
         if writes > 0 {
             let floor = self.data_floor();
@@ -4487,7 +5317,9 @@ impl<D: BlockDev> Shard<D> {
                 self.busy(4);
                 return Err(StoreError::Busy);
             }
-            if writes + floor <= self.dev.queue_depth() && self.dev.queue_space() < writes + floor {
+            if writes + floor <= self.dev.queue_depth()
+                && self.foreground_queue_space() < writes + floor
+            {
                 self.busy(5);
                 return Err(StoreError::Busy);
             }
@@ -4507,7 +5339,10 @@ impl<D: BlockDev> Shard<D> {
             .sum();
         let wal_res = if self.state.runs.is_empty() && own_runs == 0 {
             0
-        } else if txn.token == MERGE_TOKEN {
+        } else if txn.class() == TxnClass::RunMaintenance {
+            // Only legacy maintenance may spend the two-unit legacy allowance.
+            // Native publications must leave it intact: after their open unit and
+            // ring-end PAD seal, a legacy floor holder still needs re-log + PAD.
             if matches!(rec.ops.first(), Some(Op::RunPut(..))) {
                 0
             } else {
@@ -4515,13 +5350,7 @@ impl<D: BlockDev> Shard<D> {
             }
         } else {
             2 * self.cfg.max_unit_blocks as u64 + self.relog_blocks(own_runs)
-        } + if self.state.olsm.is_some() && txn.olsm.is_none() {
-            // the omap LSM manifest txn moves the floor the memtables hold: everything else leaves it room for its own
-            // admission (two units: the open unit still to seal and a ring-end PAD come out of what clients leave)
-            2 * self.cfg.max_unit_blocks as u64
-        } else {
-            0
-        };
+        } + self.olsm_wal_res(txn, rec)?;
         if multi_blocks > 0 {
             return self.admit_multi(multi_blocks, wal_res);
         }
@@ -4564,10 +5393,12 @@ impl<D: BlockDev> Shard<D> {
             self.pipeline.push_back(Unit {
                 seq,
                 st: UState::Open,
-                payload: self
-                    .pool_payload
-                    .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(4096)),
+                payload: UnitPayload::Owned(
+                    self.pool_payload
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(4096)),
+                ),
+                payload_crc: crc(&[]),
                 first_lsn: rec.lsn,
                 ntxn: 0,
                 flags: 0,
@@ -4638,16 +5469,25 @@ impl<D: BlockDev> Shard<D> {
     /// Returns nothing; the END unit (last in the pipeline) carries the token, frees and the data writes.
     fn seal_parts(&mut self, token: u64, lsn: u64, frees: &[(u64, u32)]) {
         let mp = self.cfg.max_unit_blocks as usize * BLK - HDR_LEN;
-        let total = self.scratch.b.len();
+        let encoding = std::mem::take(&mut self.scratch.b);
+        let capacity = encoding.capacity();
+        let encoding = bytes::Bytes::from(encoding);
+        let total = encoding.len();
         let k = total.div_ceil(mp);
         for i in 0..k {
             let end = i + 1 == k;
             let seq = self.next_unit_seq;
             self.next_unit_seq += 1;
+            let bytes = encoding.slice(i * mp..((i + 1) * mp).min(total));
             self.pipeline.push_back(Unit {
                 seq,
                 st: UState::Open,
-                payload: self.scratch.b[i * mp..((i + 1) * mp).min(total)].to_vec(),
+                payload_crc: crc(&bytes),
+                // All parts share one allocation; the final part retains it longest.
+                payload: UnitPayload::Part {
+                    bytes,
+                    charge: if end { capacity } else { 0 },
+                },
                 first_lsn: lsn,
                 ntxn: end as u32,
                 flags: if end { FLAG_END } else { FLAG_PART },
@@ -4701,7 +5541,7 @@ impl<D: BlockDev> Shard<D> {
     #[allow(clippy::type_complexity, clippy::result_large_err)]
     fn commit(
         &mut self,
-        txn: Txn<D::Buf>,
+        mut txn: Txn<D::Buf>,
         rec: Record,
     ) -> std::result::Result<u64, (StoreError, Txn<D::Buf>, Record)> {
         let lsn = rec.lsn;
@@ -4727,7 +5567,7 @@ impl<D: BlockDev> Shard<D> {
         if self.pipeline.back().unwrap().t_open == 0 {
             let (t, a, c) = (
                 self.dev_ns().max(1),
-                (self.dev.queue_depth() - self.dev.queue_space()) as u32,
+                self.dev.in_flight() as u32,
                 self.ckpt_active(),
             );
             let u = self.pipeline.back_mut().unwrap();
@@ -4747,9 +5587,12 @@ impl<D: BlockDev> Shard<D> {
             } else {
                 Some(self.dev_idle.admit.take(self.dir.shard as usize, bytes))
             };
-            let runs = txn.data.into_iter().map(|(blk, b)| (blk, Wr::Buf(b)));
-            let copies = txn.copies.into_iter().map(|c| (c.blk, Wr::Copy(c.src)));
-            for (blk, wr) in runs.chain(copies) {
+            // drained, not consumed: the shard keeps the vectors for the next txn ([`TxnContainers`])
+            let mut data = std::mem::take(&mut txn.data);
+            let mut copies = std::mem::take(&mut txn.copies);
+            let runs = data.drain(..).map(|(blk, b)| (blk, Wr::Buf(b)));
+            let writes = copies.drain(..).map(|c| (c.blk, Wr::Copy(c.src)));
+            for (blk, wr) in runs.chain(writes) {
                 self.pipeline.back_mut().unwrap().pending_data += 1;
                 self.stats.data_blocks += (wr.len() / BLK) as u64;
                 if let Some(e) = &mut end {
@@ -4757,6 +5600,8 @@ impl<D: BlockDev> Shard<D> {
                 }
                 self.data_backlog.0.push_back((blk, wr, seq, end));
             }
+            txn.data = data;
+            txn.copies = copies;
             self.drain_backlog();
             let left = self.data_backlog.0.len().min(ext) as u64;
             if left > 0 {
@@ -4784,7 +5629,18 @@ impl<D: BlockDev> Shard<D> {
         // 2. record into the open unit (scratch holds the encoding from validate)
         if !multi {
             let u = self.pipeline.back_mut().unwrap();
-            u.payload.extend_from_slice(&self.scratch.b);
+            // Hash the encoding before transferring it; the CRC and WAL bytes are unchanged.
+            u.payload_crc = crc_chain(u.payload_crc, &self.scratch.b);
+            let UnitPayload::Owned(payload) = &mut u.payload else {
+                unreachable!("multipart units are sealed before appending records");
+            };
+            if payload.is_empty() {
+                // The first single-unit record can donate its encoding buffer. Reuse the
+                // empty unit buffer as scratch for the next validation instead of copying.
+                std::mem::swap(payload, &mut self.scratch.b);
+            } else {
+                payload.extend_from_slice(&self.scratch.b);
+            }
             u.ntxn += 1;
             u.tokens.push(txn.token);
             u.frees.extend_from_slice(&rec.frees);
@@ -4792,6 +5648,7 @@ impl<D: BlockDev> Shard<D> {
         }
         self.next_lsn = lsn + 1;
         self.stats.txns += 1;
+        self.fg_txns += u64::from(txn.token != MERGE_TOKEN);
         // Idle WAL (nothing in flight or waiting) on a device that issues at submit: seal and submit the unit NOW, next
         // to the data writes (ADR 0021 am. 8): any later seal is added latency of a lone txn (QD1). A device that issues
         // only at the pass's flush (kernel tier) gets the unit sealed at the end of the pass (`end_pass`): every txn of
@@ -4804,7 +5661,7 @@ impl<D: BlockDev> Shard<D> {
             self.close_open();
             self.submit_ready();
         }
-        rec.recycle();
+        self.txn_containers.give(txn, rec);
         Ok(lsn)
     }
 
@@ -4830,7 +5687,12 @@ impl<D: BlockDev> Shard<D> {
         );
         let nb = (HDR_LEN + payload.len()).div_ceil(BLK) as u64;
         let payload_len = payload.len();
-        let payload_crc = crc(payload);
+        let payload_crc = self.pipeline[idx].payload_crc;
+        debug_assert_eq!(
+            payload_crc,
+            crc(payload),
+            "the chained unit payload crc is not the crc of its payload"
+        );
         let mut pad_hdr = None;
         let mut pad_pos = 0;
         if self.head_pos + nb > n_ring {
@@ -4944,11 +5806,7 @@ impl<D: BlockDev> Shard<D> {
             let u = &mut self.pipeline[i];
             buf.copy_from_slices_zero_tail(&[&u.hdr, &u.payload]);
             u.pad_hdr = None;
-            let mut payload = std::mem::take(&mut u.payload);
-            payload.clear();
-            if self.pool_payload.len() < 8 && payload.capacity() <= 64 * 1024 {
-                self.pool_payload.push(payload);
-            }
+            std::mem::take(&mut u.payload).recycle(&mut self.pool_payload);
             if let Some(pb) = pad
                 && self
                     .dev
@@ -4979,9 +5837,17 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// Send backlogged data writes in order while the queue has room above the WAL floor (adr 0066), the device window
-    /// admits them (adr 0643-device-admission-fifo) and, for a deferred copy, the DMA budget gives its buffer (in-flight
+    /// admits them (adr 0643-device-admission-fifo: by position, or the shard's reserve of one largest write) and, for a deferred copy, the DMA budget gives its buffer (in-flight
     /// IO memory, adr 0175 am. 4); notes why it stopped. Called at every poll.
     fn drain_backlog(&mut self) {
+        if self
+            .data_write_wait
+            .as_ref()
+            .is_some_and(|wait| !wait.ready(self))
+        {
+            return;
+        }
+        self.data_write_wait = None;
         let floor = self.data_floor();
         self.data_backlog.1 = Stop::Empty;
         while self.failed.is_none() {
@@ -4989,12 +5855,13 @@ impl<D: BlockDev> Shard<D> {
                 break;
             };
             let len = wr.len() as u64;
-            if self.dev.queue_space() <= floor {
+            let space = self.dev.queue_space();
+            if space <= floor {
                 self.data_backlog.1 = Stop::Queue;
                 break;
             }
             if let Some(end) = end
-                && !self.adm.admits(&self.dev_idle.admit, end)
+                && !self.adm.admits(&self.dev_idle.admit, end, len)
             {
                 self.data_backlog.1 = Stop::Window;
                 break;
@@ -5007,7 +5874,7 @@ impl<D: BlockDev> Shard<D> {
                 b.copy_from_slice(src);
                 self.data_backlog.0.front_mut().unwrap().1 = Wr::Buf(b);
             }
-            let (blk, wr, seq, _) = self.data_backlog.0.pop_front().unwrap();
+            let (blk, wr, seq, end) = self.data_backlog.0.pop_front().unwrap();
             let Wr::Buf(buf) = wr else {
                 unreachable!("a copy got its buffer above");
             };
@@ -5015,11 +5882,28 @@ impl<D: BlockDev> Shard<D> {
                 Some(end) => self.adm.submitted(&self.dev_idle.admit, end - len, len),
                 None => ADM_OFF,
             };
-            if self
+            if let Err(rejected) = self
                 .dev
                 .submit_write(blk * self.lpb, buf, K_DATA | tag | seq)
-                .is_err()
             {
+                if let (Some(wait), Some(buf)) = (
+                    WriteWait::for_rejection(rejected.err, self.stats.io_completions, space),
+                    rejected.buf,
+                ) {
+                    if end.is_some() {
+                        self.adm.unsubmitted(len, tag);
+                    }
+                    self.data_backlog
+                        .0
+                        .push_front((blk, Wr::Buf(buf), seq, end));
+                    self.data_backlog.1 = if matches!(rejected.err, SubmitError::NoIoBuffer(_)) {
+                        Stop::Dma
+                    } else {
+                        Stop::Queue
+                    };
+                    self.data_write_wait = Some(wait);
+                    break;
+                }
                 self.fail(StoreError::Io(IoError::Aborted));
             }
         }
@@ -5050,9 +5934,17 @@ impl<D: BlockDev> Shard<D> {
         if self.failed.is_some() {
             return Err(StoreError::Failed);
         }
+        self.fg_dev_reads += 1;
         assert!(token <= MAX_READ_TOKEN);
         if nblk as usize > self.max_xfer_blk {
             return Err(StoreError::TxnTooLarge);
+        }
+        #[cfg(debug_assertions)]
+        if self.encrypted {
+            debug_assert!(
+                self.state.alloc.is_readable(blk, nblk),
+                "encrypted data read of unowned blocks at {blk}+{nblk}"
+            );
         }
         let len = nblk as usize * BLK;
         let b = match mem {
@@ -5073,9 +5965,32 @@ impl<D: BlockDev> Shard<D> {
         Ok(())
     }
 
+    /// Tell the device the cache memory this shard's caches may hold and hand back what they no longer use
+    /// ([`BlockDev::trim_ram`]): the run block cache's cap plus the data cache's floor and borrowed lend, the
+    /// numbers [`ShardStore::dc_cap`] and the run cache's fit use. The driver is passed in instead of being read
+    /// off `self.ol` because the call sites that take it out of `self` — a driver pass, a cached read completion —
+    /// must fold the same budget as with it in place: its cap *and its borrow* of the lendable tree budget decide
+    /// the data cache's lend share, and with `self.ol` empty the full `lendable` would stand in for
+    /// `lend_share(lendable, borrowed)`, inflating the budget by the run cache's borrow exactly when it holds
+    /// one (the profile's rc-heavy phase). `None` = no run cache: nothing competes for the lendable, the data
+    /// cache's share is all of it. The device sums the budgets of the shards of its thread and demotes its
+    /// registered cache memory above the sum (adr 0633 am. 7); a shrunken cap (the tree grew into its budget, a
+    /// memtable filled its reserve) takes effect at the next call.
+    fn cache_budget(&self, rc: Option<&olsm_drv::OlsmDrv>) -> u64 {
+        let (cap, lend) = match rc {
+            Some(d) => (
+                d.cache.cap(),
+                Self::lend_share(self.lendable(), d.borrowed()),
+            ),
+            None => (0, self.lendable()),
+        };
+        (self.data_floor_blocks() + lend / BLK as u64) * BLK as u64 + cap as u64
+    }
+
     /// Give the device's unused cache memory back after the data cache evicted ([`BlockDev::trim_ram`]).
     pub fn trim_ram(&mut self) {
-        self.dev.trim_ram();
+        let budget = self.cache_budget(self.ol.as_ref());
+        self.dev.trim_ram(self.shard, budget);
     }
 
     /// Give parked DMA buffers back when another core ran short ([`BlockDev::release_pooled`]); the store sweep.
@@ -5119,6 +6034,11 @@ impl<D: BlockDev> Shard<D> {
     /// The object layer reports the bytes its data cache and prefetch table hold above the floor.
     pub fn set_data_cache_held(&mut self, bytes: u64) {
         self.dc_held = bytes;
+    }
+
+    /// The object layer reports the bytes of its data cache floor it does not hold (adr 0633 am. 6).
+    pub fn set_data_cache_floor_free(&mut self, bytes: u64) {
+        self.dc_floor_free = bytes;
     }
 
     /// Mirror the object layer's ordinary client read admission queue. Hints cannot consume slots
@@ -5232,7 +6152,7 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// An idle object: no new run since the mark before the latest one (one to two checkpoint intervals).
-    fn idle_obj(&self) -> Option<u64> {
+    fn idle_obj(&self) -> Option<OmapId> {
         self.state.runs.idle_obj(self.mg_mark.2)
     }
 
@@ -5266,7 +6186,7 @@ impl<D: BlockDev> Shard<D> {
     }
 
     /// The object a new merge takes: under pressure the one holding the floor (oldest run), else an idle one; all its runs.
-    fn merge_target(&self) -> Option<(u64, u64)> {
+    fn merge_target(&self) -> Option<(OmapId, u64)> {
         let r = &self.state.runs;
         let id = if self.merge_pressed() {
             r.oldest_obj()?
@@ -5330,28 +6250,32 @@ impl<D: BlockDev> Shard<D> {
             return;
         }
         self.drop_lost_compactions();
-        let fan = self.cfg.run_fan.clamp(2, 64);
+        let fan = self.run_fan().clamp(2, 64);
+        let max = self.run_max();
         while let Some(id) = self.state.runs.next_cand() {
             let barrier = self.merge_barrier(id);
-            loop {
-                let busy: Vec<(u64, u64)> = self
-                    .cps
-                    .iter()
-                    .filter(|c| c.id() == id)
-                    .map(|c| c.window())
-                    .chain(
-                        self.compact_remote
-                            .iter()
-                            .filter(|r| r.1 == id)
-                            .map(|r| r.2),
-                    )
-                    .collect();
-                match self
-                    .state
-                    .runs
-                    .compaction(id, fan, self.cfg.run_max, barrier, &busy)
-                {
-                    Some(c) => self.cps.push(c),
+            let mut busy: Vec<(u64, u64)> = self
+                .cps
+                .iter()
+                .filter(|c| c.id() == id)
+                .map(|c| c.window())
+                .chain(
+                    self.compact_remote
+                        .iter()
+                        .filter(|r| r.1 == id)
+                        .map(|r| r.2),
+                )
+                .collect();
+            // at most `COMPACT_OBJ_JOBS` compactions of one object at a time: each pick scans the object's runs against
+            // the windows under way, and a replayed run window leaves thousands of runs per object (one per logged
+            // batch): picking them all at once cost ~R^3 and held a mounting core for minutes (lab s55 restart). The
+            // object is a candidate again when one of its compactions is swapped in.
+            while busy.len() < COMPACT_OBJ_JOBS {
+                match self.state.runs.compaction(id, fan, max, barrier, &busy) {
+                    Some(c) => {
+                        busy.push(c.window());
+                        self.cps.push(c);
+                    }
                     None => break,
                 }
             }
@@ -5440,6 +6364,11 @@ impl<D: BlockDev> Shard<D> {
     /// One merge slice: the next entries of the merge in progress (key order across the object's runs), as many as the
     /// meta room and the per-txn page budget allow (each may dirty a leaf of its own); the last slice drops the runs.
     fn merge_step(&mut self) {
+        // pile tier (adr 0815): the runs leave by spills, objects by filings; no run merge, no re-log
+        if self.pile.is_some() {
+            self.pile_step();
+            return;
+        }
         if self.state.runs.is_empty() {
             self.mg = None;
             self.mg_drain = false;
@@ -5496,10 +6425,7 @@ impl<D: BlockDev> Shard<D> {
             let Some((id, upto)) = self.merge_target() else {
                 return;
             };
-            let mut a = vec![b'o'];
-            a.extend_from_slice(&id.to_be_bytes());
-            a.push(crate::obj::keys::S_OMAP);
-            self.mg = Some((id, upto, a));
+            self.mg = Some((id, upto, omap_key_arr(id).to_vec()));
             let ad = self.state.runs.admitted();
             self.mg_pace = (ad, 0, ad);
             let why = if self.mg_drain || self.mg_want {
@@ -5514,9 +6440,7 @@ impl<D: BlockDev> Shard<D> {
             self.stats.run_merge_starts[why] += 1;
         }
         let (id, upto, a) = self.mg.clone().unwrap();
-        let mut end = vec![b'o'];
-        end.extend_from_slice(&id.to_be_bytes());
-        end.push(crate::obj::keys::S_OMAP + 1);
+        let (_, end) = omap_range(id);
         // room: meta pages left and dirty pages before the hard mark, against the admission's own upper bound of the
         // pages a merge record dirties (`State::prepare`: per entry its leaf and a split, the byte splits, one spare
         // page, the shared path twice); the probed leaves stay within half the per-txn page budget (at least one entry:
@@ -5678,13 +6602,20 @@ impl<D: BlockDev> Shard<D> {
     /// next checkpoint must persist those maps along with the transactions admitted against their pages.
     fn meta_image_need(&self) -> usize {
         let tree = &self.state.tree;
-        let deferred: usize = self
-            .fz_cells
-            .iter()
-            .map(|e| tree.meta.added_cell_blob_len(e.len()))
-            .sum();
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(self.fz_bytes, self.fz_bytes_recount());
+        let deferred = self.fz_bytes;
         tree.blob_need() + crate::alloc::blob_pages(tree.blob_len() + deferred, tree.psz())
             - crate::alloc::blob_pages(tree.blob_len(), tree.psz())
+    }
+
+    /// Full sum behind `fz_bytes` (debug cross-check of the cache admission reads).
+    #[cfg(debug_assertions)]
+    fn fz_bytes_recount(&self) -> usize {
+        self.fz_cells
+            .iter()
+            .map(|e| self.state.tree.meta.added_cell_blob_len(e.len()))
+            .sum()
     }
 
     /// Checkpoint headroom includes every distinct bitmap chunk touched by pending physical extents.
@@ -5775,7 +6706,6 @@ impl<D: BlockDev> Shard<D> {
         empty.reverse();
         // elastic reclaim (adr 0021 am. 57): an empty cell inside a borrowed chunk pins the chunk; it goes first and
         // without the slack (regrowth takes the base first)
-        #[cfg(feature = "elastic")]
         let borrowed = |s: u64| {
             self.lend.on
                 && m.cell_extents(s, self.state.tree.geom().bpp)
@@ -5786,8 +6716,6 @@ impl<D: BlockDev> Shard<D> {
                         })
                     })
         };
-        #[cfg(not(feature = "elastic"))]
-        let borrowed = |_: u64| false;
         empty.sort_by_key(|&s| !borrowed(s));
         for start in empty {
             if self.pending_cells.contains(&start) {
@@ -5932,11 +6860,9 @@ impl<D: BlockDev> Shard<D> {
         }
         while self.meta_free() < want {
             // Budget the cell bitmap and physical extent map, including cells deferred by a sliced freeze.
-            let deferred: usize = self
-                .fz_cells
-                .iter()
-                .map(|e| self.state.tree.meta.added_cell_blob_len(e.len()))
-                .sum();
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(self.fz_bytes, self.fz_bytes_recount());
+            let deferred = self.fz_bytes;
             let image_bytes = self.state.tree.meta.blob_len();
             let image_reserve_bytes = self.state.tree.ext_reserve();
             let image_needed_bytes = image_bytes
@@ -6038,7 +6964,9 @@ impl<D: BlockDev> Shard<D> {
             // a running sliced freeze writes the image of its own cell set (adr 0021 am. 40, am. 68): the cell joins the meta
             // space when it ends (no page of it is allocated before: only a freeze allocates meta pages)
             if self.state.tree.fz_active() {
+                let bytes = self.state.tree.meta.added_cell_blob_len(extents.len());
                 self.fz_cells.push(extents);
+                self.fz_bytes += bytes;
             } else {
                 self.state.tree.meta.add_cell_extents(extents);
                 self.pending_cells.push(start);
@@ -6253,6 +7181,10 @@ impl<D: BlockDev> Shard<D> {
         self.meta_peak_prev = std::mem::take(&mut self.meta_peak);
         self.note_meta_need(self.state.tree.dirty_pages() + self.ckpt_extra_pages(0));
         self.ck_start = None;
+        self.stats.ckpt_start_max_ns = self
+            .stats
+            .ckpt_start_max_ns
+            .max(now.saturating_sub(self.ck_start_t0));
         self.stats.ckpt_begins += 1;
         self.ck_t0 = Some(now);
         self.fzs = Some(FzStart {
@@ -6292,6 +7224,7 @@ impl<D: BlockDev> Shard<D> {
             self.state.tree.meta.add_cell_extents(extents);
             self.pending_cells.push(start);
         }
+        self.fz_bytes = 0;
         let psz = self.state.tree.psz();
         let bpp = self.state.tree.geom().bpp;
         let cp = fr.arena.chunk_pages() as u32;
@@ -6442,6 +7375,7 @@ impl<D: BlockDev> Shard<D> {
                     self.stats.ckpt_why[why] += 1;
                     self.ck_start = Some(CkStart::Fold(0, 0));
                     self.ck_start_polls = 0;
+                    self.ck_start_t0 = now;
                 }
                 // the start in slices of the core's budget (kill switch 0: all at once), its units spread over the polls
                 // left of a fixed window of `ckpt_fz_polls`: txns dirty bitmap chunks between slices (a written one
@@ -6595,6 +7529,8 @@ impl<D: BlockDev> Shard<D> {
             .root
             .map_or((0, 0, 0), |(a, c)| (a, c, job.fr.height));
         let (ba, bl, bc) = job.bm.unwrap_or((0, 0, 0));
+        job.root_seq = seq;
+        job.n_units = k;
         let slot = RootSlot {
             shard: self.shard,
             seq,
@@ -6628,8 +7564,6 @@ impl<D: BlockDev> Shard<D> {
             self.fail(StoreError::Io(IoError::Aborted));
             return;
         }
-        job.root_seq = seq;
-        job.n_units = k;
         job.root_sent = true;
     }
 
@@ -6709,7 +7643,6 @@ impl<D: BlockDev> Shard<D> {
             return false;
         }
         // pool requests are made for active shards only: an idle shard with a deferred move's want keeps asking
-        #[cfg(feature = "elastic")]
         if self.mig_wanting() {
             return false;
         }
@@ -6728,13 +7661,16 @@ impl<D: BlockDev> Shard<D> {
             && !self.wake
             && self.failed.is_none()
             && self.deferred.is_empty()
-            && self.dev.queue_space() == self.dev.queue_depth()
+            && self.dev.in_flight() == 0
             && !self.state.tree.has_wants()
             && self.state.tree.dead_len() == 0
             && !self.bg_ready()
             && self.cps.is_empty()
             && !self.state.runs.has_cand()
-            && !self.merge_runnable()
+            && (self.pile.is_some() || !self.merge_runnable())
+            && !self.olsm_manual_active()
+            && !self.pile_busy()
+            && self.ol.as_ref().is_none_or(|d| d.write_wait.is_none())
     }
 
     /// A merge slice can go at the next poll: due ([`Shard::merge_due`]) and not held by the meta space. Keeps
@@ -6824,7 +7760,7 @@ impl<D: BlockDev> Shard<D> {
     /// Busy/idle edge of the device queue (adr 0474): opens a busy period when commands are in flight, closes it into
     /// `stats.dev_busy_ns` when none are. Reads the clock only on an edge.
     fn dev_note(&mut self) {
-        let busy = self.dev.queue_space() < self.dev.queue_depth();
+        let busy = self.dev.in_flight() > 0;
         match (self.dev_busy_since, busy) {
             (None, true) => {
                 self.dev_busy_since = Some(self.dev_ns());
@@ -6973,7 +7909,14 @@ impl<D: BlockDev> Shard<D> {
     /// Drive the shard: reap device completions, group-commit the open unit, ack in order, run the checkpoint
     /// state machine, service page loads.
     pub fn poll(&mut self, now: Nanos, out: &mut Vec<Event<D::Buf>>) {
+        self.poll_inner::<false>(now, out);
+    }
+
+    fn poll_inner<const CUT: bool>(&mut self, now: Nanos, out: &mut Vec<Event<D::Buf>>) {
         self.poll_now = now;
+        if let Some(d) = &mut self.ol {
+            d.debt.expire(now);
+        }
         self.state.alloc.maintain();
         self.ck_left = self.ck_gate.take().unwrap_or(self.cfg.ckpt_slice);
         if self.failed.is_some() {
@@ -6989,7 +7932,13 @@ impl<D: BlockDev> Shard<D> {
         if self.ckpt_due.is_none() || self.ckpt_clean() {
             self.ckpt_due = Some(now.saturating_add(self.ckpt_phase));
         }
-        self.idle_mark(now);
+        if !CUT {
+            self.idle_mark(now);
+            // pile idle bookkeeping (adr 0815 am. 4) like the run idle marks: not in the mount-time cut poll
+            if self.pile.is_some() {
+                self.pile_idle_mark();
+            }
+        }
         // quiescent shard (nothing queued, in flight or loading, no checkpoint due): nothing to reap or drive; the time
         // for a deallocate (adr 0642)
         if self.pipeline.is_empty()
@@ -6997,7 +7946,7 @@ impl<D: BlockDev> Shard<D> {
             && self.ck_start.is_none()
             && !self.wake
             && self.deferred.is_empty()
-            && self.dev.queue_space() == self.dev.queue_depth()
+            && self.dev.in_flight() == 0
             && !self.state.tree.has_wants()
             && self.state.tree.dead_len() == 0
             && !self.ckpt_wanted(now)
@@ -7005,6 +7954,8 @@ impl<D: BlockDev> Shard<D> {
             && self.cps.is_empty()
             && !self.state.runs.has_cand()
             && !self.olsm_busy()
+            // pile work (adr 0815): an idle filing that became due here goes on (`quiet` keeps such a shard active)
+            && !self.pile_busy()
             && {
                 #[cfg(feature = "splinterdb")]
                 {
@@ -7016,7 +7967,9 @@ impl<D: BlockDev> Shard<D> {
                 }
             }
         {
-            self.trim_step(now);
+            if !CUT {
+                self.trim_step(now);
+            }
             return;
         }
         let mut dt = crate::diag::t0();
@@ -7031,6 +7984,16 @@ impl<D: BlockDev> Shard<D> {
         self.stats.io_completions += comps.len() as u64;
         let t_reap = if comps.is_empty() { 0 } else { self.dev_ns() };
         for c in comps.drain(..) {
+            // Warn only on proven device latency; reactor delay remains a separate observed perf value.
+            if self.slow_io_ns != 0 && c.device_latency_ns >= self.slow_io_ns {
+                self.stats.slow_io.note_observed(
+                    c.op,
+                    c.lba,
+                    c.device_latency_ns,
+                    c.latency_ns,
+                    now,
+                );
+            }
             if c.result.is_ok()
                 && let Some(b) = &c.buf
             {
@@ -7049,6 +8012,18 @@ impl<D: BlockDev> Shard<D> {
             let id = c.tag & !K_MASK;
             if kind == K_TRIM {
                 self.trim_done(c.result, now);
+                continue;
+            }
+            // the store's feature gate superblock command: reported to the store, never a shard failure (adr 0756 step 11)
+            if kind == K_SUPER {
+                self.super_done = Some(match (c.op, c.result, c.buf) {
+                    (crate::dev::Op::Read, Ok(()), b) => SuperDone::Read(
+                        id,
+                        b.as_ref().map_or_else(Vec::new, |b| b.as_slice().to_vec()),
+                    ),
+                    (_, Ok(()), _) => SuperDone::Written(id),
+                    (_, Err(e), _) => SuperDone::Failed(id, e),
+                });
                 continue;
             }
             if let Err(e) = c.result {
@@ -7177,6 +8152,8 @@ impl<D: BlockDev> Shard<D> {
                 }
                 K_OLSM => self.olsm_write_done(id),
                 K_OREAD => self.olsm_read_done(id, c.buf.unwrap()),
+                K_PREAD => self.pile_read_done(id, c.buf.unwrap()),
+                K_PWRITE => self.pile_write_done(),
                 _ => unreachable!("unknown tag"),
             }
         }
@@ -7197,17 +8174,19 @@ impl<D: BlockDev> Shard<D> {
             }
             return;
         }
-        self.group_commit();
-        // run maintenance after the client txns of this poll are on their way to the device (their WAL write overlaps it);
-        // a merge txn joins the next unit
-        let mut rt = crate::diag::t0();
-        let t_bg = self.dev_ns();
-        self.compact_step();
-        crate::diag::lap(27, &mut rt);
-        self.merge_step();
-        self.olsm_step();
-        crate::diag::lap(28, &mut rt);
-        self.bg_since(t_bg);
+        if !CUT {
+            self.group_commit();
+            // run maintenance after the client txns of this poll are on their way to the device (their WAL write overlaps it);
+            // a merge txn joins the next unit
+            let mut rt = crate::diag::t0();
+            let t_bg = self.dev_ns();
+            self.compact_step();
+            crate::diag::lap(27, &mut rt);
+            self.merge_step();
+            self.olsm_step();
+            crate::diag::lap(28, &mut rt);
+            self.bg_since(t_bg);
+        }
         // in-order ack
         let mut t_ack = 0;
         while let Some(u) = self.pipeline.front() {
@@ -7245,7 +8224,9 @@ impl<D: BlockDev> Shard<D> {
         if self.failed.is_none() {
             self.submit_ready();
             // lazy free: read detached subtree pages in the background (depth first, a few at a time)
-            self.state.tree.dead_kick(DEAD_INFLIGHT);
+            if !CUT {
+                self.state.tree.dead_kick(DEAD_INFLIGHT);
+            }
             crate::diag::lap(21, &mut dt);
             if !self.deferred.is_empty() || self.state.tree.has_wants() {
                 self.pump_wants();
@@ -7263,6 +8244,20 @@ impl<D: BlockDev> Shard<D> {
         if self.wake {
             self.wake = false;
             out.push(Event::Wake);
+        }
+        if std::mem::take(&mut self.pile_landed) {
+            out.push(Event::PileRead);
+        }
+        // am. 19: each landed request wakes the scans waiting for it; more than a few in one poll wake every operation
+        if self.pile_landed_reqs.len() > PILE_CHUNK_EVENTS {
+            self.pile_landed_reqs.clear();
+            if let Some(p) = &mut self.pile {
+                p.stats.chunk_wake_all += 1;
+            }
+            out.push(Event::Wake);
+        }
+        for b in self.pile_landed_reqs.drain(..) {
+            out.push(Event::PileChunk(b));
         }
         if self.failed.is_some() && !self.failed_reported {
             self.failed_reported = true;
@@ -7394,6 +8389,7 @@ mod helper_rebase_tests {
                 pages: ppc as u32,
             }],
         );
+        shard.fz_bytes = shard.fz_cells.len() * per_cell;
         let want = shard.meta_free() + 1;
 
         assert!(!shard.grow_meta_inner(want, 0));
@@ -7469,6 +8465,7 @@ mod helper_rebase_tests {
                 pages: 128,
             }],
         );
+        shard.fz_bytes = shard.fz_cells.len() * per_cell;
         let free = shard.state.alloc.n_free();
         let reserved = shard.state.alloc.n_reserved();
         let want = shard.meta_free() + 1;
@@ -7480,6 +8477,58 @@ mod helper_rebase_tests {
         let failure = shard.last_meta_growth_failure().unwrap();
         assert_eq!(failure.reason, MetaGrowthFailureReason::ImageLimit);
         assert!(failure.image_needed_bytes > failure.image_limit_bytes);
+    }
+
+    /// adr 0815 am. 15: an object holding far more runs than `run_max` (a replayed run window: one run per logged batch)
+    /// gets at most `COMPACT_OBJ_JOBS` compactions picked at a time, and repeated steps still bring it under `run_max`.
+    #[test]
+    fn a_replayed_object_gets_a_bounded_number_of_compactions_at_a_time() {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        let mut dev = disk.queue();
+        let mut clk = SimClock::default();
+        let (sb, dirs) = mkfs(
+            &mut dev,
+            &mut clk,
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 512,
+                align_blocks: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = ShardCfg {
+            cache_pages: 256,
+            run_fan: 4,
+            run_max: 24,
+            ..Default::default()
+        };
+        let (mut shard, _) = Shard::mount(dev, &mut clk, &sb, &dirs[0], cfg, false).unwrap();
+        let id = OmapId::test(7);
+        for lsn in 1..=600u64 {
+            let mut b = RunBuilder::default();
+            b.push(&omap_key(id, &lsn.to_be_bytes()), &[], &[0], b"v");
+            shard.state.runs.insert(lsn, b.finish(id).unwrap());
+        }
+        shard.compact_step();
+        let picked =
+            shard.cps.len() + shard.compact_remote.len() + shard.stats.run_compactions as usize;
+        assert!(
+            (1..=8).contains(&picked),
+            "picked {picked} compactions of one object"
+        );
+        for _ in 0..10_000 {
+            if shard.state.runs.obj(id).unwrap().runs.len() <= 24 {
+                break;
+            }
+            shard.compact_step();
+        }
+        assert!(
+            shard.state.runs.obj(id).unwrap().runs.len() <= 24,
+            "runs {}",
+            shard.state.runs.obj(id).unwrap().runs.len()
+        );
+        assert_eq!(shard.state.runs.entries(), 600, "no entry lost");
     }
 
     /// One prepared job per free helper core (adr 0534 am. 1): three credits take three compactions off the owner; a
@@ -7513,7 +8562,7 @@ mod helper_rebase_tests {
                 let mut b = RunBuilder::default();
                 for i in 0..3000u32 {
                     b.push(
-                        &omap_key(id, &(lsn << 16 | i).to_be_bytes()),
+                        &omap_key(OmapId::test(id), &(lsn << 16 | i).to_be_bytes()),
                         &[],
                         &[0],
                         b"v",
@@ -7522,11 +8571,15 @@ mod helper_rebase_tests {
                 shard
                     .state
                     .runs
-                    .insert(id * 2 + lsn as u64, b.finish(id).unwrap());
+                    .insert(id * 2 + lsn as u64, b.finish(OmapId::test(id)).unwrap());
             }
-            shard
-                .cps
-                .push(shard.state.runs.compaction(id, 2, 64, 0, &[]).unwrap());
+            shard.cps.push(
+                shard
+                    .state
+                    .runs
+                    .compaction(OmapId::test(id), 2, 64, 0, &[])
+                    .unwrap(),
+            );
         }
         shard.compaction_helpers(true, 3);
         shard.compact_step();
@@ -7592,13 +8645,25 @@ mod helper_rebase_tests {
                 for lsn in 1..=2 {
                     let mut b = RunBuilder::default();
                     for i in 0..6000u32 {
-                        b.push(&omap_key(id, &i.to_be_bytes()), &[], &[0], b"v");
+                        b.push(
+                            &omap_key(OmapId::test(id), &i.to_be_bytes()),
+                            &[],
+                            &[0],
+                            b"v",
+                        );
                     }
-                    shard.state.runs.insert(id * 2 + lsn, b.finish(id).unwrap());
+                    shard
+                        .state
+                        .runs
+                        .insert(id * 2 + lsn, b.finish(OmapId::test(id)).unwrap());
                 }
-                shard
-                    .cps
-                    .push(shard.state.runs.compaction(id, 2, 64, 0, &[]).unwrap());
+                shard.cps.push(
+                    shard
+                        .state
+                        .runs
+                        .compaction(OmapId::test(id), 2, 64, 0, &[])
+                        .unwrap(),
+                );
             }
             let before: usize = shard.cps.iter().map(Compaction::left).sum();
             shard.compact_available = usize::from(dispatch);
@@ -7644,17 +8709,24 @@ mod helper_rebase_tests {
                 ..Default::default()
             };
             let (mut shard, _) = Shard::mount(dev, &mut clk, &sb, &dirs[0], cfg, false).unwrap();
-            let key = |run: u32, i: u32| omap_key(1, &(run << 16 | i).to_be_bytes());
+            let key = |run: u32, i: u32| omap_key(OmapId::test(1), &(run << 16 | i).to_be_bytes());
             for run in 1..=2u32 {
                 let mut b = RunBuilder::default();
                 for i in 0..6000 {
                     b.push(&key(run, i), &[], &[0], b"v");
                 }
-                shard.state.runs.insert(run as u64, b.finish(1).unwrap());
+                shard
+                    .state
+                    .runs
+                    .insert(run as u64, b.finish(OmapId::test(1)).unwrap());
             }
-            shard
-                .cps
-                .push(shard.state.runs.compaction(1, 2, 64, 0, &[]).unwrap());
+            shard.cps.push(
+                shard
+                    .state
+                    .runs
+                    .compaction(OmapId::test(1), 2, 64, 0, &[])
+                    .unwrap(),
+            );
             shard.compact_available = usize::from(dispatch);
             shard.compact_step();
             // 12000 input entries: more than two step budgets
@@ -7701,13 +8773,16 @@ mod helper_rebase_tests {
             ..Default::default()
         };
         let (mut shard, _) = Shard::mount(dev, &mut clk, &sb, &dirs[0], cfg, false).unwrap();
-        let key = |run: u32, i: u32| omap_key(1, &(run << 16 | i).to_be_bytes());
+        let key = |run: u32, i: u32| omap_key(OmapId::test(1), &(run << 16 | i).to_be_bytes());
         for run in 1..=3u32 {
             let mut b = RunBuilder::default();
             for i in 0..6000 {
                 b.push(&key(run, i), &[], &[0], b"v");
             }
-            shard.state.runs.insert(run as u64, b.finish(1).unwrap());
+            shard
+                .state
+                .runs
+                .insert(run as u64, b.finish(OmapId::test(1)).unwrap());
         }
         // runs 1 and 2 (one tier, oldest first): more input than one step budget
         shard.compact_step();
@@ -7757,6 +8832,117 @@ mod helper_rebase_tests {
             shard.merge_learn(1, 1);
         }
         assert_eq!(shard.merge_time_cap(), MERGE_ENTS);
+    }
+}
+
+#[cfg(test)]
+mod wal_payload_crc_tests {
+    use super::*;
+
+    #[test]
+    fn multipart_units_share_encoding_and_preserve_replay_bytes() {
+        use crate::dev::{SimClock, SimConfig, SimDisk};
+        use crate::layout::{MkfsParams, mkfs};
+        use crate::olsm::wire::{OOp, put_blob};
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        let mut dev = disk.queue();
+        let mut clk = SimClock::default();
+        let (sb, dirs) = mkfs(
+            &mut dev,
+            &mut clk,
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 1024,
+                align_blocks: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = ShardCfg {
+            max_unit_blocks: 64,
+            ..Default::default()
+        };
+        let (mut sh, _) = Shard::mount(dev, &mut clk, &sb, &dirs[0], cfg, false).unwrap();
+        let mp = 64 * BLK - HDR_LEN;
+        for len in [mp + 1, 2 * mp, 2 * mp + 17, 390 * 1024] {
+            let (n, blob) = put_blob(&[(b"key", vec![7; len])]);
+            let run = crate::obj::KvRunData::from_encoding(
+                [n.to_le_bytes().as_slice(), &blob].concat().into(),
+            )
+            .unwrap();
+            let rec = Record {
+                lsn: 1,
+                ops: vec![Op::Omap(OOp::from_run(OmapId::test(1), &run))],
+                ..Default::default()
+            };
+            sh.scratch.b.clear();
+            encode_record(&rec, &mut sh.scratch);
+            let expected = sh.scratch.b.clone();
+            let ptr = sh.scratch.b.as_ptr();
+            let capacity = sh.scratch.b.capacity();
+            sh.pipeline.clear();
+            sh.head_pos = sh.dir.wal_blocks - 1; // force a PAD before the chain
+            sh.seal_parts(42, 1, &[]);
+            assert!(sh.scratch.b.is_empty());
+            sh.scratch.b.resize(expected.len(), 0xa5); // next validation cannot overwrite parts
+            let mut assembled = Vec::new();
+            for (i, u) in sh.pipeline.iter().enumerate() {
+                assert!(matches!(u.payload, UnitPayload::Part { .. }));
+                assert_eq!(u.payload.as_ptr(), ptr.wrapping_add(i * mp));
+                assert_eq!(u.payload_crc, crc(&u.payload));
+                assert_eq!(u.part_idx, i as u32);
+                assert_eq!(
+                    u.flags,
+                    if i + 1 == sh.pipeline.len() {
+                        FLAG_END
+                    } else {
+                        FLAG_PART
+                    }
+                );
+                assert_eq!(
+                    u.tokens.as_slice(),
+                    if i + 1 == sh.pipeline.len() {
+                        &[42][..]
+                    } else {
+                        &[]
+                    }
+                );
+                assert_eq!(u.pad_hdr.is_some(), i == 0);
+                assembled.extend_from_slice(&u.payload);
+            }
+            assert_eq!(
+                sh.pipeline
+                    .iter()
+                    .map(|u| u.payload.capacity())
+                    .sum::<usize>(),
+                capacity
+            );
+            assert_eq!(assembled, expected);
+            let decoded =
+                crate::wal::decode_record(&mut crate::codec::Dec::new(&assembled)).unwrap();
+            assert_eq!(decoded, rec);
+        }
+    }
+
+    /// The unit payload crc is chained over the records as they are appended ([`crc_chain`]): the value the seal used
+    /// to scan for is the same, so the WAL header bytes do not change (the debug assertion in [`Shard::close_open`]
+    /// checks the accumulator against a scan for every sealed unit of every debug test).
+    #[test]
+    fn the_chained_payload_crc_is_the_crc_of_the_payload() {
+        let (a, b) = (&[1u8, 2, 3][..], &[7u8; 500][..]);
+        let mut payload = Vec::new();
+        let mut chained = crc(&[]);
+        for rec in [a, b] {
+            payload.extend_from_slice(rec);
+            chained = crc_chain(chained, rec);
+        }
+        assert_eq!(
+            chained,
+            crc(&payload),
+            "the chain is not the crc of the payload"
+        );
+        // an empty unit keeps the crc of empty bytes (a PAD header and an empty open unit carry it)
+        assert_eq!(crc_chain(crc(&[]), &[]), crc(&[]));
     }
 }
 

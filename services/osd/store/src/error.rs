@@ -9,12 +9,17 @@ use nvme::IoError;
 pub enum StoreError {
     /// Device IO failed.
     Io(IoError),
-    /// No valid superblock / root slot.
+    /// No valid superblock copy: the device holds no store (`read_root` reports an unreadable shard meta root as
+    /// [`StoreError::Corrupt`], the store exists then).
     NotFormatted,
     /// On-disk structure inconsistent although checksums matched (engine bug or incompatible version).
     Corrupt(String),
     /// mkfs: device has a volatile write cache (PLP required, adr 0008) and no override was given.
     VolatileCache,
+    /// The device's non-volatile cache state is not attested (kernel sysfs fallback: `queue/write_cache` "write
+    /// through" is a kernel setting, not proof) while the store requires PLP (adr 0008): Identify access or the
+    /// operator's explicit allow-volatile override (`mkfs --allow-vwc`) is needed.
+    UnattestedCache,
     /// mkfs: device geometry/params unusable.
     BadGeometry(String),
     /// Transient: queue/pipeline full, retry after poll.
@@ -45,6 +50,11 @@ pub enum StoreError {
     /// Mount refused: the store carries a format version or incompatible feature bit this build does not know (written
     /// by a newer build; downgrade is not possible, adr 0611). Nothing was written.
     Newer(String),
+    /// Mount refused: the store's at-rest encryption (adr 0763 point 9) cannot be served with what the caller gave: no
+    /// key for an encrypted store, a key whose check value differs from the store's key id, a cipher id this build does
+    /// not know, or a key given for a store that is not encrypted. The message names the cause; nothing was read from
+    /// the store's data and nothing was written.
+    Encryption(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -61,6 +71,14 @@ refusing to mount, recover this OSD from replicas or force with --accept-wal-los
             ),
             StoreError::UpgradeNeeded(m) => write!(f, "store upgrade needed: {m}"),
             StoreError::Newer(m) => write!(f, "{m}"),
+            StoreError::Encryption(m) => write!(f, "store encryption refused: {m}"),
+            StoreError::UnattestedCache => write!(
+                f,
+                "refused: the device's non-volatile write cache state is not attested (Identify refused: sysfs \
+`queue/write_cache` \"write through\" is a kernel setting, not proof that the drive has no volatile cache) and a store \
+with PLP needs it (adr 0008): give this process NVMe Identify access (CAP_SYS_ADMIN), or take the operator's explicit \
+allow-volatile override (mkfs --allow-vwc, DESTROYS the store)"
+            ),
             _ => write!(f, "{self:?}"),
         }
     }

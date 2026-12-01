@@ -119,6 +119,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("osd_crush_initial_weight", "-1"),
     ("crush_location", ""),
     ("osd_map_message_max", "40"),
+    // bytes of osdmap events that may wait behind a map commit or boot load; above it the OSD stops reading the mon
+    // socket and asks for the epochs again once the commit is through (control core memory bound)
+    ("flashstore_map_pending_bytes", "67108864"),
+    // seconds without map-wait progress (a map applied, an ask the mon client queued, a re-ask) before the mon is
+    // asked for newer epochs again while any core parks messages, creates, scrub commands or client ops for them;
+    // an epoch the control core already holds waits on the PG-move gate instead (no ask, one WARN); 0 = off
+    // (adr 0022 am. 3)
+    ("flashstore_map_reask_s", "30"),
     ("osd_failsafe_full_ratio", "0.97"),
     ("rotating_keys_bootstrap_timeout", "30"),
     ("max_rotating_auth_attempts", "10"),
@@ -190,9 +198,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("osd_client_op_priority", "63"),
     ("osd_op_queue", "mclock_scheduler"),
     ("osd_op_queue_cut_off", "high"),
+    ("osd_peering_op_priority", "255"),
     ("osd_mclock_profile", "balanced"),
     ("osd_op_num_shards", "0"),
+    ("osd_op_num_shards_hdd", "1"),
+    ("osd_op_num_shards_ssd", "8"),
     ("osd_op_num_threads_per_shard", "0"),
+    ("osd_op_num_threads_per_shard_hdd", "5"),
+    ("osd_op_num_threads_per_shard_ssd", "2"),
     ("osd_op_thread_timeout", "15"),
     ("osd_op_thread_suicide_timeout", "150"),
     ("osd_op_history_size", "20"),
@@ -217,6 +230,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("osd_scrub_during_recovery", "false"),
     ("osd_scrub_load_threshold", "10.0"),
     ("osd_scrub_sleep", "0"),
+    ("osd_scrub_extended_sleep", "0"),
+    ("osd_scrub_retry_delay", "30"),
+    ("osd_scrub_retry_after_noscrub", "60"),
+    ("osd_scrub_retry_new_interval", "10"),
+    ("osd_scrub_retry_trimming", "10"),
     ("osd_scrub_chunk_min", "5"),
     ("osd_scrub_chunk_max", "15"),
     ("osd_shallow_scrub_chunk_min", "50"),
@@ -224,6 +242,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("osd_max_scrubs", "3"),
     ("osd_scrub_max_preemptions", "5"),
     ("osd_scrub_priority", "5"),
+    ("osd_requested_scrub_priority", "5"),
+    ("osd_scrub_disable_reservation_queuing", "false"),
+    ("osd_scrub_queued_snaptrims_limit", "500"),
+    ("osd_blocked_scrub_grace_period", "120"),
     ("osd_scrub_invalid_stats", "true"),
     // operator scrubs observe osd_max_scrubs + replica reservations (off = classic: unlimited, no reservations)
     ("flashstore_scrub_operator_limits", "true"),
@@ -231,6 +253,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("flashstore_peering_trace_ms", "0"),
     ("osd_scrub_auto_repair", "false"),
     ("osd_scrub_auto_repair_num_errors", "5"),
+    // per-PG cap on the reports kept for list-inconsistent-obj|snapset; the overflow count is reported
+    ("flashstore_scrub_max_inconsistent_reports", "1000"),
     ("osd_scrub_interval_randomize_ratio", "0.5"),
     ("osd_scrub_backoff_ratio", "0.66"),
     ("osd_deep_scrub_stride", "4194304"),
@@ -253,34 +277,58 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("osd_pg_log_trim_max", "10000"),
     ("osd_pg_log_trim_min", "100"),
     ("osd_target_pg_log_entries_per_osd", "300000"),
+    // objects per PG deletion txn at the start (stock's batching knob for a removal transaction, spec peering.md 7.5);
+    // the step then fits its batch to its own slice (adr 0524 am. 6), 0 removes one object per txn, never nothing
+    ("osd_target_transaction_size", "30"),
     ("osd_max_object_size", "134217728"),
     ("osd_max_write_size", "90"),
     ("osd_client_message_size_cap", "524288000"),
     ("osd_client_message_cap", "256"),
     ("bluestore_log_op_age", "5"),
+    ("bluestore_log_scrub_op_age", "5"),
     ("bluestore_slow_ops_warn_lifetime", "86400"),
     ("bluestore_slow_ops_warn_threshold", "1"),
+    ("bluestore_slow_scrub_ops_warn_threshold", "1"),
     ("flashstore_warn_on_read_errors", "true"),
     ("flashstore_read_errors_warn_lifetime", "86400"),
+    // a device command (read, write, deallocate, write zeroes) at or above this latency is slow: counted, reported by
+    // the store's `WARNING SLOW IO` line and alerted as `FLASHSTORE_SLOW_IO` (0 = off, adr 0785)
+    ("flashstore_slow_io_ms", "1000"),
     ("osd_map_cache_size", "50"),
     ("osd_map_share_max_epochs", "40"),
     ("osd_pg_stat_report_interval_max_seconds", "5"),
     ("osd_pg_stat_report_interval_max_epochs", "500"),
+    ("osd_stats_update_period_scrubbing", "15"),
+    ("osd_stats_update_period_not_scrubbing", "120"),
     ("osd_memory_target", "4294967296"),
+    // an unset `osd_memory_target` follows a finite cgroup memory limit * the ratio below (stock v21.2.0)
+    ("osd_memory_target_autotune", "false"),
+    ("osd_memory_target_cgroup_limit_ratio", "0.8"),
     ("osd_memory_base", "805306368"),
     ("osd_memory_cache_min", "134217728"),
-    // classic PG deletion sleeps: accepted so automation that sets them keeps working, ignored (adr 0524: the store
-    // adapter schedules deletion steps by client activity, no sleep)
+    // classic PG deletion sleeps: accepted, shown and never read (stock ignores them under its mClock scheduler, the
+    // stock default; this OSD's deletion is driven by the durability of the previous deletion txn and the core's op QoS
+    // on every scheduler, adr 0524 am. 7). A running mclock scheduler still reports them as 0 (MCLOCK_SLEEP_KEYS, spec
+    // op-qos.md 3.4 rule 3) like every other sleep.
     ("osd_delete_sleep", "0"),
-    ("osd_delete_sleep_ssd", "0"),
+    ("osd_delete_sleep_ssd", "1"),
     ("flashstore_scrub_slice_bytes", "1048576"),
     // deep-scrub reformat engines per pool when the pool option `deep_scrub_reformat` is unset (adr 0593-dedup-deep-scrub-reformat):
     // `<pool id>=<engine list>` entries separated by `|`, e.g. `3=collect_csum,recompress|5=defragment`
     ("flashstore_deep_scrub_reformat", ""),
-    // content digest of dedup info records: md5 (fork-compatible) or sha256
-    ("flashstore_dedup_digest", "md5"),
     // dedup info collection records objects whose bytes are all zero too (false: such objects get no record)
     ("flashstore_dedup_zero_objects", "false"),
+    // a primary that writes a whole object (WRITEFULL, or create + one write of [0, size)) to a pool that collects
+    // (`collect_csum`), or pulls one complete, copies its bytes into a memory budget and queues it; a core with spare
+    // capacity hashes the copies later and records them (doc/spec/dedup-collection.md 13): best effort, a copy that does
+    // not fit the budget is dropped and the next deep scrub records the object. Changeable at runtime
+    ("flashstore_dedup_write_records", "true"),
+    // Per-core client quiet period in us (0: QoS alone) and hash slice size in KiB. Changeable at runtime.
+    ("flashstore_dedup_write_records_quiet_us", "1000"),
+    ("flashstore_dedup_write_records_slice_kib", "32"),
+    // Optional written-cache ceiling in bytes across the OSD. Empty uses one quarter of each shard's current
+    // data-cache capacity. Changeable at runtime.
+    ("flashstore_dedup_write_records_budget", ""),
     // LSM range deletion: a resident candidate upper bound below this selects point tombstones.
     // Changeable at runtime; zero preserves native range tombstones without estimating.
     ("flashstore_omap_delete_range_threshold", "0"),
@@ -298,9 +346,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("flashstore_rocksdb_write_buffer_number", "2"),
     ("flashstore_rocksdb_l0_slowdown_trigger", "0"),
     ("flashstore_rocksdb_l0_stop_trigger", "0"),
+    // adr 0747: false = the native WAL is the only log (RocksDB batches skip its WAL); true = also a synced RocksDB WAL.
+    ("flashstore_rocksdb_wal", "false"),
+    ("flashstore_olsm_debt_stall", "true"),
+    ("flashstore_olsm_debt_soft", "16"),
+    ("flashstore_olsm_debt_hard", "32"),
+    ("flashstore_olsm_debt_resume", "12"),
+    ("flashstore_olsm_debt_max_delay_ms", "250"),
     ("flashstore_omap_scan_prefetch", "true"),
     // Adapt from one chunk up to flashstore_omap_scan_prefetch_max_chunks, with scan prefetch enabled.
     ("flashstore_omap_scan_prefetch_adaptive", "true"),
+    ("flashstore_olsm_tombstone_cleanup", "true"),
+    ("flashstore_olsm_read_consolidation", "true"),
     ("flashstore_omap_scan_prefetch_max_chunks", "16"),
     // External backing only; persistent format, never a runtime engine switch.
     ("flashstore_store_splinterdb_dir", ""),
@@ -319,16 +376,36 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("flashstore_store_splinterdb_defer_log_writeback", "false"),
     // Startup window per active run, 1..=16; shared memory and device admission remain bounded.
     ("flashstore_omap_scan_prefetch_chunks", "1"),
+    // dedup info collection records objects of at least this many bytes (smaller ones: record overhead and the linked
+    // read's extra hop outweigh the saving; data up to the inline threshold is never worth linking)
+    ("flashstore_dedup_min_object_size", "4096"),
     // serve the dedup listing request (MOSDDedupList 137, feature bit 51 in MOSDBoot) and set the PG deep scrub start
-    // stamp (pg_history_t v12 / pg_stat_t v32, adr 0628-pg-history-v12), croit fork wire formats; off = upstream v21.2.0
-    // wire only. A croit fork build <= 21.1.x writes the start stamp as pg_history_t v11: unsupported against 21.2.0
+    // stamp (pg_history_t v12 / pg_stat_t v32, adr 0628-pg-history-v12), upstream reference wire formats; off = upstream v21.2.0
+    // wire only. A upstream reference build <= 21.1.x writes the start stamp as pg_history_t v11: unsupported against 21.2.0
     ("flashstore_dedup_list", "false"),
     // CPU budget of one core's part of a dedup listing request (ms); the reply is partial past it (protocol-allowed)
     ("flashstore_dedup_list_slice_ms", "5"),
+    // Per-core synchronous listing work budget shared by all clients; 100 disables pacing.
+    ("flashstore_dedup_list_duty_pct", "10"),
+    // Maximum examined records per core and returned records per reply, independent of client batch.
+    ("flashstore_dedup_list_max_entries", "64"),
     // max seconds of one dedup listing request / `bluestore dedup list` per core (0 = unlimited; fork option)
     ("osd_dedup_list_max_duration", "1"),
+    // dedup linking (adr 0774-dedup-linking): serve the source calls MOSDDedupProbe / Convert / Resolve from OSD peers and
+    // advertise feature bit 55 (+57) in MOSDBoot; off = no linking message is served, no link is made
+    ("flashstore_dedup_link", "false"),
+    // dedup linking of sources in optimized EC pools (adr 0777-ec-dedup-source-linking; needs `flashstore_dedup_link`):
+    // advertise feature bit 54 (+57) in MOSDBoot, admit EC user pools in DEDUP, link EC sources
+    ("flashstore_dedup_ec_link", "false"),
+    // dedup linking, master side: link keys one master holds at most (count of active + pending links; 0 = no cap)
+    ("flashstore_dedup_link_max", "1000000"),
+    // dedup tier mapping fallback for pools without pool option `dedup_tier` (key 20): `<user pool id>=<tier pool id>`
+    // entries separated by `|`, the last entry of a pool wins (adr 0774-dedup-linking)
+    ("flashstore_dedup_tier", ""),
     // PG deletion progress log period
     ("flashstore_delete_log_s", "10"),
+    // PG deletion on an idle core with a calm store runs beyond the best-effort limit (adr 0524 am. 8)
+    ("flashstore_delete_idle_fast", "true"),
     ("flashstore_trace_sample", "0"),
     ("flashstore_trace_ring", "16384"),
     ("flashstore_obj_cache", "true"),
@@ -339,15 +416,20 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("flashstore_store_shared_clone", "true"),
     ("osd_snap_trim_sleep", "0"),
     ("osd_snap_trim_sleep_ssd", "0"),
+    // the OSD-wide Trim slot budget: the daemon replaces the default with this OSD's PG cores at start
+    // (`ConfigDb::set_trim_defaults`, adr 0031 am. 13); 2 is classic's bound for a spinning-disk OSD
     ("osd_max_trimming_pgs", "2"),
     ("osd_snap_trim_priority", "5"),
     ("osd_snap_trim_cost", "1048576"),
-    ("osd_pg_max_concurrent_snap_trims", "2"),
+    // steps (clones) per trim round: 8 for all-flash (see TRIM_CONCURRENT_DEFAULT), classic's 2 is a spinning-disk value
+    ("osd_pg_max_concurrent_snap_trims", "8"),
     ("osd_max_pg_per_osd_hard_ratio", "3"),
     // reports what the daemon does (doc/compat/ceph-21.2.0.md): object info never carries a whole-object data digest,
     // the store checksums every block (spec client-ops.md 7.4 D1); classic default false
     ("osd_skip_data_digest", "true"),
     ("osd_backoff_on_unfound", "true"),
+    // the primary gives unfound objects up on its own once no source is left (spec unfound-lost.md 5); stock default off
+    ("osd_auto_mark_unfound_lost", "false"),
     ("osd_default_notify_timeout", "30"),
     ("osd_command_max_records", "256"),
     ("osd_data", "/var/lib/ceph/osd/$cluster-$id"),
@@ -366,6 +448,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("ms_dispatch_throttle_bytes", "104857600"),
     ("ms_crc_data", "true"),
     ("ms_crc_header", "true"),
+    // msgr2 on-wire compression (spec msgr2-compression.md 2): stock names and defaults. `none` advertises nothing, so
+    // an existing cluster is unchanged; `force` compresses OSD-to-OSD frames at or above the min size.
+    ("ms_osd_compress_mode", "none"),
+    ("ms_osd_compress_min_size", "1024"),
+    ("ms_osd_compression_algorithm", "snappy"),
+    ("ms_compress_secure", "false"),
     ("ms_async_op_threads", "3"),
     // stderr -> journald first; file logging is opt-in (doc/compat/ceph-21.2.0.md, spec ops-observability 6.9)
     ("log_to_stderr", "true"),
@@ -387,6 +475,11 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("pid_file", ""),
 ];
 
+/// Steps (clones) a trim round submits per PG (`osd_pg_max_concurrent_snap_trims`): the all-flash default (adr 0037
+/// am. 4). Classic's 2 bounds a spinning-disk OSD; the per-PG bound here is depth / repop RTT, so 8 lifts it 4x at
+/// the benchmark ceiling of 8 cores per OSD while the per-PG in-flight state stays small.
+pub const TRIM_CONCURRENT_DEFAULT: u64 = 8;
+
 /// The layered config.
 #[derive(Clone, Debug)]
 pub struct ConfigDb {
@@ -395,6 +488,10 @@ pub struct ConfigDb {
     ignored_mon: BTreeMap<String, String>,
     /// Bumped on every change of the effective set; the mgr client sends `config_bl` only when it moved.
     version: u64,
+    /// [`Self::mclock_running`] of `version`: one `osd_op_queue` lookup per version, not one per option read.
+    mclock: std::cell::Cell<Option<(u64, bool)>>,
+    /// `osd_op_queue` (mclock?) and `osd_op_queue_cut_off` as the daemon latched them ([`Self::latch_op_queue`]).
+    op_queue_latch: Option<(bool, u32)>,
 }
 
 impl Default for ConfigDb {
@@ -403,6 +500,8 @@ impl Default for ConfigDb {
             layers: BTreeMap::new(),
             ignored_mon: BTreeMap::new(),
             version: 0,
+            mclock: std::cell::Cell::new(None),
+            op_queue_latch: None,
         };
         for (k, v) in DEFAULTS {
             // every default is a valid value (test `defaults_are_valid_values`)
@@ -433,9 +532,10 @@ pub(crate) const RECOVERY_QOS_OBS_KEYS: [&str; 6] = [
     "osd_mclock_override_recovery_settings",
 ];
 
-/// Recovery/backfill sleep options. A running mclock scheduler overwrites all of them with 0 in memory, so `config
-/// get/show` reports 0 even for a value set in the config db (spec peering.md 13.1).
-pub const RECOVERY_SLEEP_KEYS: [&str; 8] = [
+/// Sleep options a running mclock scheduler overwrites with 0 in memory (all 17: recovery, degraded recovery, PG
+/// delete, snap trim, scrub), so `config get/show` reports 0 even for a value set in the config db (spec op-qos.md 3.4
+/// rule 3, peering.md 13.1). The QoS shares pace that work instead (adr 0752-op-qos-behaviour).
+pub const MCLOCK_SLEEP_KEYS: [&str; 17] = [
     "osd_recovery_sleep",
     "osd_recovery_sleep_hdd",
     "osd_recovery_sleep_ssd",
@@ -444,47 +544,27 @@ pub const RECOVERY_SLEEP_KEYS: [&str; 8] = [
     "osd_recovery_sleep_degraded_hdd",
     "osd_recovery_sleep_degraded_ssd",
     "osd_recovery_sleep_degraded_hybrid",
+    "osd_delete_sleep",
+    "osd_delete_sleep_hdd",
+    "osd_delete_sleep_ssd",
+    "osd_delete_sleep_hybrid",
+    "osd_snap_trim_sleep",
+    "osd_snap_trim_sleep_hdd",
+    "osd_snap_trim_sleep_ssd",
+    "osd_snap_trim_sleep_hybrid",
+    "osd_scrub_sleep",
 ];
 
-/// Ceph options croit-flashstore-osd shows (`config get/show/diff`) but whose mechanism it does not have, with the
-/// reason. A value other than the default logs one WARNING per value (`ConfigDb::no_effect_warnings`), never silence
-/// (doc/compat/ceph-21.2.0.md, adr 0062 am. 4).
-pub const NO_EFFECT: [(&str, &str); 10] = [
-    (
-        "osd_mclock_profile",
-        "no op scheduler: PG-per-core ownership runs client and recovery events in arrival order; recovery is \
-         bounded by osd_max_backfills, osd_recovery_max_active* and the recovery sleeps (adr 0062)",
-    ),
-    (
-        "osd_op_queue_cut_off",
-        "no op queue: each core runs its PGs' events in arrival order (adr 0006, 0062)",
-    ),
-    (
-        "osd_op_num_shards",
-        "the OSD sizes its cores itself (thread per core, PG per core, adr 0006)",
-    ),
-    (
-        "osd_op_num_threads_per_shard",
-        "the OSD sizes its cores itself (thread per core, PG per core, adr 0006)",
-    ),
-    (
-        "osd_client_op_priority",
-        "no op queue priorities: each core runs its PGs' events in arrival order (adr 0062)",
-    ),
-    (
-        "osd_recovery_max_single_start",
-        "recovery starts are sized by the OSD-wide osd_recovery_max_active op lease (adr 0031 am. 10)",
-    ),
-    (
-        "osd_snap_trim_priority",
-        "no op queue priorities: snap trimming is bounded by osd_max_trimming_pgs, \
-         osd_pg_max_concurrent_snap_trims and osd_snap_trim_sleep (adr 0062)",
-    ),
-    (
-        "osd_snap_trim_cost",
-        "no op queue costs: snap trimming is bounded by osd_max_trimming_pgs, osd_pg_max_concurrent_snap_trims \
-         and osd_snap_trim_sleep (adr 0062)",
-    ),
+/// Ceph options croit-flashstore-osd shows (`config get/show/diff`) but that have no observable behaviour here, with
+/// the reason. A value other than the default logs one daemon-log line per value (`ConfigDb::no_effect_warnings`, no
+/// cluster-log entry), never silence (doc/compat/ceph-21.2.0.md, adr 0062 am. 4, adr 0752-op-qos-behaviour).
+pub const NO_EFFECT: [(&str, &str); 9] = [
+    ("osd_op_num_shards", SHARDS_WHY),
+    ("osd_op_num_shards_hdd", SHARDS_WHY),
+    ("osd_op_num_shards_ssd", SHARDS_WHY),
+    ("osd_op_num_threads_per_shard", SHARDS_WHY),
+    ("osd_op_num_threads_per_shard_hdd", SHARDS_WHY),
+    ("osd_op_num_threads_per_shard_ssd", SHARDS_WHY),
     (
         "ms_crc_header",
         "msgr1 only: msgr2 frames always carry the preamble CRC (classic too), and croit-flashstore-osd speaks \
@@ -495,7 +575,16 @@ pub const NO_EFFECT: [(&str, &str); 10] = [
         "object info never carries a whole-object data digest (the store checksums every block, spec \
          client-ops.md 7.4 D1)",
     ),
+    (
+        "osd_peering_op_priority",
+        "peering events always run first (strict), as classic does under mclock_scheduler; a wpq value below \
+         osd_op_queue_cut_off is not reproduced: a PG's messages are handled in arrival order on its core, a \
+         deferred peering event would reorder them (spec op-qos.md 2.2, adr 0752-op-qos-behaviour)",
+    ),
 ];
+
+const SHARDS_WHY: &str = "parallelism only: the OSD runs one thread per core and owns each PG on one core (adr \
+     0006, 0031); per-PG order is kept as with shards, the QoS shares apply per core (adr 0752-op-qos-behaviour)";
 
 /// What the recovery options mean for this OSD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,7 +605,7 @@ impl ConfigDb {
             && !self.bool("osd_mclock_override_recovery_settings", false)
     }
 
-    /// One WARNING line per [`NO_EFFECT`] option whose effective value is not the default and differs from the value
+    /// One daemon-log line per [`NO_EFFECT`] option whose effective value is not the default and differs from the value
     /// last seen (`seen`, updated): a value set in the local file, the mon config db or at runtime is reported once,
     /// again after it changed or went back to the default and was set again.
     pub fn no_effect_warnings(&self, seen: &mut BTreeMap<String, String>) -> Vec<String> {
@@ -533,12 +622,113 @@ impl ConfigDb {
             }
             if v != default {
                 out.push(format!(
-                    "WARNING config: {k} = {v} has no effect on croit-flashstore-osd: {why}"
+                    "config: {k} = {v} has no effect on croit-flashstore-osd: {why}"
                 ));
             }
             seen.insert(k.to_owned(), v.to_owned());
         }
         out
+    }
+
+    /// `osd_op_queue` as the daemon latches it at start: the mclock scheduler? `debug_random` takes `coin` (classic: a
+    /// coin per start, spec op-qos.md 1.1 rule 2).
+    pub fn op_queue_mclock(&self, coin: bool) -> bool {
+        match self.get("osd_op_queue") {
+            Some("wpq") => false,
+            Some("debug_random") => coin,
+            _ => true,
+        }
+    }
+
+    /// The scheduler and cut-off the daemon runs: the latched pair once [`Self::latch_op_queue`] ran, before that the
+    /// current values. `coin`: the process's draw for `debug_random`.
+    pub fn op_queue(&self, coin: bool) -> (bool, u32) {
+        self.op_queue_latch
+            .unwrap_or_else(|| (self.op_queue_mclock(coin), self.op_queue_cut_off(coin)))
+    }
+
+    /// Fix `osd_op_queue` and `osd_op_queue_cut_off` for the life of the process (startup options, spec op-qos.md 1.1
+    /// rule 1): once, when the complete startup configuration (local and mon config db) is known. The latch travels
+    /// with the config to the other cores.
+    pub fn latch_op_queue(&mut self, coin: bool) {
+        if self.op_queue_latch.is_none() {
+            self.op_queue_latch = Some((self.op_queue_mclock(coin), self.op_queue_cut_off(coin)));
+        }
+    }
+
+    /// `osd_op_queue_cut_off` as a priority (`low` 64, `high` 196, `debug_random` = `coin`; spec op-qos.md 1.2).
+    pub fn op_queue_cut_off(&self, coin: bool) -> u32 {
+        match self.get("osd_op_queue_cut_off") {
+            Some("low") => peering::qos::CUT_OFF_LOW,
+            Some("debug_random") if coin => peering::qos::CUT_OFF_LOW,
+            _ => peering::qos::CUT_OFF_HIGH,
+        }
+    }
+
+    /// What one core's QoS scheduler applies (spec op-qos.md 2-4, adr 0752-op-qos-behaviour): the profile's classes
+    /// (`custom` = the `osd_mclock_scheduler_*` options) over this core's share of the all-flash bandwidth capacity, the
+    /// cost floor bandwidth / IOPS capacity, the wpq priorities and costs. `mclock` / `cut_off`: latched at start.
+    pub fn qos_cfg(&self, mclock: bool, cut_off: u32, cores: usize) -> peering::qos::QosCfg {
+        use peering::qos::{Profile, QosCfg};
+        let bw = self
+            .u64(
+                "osd_mclock_max_sequential_bandwidth_ssd",
+                peering::qos::DEFAULT_BANDWIDTH,
+            )
+            .max(1) as f64;
+        let iops = self
+            .f64(
+                "osd_mclock_max_capacity_iops_ssd",
+                peering::qos::DEFAULT_IOPS,
+            )
+            .max(1.0);
+        // the schema refuses any other value (`optval`): `balanced` is never a silent fallback
+        let profile = Profile::parse(self.get("osd_mclock_profile").unwrap_or("balanced"))
+            .unwrap_or(Profile::Balanced);
+        let class = |c: &str| {
+            let k = |x: &str| format!("osd_mclock_scheduler_{c}_{x}");
+            (
+                self.f64(&k("res"), 0.0).clamp(0.0, 1.0),
+                self.u64(&k("wgt"), 1),
+                self.f64(&k("lim"), 0.0).clamp(0.0, 1.0),
+            )
+        };
+        let custom = [
+            class("client"),
+            class("background_recovery"),
+            class("background_best_effort"),
+        ];
+        let prio = |k: &str| self.u64(k, 5).min(u64::from(u32::MAX)) as u32;
+        QosCfg {
+            mclock,
+            class: QosCfg::mclock_classes(profile, custom, bw / cores.max(1) as f64),
+            min_cost: (bw / iops) as u64,
+            cut_off,
+            single_start: self.u64("osd_recovery_max_single_start", 1) as usize,
+            wpq: [
+                (
+                    prio("osd_recovery_priority"),
+                    self.u64("osd_recovery_cost", 20 << 20),
+                ),
+                (
+                    prio("osd_snap_trim_priority"),
+                    self.u64("osd_snap_trim_cost", 1 << 20),
+                ),
+                (
+                    prio("osd_scrub_priority"),
+                    self.u64("osd_scrub_cost", 50 << 20),
+                ),
+                (
+                    prio("osd_pg_delete_priority"),
+                    self.u64("osd_pg_delete_cost", 1 << 20),
+                ),
+            ],
+            scrub_event_cost: self.u64("osd_scrub_event_cost", 4096),
+            pg_delete_cost: self.u64("osd_pg_delete_cost", 1 << 20),
+            client_op_priority: self
+                .u64("osd_client_op_priority", 63)
+                .min(u64::from(u32::MAX)) as u32,
+        }
     }
 
     /// Effective value of a [`RECOVERY_QOS_KEYS`] option: gated, only the local file / command line (what the daemon was
@@ -593,10 +783,23 @@ impl ConfigDb {
     /// Ceph option (`osd_objectstore` = the store name this OSD reports, which the pinned schema's enum does not list).
     pub fn set_default_unchecked(&mut self, key: &str, val: &str) {
         self.layers
-            .entry(norm(key))
+            .entry(norm(key).into_owned())
             .or_default()
             .insert(Level::Default as u8, val.to_owned());
         self.version += 1;
+    }
+
+    /// The OSD's trim concurrency as *defaults* (adr 0031 am. 13, adr 0037 am. 4): `osd_max_trimming_pgs` = the PG
+    /// cores the OSD runs with ([`crate::xcore::CoreSpec::n`], the count the QoS splits its capacity over), so one
+    /// trimming PG per core instead of classic's 2-per-spinning-disk-OSD, and `osd_pg_max_concurrent_snap_trims` =
+    /// [`TRIM_CONCURRENT_DEFAULT`]. Only the default layer is replaced: an operator setting at any level (file, env,
+    /// command line, mon, runtime override) wins, and `config get` shows the derived value otherwise.
+    pub fn set_trim_defaults(&mut self, cores: usize) {
+        self.set_default_unchecked("osd_max_trimming_pgs", &cores.max(1).to_string());
+        self.set_default_unchecked(
+            "osd_pg_max_concurrent_snap_trims",
+            &TRIM_CONCURRENT_DEFAULT.to_string(),
+        );
     }
 
     /// Set `key` at `level` to the normalized `val` (spec osd-lifecycle.md 2.9). An invalid value of a Ceph option is
@@ -610,18 +813,10 @@ impl ConfigDb {
     /// spec osd-lifecycle.md 9.1).
     pub fn set_reason(&mut self, level: Level, key: &str, val: &str) -> Result<(), String> {
         let k = norm(key);
-        let mut v = crate::optval::normalize(&k, val)?;
-        if k == "flashstore_omap_delete_range_threshold" {
-            // The store accepts the full u64 domain; reject before mutating any config layer.
-            v = v
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| e.to_string())?
-                .to_string();
-        }
+        let v = crate::optval::normalize(&k, val)?;
         if self
             .layers
-            .entry(k.clone())
+            .entry(k.into_owned())
             .or_default()
             .insert(level as u8, v.clone())
             != Some(v)
@@ -633,7 +828,7 @@ impl ConfigDb {
 
     /// Remove the value at `level` (e.g. `config unset`).
     pub fn unset(&mut self, level: Level, key: &str) {
-        if let Some(l) = self.layers.get_mut(&norm(key))
+        if let Some(l) = self.layers.get_mut(norm(key).as_ref())
             && l.remove(&(level as u8)).is_some()
         {
             self.version += 1;
@@ -643,13 +838,39 @@ impl ConfigDb {
     /// Replace the complete MON level with `m` (options absent now revert, spec 2.7). Returns the errors of the values
     /// it ignored (invalid, spec 2.9).
     pub fn apply_mon(&mut self, m: &BTreeMap<String, String>) -> Vec<String> {
+        let previous = self.clone();
         for l in self.layers.values_mut() {
             l.remove(&(Level::Mon as u8));
         }
-        let errs: Vec<String> = m
+        let mut invalid_debt = false;
+        let mut errs: Vec<String> = m
             .iter()
-            .filter_map(|(k, v)| self.set(Level::Mon, k, v).err())
+            .filter_map(|(k, v)| {
+                let error = self.set(Level::Mon, k, v).err();
+                invalid_debt |= error.is_some() && norm(k).starts_with("flashstore_olsm_debt_");
+                error
+            })
             .collect();
+        let debt = store_debt_config(self).and_then(|cfg| {
+            if cfg.enabled && invalid_debt {
+                Err("invalid OMAP debt monitor update".to_owned())
+            } else {
+                Ok(cfg)
+            }
+        });
+        if let Err(error) = debt {
+            // Only the debt tuple is atomic. The rest of this complete snapshot,
+            // including removals, must still take effect.
+            self.layers
+                .retain(|k, _| !k.starts_with("flashstore_olsm_debt_"));
+            self.layers.extend(
+                previous
+                    .layers
+                    .into_iter()
+                    .filter(|(k, _)| k.starts_with("flashstore_olsm_debt_")),
+            );
+            errs.push(error);
+        }
         // spec 2.7: a mon value a higher-priority local source overrides is reported to the mgr as ignored
         self.ignored_mon = m
             .iter()
@@ -677,23 +898,31 @@ impl ConfigDb {
     /// Effective value and the level it comes from.
     pub fn get_with_level(&self, key: &str) -> Option<(u8, &str)> {
         self.layers
-            .get(&norm(key))
+            .get(norm(key).as_ref())
             .and_then(|l| l.iter().next_back())
             .map(|(lv, v)| (*lv, v.as_str()))
     }
 
     /// Effective value.
     pub fn get(&self, key: &str) -> Option<&str> {
-        // a running mclock scheduler zeroes the recovery/backfill sleeps in memory (spec peering.md 13.1)
-        if self.mclock_running() && is_recovery_sleep(key) {
+        // a running mclock scheduler zeroes the 17 sleeps in memory (spec op-qos.md 3.4 rule 3)
+        if self.mclock_running() && is_mclock_sleep(key) {
             return Some("0");
         }
         self.get_with_level(key).map(|x| x.1)
     }
 
-    /// The mclock scheduler is the effective `osd_op_queue` (its QoS defaults own the recovery pacing).
+    /// The mclock scheduler is the effective `osd_op_queue` (its QoS defaults own the recovery pacing). Computed once
+    /// per [`Self::version`]: `get` runs on the op paths, the layers only change with that counter.
     fn mclock_running(&self) -> bool {
-        self.get_with_level("osd_op_queue").map(|x| x.1) == Some("mclock_scheduler")
+        if let Some((v, on)) = self.mclock.get()
+            && v == self.version
+        {
+            return on;
+        }
+        let on = self.get_with_level("osd_op_queue").map(|x| x.1) == Some("mclock_scheduler");
+        self.mclock.set(Some((self.version, on)));
+        on
     }
 
     /// Effective value as f64 (`default` if unset/unparsable).
@@ -710,12 +939,24 @@ impl ConfigDb {
 
     /// Effective boolean (`true/1/yes/on`).
     pub fn bool(&self, key: &str, default: bool) -> bool {
-        match self.get(key).map(str::trim) {
-            Some(v) => ["true", "1", "yes", "on"]
-                .iter()
-                .any(|t| v.eq_ignore_ascii_case(t)),
-            None => default,
-        }
+        self.get(key).map_or(default, is_true)
+    }
+
+    /// `ms_osd_compress_mode` / `ms_osd_compress_min_size` / `ms_osd_compression_algorithm` / `ms_compress_secure`
+    /// (spec `msgr2-compression.md` 2): the messenger compression policy of this daemon's OSD-to-OSD links, plus one
+    /// warning per algorithm name that is unknown or not implemented.
+    pub fn msgr_compress(&self) -> (msgr2::compress::Options, Vec<String>) {
+        let (algorithms, warnings) = msgr2::compress::Options::parse_algorithms(
+            self.get("ms_osd_compression_algorithm").unwrap_or("snappy"),
+        );
+        let options = msgr2::compress::Options {
+            mode: msgr2::compress::Mode::parse(self.get("ms_osd_compress_mode").unwrap_or("none")),
+            min_size: usize::try_from(self.u64("ms_osd_compress_min_size", 1024))
+                .unwrap_or(usize::MAX),
+            algorithms,
+            secure: self.bool("ms_compress_secure", false),
+        };
+        (options, warnings)
     }
 
     /// All effective values.
@@ -725,7 +966,7 @@ impl ConfigDb {
             .iter()
             .filter_map(|(k, l)| {
                 l.iter().next_back().map(|(_, v)| {
-                    let v = if zero && is_recovery_sleep(k) {
+                    let v = if zero && is_mclock_sleep(k) {
                         "0".to_owned()
                     } else {
                         v.clone()
@@ -754,6 +995,15 @@ impl ConfigDb {
 /// `osd_failsafe_full_ratio`, spec osd-lifecycle.md 4.4).
 pub fn ratio_or_percent(v: f64) -> f64 {
     if v > 1.0 { v / 100.0 } else { v }
+}
+
+/// A boolean option's text: `true/1/yes/on` in any letter case. [`ConfigDb::bool`] for one value already in hand (e.g.
+/// from the local config, where a caller has no [`ConfigDb`]).
+pub fn is_true(v: &str) -> bool {
+    let v = v.trim();
+    ["true", "1", "yes", "on"]
+        .iter()
+        .any(|t| v.eq_ignore_ascii_case(t))
 }
 
 /// A numeric option value (a float is truncated).
@@ -836,14 +1086,20 @@ pub fn injectargs(toks: &[String]) -> (Vec<(String, String)>, Vec<String>) {
                 }
             },
         };
-        set.push((name, val));
+        set.push((name.into_owned(), val));
     }
     (set, bad)
 }
 
-/// Option names accept spaces/dashes as underscores.
-pub(crate) fn norm(k: &str) -> String {
-    k.trim().replace([' ', '-'], "_")
+/// Option names accept spaces/dashes as underscores. Borrows the key when it has neither (every internal call site):
+/// `get` runs on the op paths and must not allocate.
+pub(crate) fn norm(k: &str) -> std::borrow::Cow<'_, str> {
+    let k = k.trim();
+    if k.contains([' ', '-']) {
+        k.replace([' ', '-'], "_").into()
+    } else {
+        k.into()
+    }
 }
 
 /// The normalized text of `val` for option `key` (spec osd-lifecycle.md 2.9), or the reason it is invalid.
@@ -851,15 +1107,16 @@ pub fn normalized(key: &str, val: &str) -> Result<String, String> {
     crate::optval::normalize(&norm(key), val)
 }
 
-/// A recovery/backfill sleep option the mclock scheduler zeroes in memory.
-fn is_recovery_sleep(k: &str) -> bool {
-    RECOVERY_SLEEP_KEYS.contains(&norm(k).as_str())
+/// A sleep option the mclock scheduler zeroes in memory ([`MCLOCK_SLEEP_KEYS`]).
+fn is_mclock_sleep(k: &str) -> bool {
+    MCLOCK_SLEEP_KEYS.contains(&norm(k).as_ref())
 }
 
 /// Ceph options the daemon interprets itself: `croit-flashstore-osd run` forwards them as `--set k=v` (the local config).
 pub fn forwarded(k: &str) -> bool {
     k.starts_with("debug_")
         || k.starts_with("log_")
+        || k.starts_with("err_to_") // error-output thresholds of the same sinks (`log_to_*`)
         || k.starts_with("osd_op_")
         || k.starts_with("flashstore_") // every croit-flashstore-osd option: `config get/show` answer the effective startup value
         || matches!(
@@ -874,7 +1131,14 @@ pub fn forwarded(k: &str) -> bool {
             k,
             "ms_bind_port_min" | "ms_bind_port_max" | "ms_bind_retry_count" | "ms_bind_retry_delay"
         ) // listener port search (osd::portsel), read before the OSD boots
-        || matches!(k, "osd_memory_target" | "osd_memory_base" | "osd_memory_cache_min") // envelope, sized before mount
+        || matches!(
+            k,
+            "osd_memory_target"
+                | "osd_memory_base"
+                | "osd_memory_cache_min"
+                | "osd_memory_target_autotune"
+                | "osd_memory_target_cgroup_limit_ratio"
+        ) // envelope, sized before mount
         || matches!(
             k,
             "admin_socket"
@@ -903,18 +1167,36 @@ pub enum KeyClass {
     /// Some consumer reads it: `flashstore_*` (daemon flag or store tunable), `mon_host`, `cluster`, the forwarded
     /// options, the store memory budget, the core's [`DEFAULTS`] table.
     Read,
-    /// A valid option of the pinned Ceph version that croit-flashstore-osd does not use (accepted, reported).
-    Ignored,
+    /// A valid option of the pinned Ceph version that no consumer reads: accepted, and reported with its audited class
+    /// and reason ([`crate::optclass`]) — never silently ignored.
+    Unused,
+    /// A `flashstore_*` name no table declares: stored as given (spec osd-lifecycle.md 2.9: options without schema are
+    /// stored, the consumer parses) and reported once at start (`WARNING CONFIG <name>=<value> is unknown`,
+    /// [`crate::optclass`]), never refused.
+    Stored,
     /// Not a Ceph option and not `flashstore_*`.
     Unknown,
+}
+
+/// `key` is an option of the core's [`DEFAULTS`] table: read from the local config, never a daemon flag.
+pub fn is_local_option(key: &str) -> bool {
+    let k = norm(key);
+    DEFAULTS.iter().any(|(d, _)| *d == k.as_ref())
 }
 
 /// Classify `key` (any spelling of `_` / `-` / space).
 pub fn classify(key: &str) -> KeyClass {
     let k = norm(key);
-    let k = k.as_str();
-    if k.starts_with("flashstore_")
-        || forwarded(k)
+    let k = k.as_ref();
+    // an own option: read when it is declared, else stored as given and reported (spec osd-lifecycle.md 2.9)
+    if k.starts_with("flashstore_") {
+        return if crate::optval::declared_own(k) {
+            KeyClass::Read
+        } else {
+            KeyClass::Stored
+        };
+    }
+    if forwarded(k)
         || matches!(
             k,
             "mon_host"
@@ -922,12 +1204,13 @@ pub fn classify(key: &str) -> KeyClass {
                 | "osd_memory_target"
                 | "osd_memory_base"
                 | "osd_memory_cache_min"
+                | "clog_to_syslog_facility" // the daemon-log syslog facility (stock's only syslog facility option)
         )
-        || DEFAULTS.iter().any(|(d, _)| *d == k)
+        || is_local_option(k)
     {
         KeyClass::Read
     } else if crate::optval::schema(k).is_some() {
-        KeyClass::Ignored
+        KeyClass::Unused
     } else {
         KeyClass::Unknown
     }
@@ -939,8 +1222,65 @@ pub fn known_name_exact(name: &str) -> bool {
     name == norm(name) && classify(name) != KeyClass::Unknown
 }
 
+pub(crate) fn debt_stall_bool(value: &str) -> Result<bool, String> {
+    match value {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err("invalid flashstore_olsm_debt_stall".into()),
+    }
+}
+
+pub(crate) fn store_debt_config(c: &ConfigDb) -> Result<store::debt::Config, String> {
+    let number = |key, default: &str| {
+        c.get(key)
+            .unwrap_or(default)
+            .parse::<u64>()
+            .map_err(|_| format!("invalid {key}"))
+    };
+    let enabled = debt_stall_bool(c.get("flashstore_olsm_debt_stall").unwrap_or("true"))?;
+    let cfg = store::debt::Config {
+        enabled,
+        resume: number("flashstore_olsm_debt_resume", "12")? as usize,
+        soft: number("flashstore_olsm_debt_soft", "16")? as usize,
+        hard: number("flashstore_olsm_debt_hard", "32")? as usize,
+        max_delay_ms: number("flashstore_olsm_debt_max_delay_ms", "250")?,
+    };
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_monitor_debt_preserves_only_debt_tuple() {
+        let mut c = super::ConfigDb::default();
+        let snapshot = |soft: &str, backfills: &str| {
+            std::collections::BTreeMap::from([
+                ("flashstore_olsm_debt_soft".into(), soft.into()),
+                ("osd_max_backfills".into(), backfills.into()),
+            ])
+        };
+        assert!(c.apply_mon(&snapshot("20", "2")).is_empty());
+        for invalid in ["40", "bad"] {
+            assert!(!c.apply_mon(&snapshot(invalid, "3")).is_empty());
+            assert_eq!(super::store_debt_config(&c).unwrap().soft, 20);
+            assert_eq!(c.get("osd_max_backfills"), Some("3"));
+        }
+        let invalid_without_backfills =
+            std::collections::BTreeMap::from([("flashstore_olsm_debt_soft".into(), "40".into())]);
+        assert!(!c.apply_mon(&invalid_without_backfills).is_empty());
+        assert_eq!(super::store_debt_config(&c).unwrap().soft, 20);
+        assert_eq!(
+            c.get("osd_max_backfills"),
+            super::ConfigDb::default().get("osd_max_backfills")
+        );
+        assert!(c.apply_mon(&snapshot("24", "4")).is_empty());
+        assert_eq!(super::store_debt_config(&c).unwrap().soft, 24);
+        assert_eq!(c.get("osd_max_backfills"), Some("4"));
+        assert!(c.apply_mon(&Default::default()).is_empty());
+        assert_eq!(super::store_debt_config(&c).unwrap().soft, 16);
+    }
+
     /// Every default of the core's table equals the pinned v21.2.0 default (as `config get` normalizes both), except
     /// the deliberate deviations doc/compat/ceph-21.2.0.md lists: a stale default (NT-config-05: `mon_max_pg_per_osd`
     /// 250 vs 500) fails here.
@@ -950,7 +1290,7 @@ mod tests {
         const DELIBERATE: &[&str] = &[
             "ms_bind_msgr1",
             "bluestore_compression_min_blob_size_ssd",
-            "osd_delete_sleep_ssd",
+            "osd_pg_max_concurrent_snap_trims",
             "osd_skip_data_digest",
             "osd_journal",
             "log_to_stderr",
@@ -1000,6 +1340,44 @@ mod tests {
     }
 
     use super::*;
+
+    /// Own option validation (spec osd-lifecycle.md 2.9, item 8): an own option no table declares is stored as given
+    /// and classified `Stored` (reported at start, never refused); an invalid value of a declared own option is refused
+    /// with its range and the option keeps the value it had.
+    #[test]
+    fn own_options_are_stored_unless_declared_and_declared_ranges_are_kept() {
+        use super::{ConfigDb, Level};
+        let mut c = ConfigDb::default();
+        // a mistyped own option: stored as given, never an error
+        assert_eq!(classify("flashstore_sed_unlock_wate"), KeyClass::Stored);
+        c.set(Level::File, "flashstore_sed_unlock_wate", "30")
+            .unwrap();
+        assert_eq!(c.get("flashstore_sed_unlock_wate"), Some("30"));
+        // a declared own option with a declared range: the range is in the message, nothing is replaced
+        c.set(Level::File, "flashstore_port_base", "7000").unwrap();
+        let version = c.version();
+        let e = c.set(Level::File, "flashstore_port_base", "0").unwrap_err();
+        assert!(e.contains("below minimum 1"), "{e}");
+        assert_eq!(c.get("flashstore_port_base"), Some("7000"));
+        assert_eq!(c.version(), version, "a refused value publishes nothing");
+        // plain whole numbers only: Ceph's `uint` unit letters are not this option's grammar
+        let e = c
+            .set(Level::File, "flashstore_port_base", "7K")
+            .unwrap_err();
+        assert!(e.contains("unsigned whole number"), "{e}");
+        assert_eq!(c.get("flashstore_port_base"), Some("7000"));
+        c.set(Level::File, "flashstore_port_base", "8000").unwrap();
+        assert_eq!(c.get("flashstore_port_base"), Some("8000"), "in range");
+        let e = c
+            .set(Level::File, "flashstore_knet_store_park", "91")
+            .unwrap_err();
+        assert!(e.contains("exceeds maximum 90"), "{e}");
+        assert_eq!(
+            c.get("flashstore_knet_store_park"),
+            None,
+            "a refused value never creates the setting"
+        );
+    }
 
     /// Recovery limits (spec replication.md 7.5): the defaults are 1 backfill and the `_ssd` 10 ops (all-flash); with
     /// mclock and no override only the local file counts, with the override (or another scheduler) every level does;
@@ -1074,21 +1452,47 @@ mod tests {
         assert_eq!(c.recovery_limits().recovery_max_active, 5);
     }
 
-    /// PG-L4: a running mclock scheduler zeroes the eight recovery/backfill sleep options in memory (`config get/show`
-    /// report 0); with another scheduler the configured values take effect, `_sleep` wins non-zero and degraded needs
-    /// a value > 0 (spec peering.md 13.1).
+    /// `osd_op_queue` / `osd_op_queue_cut_off` are startup options (spec op-qos.md 1.1 rule 1): until the daemon
+    /// latches them (after the mon config db arrived) the current values count, a mon value included; afterwards a
+    /// change does not, and the latch travels with a copy of the config (the other cores).
     #[test]
-    fn recovery_sleep_is_zeroed_under_mclock() {
+    fn op_queue_is_latched_after_the_startup_config() {
         let mut c = ConfigDb::default();
-        for k in RECOVERY_SLEEP_KEYS {
+        assert_eq!(c.op_queue(false), (true, peering::qos::CUT_OFF_HIGH));
+        c.set(Level::Mon, "osd_op_queue", "wpq").unwrap();
+        c.set(Level::Mon, "osd_op_queue_cut_off", "low").unwrap();
+        assert_eq!(c.op_queue(false), (false, peering::qos::CUT_OFF_LOW));
+        c.latch_op_queue(false);
+        c.set(Level::Override, "osd_op_queue", "mclock_scheduler")
+            .unwrap();
+        c.set(Level::Override, "osd_op_queue_cut_off", "high")
+            .unwrap();
+        c.latch_op_queue(false);
+        assert_eq!(c.op_queue(false), (false, peering::qos::CUT_OFF_LOW));
+        assert_eq!(c.clone().op_queue(true), (false, peering::qos::CUT_OFF_LOW));
+    }
+
+    /// PG-L4: a running mclock scheduler zeroes all 17 sleep options in memory (`config get/show` report 0, spec
+    /// op-qos.md 3.4 rule 3, s7 item 7); with another scheduler the configured values take effect, `_sleep` wins
+    /// non-zero and degraded needs a value > 0 (spec peering.md 13.1).
+    #[test]
+    fn sleeps_are_zeroed_under_mclock() {
+        let mut c = ConfigDb::default();
+        for k in MCLOCK_SLEEP_KEYS {
             c.set(Level::Override, k, "1.5").unwrap();
         }
+        let mut m = BTreeMap::new();
+        m.insert("osd_snap_trim_sleep".to_owned(), "3".to_owned());
+        c.apply_mon(&m);
         assert_eq!(c.recovery_sleep_ns(), (0, 0));
-        for k in RECOVERY_SLEEP_KEYS {
+        for k in MCLOCK_SLEEP_KEYS {
             assert_eq!(c.get(k), Some("0"), "{k}");
             assert_eq!(c.all()[k], "0", "{k}");
         }
         c.set(Level::Override, "osd_op_queue", "wpq").unwrap();
+        for k in MCLOCK_SLEEP_KEYS {
+            assert_eq!(c.f64(k, 0.0), 1.5, "{k}");
+        }
         assert_eq!(c.recovery_sleep_ns(), (1_500_000_000, 1_500_000_000));
         c.set(Level::Override, "osd_recovery_sleep", "0.25")
             .unwrap();
@@ -1101,6 +1505,67 @@ mod tests {
             (250_000_000, 0),
             "non-zero base wins; a degraded value of 0 falls back to the all-flash variant"
         );
+    }
+
+    /// adr 0037 am. 4: the per-round trim depth is flash-sized (8 steps, min 1 is the schema's), not classic's 2 (a
+    /// spinning-disk OSD). The OSD-wide budget (`osd_max_trimming_pgs`) follows the PG core count instead, adr 0031
+    /// am. 13 (`set_trim_defaults`), tested with the daemon wiring.
+    #[test]
+    fn trim_depth_default_is_flash_sized() {
+        let c = ConfigDb::default();
+        assert_eq!(
+            c.get("osd_pg_max_concurrent_snap_trims"),
+            Some("8"),
+            "the all-flash depth default (benchmark ceiling: 8 cores per OSD)"
+        );
+        // min 1 unchanged: 0 is refused by the schema
+        let mut c = ConfigDb::default();
+        assert!(
+            c.set(Level::Override, "osd_pg_max_concurrent_snap_trims", "0")
+                .is_err(),
+            "the schema keeps the min of 1"
+        );
+    }
+
+    /// adr 0031 am. 13: `osd_max_trimming_pgs` defaults to the OSD's PG cores (`CoreSpec::n`, the count the QoS splits
+    /// its capacity over), one trimming PG per core; an operator setting at any level wins and `config get` shows the
+    /// effective value with its level.
+    #[test]
+    fn trim_budget_default_follows_the_pg_cores() {
+        let cores = |n: usize| {
+            crate::xcore::CoreSpec::new(0, n, n, n as u32)
+                .expect("core spec")
+                .n
+        };
+        let mut c = ConfigDb::default();
+        c.set_trim_defaults(cores(8));
+        assert_eq!(c.get("osd_max_trimming_pgs"), Some("8"));
+        assert_eq!(
+            c.get_with_level("osd_max_trimming_pgs").map(|x| x.0),
+            Some(Level::Default as u8),
+            "config get shows the derived value as the default"
+        );
+        let mut one = ConfigDb::default();
+        one.set_trim_defaults(cores(1));
+        assert_eq!(one.get("osd_max_trimming_pgs"), Some("1"));
+        // an explicit operator setting wins at every level
+        for lv in [
+            Level::File,
+            Level::Env,
+            Level::Cmdline,
+            Level::Mon,
+            Level::Override,
+        ] {
+            let mut c = ConfigDb::default();
+            c.set(lv, "osd_max_trimming_pgs", "3").expect("valid");
+            c.set_trim_defaults(cores(8));
+            assert_eq!(c.get("osd_max_trimming_pgs"), Some("3"), "{lv:?}");
+            assert_eq!(
+                c.get_with_level("osd_max_trimming_pgs").map(|x| x.0),
+                Some(lv as u8),
+                "{lv:?}"
+            );
+        }
     }
 
     #[test]
@@ -1131,6 +1596,10 @@ mod tests {
             c.u64("osd_scrub_max_preemptions", 0),
             u64::from(s.max_preemptions)
         );
+        assert_eq!(
+            c.u64("flashstore_scrub_max_inconsistent_reports", 0),
+            s.max_inconsistent_reports as u64
+        );
         assert_eq!(c.u64("osd_deep_scrub_stride", 0), 4 << 20);
         // osd_deep_scrub_randomize_ratio is accepted but has no effect in v21.2.0
         assert_eq!(c.f64("osd_deep_scrub_randomize_ratio", -1.0), 0.15);
@@ -1151,16 +1620,16 @@ mod tests {
         c.set(Level::File, "osd_op_num_shards", "8").unwrap();
         let mut m = BTreeMap::new();
         m.insert(
-            "osd_mclock_profile".to_owned(),
-            "high_recovery_ops".to_owned(),
+            "osd_op_num_threads_per_shard_ssd".to_owned(),
+            "4".to_owned(),
         );
         c.apply_mon(&m);
         let w = c.no_effect_warnings(&mut seen);
         assert_eq!(w.len(), 2, "{w:?}");
-        assert!(w.iter().all(|l| l.starts_with("WARNING config: ")), "{w:?}");
+        assert!(w.iter().all(|l| l.starts_with("config: ")), "{w:?}");
         assert!(
             w.iter()
-                .any(|l| l.contains("osd_mclock_profile = high_recovery_ops has no effect"))
+                .any(|l| l.contains("osd_op_num_threads_per_shard_ssd = 4 has no effect"))
         );
         assert!(c.no_effect_warnings(&mut seen).is_empty(), "same values");
         c.set(Level::Override, "osd_skip_data_digest", "false")
@@ -1314,10 +1783,10 @@ mod tests {
     #[test]
     fn classify_keys() {
         for k in [
-            "flashstore_port_name",
+            "flashstore_cores",
             "ms_bind_port_min",
             "ms_bind_retry_delay",
-            "flashstore-x",
+            "flashstore-port-base",
             "osd_heartbeat_grace",
             "debug_osd",
             "mon_host",
@@ -1327,8 +1796,14 @@ mod tests {
         ] {
             assert_eq!(classify(k), KeyClass::Read, "{k}");
         }
+        // an own option no table declares: stored as given (spec osd-lifecycle.md 2.9), reported at start, never
+        // refused — `flashstore_port_name` left with the DPDK stack (adr 0682)
+        for k in ["flashstore_port_name", "flashstore_coresz"] {
+            assert_eq!(classify(k), KeyClass::Stored, "{k}");
+            assert!(known_name_exact(k), "{k}");
+        }
         for k in ["rgw_thread_pool_size", "mds-cache-memory-limit"] {
-            assert_eq!(classify(k), KeyClass::Ignored, "{k}");
+            assert_eq!(classify(k), KeyClass::Unused, "{k}");
         }
         assert_eq!(classify("no_such_option"), KeyClass::Unknown);
         // start-time options `croit-flashstore-osd run` must hand from the conf file to the daemon
@@ -1343,6 +1818,48 @@ mod tests {
             "cluster_network_interface",
         ] {
             assert!(forwarded(k), "{k}");
+        }
+    }
+
+    /// The config audit: the cluster-log sink options are real schema options, accepted (never unknown) and
+    /// `not_applicable` with a reason in the audit table; the options the daemon log consumes are read.
+    #[test]
+    fn not_applicable_options_are_schema_options_with_a_reason() {
+        for k in [
+            "clog_to_syslog",
+            "clog_to_syslog_level",
+            "clog_to_graylog",
+            "clog_to_graylog_host",
+            "clog_to_graylog_port",
+            "clog_to_monitors",
+        ] {
+            assert!(
+                crate::optval::schema(k).is_some(),
+                "{k} not a schema option"
+            );
+            assert_eq!(classify(k), KeyClass::Unused, "{k}");
+            let e = crate::optclass::get(k).unwrap_or_else(|| panic!("{k} has no class"));
+            assert_eq!(e.class, crate::optclass::Class::NotApplicable, "{k}");
+            assert!(!e.reason.is_empty(), "{k}");
+        }
+        // the one cluster-log option this daemon reads: the daemon-log syslog facility
+        assert_eq!(classify("clog_to_syslog_facility"), KeyClass::Read);
+        for k in [
+            "log_to_syslog",
+            "log_to_journald",
+            "log_to_graylog",
+            "log_graylog_host",
+            "log_graylog_port",
+            "err_to_syslog",
+            "err_to_journald",
+            "err_to_graylog",
+        ] {
+            assert_eq!(classify(k), KeyClass::Read, "{k}");
+            assert_eq!(
+                crate::optclass::get(k).map(|e| e.class),
+                Some(crate::optclass::Class::Implemented),
+                "{k}"
+            );
         }
     }
 }

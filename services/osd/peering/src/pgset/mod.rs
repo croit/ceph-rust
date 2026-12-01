@@ -10,6 +10,7 @@
 use crate::map::MapHandle;
 use crate::pg::{Pg, St, WriteErr, wait_epoch};
 use crate::primary::WriteReq;
+use crate::recovery::PushAckLedger;
 use crate::scrubp::{ScrubFlags, ScrubGate, SplitMix64, in_scrub_window};
 use crate::split::MergeStatus;
 use crate::store::PgStoreOps;
@@ -20,7 +21,7 @@ use pgwire::{
     PgNotify, QueryType,
 };
 use replwire::ReplMsg;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 /// A slot this core asked the budget owner for ([`PgSet::slot_open`]).
@@ -34,11 +35,35 @@ struct SlotOpen {
     prio: u32,
 }
 
-/// A `scrub_purged_snaps` walk in progress: PGs still to check, the mapper position inside the first one.
+/// A `scrub_purged_snaps` walk in progress: PGs still to check, the mapper position inside the first one, and the store
+/// progress its refused step waits at.
 struct PurgedScan {
     todo: std::collections::VecDeque<SpgT>,
     cursor: Option<Vec<u8>>,
     total: crate::snaptrim::PurgedScrub,
+    /// Store progress at the step's refusal (`None` = a step may run): the walk runs again after the store moved, never
+    /// on a timer (adr 0756 step 10).
+    waits: Option<crate::store::StoreProgress>,
+}
+
+/// A runtime PG load queued as store work (adr 0756 step 13, form R).
+struct PgLoad {
+    /// Why the PG is loaded: a completed guard release serves the PG again.
+    why: LoadWhy,
+    /// Residency lease of the queued load ([`crate::store::PgStoreOps::lease_open`], 0 = none): what a refused run
+    /// loaded stays resident until the load completes, so every wake's run gets one load further.
+    lease: u64,
+}
+
+/// Why a runtime PG load is queued.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LoadWhy {
+    /// A migration imported the PG into this core's store ([`PgSet::adopt`]).
+    Adopt,
+    /// The dedup classic guard no longer holds it (`guard.rs`).
+    GuardRelease,
+    /// A pool this OSD was passive for is served again ([`PgSet::set_ec_enables`]).
+    PoolServed,
 }
 
 /// Withheld creates handed back by [`PgSet::take_resumable_creates`].
@@ -50,8 +75,42 @@ pub struct ResumeCreates {
     pub peer: Vec<PgT>,
 }
 
+/// What this core parks while its map is behind (the map re-ask, `flashstore_map_reask_s`, adr 0022 am. 3): the count
+/// and newest epoch of parked messages, creates, scrub commands and (reported by the OSD layer) client ops, how long
+/// the oldest has been parked, and the map request latch. Sampled by the OSD per tick and status request; never built
+/// on the message path.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MapWait {
+    /// Newest epoch a parked message, mon create or scrub command is stamped with (0 = nothing parked): the epoch
+    /// the wait is known to reach at least.
+    pub newest_parked: u32,
+    /// Peering messages parked for a map epoch this core does not have ([`PgSet::route`], `waiting_map`).
+    pub parked_msgs: u32,
+    /// Mon creates (MOSDPGCreate2) parked for a map epoch this core does not have (`waiting_create`).
+    pub parked_creates: u32,
+    /// Scrub commands (MOSDScrub2) parked for a map epoch this core does not have (`parked_scrub_cmds`).
+    pub parked_scrub_cmds: u32,
+    /// Client ops parked for a map epoch this core does not have: the OSD layer's own park (`pg_park_op`), not
+    /// peering's — this core's own count, summed over cores by the OSD.
+    pub parked_client_ops: u32,
+    /// Nanoseconds the oldest parked message, create, scrub command or client op has been waiting (0 = nothing
+    /// parked).
+    pub oldest_parked_ns: u64,
+    /// The peering map request latch ([`PgSet::request_map`]), 0 = none; the OSD layers `PgHost`'s
+    /// `last_map_req` on top.
+    pub latched: u32,
+}
+
+/// Default quiet period for deferred write-time dedup records, in microseconds.
+pub const DEDUP_WRITE_QUIET_US_DEFAULT: u64 = 1000;
+
 /// All PGs of one core/OSD.
 pub struct PgSet {
+    client_activity_at: Option<Mono>,
+    /// Loop iteration of the last client activity mark ([`PgSet::qos_iteration`] counts them; 0 = never).
+    client_activity_iter: u64,
+    loop_iter: u64,
+    dedup_write_quiet_ns: Mono,
     cfg: Arc<Config>,
     /// This OSD's fill ([`PgSet::set_local_full`]): replicas refuse backfill above backfillfull, pushes above failsafe.
     local_full: LocalFull,
@@ -63,10 +122,19 @@ pub struct PgSet {
     /// [`Self::ec_err_pgs`] handed to the op layer with the last wake: their errors are dropped once the parked ops ran
     /// ([`PgSet::ec_read_errors_delivered`]).
     ec_err_due: Vec<SpgT>,
+    /// Action buffer exchanged with the PG being collected ([`Pg::take_actions_into`]): the drained batch then reuses
+    /// this buffer and the PG keeps the other one, so neither allocates per event.
+    acts: Vec<Action>,
     /// Generation of the next [`PgSet::take_ec_wake`] (stamps the EC read failures it announces).
     ec_wake_gen: u64,
     /// PGs with data-path messages held for the store (`held::Held`, adr 0021 am. 25).
     repop_wait: BTreeSet<SpgT>,
+    /// Runtime PG loads queued as store jobs (adr 0756 step 13, form R): the PG's stored state is loading and its
+    /// messages wait in `waiting_pg` until a store wake completes the load ([`Self::loads_waiting`]).
+    loading: BTreeMap<SpgT, PgLoad>,
+    /// A pool became served at runtime: the store's PG list is scanned again after the next store wake (the listing is
+    /// queued store work too, adr 0756 step 13).
+    rescan_pgs: bool,
     /// PGs whose last tick ran timers only (persist batch bound, store admission): their events still run.
     tick_defer: BTreeSet<SpgT>,
     /// Some were deferred with store admission open (only the batch bound held them): due at once.
@@ -90,6 +158,11 @@ pub struct PgSet {
     withheld_peer: BTreeMap<SpgT, bool>,
     /// Newest `have` sent in an [`Action::RequestMap`]: repeat asks are suppressed until the map advances.
     map_req: u32,
+    /// Park time per map epoch that still parks something (`waiting_map` / `waiting_create` / `parked_scrub_cmds`):
+    /// the oldest across them is the age the map wait reports, and the re-ask's "how long behind" line. The stamp is
+    /// per epoch: an epoch's stamp goes when nothing parks it any more, but a partial release within the epoch keeps
+    /// its first-arrival stamp.
+    parked_at: BTreeMap<u32, Mono>,
     /// Create-from-message parked because its start epoch is older than the oldest kept map (the maps are being
     /// loaded from the persisted store), by PG. Never replaced by a newer map: a primary that missed an interval with
     /// acked writes could go active without it (open question 13d).
@@ -112,6 +185,14 @@ pub struct PgSet {
     ops_lease: crate::recops::OpsLease,
     /// Answers of the owner not yet applied.
     ops_in: Vec<crate::OpsReply>,
+    /// This core's op scheduler (`osd_op_queue`, adr 0752-op-qos-behaviour): client ops are charged, recovery
+    /// dispatches admitted.
+    qos: crate::qos::Qos,
+    /// PGs waiting for their next recovery / backfill dispatch or scrub chunk, oldest first.
+    qos_wait: VecDeque<(SpgT, crate::qos::Work)>,
+    /// Earliest limit expiry of a held dispatch; `qos_again`: a dispatch is due in the next loop iteration.
+    qos_due: Option<Mono>,
+    qos_again: bool,
     /// Slots this core asked for and has not released, with the counter of the latest request ([`SlotReq::seq`]).
     slot_open: BTreeMap<(SlotPool, SpgT), SlotOpen>,
     slot_seq: u32,
@@ -124,6 +205,8 @@ pub struct PgSet {
     local_time: LocalTime,
     /// Any recovery reservation held as last broadcast by the budget owner (spec 12.1.3); the owner reads its slots.
     recovering: bool,
+    /// OSD-wide snap-trim queue length as last broadcast by the control core (`osd_scrub_queued_snaptrims_limit`).
+    snaptrims: u64,
     /// `osd_scrub_backoff_ratio` decision of the current tick (spec 12.1.3).
     backoff: bool,
     /// Draw source of the backoff decision.
@@ -141,10 +224,17 @@ pub struct PgSet {
     loopq: std::collections::VecDeque<(Option<SpgT>, Inbound)>,
     /// Messages that were dropped because no PG exists and none should (reason counters).
     pub dropped: BTreeMap<&'static str, u64>,
+    /// PG input held for the boot PG load and replayed after it (adr 0780): reason counters. Held input is not dropped.
+    pub held_input: BTreeMap<&'static str, u64>,
     /// PG creates whose (history, past intervals) missed classic's required bounds; logged, created anyway.
     pub create_bounds_mismatch: u64,
     /// Pools (erasure) this OSD is passive for; each is reported once through `notices`.
     passive_seen: BTreeSet<u64>,
+    /// Dedup linking classic guard (guard.rs): pools with a tier mapping, PGs whose copy here holds links, and the PGs
+    /// held passive (forgotten, on disk) with the epoch they reload from.
+    dedup_linked: BTreeSet<u64>,
+    guard_sticky: BTreeSet<PgT>,
+    guard_parked: BTreeMap<SpgT, guard::GuardPark>,
     /// Per pool: the support gate verdict + kill switch (`pool_state`) and `pg_num` (`pg_shard`) of the current map.
     pool_cache: std::cell::RefCell<BTreeMap<u64, PoolCached>>,
     /// Decline mode (adr 0039 am. 1): per declined PG the last_complete high-water mark we report; counters by answer.
@@ -157,10 +247,17 @@ pub struct PgSet {
     notices: Vec<String>,
     /// Peering-state timings of this core's PGs (`dump_pg_recovery_stats`).
     rec_stats: crate::recstats::RecStats,
+    /// `recoverystate_perf` of this core: time per visit of a PG state bit, from the exact transitions.
+    rs_stats: crate::rsperf::RsPerf,
     /// The running `scrub_purged_snaps` walk of this core.
     purged_scan: Option<PurgedScan>,
     /// Lab (NV_PHASE): note PGs that only the full 1 s tick moved (a missing deadline / lost wake-up).
     tick_diag: bool,
+    /// `now` of the most recent core-loop deadline pass ([`Self::tick_due`]): a PG still due after it was not offered to
+    /// that pass since its deadline was set.
+    last_due_pass: Option<Mono>,
+    /// PGs the latest full sweep ([`Self::tick`]) found due without a deadline pass since: only the sweep moved them.
+    sweep_rescues: u64,
     trace: Vec<String>,
     /// Children created by a split whose peers have not spoken yet (see [`SplitGate`]).
     split_gate: BTreeMap<SpgT, SplitGate>,
@@ -186,12 +283,29 @@ pub struct PgSet {
     /// The store's PGs were loaded (`load_pgs` / `note_loaded`): before that a pool switch loads nothing (multi-core
     /// boot: the core's moves still run, its store holds instances that are leaving it).
     loaded: bool,
-    /// Multi-core: instances `detach`ed for a move to another core; their collection stays until the destination acked
-    /// the copy and must never be loaded here again (a pool switch would revive a stale copy).
+    /// Instances fenced from loading or creation while leaving this core, awaiting adoption, or stranded.
     detached: BTreeSet<SpgT>,
+    /// Classic recovery sends and the TID high-water mark of PGs unloaded from this core.
+    unloaded_push_acks: BTreeMap<SpgT, UnloadedPushAcks>,
+    /// Boot barrier: peer messages and mon creates that arrived before this core's PG load, in arrival order, replayed
+    /// by [`Self::boot_replay`] once it is done (adr 0780). Held input keeps its ingress credit, which bounds the list.
+    boot_held: Vec<BootHeld>,
     /// Peers whose cluster session was lost (adr 0071), see `peers.rs`.
     peer_links: BTreeMap<i32, peers::PeerLink>,
     pub peer_stats: PeerStats,
+}
+
+/// In-memory recovery ACK state that follows an unloaded PG instance to its next owner.
+#[derive(Debug)]
+pub struct UnloadedPushAcks {
+    write_tid: u64,
+    acks: PushAckLedger,
+}
+
+/// One piece of PG input that waited for the boot load, in arrival order (adr 0780).
+enum BootHeld {
+    Msg(Inbound),
+    Create(MOSDPGCreate2),
 }
 
 impl std::fmt::Debug for PgSet {
@@ -205,6 +319,7 @@ impl std::fmt::Debug for PgSet {
 
 mod decline;
 mod gates;
+mod guard;
 mod load;
 mod maps;
 mod outbound;
@@ -263,6 +378,7 @@ impl PgSet {
             maps: BTreeMap::new(),
             cur: None,
             pgs: crate::pgmap::PgMap::new(),
+            unloaded_push_acks: BTreeMap::new(),
             waiting_map: BTreeMap::new(),
             waiting_pg: BTreeMap::new(),
             waiting_create: BTreeMap::new(),
@@ -271,6 +387,7 @@ impl PgSet {
             withheld_mon: BTreeMap::new(),
             withheld_peer: BTreeMap::new(),
             map_req: 0,
+            parked_at: BTreeMap::new(),
             parked_old: BTreeMap::new(),
             old_out: BTreeSet::new(),
             old_hold: None,
@@ -280,6 +397,10 @@ impl PgSet {
             ops_owner: slots_here.then(|| crate::recops::OpsOwner::new(max_rec)),
             ops_lease: crate::recops::OpsLease::default(),
             ops_in: Vec::new(),
+            qos: crate::qos::Qos::default(),
+            qos_wait: VecDeque::new(),
+            qos_due: None,
+            qos_again: false,
             slot_open: BTreeMap::new(),
             slot_seq: 0,
             latch: Default::default(),
@@ -287,6 +408,7 @@ impl PgSet {
             scrub_load: 0.0,
             local_time: LocalTime::default(),
             recovering: false,
+            snaptrims: 0,
             backoff: false,
             scrub_rng,
             parked_scrub_cmds: Vec::new(),
@@ -296,14 +418,27 @@ impl PgSet {
             out: vec![],
             loopq: Default::default(),
             dropped: BTreeMap::new(),
+            held_input: BTreeMap::new(),
             create_bounds_mismatch: 0,
             passive_seen: BTreeSet::new(),
+            dedup_linked: BTreeSet::new(),
+            guard_sticky: BTreeSet::new(),
+            guard_parked: BTreeMap::new(),
             ec_woke: Vec::new(),
             ec_err_pgs: Vec::new(),
             ec_err_due: Vec::new(),
+            acts: Vec::new(),
             ec_wake_gen: 0,
             tick_diag: false,
+            last_due_pass: None,
+            sweep_rescues: 0,
             repop_wait: BTreeSet::new(),
+            client_activity_at: None,
+            client_activity_iter: 0,
+            loop_iter: 1,
+            dedup_write_quiet_ns: DEDUP_WRITE_QUIET_US_DEFAULT * 1000,
+            loading: BTreeMap::new(),
+            rescan_pgs: false,
             local_full: LocalFull::default(),
             tick_defer: BTreeSet::new(),
             tick_again: false,
@@ -313,6 +448,7 @@ impl PgSet {
             held_pools: BTreeSet::new(),
             notices: Vec::new(),
             rec_stats: Default::default(),
+            rs_stats: Default::default(),
             purged_scan: None,
             trace: vec![],
             split_gate: BTreeMap::new(),
@@ -327,6 +463,7 @@ impl PgSet {
             place: BTreeMap::new(),
             loaded: false,
             detached: BTreeSet::new(),
+            boot_held: Vec::new(),
             peer_links: BTreeMap::new(),
             peer_stats: PeerStats::default(),
         }
@@ -427,6 +564,12 @@ impl PgSet {
         self.rec_stats.reset();
     }
 
+    /// `recoverystate_perf` of this core (spec ops-observability 2c): one sample per completed state visit, timed by the
+    /// transitions of the state machine.
+    pub fn rs_perf(&self) -> crate::rsperf::RsPerf {
+        self.rs_stats
+    }
+
     /// `scrub_purged_snaps` on this core (spec osd-tell-gaps.md 2): start a walk over every PG of the core. The walk
     /// goes on in steps of one PG and at most `osd_scrub_chunk_max` mapper entries ([`Self::purged_snaps_step`]), so
     /// the core serves everything else in between.
@@ -436,8 +579,15 @@ impl PgSet {
                 todo: self.pgs.keys().copied().collect(),
                 cursor: None,
                 total: Default::default(),
+                waits: None,
             });
         }
+    }
+
+    /// The store progress the walk's last step was refused at (`None` = no walk, or a step may run): the driver steps
+    /// again only after the store moved, so a cold mapper is not polled.
+    pub fn purged_snaps_wait(&self) -> Option<crate::store::StoreProgress> {
+        self.purged_scan.as_ref().and_then(|s| s.waits)
     }
 
     /// A purged-snaps walk is running on this core.
@@ -446,6 +596,8 @@ impl PgSet {
     }
 
     /// One step of the walk. The totals when it just finished; the trim kicks the step queued go out with the actions.
+    /// A refused mapper scan (form R, adr 0756 step 10) keeps the PG, its cursor and its place; the walk runs again after
+    /// the store progressed (`PgSet::purged_snaps_wait`).
     pub fn purged_snaps_step(
         &mut self,
         now: Mono,
@@ -459,13 +611,24 @@ impl PgSet {
             return (Some(scan.total), self.finish_at(now, store));
         };
         let mut next = None;
+        let mut later = false;
         if let Some(pg) = self.pgs.get_mut(&k) {
             pg.now = now;
-            let (f, n) = pg.purged_scan_step(store, scan.cursor.take(), max);
-            scan.total.add(&f);
-            next = n;
+            match pg.purged_scan_step(store, scan.cursor.clone(), max) {
+                crate::snaptrim::PurgedStep::Read(f, n) => {
+                    scan.total.add(&f);
+                    next = n;
+                }
+                crate::snaptrim::PurgedStep::Later => later = true,
+            }
         }
         self.collect(k, now, store);
+        if later {
+            scan.waits = Some(store.progress());
+            self.purged_scan = Some(scan);
+            return (None, self.finish_at(now, store));
+        }
+        scan.waits = None;
         if next.is_none() {
             scan.todo.pop_front();
         }
@@ -530,7 +693,12 @@ impl PgSet {
 
     /// Oldest map epoch any PG still needs (map trimming bound).
     pub fn min_pg_epoch(&self) -> Option<u32> {
-        self.pgs.values().map(|p| p.map_epoch()).min()
+        // PGs the dedup classic guard holds reload from their stored epoch: their maps stay
+        self.pgs
+            .values()
+            .map(|p| p.map_epoch())
+            .chain(self.guard_parked.values().map(|g| g.epoch))
+            .min()
     }
 
     /// Bring one PG to the current map and run its ActMap (messages for a PG that was created from an older
@@ -748,7 +916,7 @@ impl PgSet {
                     if kid.past_bounds_stopped() {
                         self.bounds_stopped_pgs.insert(ks);
                     }
-                    self.pgs.insert(ks, kid);
+                    self.install_pg(kid);
                     // Only pairs that talk about the parent have evidence to wait for: the parent's primary and
                     // its members (replicas never talk to each other; gating them would deadlock).
                     let me = self.cfg.whoami;
@@ -793,7 +961,7 @@ impl PgSet {
                     spg: k.1,
                     token: u64::MAX,
                     txn: crate::store::StoreTxn {
-                        ops: vec![crate::store::StoreOp::RemovePg],
+                        ops: vec![crate::store::StoreOp::RemovePg { pool_gone: true }],
                     },
                 });
                 continue;
@@ -831,7 +999,7 @@ impl PgSet {
                     srcs.iter().map(|(s, _)| *s).collect::<Vec<_>>()
                 ));
                 let pg = Pg::merge_placeholder(self.cfg.clone(), t, srcs, &meta, n, now);
-                self.pgs.insert(t, pg);
+                self.install_pg(pg);
                 let kids = self
                     .pgs
                     .get_mut(&t)
@@ -873,7 +1041,7 @@ impl PgSet {
     fn collect_pg(&mut self, spg: SpgT, now: Mono, store: &impl PgStoreOps) {
         self.collect_inner(spg, now, store);
         match self.pgs.get(&spg) {
-            Some(p) if p.repops_held() != 0 || p.ep.store_wait => {
+            Some(p) if p.repops_held() != 0 || p.store_wait() => {
                 self.repop_wait.insert(spg);
             }
             _ => {
@@ -882,7 +1050,11 @@ impl PgSet {
                 }
             }
         }
-        self.note_merge(spg);
+        // A readiness report changes only with a registered merge or a PG that takes part in a pending one: without
+        // either there is nothing to clear, add or report (and `merge_pairs` would build a vector per pass).
+        if !self.merge_reg.is_empty() || self.pgs.get(&spg).is_some_and(Pg::is_pending_merge) {
+            self.note_merge(spg);
+        }
     }
 
     fn collect_inner(&mut self, spg: SpgT, now: Mono, store: &impl PgStoreOps) {
@@ -893,6 +1065,7 @@ impl PgSet {
             let notes = pg.take_notes();
             self.notices.extend(notes);
             pg.fold_rec_stats(&mut self.rec_stats);
+            pg.fold_rs(&mut self.rs_stats, now);
             let (woke, failed) = pg.ep_take_wake(self.ec_wake_gen);
             if woke.any() {
                 match self.ec_woke.iter_mut().find(|e| e.0 == spg) {
@@ -906,7 +1079,10 @@ impl PgSet {
             let Some(pg) = self.pgs.get_mut(&spg) else {
                 return;
             };
-            let mut acts = pg.take_actions();
+            // exchange buffers: the drained batch uses the core's recycled vector, the PG keeps an empty one to fill
+            let mut acts = std::mem::take(&mut self.acts);
+            acts.clear();
+            pg.take_actions_into(&mut acts);
             // keep the outbound gate of `finish` O(1) on a healthy OSD (peering.md 3.8)
             let stopped = pg.past_bounds_stopped();
             if stopped {
@@ -949,7 +1125,8 @@ impl PgSet {
                     return;
                 }
             }
-            for a in acts {
+            // drain in place: the vector goes back to `self.acts` with its capacity
+            for a in acts.drain(..) {
                 match a {
                     Action::Resv(ResvAction { pool, spg, op }) => self.resv_action(pool, spg, op),
                     Action::PgRemoved { spg } => {
@@ -971,6 +1148,7 @@ impl PgSet {
                     other => self.out.push(other),
                 }
             }
+            self.acts = acts;
             if had_acts {
                 self.local_check(spg);
             }
@@ -1234,7 +1412,8 @@ impl PgSet {
     // ---- OSD-wide recovery-op budget (`osd_recovery_max_active`, crate::recops) --------------------------------------
 
     /// A PG's recovery state after an event: its in-flight ops and whether it waits for more go into the lease books, and
-    /// it keeps the lease the books allow.
+    /// it keeps the lease the books allow. A PG waiting for its next recovery dispatch or scrub chunk joins the op QoS
+    /// queue ([`Self::qos_pump`]).
     fn rec_sync(&mut self, spg: SpgT) {
         let Some(pg) = self.pgs.get_mut(&spg) else {
             self.ops_lease.forget(spg);
@@ -1248,12 +1427,198 @@ impl PgSet {
         );
         let inflight = pg.rec_inflight();
         let wants = active && pg.rec.wants;
-        pg.rec.cap = self.ops_lease.sync(spg, inflight, pg.rec.cap, wants);
+        // stopped by its dispatch burst, not by its lease: it waits for the scheduler, the lease keeps what runs
+        let dispatch = wants && pg.rec.burst == 0;
+        pg.rec.cap = self
+            .ops_lease
+            .sync(spg, inflight, pg.rec.cap, wants && !dispatch);
+        let scrub = pg.sp_qos_want().is_some();
+        if dispatch && self.qos.cfg().single_start > 0 {
+            self.qos_queue(spg, crate::qos::Work::Recovery);
+        }
+        if scrub {
+            self.qos_queue(spg, crate::qos::Work::Scrub);
+        }
+    }
+
+    /// Queue `spg` for unit `w` unless it waits for it already (the PG's `qos_queued` bit, O(1)).
+    fn qos_queue(&mut self, spg: SpgT, w: crate::qos::Work) {
+        let Some(pg) = self.pgs.get_mut(&spg) else {
+            return;
+        };
+        let bit = 1u8 << w as u8;
+        if pg.qos_queued & bit == 0 {
+            pg.qos_queued |= bit;
+            self.qos_wait.push_back((spg, w));
+            self.qos_again = true;
+        }
+    }
+
+    /// One recovery / backfill dispatch or scrub chunk per waiting PG, in order, as the scheduler admits it: an admitted
+    /// PG may start `osd_recovery_max_single_start` objects (spec op-qos.md 7.3) or one scrub chunk and is queued again
+    /// by [`Self::rec_sync`] when it stops with work left. A held PG keeps its place.
+    fn qos_pump(&mut self, now: Mono, store: &impl PgStoreOps) {
+        if self.qos_wait.is_empty() || !(self.qos_again || self.qos_due.is_some_and(|d| d <= now)) {
+            return;
+        }
+        self.qos_again = false;
+        self.qos_due = None;
+        use crate::qos::Work;
+        let q = self.qos.cfg();
+        let (n, min_cost, event_cost, op_prio) = (
+            q.single_start,
+            q.min_cost,
+            q.scrub_event_cost,
+            q.client_op_priority,
+        );
+        // in place, oldest first: each entry present now is taken once, a held one goes to the back again (no allocation
+        // once the ring has grown to the number of waiting PGs)
+        for _ in 0..self.qos_wait.len() {
+            let Some((spg, w)) = self.qos_wait.pop_front() else {
+                break;
+            };
+            let bit = 1u8 << w as u8;
+            // gone, or a stale entry of a removed PG whose id came back: only the entry the bit stands for counts
+            let Some(pg) = self.pgs.get_mut(&spg).filter(|pg| pg.qos_queued & bit != 0) else {
+                continue;
+            };
+            pg.qos_queued &= !bit;
+            // what the unit is (priority, mclock cost); gone = the PG no longer waits for it
+            let unit = match w {
+                Work::Recovery if pg.rec.wants && pg.rec.burst == 0 => {
+                    let (prio, avg) = pg.rec_qos();
+                    Some((prio, avg.saturating_mul(n as u64)))
+                }
+                // spec op-qos.md 2.1: an operator scrub is boosted to `osd_client_op_priority`; a deep chunk costs
+                // its objects at the cost floor plus the average object size each
+                Work::Scrub => pg.sp_qos_want().map(|(operator, prio, objs)| {
+                    let per = min_cost.saturating_add(pg.avg_object_size());
+                    let prio = if operator { op_prio } else { prio };
+                    (prio, event_cost.saturating_add(objs.saturating_mul(per)))
+                }),
+                _ => None,
+            };
+            let Some((prio, cost)) = unit else {
+                continue;
+            };
+            match self.qos.admit(w, prio, cost, now) {
+                crate::qos::Admit::Go => {
+                    if w == Work::Recovery {
+                        pg.rec.burst = n;
+                        pg.rec.wants = false;
+                        pg.rec_kick(now, store);
+                    } else {
+                        pg.sp_qos_grant(now, store);
+                    }
+                    self.collect_pg(spg, now, store);
+                    self.rec_sync(spg);
+                }
+                crate::qos::Admit::Wait(at) => {
+                    match at {
+                        Some(t) => self.qos_due = Some(self.qos_due.map_or(t, |d| d.min(t))),
+                        None => self.qos_again = true,
+                    }
+                    pg.qos_queued |= bit;
+                    self.qos_wait.push_back((spg, w));
+                }
+            }
+        }
+    }
+
+    /// May a primary PG submit one snap trim step writing `cost` bytes now (spec op-qos.md 2.1: best effort at
+    /// `osd_snap_trim_priority`)? `Go` charges it. The cost is the step's own write (`opexec::trim::step_cost`:
+    /// transaction + its two log entries), charged per submitted step instead of classic's `avg_object_size x
+    /// osd_pg_max_concurrent_snap_trims` per round (adr 0752 am. 6), so a round that finds no clone costs nothing and
+    /// one that sends metadata is not billed like the object it trims.
+    pub fn qos_admit_trim(&mut self, cost: u64, now: Mono) -> crate::qos::Admit {
+        use crate::qos::Work;
+        let prio = self.qos.cfg().wpq[Work::SnapTrim as usize].0;
+        self.qos.admit(Work::SnapTrim, prio, cost, now)
+    }
+
+    /// May the next queued PG deletion step start now (best effort at `osd_pg_delete_priority`, spec op-qos.md 2.1)? The
+    /// step's cost is known once it is queued: [`Self::qos_charge_delete`].
+    pub fn qos_may_delete(&mut self, now: Mono) -> crate::qos::Admit {
+        use crate::qos::Work;
+        let prio = self.qos.cfg().wpq[Work::PgDelete as usize].0;
+        self.qos.may(Work::PgDelete, prio, now)
+    }
+
+    /// A PG deletion step of `objs` objects started: `objs` x `osd_pg_delete_cost` (mclock).
+    pub fn qos_charge_delete(&mut self, objs: u64, now: Mono) {
+        use crate::qos::Work;
+        let q = self.qos.cfg();
+        let (prio, cost) = (q.wpq[Work::PgDelete as usize].0, q.pg_delete_cost);
+        self.qos
+            .charge_work(Work::PgDelete, prio, objs.saturating_mul(cost), now);
+    }
+
+    /// The core starts a new loop iteration (the scheduler's notion of "backlogged", [`crate::qos::Qos::backlogged`]).
+    pub fn qos_iteration(&mut self) {
+        self.qos.next_iteration();
+        self.loop_iter += 1;
+    }
+
+    /// A client op of `bytes` payload at message priority `prio` starts on this core: charge its class.
+    pub fn qos_client(&mut self, bytes: u64, prio: u32, now: Mono) {
+        self.qos.client(bytes, prio, now);
+    }
+
+    /// A client op waits at the client limit (spec op-qos.md 3.6, [`crate::qos::Qos::client_held`]).
+    pub fn qos_client_held(&mut self) {
+        self.qos.client_held();
+    }
+
+    /// New scheduler settings (runtime `config set`): they apply to the next admissions.
+    pub fn set_qos(&mut self, cfg: crate::qos::QosCfg) {
+        self.qos.set_cfg(cfg);
+        self.qos_again = !self.qos_wait.is_empty();
+    }
+
+    /// A PG of this core has a write waiting for durability (its persists in flight): the core is not idle for the PG
+    /// deletion fast path (adr 0524 am. 8), even when no new op started for a while.
+    pub fn writes_in_flight(&self) -> bool {
+        self.pgs.values().any(|p| p.in_flight_persists() > 0)
+    }
+
+    pub fn qos(&self) -> &crate::qos::Qos {
+        &self.qos
+    }
+
+    /// Recovery dispatches and scrub chunks waiting for admission.
+    pub fn qos_waiting(&self) -> usize {
+        self.qos_wait.len()
+    }
+
+    /// Units of each class waiting for admission now (gauge, spec op-qos.md 5.4), in [`Class`](crate::qos::Class) order:
+    /// a recovery dispatch at the class of the priority the pump would charge it to, a scrub chunk as best effort
+    /// (a strict unit is admitted at once and never waits). Client ops never queue here: the OSD counts the ones held
+    /// at the client limit. Cold: walks the wait list, called once a tick.
+    pub fn qos_waiting_by_class(&self) -> [u64; 3] {
+        use crate::qos::{Class, Work};
+        let mut n = [0u64; 3];
+        for (spg, w) in &self.qos_wait {
+            let class = match w {
+                Work::Scrub => Class::BestEffort,
+                Work::Recovery => match self
+                    .pgs
+                    .get(spg)
+                    .and_then(|pg| self.qos.class_of(*w, pg.rec_qos().0))
+                {
+                    Some(c) => c,
+                    None => continue,
+                },
+                Work::SnapTrim | Work::PgDelete => continue,
+            };
+            n[class as usize] += 1;
+        }
+        n
     }
 
     /// Serve the owner's answers and the waiting PGs: units go to the PGs that stopped at their lease (their recovery pass
     /// runs again), idle units and new wishes go to the owner. Runs at the end of every entry point.
     fn rec_pump(&mut self, now: Mono, store: &impl PgStoreOps) {
+        self.qos_pump(now, store);
         while self.ops_lease.needs_pump() || !self.ops_in.is_empty() {
             for r in std::mem::take(&mut self.ops_in) {
                 self.ops_lease.grant(r);
@@ -1406,12 +1771,24 @@ impl PgSet {
         store: &impl PgStoreOps,
         f: impl FnOnce(&mut Pg) -> R,
     ) -> Option<(R, Vec<Action>)> {
+        self.with_pg_store(now, spg, store, |pg, _| f(pg))
+    }
+
+    /// [`PgSet::with_pg`] with the store handed to the closure: a pass that reads the store itself (a snap trim round's
+    /// mapper read, adr 0756 step 9) runs its work item inside the PG event.
+    pub fn with_pg_store<R, S: PgStoreOps>(
+        &mut self,
+        now: Mono,
+        spg: SpgT,
+        store: &S,
+        f: impl FnOnce(&mut Pg, &S) -> R,
+    ) -> Option<(R, Vec<Action>)> {
         let pg = self.pgs.get_mut(&spg)?;
         pg.now = now;
         if !std::sync::Arc::ptr_eq(&pg.nv_peers, &self.nv_arc) {
             pg.nv_peers = self.nv_arc.clone();
         }
-        let r = f(pg);
+        let r = f(pg, store);
         pg.after_event(store);
         self.collect(spg, now, store);
         Some((r, self.finish_at(now, store)))
@@ -1429,6 +1806,23 @@ impl PgSet {
             _ => false,
         }
     }
+
+    /// Hand a spent (drained) action batch back: the output buffer an entry point returns (`mem::take`) gets its capacity
+    /// again, so the next batch does not allocate. Returns the buffer not kept (empty, at most the smaller one); a
+    /// buffer above [`Self::RECYCLE_MAX`] actions (a map-change burst) is not retained.
+    pub fn recycle(&mut self, mut v: Vec<Action>) -> Vec<Action> {
+        v.clear();
+        if v.capacity() > Self::RECYCLE_MAX {
+            return Vec::new();
+        }
+        if self.out.is_empty() && self.out.capacity() < v.capacity() {
+            std::mem::swap(&mut self.out, &mut v);
+        }
+        v
+    }
+
+    /// Largest action buffer [`Self::recycle`] keeps.
+    pub const RECYCLE_MAX: usize = 256;
 
     /// Final output filtering: drop sends to peers that are not up since the stamped epoch.
     fn finish(&mut self) -> Vec<Action> {
@@ -1492,6 +1886,11 @@ impl PgSet {
                         .push(format!("dropped outbound message to osd.{}: {why}", s.to));
                     return false;
                 }
+                if self.guard_send(&s.body) {
+                    // dedup classic guard: a PG it holds sends nothing (a split child made on the way, before its pass)
+                    self.drop_msg("send: pg held passive by the dedup classic guard");
+                    return false;
+                }
                 if !cur.is_up(s.to) {
                     self.drop_msg("send: peer not up in this core's map");
                     return false;
@@ -1500,16 +1899,9 @@ impl PgSet {
                     self.drop_msg("send: message epoch older than peer up_from");
                     return false;
                 }
-                if !self.peer_links.is_empty() && self.peer_holds(s) {
-                    self.peer_stats.held_queries += 1;
-                    return false;
-                }
             }
             true
         });
-        if !self.peer_links.is_empty() {
-            self.peer_probe_done();
-        }
         let me = self.cfg.whoami;
         if out
             .iter()
@@ -1611,8 +2003,51 @@ impl PgSet {
     }
 
     pub fn handle_msg(&mut self, now: Mono, m: Inbound, store: &impl PgStoreOps) -> Vec<Action> {
+        // the boot load has not run yet: keep the message and replay it once it has (adr 0780)
+        if self.boot_input_held_for_replay("pg msg before boot load") {
+            self.boot_held.push(BootHeld::Msg(m));
+            return vec![];
+        }
         self.route(now, m, store);
         self.finish_at(now, store)
+    }
+
+    /// Is this core's PG input held for the boot PG load? Only a multi-core OSD boots asynchronously (adr 0780).
+    fn boot_input_held(&self) -> bool {
+        self.cfg.owner.is_some() && !self.loaded
+    }
+
+    /// [`Self::boot_input_held`] as the entry guard for input this caller keeps for the boot replay (adr 0780): counted
+    /// as held, never as a drop.
+    fn boot_input_held_for_replay(&mut self, what: &'static str) -> bool {
+        let held = self.boot_input_held();
+        if held {
+            *self.held_input.entry(what).or_default() += 1;
+        }
+        held
+    }
+
+    /// [`Self::boot_input_held`] as the entry guard for input a pre-boot caller discards outright (old maps, an adopt):
+    /// counted as a drop.
+    fn boot_input_dropped(&mut self) -> bool {
+        let held = self.boot_input_held();
+        if held {
+            self.drop_msg("pg input before boot load");
+        }
+        held
+    }
+
+    /// Replay the PG input that arrived while the boot barrier was up, in arrival order, through the normal handlers:
+    /// the stored PGs are loaded, so a create that needs old maps asks for them and no action is lost (adr 0780).
+    pub fn boot_replay(&mut self, now: Mono, store: &impl PgStoreOps) -> Vec<Action> {
+        let mut acts = Vec::new();
+        for h in std::mem::take(&mut self.boot_held) {
+            acts.extend(match h {
+                BootHeld::Msg(m) => self.handle_msg(now, m, store),
+                BootHeld::Create(c) => self.handle_create(now, c, store),
+            });
+        }
+        acts
     }
 
     /// Does this core own `spg` (always, on a single-core OSD)?
@@ -1896,7 +2331,7 @@ impl PgSet {
         (c.ec_enable, c.ec_enable_optimized) = (e, opt);
         self.pool_cache.borrow_mut().clear();
         self.passive_seen.clear();
-        // forget PGs of pools that are passive now
+        // forget PGs of pools that are passive now, and drop the loads queued for them
         let drop: Vec<SpgT> = self
             .pgs
             .keys()
@@ -1907,30 +2342,21 @@ impl PgSet {
             self.forget_pg(k);
             self.note_passive(k.pgid.pool);
         }
-        // load PGs of pools that are served now (not before the boot load, never an instance that moved away)
-        let list = if self.loaded {
-            store.list_pgs()
-        } else {
-            Vec::new()
-        };
-        for spg in list {
-            if self.pgs.contains_key(&spg)
-                || self.detached.contains(&spg)
-                || !self.owns(spg)
-                || !self
-                    .pool_state(spg.pgid.pool)
-                    .is_some_and(|(is_ec, serves)| is_ec && serves)
-            {
-                continue;
-            }
-            let Some(p) = store.load_pg(spg) else {
-                continue;
-            };
-            let Some(m) = self.start_map(spg, p.epoch) else {
-                continue;
-            };
-            let pg = Pg::load(self.cfg.clone(), spg, p, m, now);
-            self.pgs.insert(spg, pg);
+        let cancel: Vec<SpgT> = self
+            .loading
+            .keys()
+            .filter(|k| self.is_passive(k.pgid.pool))
+            .copied()
+            .collect();
+        for k in cancel {
+            self.abandon_load(k, store);
+            self.note_passive(k.pgid.pool);
+        }
+        // load PGs of pools that are served now (not before the boot load, never an instance that moved away): the
+        // listing and each load are queued store work, run after the store wake when they need store loads
+        if self.loaded {
+            self.rescan_pgs = true;
+            let _ = self.pool_scan(now, store);
         }
         self.advance_all(now, store);
         self.act_all(now, store);
@@ -1953,9 +2379,57 @@ impl PgSet {
     ) -> Vec<Action> {
         if let Some(pg) = self.pgs.get_mut(&spg) {
             pg.on_commit(now, token, store);
+            for (interval, cand) in pg.take_dedup_cands() {
+                store.dedup_cand_push(spg, interval, cand);
+            }
         }
         self.collect(spg, now, store);
         self.finish_at(now, store)
+    }
+
+    pub fn mark_client_activity(&mut self, now: Mono) {
+        self.client_activity_at = Some(now);
+        self.client_activity_iter = self.loop_iter;
+    }
+
+    pub fn set_dedup_write_quiet_us(&mut self, us: u64) {
+        self.dedup_write_quiet_ns = us * 1000;
+    }
+
+    fn dedup_quiet_at(&self) -> Mono {
+        if self.dedup_write_quiet_ns == 0 {
+            return 0;
+        }
+        self.client_activity_at
+            .map_or(0, |at| at.saturating_add(self.dedup_write_quiet_ns))
+    }
+
+    /// Wake a sleeping core when its deferred records may start.
+    /// Activity in this or the previous iteration asks for `now`: two more passes clear it, no sleep loses the slice.
+    pub fn dedup_write_deadline(&self, now: Mono, store: &impl PgStoreOps) -> Option<Mono> {
+        if !store.dedup_write_pending() {
+            return None;
+        }
+        let until = self.dedup_quiet_at();
+        if now < until {
+            return Some(until);
+        }
+        (self.client_activity_iter + 1 >= self.loop_iter).then_some(now)
+    }
+
+    /// One deferred record slice after the client quiet period, when QoS also sees spare capacity. Client activity in
+    /// this or the previous loop iteration always defers it, also with a zero quiet period (strict client ops leave no
+    /// QoS backlog).
+    pub fn dedup_write_run(&self, now: Mono, store: &impl PgStoreOps) -> bool {
+        let busy = now < self.dedup_quiet_at()
+            || self.client_activity_iter + 1 >= self.loop_iter
+            || self.qos.backlogged(crate::qos::Class::Client);
+        store.dedup_write_run(busy, &|spg, interval| {
+            self.pgs.get(&spg).is_some_and(|pg| {
+                pg.last_peering_reset == interval
+                    && matches!(pg.st, St::Primary(crate::pg::PSt::Active(_)))
+            })
+        })
     }
 
     /// `(PGs whose head replica write waits for its store loads longer than complaint_ns, age of the oldest such wait in
@@ -2009,15 +2483,28 @@ impl PgSet {
     pub fn tick(&mut self, now: Mono, store: &impl PgStoreOps) -> Vec<Action> {
         self.backoff = self.scrub_draw_backoff();
         let keys: Vec<SpgT> = self.pgs.keys().copied().collect();
-        let due = self
-            .tick_diag
-            .then(|| self.pgs.due(now).into_iter().collect());
-        self.tick_pgs(keys, now, store, due)
+        // The PGs already due at `now`. The core-loop deadline pass ([`Self::tick_due`]) runs every due PG on each
+        // iteration it fires, so a PG still due here had its deadline set after that pass last ran (or never reached
+        // it): only this sweep moves it. `last_due_pass` makes that exact: a deadline below it was offered to a pass.
+        let due = self.pgs.due(now);
+        self.sweep_rescues = due
+            .iter()
+            .filter(|k| {
+                self.pgs
+                    .get(*k)
+                    .and_then(Pg::next_deadline)
+                    .is_some_and(|d| self.last_due_pass.is_none_or(|t| d > t))
+            })
+            .count() as u64;
+        let diag = self.tick_diag.then(|| due.into_iter().collect());
+        self.tick_pgs(keys, now, store, diag)
     }
 
     /// [`Self::tick`] for the PGs whose deadline is due plus those holding repops or deferred by the previous tick (O(due),
     /// not O(PGs): a PG deadline fires on every core loop iteration it is due, the full sweep stays with the 1 s tick).
     pub fn tick_due(&mut self, now: Mono, store: &impl PgStoreOps) -> Vec<Action> {
+        // every PG with `deadline <= now` below is offered to this pass; a later deadline than this was not
+        self.last_due_pass = Some(now);
         let mut keys = self.pgs.due(now);
         let held: Vec<SpgT> = self
             .repop_wait
@@ -2028,6 +2515,15 @@ impl PgSet {
             .collect();
         keys.extend(held);
         self.tick_pgs(keys, now, store, None)
+    }
+
+    /// PGs the latest full sweep ([`Self::tick`]) found due that no core-loop deadline pass ([`Self::tick_due`]) had
+    /// been offered since their deadline was set: expected zero, non-zero = a timer wake-up only the 1 s tick covered.
+    /// Limitation: a deadline armed *in the past* (already `<=` the latest pass's `now` when it is set, e.g. a retry
+    /// that is overdue the moment it is armed) is not counted: the comparison cannot tell it from a deadline the pass
+    /// ran. That undercounts; it never reports a PG the pass had handled.
+    pub fn sweep_rescues(&self) -> u64 {
+        self.sweep_rescues
     }
 
     /// `due`: lab diagnostic of the full tick (the PGs whose deadline was due; others that move are noted).
@@ -2068,6 +2564,8 @@ impl PgSet {
                     load,
                     recovering,
                     backoff,
+                    snaptrims: self.snaptrims,
+                    time: self.local_time,
                     noscrub: self.scrub_flags.noscrub
                         || self.scrub_flags.pool_noscrub.contains(&pool),
                     nodeep: self.scrub_flags.nodeep || self.scrub_flags.pool_nodeep.contains(&pool),
@@ -2122,8 +2620,12 @@ impl PgSet {
     }
 
     pub fn next_deadline(&self) -> Option<Mono> {
-        let again = (self.tick_again || !self.loopq.is_empty()).then_some(1);
-        [self.pgs.next_deadline(), self.peer_deadline(), again]
+        let again = (self.tick_again
+            || !self.loopq.is_empty()
+            || (self.qos_again && !self.qos_wait.is_empty()))
+        .then_some(1);
+        let qos = self.qos_due.filter(|_| !self.qos_wait.is_empty());
+        [self.pgs.next_deadline(), self.peer_deadline(), again, qos]
             .into_iter()
             .flatten()
             .min()
@@ -2224,12 +2726,20 @@ impl PgSet {
         true
     }
 
-    /// Stats re-publish bounds of an unchanged primary PG (`osd_pg_stat_report_interval_max_seconds` / `_epochs`,
-    /// spec pg-io-stats.md 5) and the recovery chunk budget (`osd_recovery_max_chunk`). Follow with
-    /// [`Self::push_cfg_to_pgs`].
-    pub fn set_stats_report(&mut self, interval: Mono, epochs: u32, recovery_max_chunk: u64) {
+    /// Stats re-publish periods of an unchanged primary PG, picked by scrub state
+    /// (`osd_stats_update_period_scrubbing` / `_not_scrubbing`, spec scrub.md 12.1.9), and the "any given PG at least
+    /// this often" bound (`osd_pg_stat_report_interval_max_seconds`, 0 = off). Follow with [`Self::push_cfg_to_pgs`].
+    pub fn set_stats_periods(&mut self, scrubbing: Mono, idle: Mono, max: Mono) {
         let c = Arc::make_mut(&mut self.cfg);
-        c.stats_interval = interval;
+        c.stats_period_scrubbing = scrubbing;
+        c.stats_period_idle = idle;
+        c.stats_interval = max;
+    }
+
+    /// Epoch bound of an unchanged primary PG (`osd_pg_stat_report_interval_max_epochs`) and the recovery chunk budget
+    /// (`osd_recovery_max_chunk`). Follow with [`Self::push_cfg_to_pgs`].
+    pub fn set_stats_report(&mut self, epochs: u32, recovery_max_chunk: u64) {
+        let c = Arc::make_mut(&mut self.cfg);
         c.stats_epochs = epochs;
         c.recovery_max_chunk = recovery_max_chunk.max(1);
     }
@@ -2276,6 +2786,11 @@ impl PgSet {
     /// `osd_allow_recovery_below_min_size` (spec peering.md 13.4). Follow with [`Self::push_cfg_to_pgs`].
     pub fn set_allow_recovery_below_min_size(&mut self, v: bool) {
         Arc::make_mut(&mut self.cfg).allow_recovery_below_min_size = v;
+    }
+
+    /// `osd_auto_mark_unfound_lost` (spec unfound-lost.md 5). Follow with [`Self::push_cfg_to_pgs`].
+    pub fn set_auto_mark_unfound_lost(&mut self, v: bool) {
+        Arc::make_mut(&mut self.cfg).auto_mark_unfound_lost = v;
     }
 
     /// `osd_max_backfills` (OSD-wide, not split over the cores): primary-side and replica-side reservations.
@@ -2362,6 +2877,21 @@ impl PgSet {
     /// The owner itself reads its slots ([`Self::scrub_recovering`]).
     pub fn set_scrub_recovering(&mut self, v: bool) {
         self.recovering = v;
+    }
+
+    /// OSD-wide snap-trim queue length (`osd_scrub_queued_snaptrims_limit`), broadcast by the control core.
+    pub fn set_scrub_snaptrims(&mut self, n: u64) {
+        self.snaptrims = n;
+    }
+
+    /// OSD-wide snap-trim queue length as last broadcast (`osd_scrub_queued_snaptrims_limit`).
+    pub fn scrub_snaptrims(&self) -> u64 {
+        self.snaptrims
+    }
+
+    /// Snap-trim queue length over this core's PGs (`snap_trimq`, spec snaptrim.md 7.3).
+    pub fn snap_trimq_len(&self) -> u64 {
+        self.pgs().map(|(_, p)| p.snap_trimq_len()).sum()
     }
 
     /// Any local or remote recovery reservation held OSD-wide (spec 12.1.3).
@@ -2502,7 +3032,9 @@ impl PgSet {
         if m.epoch > self.epoch() {
             self.request_map();
             if self.parked_scrub_cmds.len() < PARKED_SCRUB_MAX {
+                let e = m.epoch;
                 self.parked_scrub_cmds.push(m);
+                self.note_parked(e, now);
             } else {
                 // an operator command must never vanish silently
                 self.drop_msg("parked scrub commands: queue full");
@@ -2610,6 +3142,37 @@ mod finish_tests {
         assert!(matches!(out[0], Action::PgTemp { .. }));
         assert_eq!(set.dropped.get("send before the first map"), Some(&1));
     }
+
+    /// A spent batch handed back by the driver is the next batch's buffer: the hand-off of a one-action batch (QD1
+    /// commit) allocates once, not per batch; a map-change burst buffer is not kept.
+    #[test]
+    fn recycled_batch_buffer_is_reused() {
+        let mut set = PgSet::new(Config::new(0));
+        let temp = || Action::PgTemp {
+            pgid: denc::types::PgT::new(1, 0),
+            want: vec![],
+        };
+        set.out.push(temp());
+        let first = set.finish();
+        let ptr = first.as_ptr();
+        assert_eq!(set.out.capacity(), 0, "the batch left with its buffer");
+        assert_eq!(
+            set.recycle(first).capacity(),
+            0,
+            "the output buffer took it"
+        );
+        set.out.push(temp());
+        let second = set.finish();
+        assert_eq!(second.as_ptr(), ptr, "same buffer, no allocation");
+        assert_eq!(second.len(), 1);
+        // a busy output buffer keeps its own; the caller gets the spare back
+        set.out.push(temp());
+        let left = set.recycle(second);
+        assert!(left.is_empty() && left.capacity() > 0);
+        assert_eq!(set.out.len(), 1, "pending output untouched");
+        let burst = Vec::with_capacity(PgSet::RECYCLE_MAX + 1);
+        assert_eq!(set.recycle(burst).capacity(), 0, "a burst buffer is freed");
+    }
 }
 
 #[cfg(test)]
@@ -2710,6 +3273,130 @@ mod bounds_stop_tests {
         assert!(set.pg(s).unwrap().past_bounds_stopped());
         set.take_notices();
         (set, store)
+    }
+
+    /// Non-strict client backlog and strict client activity both defer the dedup record job.
+    #[test]
+    fn the_dedup_record_job_yields_to_client_ops() {
+        let (mut set, store) = stopped();
+        let busy = |store: &MemStore| store.dedup_runs.borrow().last().copied();
+        let now = 1_000_000;
+        set.qos_iteration();
+        set.qos_iteration();
+        set.dedup_write_run(now, &store);
+        assert_eq!(busy(&store), Some(false), "an idle core");
+
+        set.qos_client(4096, 63, now);
+        set.dedup_write_run(now, &store);
+        assert_eq!(busy(&store), Some(true), "client backlog this iteration");
+        set.qos_iteration();
+        set.dedup_write_run(now, &store);
+        assert_eq!(busy(&store), Some(true), "and in the last one");
+        set.qos_iteration();
+        set.dedup_write_run(now, &store);
+        assert_eq!(busy(&store), Some(false), "two iterations without backlog");
+
+        let cut_off = set.qos().cfg().cut_off;
+        set.qos_client(4096, cut_off, now);
+        set.mark_client_activity(now);
+        let until = now + DEDUP_WRITE_QUIET_US_DEFAULT * 1000;
+        set.dedup_write_run(until - 1, &store);
+        assert_eq!(busy(&store), Some(true), "strict client quiet period");
+        set.dedup_write_run(until, &store);
+        assert_eq!(busy(&store), Some(true), "activity in this iteration");
+        set.qos_iteration();
+        set.dedup_write_run(until, &store);
+        assert_eq!(busy(&store), Some(true), "and in the last one");
+        set.qos_iteration();
+        set.dedup_write_run(until, &store);
+        assert_eq!(
+            busy(&store),
+            Some(false),
+            "strict traffic leaves no backlog"
+        );
+
+        // a zero quiet period: strict traffic still defers the job for this and the next iteration
+        set.set_dedup_write_quiet_us(0);
+        let later = until + 1;
+        set.qos_client(4096, cut_off, later);
+        set.mark_client_activity(later);
+        set.dedup_write_run(later, &store);
+        assert_eq!(busy(&store), Some(true), "zero quiet, strict op now");
+        set.qos_iteration();
+        set.dedup_write_run(later, &store);
+        assert_eq!(
+            busy(&store),
+            Some(true),
+            "zero quiet, strict op last iteration"
+        );
+        set.qos_iteration();
+        set.dedup_write_run(later, &store);
+        assert_eq!(
+            busy(&store),
+            Some(false),
+            "zero quiet, two quiet iterations"
+        );
+    }
+
+    /// Op QoS queue (adr 0752-op-qos-behaviour): one entry per PG and unit kind however often it is queued (the PG's
+    /// `qos_queued` bit, no scan); an entry whose PG no longer wants the unit leaves at the next pump, and an entry left
+    /// behind by a removed PG is not taken for a new PG of the same id.
+    #[test]
+    fn qos_queue_holds_one_entry_per_pg_and_unit() {
+        use crate::qos::Work;
+        let (mut set, store) = stopped();
+        let s = spg();
+        for _ in 0..3 {
+            set.qos_queue(s, Work::Recovery);
+            set.qos_queue(s, Work::Scrub);
+        }
+        assert_eq!(set.qos_waiting(), 2);
+        // the waiting gauge per class: no client op queues here, the scrub chunk is best effort
+        let w = set.qos_waiting_by_class();
+        assert_eq!(
+            w[0], 0,
+            "client ops are counted by the OSD (held at the limit)"
+        );
+        assert_eq!(w[2], 1, "a scrub chunk is best effort");
+        assert_eq!(w.iter().sum::<u64>() as usize, set.qos_waiting());
+        // the stopped PG wants neither unit: both entries go, the bits with them
+        set.qos_pump(1, &store);
+        assert_eq!(set.qos_waiting(), 0);
+        assert_eq!(set.pg(s).unwrap().qos_queued, 0);
+        set.qos_queue(s, Work::Recovery);
+        assert_eq!(set.qos_waiting(), 1, "queued again after it left");
+        // the PG goes and comes back with the same id: the old entry does not stand for it
+        let pg = set.pgs.remove(&s).unwrap();
+        set.pgs.insert(s, pg);
+        set.pgs.get_mut(&s).unwrap().qos_queued = 0;
+        set.qos_queue(s, Work::Recovery);
+        assert_eq!(set.qos_waiting(), 2, "stale entry plus the new one");
+        set.qos_pump(2, &store);
+        assert_eq!(set.qos_waiting(), 0);
+    }
+
+    /// A PG that goes away ends its open state visits at its last event time (`Pg::close_rs`), so the time it spent in
+    /// its last state is not lost.
+    #[test]
+    fn forgetting_a_pg_closes_its_state_visits() {
+        let (mut set, _store) = stopped();
+        let s = spg();
+        assert_ne!(
+            set.pg(s).unwrap().state_bits() & pgwire::state::INCOMPLETE,
+            0
+        );
+        assert!(
+            set.rs_perf().iter().all(|(_, v)| v.n == 0),
+            "the visit is still open"
+        );
+        set.forget_pg(s);
+        let v = set
+            .rs_perf()
+            .iter()
+            .find(|(n, _)| *n == "incomplete_latency")
+            .map(|(_, v)| *v)
+            .unwrap();
+        assert_eq!(v.n, 1, "the open incomplete visit ended with the PG");
     }
 
     /// The silence of a stopped PG (peering.md 3.8) holds on every outbound path, gated by the producing instance: a
@@ -2958,6 +3645,125 @@ mod bounds_stop_tests {
         );
     }
 
+    /// spec op-qos.md 2.2: a recovery message received for a PG of this core is charged to the class of its header
+    /// priority with its cost (recovery >= 10, best effort below, strict at the cut-off); other messages are not.
+    #[test]
+    fn received_recovery_messages_are_charged_by_their_priority() {
+        use crate::qos::Class;
+        let store = MemStore::new();
+        let mut cfg = Config::new(0);
+        cfg.ec_enable = ec::EcEnable::All;
+        let mut set = PgSet::new(cfg);
+        let _ = set.handle_map(0, ec_map(7, [1, 0, 2]), &store);
+        let spg = ec_spg(1);
+        let mut info = PgInfo::new(spg);
+        info.history = PgHistory {
+            epoch_created: 7,
+            epoch_pool_created: 7,
+            same_interval_since: 7,
+            same_up_since: 7,
+            same_primary_since: 7,
+            ..Default::default()
+        };
+        let log = MOSDPGLog {
+            epoch: 7,
+            info,
+            log: PgLog::default(),
+            missing: Default::default(),
+            query_epoch: 7,
+            past_intervals: PastIntervals::default(),
+            to: ShardId(1),
+            from: ShardId(0),
+            lease: None,
+        };
+        let m = Inbound {
+            ingress: Default::default(),
+            from: 1,
+            tid: 0,
+            prio: pgwire::msgs::PRIO_DEFAULT,
+            body: Box::new(Body::Peering(log.into())),
+        };
+        let _ = set.handle_msg(0, m, &store);
+        assert!(set.pg(spg).is_some());
+        let push = |prio: u16, cost: u64| Inbound {
+            ingress: Default::default(),
+            from: 1,
+            tid: 0,
+            prio,
+            body: Box::new(Body::Repl(replwire::ReplMsg::Push(replwire::MOSDPGPush {
+                pgid: spg,
+                map_epoch: 7,
+                min_epoch: 7,
+                // A sender's cost is the sum of its PushOps (data + omap + per-object constant): one op carrying
+                // `cost` data bytes declares it. The default `osd_recovery_max_chunk` (8 MiB) covers the 5 MiB op,
+                // so the receiver charges the declared cost. Version 0'0 keeps the push blank (nothing is applied).
+                pushes: vec![replwire::PushOp {
+                    data: vec![0u8; cost as usize].into(),
+                    data_included: [(0, cost)].into_iter().collect(),
+                    ..Default::default()
+                }],
+                cost,
+                ..Default::default()
+            }))),
+        };
+        let stats = |set: &PgSet| set.qos().stats;
+        let before = stats(&set);
+        let _ = set.handle_msg(1, push(10, 5 << 20), &store);
+        let s = stats(&set);
+        assert_eq!(
+            s[Class::Recovery as usize].ops,
+            before[Class::Recovery as usize].ops + 1
+        );
+        assert_eq!(
+            s[Class::Recovery as usize].cost - before[Class::Recovery as usize].cost,
+            5 << 20
+        );
+        let _ = set.handle_msg(2, push(3, 1), &store);
+        let s2 = stats(&set);
+        assert_eq!(
+            s2[Class::BestEffort as usize].ops,
+            s[Class::BestEffort as usize].ops + 1
+        );
+        assert_eq!(
+            s2[Class::BestEffort as usize].cost - s[Class::BestEffort as usize].cost,
+            set.qos().cfg().min_cost,
+            "floored at the cost floor"
+        );
+        let strict = set.qos().strict;
+        let _ = set.handle_msg(3, push(crate::qos::CUT_OFF_HIGH as u16, 1), &store);
+        assert_eq!(set.qos().strict, strict + 1);
+        assert_eq!(stats(&set), s2, "a strict message charges no class");
+        // the per-op costs of push replies and pulls
+        let reply = replwire::MOSDPGPushReply {
+            replies: vec![Default::default(); 3],
+            ..Default::default()
+        };
+        let body = Body::Repl(replwire::ReplMsg::PushReply(reply));
+        assert_eq!(
+            super::route::recovery_msg_cost(&body, true, 8 << 20),
+            Some(3)
+        );
+        assert_eq!(
+            super::route::recovery_msg_cost(&body, false, 8 << 20),
+            Some(3 * (1000 + (8 << 20)))
+        );
+        let mut big = replwire::PullOp::default();
+        big.recovery_info.size = u64::MAX; // unknown size: one chunk
+        let mut small = replwire::PullOp::default();
+        small.recovery_info.size = 10_000;
+        small.recovery_progress.data_recovered_to = 4_000;
+        let pull = Body::Repl(replwire::ReplMsg::Pull(replwire::MOSDPGPull {
+            pulls: vec![big, small],
+            ..Default::default()
+        }));
+        assert_eq!(
+            super::route::recovery_msg_cost(&pull, true, 8 << 20),
+            Some((8 << 20) + 6_000)
+        );
+        let lease = Body::Peering(ec_lease());
+        assert_eq!(super::route::recovery_msg_cost(&lease, true, 8 << 20), None);
+    }
+
     /// Two instances of one pgid on this OSD (adr 0049 am. 1): stopping the stray shard must not silence the healthy
     /// primary's sends or its removal of the stopped shard, and the stopped shard sends nothing (peering.md 3.8).
     #[test]
@@ -3028,7 +3834,7 @@ mod bounds_stop_tests {
             acts.iter().any(|a| matches!(
                 a,
                 Action::Persist { spg, txn, .. }
-                    if *spg == s1 && matches!(txn.ops.as_slice(), [crate::store::StoreOp::RemovePg])
+                    if *spg == s1 && matches!(txn.ops.as_slice(), [crate::store::StoreOp::RemovePg { .. }])
             )),
             "only the removal is written for the stray: {acts:?}"
         );

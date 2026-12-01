@@ -163,7 +163,7 @@ fn read_ec(s: &mut Sim, name: &str, len: u64) -> Result<Vec<u8>, i32> {
         s.call(osd, |set, now, store| {
             let (r, acts) = set
                 .with_pg(now, lead, store, |pg| {
-                    pg.ec_wait(&h, 0, len, store).is_none()
+                    pg.ec_wait(&h, 0, len, store) == Ok(None)
                 })
                 .expect("pg");
             ready = r;
@@ -175,7 +175,9 @@ fn read_ec(s: &mut Sim, name: &str, len: u64) -> Result<Vec<u8>, i32> {
         s.run_for(2 * MS);
     }
     let pg = s.pg(osd, lead).unwrap();
-    let size = pg.ec_obj_size(&h, &s.nodes[&osd].store).unwrap().ok_or(2)?;
+    let size = shard_obj_size(pg, &h, &s.nodes[&osd].store)
+        .unwrap()
+        .ok_or(2)?;
     let r = pg.ec_cache_read(&h, 0, len, size);
     s.ec_ops_ran(osd);
     r
@@ -229,7 +231,7 @@ fn window_reads(
             s.call(osd, |set, now, store| {
                 let (r, acts) = set
                     .with_pg(now, lead, store, |pg| {
-                        pg.ec_wait(&h, 0, len, store).is_none()
+                        pg.ec_wait(&h, 0, len, store) == Ok(None)
                     })
                     .expect("pg");
                 ready = r;
@@ -239,7 +241,7 @@ fn window_reads(
                 continue;
             }
             let pg = s.pg(osd, lead).unwrap();
-            let got = match pg.ec_obj_size(&h, &s.nodes[&osd].store) {
+            let got = match shard_obj_size(pg, &h, &s.nodes[&osd].store) {
                 Ok(None) => Ok(None),
                 Ok(Some(size)) => pg.ec_cache_read(&h, 0, len, size).map(Some),
                 Err(e) => Err(e),
@@ -677,6 +679,126 @@ fn ec_opt_kill_restart_window_reads_k2m1() {
     }
 }
 
+/// Pin completion checks to the submitted version: tids alone can be reused after an acting change.
+struct BackfillWrite {
+    object: usize,
+    pg: denc::types::SpgT,
+    tid: u64,
+    version: denc::types::Eversion,
+    ops: Vec<EcOp>,
+    size: Option<u64>,
+}
+
+impl BackfillWrite {
+    fn acked(&self, s: &Sim) -> bool {
+        s.acked.contains(&(self.pg, self.tid, self.version))
+    }
+}
+
+/// Replay client transactions independently of stored data. Every ACKed transaction
+/// is mandatory; an uncertain transaction may have applied atomically or not at all.
+/// Absolute offsets and explicit sizes matter: later writes may follow a failed append.
+fn backfill_candidates(
+    s: &Sim,
+    base: &Option<Vec<u8>>,
+    sent: &[BackfillWrite],
+    object: usize,
+) -> Vec<Option<Vec<u8>>> {
+    let mut states = vec![base.clone()];
+    for w in sent.iter().filter(|w| w.object == object) {
+        let mut next = if w.acked(s) {
+            Vec::new()
+        } else {
+            states.clone()
+        };
+        for mut data in states {
+            for op in &w.ops {
+                match op {
+                    EcOp::Touch => {
+                        data.get_or_insert_with(Vec::new);
+                    }
+                    EcOp::Write(off, bytes) => {
+                        let v = data.get_or_insert_with(Vec::new);
+                        let end = *off as usize + bytes.len();
+                        v.resize(v.len().max(end), 0);
+                        v[*off as usize..end].copy_from_slice(bytes);
+                    }
+                    EcOp::Remove => data = None,
+                    _ => panic!("unmodeled backfill workload operation: {op:?}"),
+                }
+            }
+            if let Some(size) = w.size {
+                data.get_or_insert_with(Vec::new).resize(size as usize, 0);
+            }
+            next.push(data);
+        }
+        next.sort_unstable();
+        next.dedup();
+        assert!(
+            next.len() <= 4096,
+            "bound uncertain client histories, never skip their validation"
+        );
+        states = next;
+    }
+    states
+}
+
+/// First verify the primary against client-derived legal outcomes, then every
+/// shard against that verified content. Absence must be a legal outcome too.
+fn assert_backfill_copies(
+    s: &mut Sim,
+    be: &Backend,
+    base: &[Option<Vec<u8>>],
+    sent: &[BackfillWrite],
+    seed: u64,
+    pos: usize,
+) {
+    let lead = s.lead_spg(POOL, 0);
+    let primary = s.primary_of(lead.pgid);
+    let acting = s.acting_of(lead.pgid);
+    for (i, initial) in base.iter().enumerate() {
+        let candidates = backfill_candidates(s, initial, sent, i);
+        let name = format!("o{i}");
+        let object = s.nodes[&primary]
+            .store
+            .objects(lead)
+            .get(&hobj(POOL, &name))
+            .cloned();
+        let data = object.map(|o| {
+            let oi: replwire::ObjectInfo = denc::from_slice(&o.xattrs[b"_".as_slice()]).unwrap();
+            if let Some(last_ack) = sent
+                .iter()
+                .filter(|w| w.object == i && w.acked(s))
+                .map(|w| w.version)
+                .max()
+            {
+                assert!(
+                    oi.version >= last_ack,
+                    "seed {seed}: {name} older than an ACK"
+                );
+            }
+            read_ec(s, &name, oi.size).expect("authoritative object readable")
+        });
+        assert!(
+            candidates.contains(&data),
+            "seed {seed}, target {pos}: {name} violates acknowledged client history"
+        );
+        let want = data.as_ref().map(|d| o_shards(be, d));
+        for (sh, osd) in acting.iter().enumerate() {
+            let objs = s.nodes[osd].store.objects(s.spg_on(*osd, POOL, 0));
+            let have = objs.get(&hobj(POOL, &name)).map(|o| &o.data);
+            let expected = want.as_ref().map(|parts| &parts[sh]);
+            if have != expected {
+                dump_trace(s, &format!(" {name} "));
+            }
+            assert!(
+                have == expected,
+                "seed {seed}, target {pos}: {name} shard {sh} on osd.{osd} differs"
+            );
+        }
+    }
+}
+
 /// OQ 41 root cause (lab-a 2026-10-15, capture fail-eba-4): a backfill target of shard j gets the writes of an object
 /// beyond its cursor as log-only sub-writes. When the backfill push of that object starts while such writes are still in
 /// flight, the push is rebuilt from shards that do not hold them yet: the target ends at an older version of the object
@@ -752,6 +874,7 @@ fn ec_opt_backfill_push_waits_for_writes_in_flight() {
             }
         }
         s.run_for(500 * MS);
+        let base: Vec<_> = model.iter().cloned().map(Some).collect();
         // shard `pos` moves to osd.4: osd.4 is backfilled while the old member keeps serving (pg_temp)
         let mut after = before.clone();
         after[pos] = 4;
@@ -759,7 +882,7 @@ fn ec_opt_backfill_push_waits_for_writes_in_flight() {
         let mut bf_seen = false;
         let mut rng = Rng::new(seed);
         let mut tag = 10_000u64;
-        let mut sent: Vec<(usize, denc::types::SpgT, u64)> = Vec::new();
+        let mut sent = Vec::new();
         for _ in 0..4000 {
             if s.pool_clean(POOL) && s.acting_of(pg) == after {
                 break;
@@ -774,6 +897,16 @@ fn ec_opt_backfill_push_waits_for_writes_in_flight() {
                     break; // backfill done: no writes into the acting change that follows
                 }
                 bf_seen |= now;
+            }
+            // A finite client queue keeps admitted appends from making this correctness test an unbounded
+            // pipeline/memory benchmark now that queued backfill objects accept writes.
+            if s.submitted
+                .len()
+                .saturating_sub(s.acked.len() + s.failed.len())
+                >= 64
+            {
+                s.run_for(2 * MS);
+                continue;
             }
             for _ in 0..rng.range(1, 4) {
                 let i = rng.range(0, objs as u64 - 1) as usize;
@@ -794,7 +927,14 @@ fn ec_opt_backfill_push_waits_for_writes_in_flight() {
                 };
                 let size = new.len() as u64;
                 if let Ok(tid) = s.write_ops(POOL, 0, &format!("o{i}"), &ops, Some(size)) {
-                    sent.push((i, s.lead_spg(POOL, 0), tid));
+                    sent.push(BackfillWrite {
+                        object: i,
+                        pg: s.lead_spg(POOL, 0),
+                        tid,
+                        version: s.last_version,
+                        ops,
+                        size: Some(size),
+                    });
                     model[i] = new;
                 }
             }
@@ -805,44 +945,7 @@ fn ec_opt_backfill_push_waits_for_writes_in_flight() {
             s.pool_clean(POOL) && s.acting_of(pg) == after
         });
         s.run_for(2000 * MS);
-        // a write in flight at the acting change (backfill done) may fail: its object has no single model, skip it
-        let unsure: std::collections::BTreeSet<usize> = sent
-            .iter()
-            .filter(|(_, l, t)| !s.is_acked(*l, *t))
-            .map(|x| x.0)
-            .collect();
-        assert!(
-            unsure.len() < objs,
-            "seed {seed}: {} objects with failed writes",
-            unsure.len()
-        );
-        let acting = s.acting_of(pg);
-        for (i, data) in model.iter().enumerate() {
-            if unsure.contains(&i) {
-                continue;
-            }
-            let name = format!("o{i}");
-            let want = o_shards(&be, data);
-            for (sh, osd) in acting.iter().enumerate() {
-                let objs = s.nodes[osd].store.objects(s.spg_on(*osd, POOL, 0));
-                let o = objs.get(&hobj(POOL, &name)).expect("object on every shard");
-                if o.data != want[sh] {
-                    dump_trace(&mut s, &format!(" {name} "));
-                }
-                assert!(
-                    o.data == want[sh],
-                    "seed {seed} (target shard {pos}): {name} shard {sh} on osd.{osd} differs (len {} want {}, first diff {:?})",
-                    o.data.len(),
-                    want[sh].len(),
-                    o.data.iter().zip(&want[sh]).position(|(a, b)| a != b)
-                );
-            }
-            assert_eq!(
-                read_ec(&mut s, &name, data.len() as u64).ok().as_ref(),
-                Some(data),
-                "seed {seed}: {name} read"
-            );
-        }
+        assert_backfill_copies(&mut s, &be, &base, &sent, seed, pos);
     }
 }
 
@@ -919,13 +1022,14 @@ fn ec_opt_backfill_covers_objects_created_by_writes_in_flight() {
             }
         }
         s.run_for(500 * MS);
+        let base = model.clone();
         let mut after = before.clone();
         after[pos] = 4;
         s.set_up_override(pg, after.clone());
         let mut bf_seen = false;
         let mut rng = Rng::new(seed);
         let mut tag = 10_000u64;
-        let mut sent: Vec<(usize, denc::types::SpgT, u64)> = Vec::new();
+        let mut sent = Vec::new();
         for _ in 0..4000 {
             if s.pool_clean(POOL) && s.acting_of(pg) == after {
                 break;
@@ -940,6 +1044,16 @@ fn ec_opt_backfill_covers_objects_created_by_writes_in_flight() {
                     break;
                 }
                 bf_seen |= now;
+            }
+            // A finite client queue keeps admitted appends from making this correctness test an unbounded
+            // pipeline/memory benchmark now that queued backfill objects accept writes.
+            if s.submitted
+                .len()
+                .saturating_sub(s.acked.len() + s.failed.len())
+                >= 64
+            {
+                s.run_for(2 * MS);
+                continue;
             }
             // bursts: RMW overwrites (remote sub-reads) ahead of creates / deletes of other objects
             for _ in 0..rng.range(1, 5) {
@@ -963,7 +1077,14 @@ fn ec_opt_backfill_covers_objects_created_by_writes_in_flight() {
                 };
                 let size = new.as_ref().map(|v| v.len() as u64);
                 if let Ok(tid) = s.write_ops(POOL, 0, &format!("o{i}"), &ops, size) {
-                    sent.push((i, s.lead_spg(POOL, 0), tid));
+                    sent.push(BackfillWrite {
+                        object: i,
+                        pg: s.lead_spg(POOL, 0),
+                        tid,
+                        version: s.last_version,
+                        ops,
+                        size,
+                    });
                     model[i] = new;
                 }
             }
@@ -974,46 +1095,7 @@ fn ec_opt_backfill_covers_objects_created_by_writes_in_flight() {
             s.pool_clean(POOL) && s.acting_of(pg) == after
         });
         s.run_for(2000 * MS);
-        let unsure: std::collections::BTreeSet<usize> = sent
-            .iter()
-            .filter(|(_, l, t)| !s.is_acked(*l, *t))
-            .map(|x| x.0)
-            .collect();
-        assert!(
-            unsure.len() < objs,
-            "seed {seed}: {} objects with failed writes",
-            unsure.len()
-        );
-        let acting = s.acting_of(pg);
-        for (i, data) in model.iter().enumerate() {
-            if unsure.contains(&i) {
-                continue;
-            }
-            let name = format!("o{i}");
-            for (sh, osd) in acting.iter().enumerate() {
-                let objs = s.nodes[osd].store.objects(s.spg_on(*osd, POOL, 0));
-                let have = objs.get(&hobj(POOL, &name)).map(|o| o.data.clone());
-                let want = data.as_ref().map(|d| o_shards(&be, d)[sh].clone());
-                if have != want {
-                    dump_trace(&mut s, &format!(" {name} "));
-                }
-                assert!(
-                    have == want,
-                    "seed {seed} (target shard {pos}): {name} shard {sh} on osd.{osd}: present {} want present {} (len {:?} want {:?})",
-                    have.is_some(),
-                    want.is_some(),
-                    have.as_ref().map(|v| v.len()),
-                    want.as_ref().map(|v| v.len())
-                );
-            }
-            if let Some(d) = data {
-                assert_eq!(
-                    read_ec(&mut s, &name, d.len() as u64).ok().as_ref(),
-                    Some(d),
-                    "seed {seed}: {name} read"
-                );
-            }
-        }
+        assert_backfill_copies(&mut s, &be, &base, &sent, seed, pos);
     }
 }
 
@@ -1268,4 +1350,68 @@ fn only_on_primary(np_tail_behind: bool) {
             grown.len()
         );
     }
+}
+
+/// The oracle itself must reject a common-mode loss, even with an uncertain later write.
+#[test]
+fn backfill_oracle_rejects_lost_acknowledged_data() {
+    let mut s = opt_cluster(4261, &[0, 1, 2], 2, 1, 4096, None);
+    let data = fill(123, 8192);
+    let ops = vec![EcOp::Touch, EcOp::Write(0, data.clone())];
+    let size = Some(data.len() as u64);
+    let tid = s.write_ops(POOL, 0, "o0", &ops, size).unwrap();
+    let pg = s.lead_spg(POOL, 0);
+    let version = s.last_version;
+    s.wait_writes(&[tid], pg);
+    let mut sent = vec![BackfillWrite {
+        object: 0,
+        pg,
+        tid,
+        version,
+        ops,
+        size,
+    }];
+    assert!(sent[0].acked(&s));
+    sent.push(BackfillWrite {
+        object: 0,
+        pg,
+        tid: u64::MAX,
+        version,
+        ops: vec![EcOp::Write(0, vec![5])],
+        size,
+    });
+    let allowed = backfill_candidates(&s, &None, &sent, 0);
+    let mut changed = data.clone();
+    changed[0] = 5;
+    assert!(allowed.contains(&Some(data.clone())));
+    assert!(allowed.contains(&Some(changed)));
+    assert!(!allowed.contains(&None));
+    assert!(!allowed.contains(&Some(vec![0; data.len()])));
+    // A later ACK is mandatory even when it follows an uncertain write.
+    s.acked.push((pg, u64::MAX, version));
+    assert_eq!(backfill_candidates(&s, &None, &sent, 0).len(), 1);
+    s.acked.pop();
+    for osd in s.acting_of(pg.pgid) {
+        let spg = s.spg_on(osd, POOL, 0);
+        s.nodes
+            .get_mut(&osd)
+            .unwrap()
+            .store
+            .pgs
+            .get_mut(&spg)
+            .unwrap()
+            .objects
+            .remove(&hobj(POOL, "o0"));
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_backfill_copies(&mut s, &backend(2, 1, 4096), &[None], &sent, 4261, 0);
+    }));
+    assert!(
+        result.is_err(),
+        "oracle accepted loss of every copy of an acknowledged object"
+    );
+    // An uncertain DELETE may legitimately remove it; do not mistake that for lost ACKs.
+    sent.last_mut().unwrap().ops = vec![EcOp::Remove];
+    sent.last_mut().unwrap().size = None;
+    assert_backfill_copies(&mut s, &backend(2, 1, 4096), &[None], &sent, 4261, 0);
 }

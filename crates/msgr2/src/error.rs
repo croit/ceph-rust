@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -55,6 +55,12 @@ pub enum Error {
     PayloadTooLong,
     /// Segment CRC mismatch (index).
     BadSegmentCrc(usize),
+    /// A frame carries the compressed flag but no compression was negotiated on this connection (spec 6.1).
+    CompressionNotNegotiated,
+    /// A compression/decompression codec rejected its input: corrupt, truncated or wrongly framed (spec 6.2).
+    CompressionFailed,
+    /// A decompressed segment would exceed the plaintext bound (spec 4.4, decompression bomb guard).
+    DecompressedTooLarge(u64),
     /// Unacceptable late_status / late_flags value.
     BadLateStatus(u8),
     /// GCM tag verification failed.

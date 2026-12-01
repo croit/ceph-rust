@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -138,24 +138,15 @@ impl CommandCompatibleProfile {
         } else {
             string_capacity
         };
-        let input_capacity = if request.input.capacity() > hard.max_segment as usize {
-            request.input.len()
-        } else {
-            request.input.capacity()
-        };
+        // The input is one exact shared buffer: its length is what the request retains.
         (metadata as u64)
             .checked_add((vector_capacity as u64).checked_mul(size_of::<String>() as u64)?)?
             .checked_add(string_capacity as u64)?
-            .checked_add(input_capacity as u64)
+            .checked_add(request.input.len() as u64)
     }
     /// Called only after all admission checks; exact boxes trim excessive slack.
     pub fn normalize_request(self, request: &mut MonitorCommandRequest) {
         let hard = self.hard_limits();
-        if request.input.capacity() > hard.max_segment as usize {
-            request.input = std::mem::take(&mut request.input)
-                .into_boxed_slice()
-                .into_vec();
-        }
         if request
             .commands
             .iter()
@@ -260,7 +251,7 @@ mod tests {
         };
         let daemon = messages::MCommand {
             cmd: commands.clone(),
-            data: body.clone(),
+            data: body.clone().into(),
             ..Default::default()
         };
         let mon_wire = mon.encode(0).unwrap();
@@ -277,7 +268,7 @@ mod tests {
             .check_request(
                 &MonitorCommandRequest {
                     commands,
-                    input: body,
+                    input: body.into(),
                 },
                 true,
             )

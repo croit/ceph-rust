@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -14,8 +14,36 @@ fn write_spare(loan: &mut SecureRxBuffer, data: &[u8]) {
     unsafe { loan.commit_initialized(data.len()) };
 }
 
+/// A transport hands the spare window's pointer to the kernel: taking the pointer and its length must not grow the
+/// initialized length, so no byte the kernel has not written yet can reach authentication.
 #[test]
-fn spare_prefix_safe_fallback_and_zero_commit_preserve_initialized_bounds() {
+fn secure_spare_pointer_does_not_grow_initialized_len() {
+    let mut buf = bytes::BytesMut::with_capacity(128);
+    buf.extend_from_slice(b"head");
+    let mut loan = SecureRxBuffer {
+        buf,
+        filled: 4,
+        end: 100,
+    };
+    let remaining = loan.remaining();
+    let spare = loan.spare_capacity_mut();
+    assert_eq!(spare.len(), 96);
+    assert_eq!(spare.len(), remaining);
+    let pointer = spare.as_mut_ptr().cast::<u8>();
+    // no write yet: the initialized prefix is exactly the four bytes that arrived
+    assert_eq!(loan.buf.len(), 4);
+    let pattern = *b"0123456789";
+    // SAFETY: the window is at least as long as `pattern` (checked above) and nothing else writes it.
+    unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), pointer, pattern.len()) };
+    // SAFETY: the completed receive initialized exactly these ten bytes of the window.
+    unsafe { loan.commit_initialized(pattern.len()) };
+    assert_eq!(loan.buf.len(), 14);
+    assert_eq!(loan.buf.len(), loan.filled);
+    assert_eq!(&loan.buf[..], b"head0123456789");
+}
+
+#[test]
+fn spare_prefix_and_zero_commit_preserve_initialized_bounds() {
     let mut buf = bytes::BytesMut::with_capacity(128);
     buf.extend_from_slice(b"head");
     let mut loan = SecureRxBuffer {
@@ -26,18 +54,16 @@ fn spare_prefix_safe_fallback_and_zero_commit_preserve_initialized_bounds() {
     let pointer = loan.buf.as_ptr();
     assert_eq!(loan.spare_capacity_mut().len(), 96);
     assert_eq!(loan.buf.len(), 4);
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loan.commit(1))).is_err());
-    assert_eq!(loan.filled, 4);
     // Zero completion is valid without initialization and cannot expose spare bytes.
     unsafe { loan.commit_initialized(0) };
     assert_eq!(loan.buf.len(), 4);
     write_spare(&mut loan, b"next");
     assert_eq!(&loan.buf[..], b"headnext");
     assert_eq!(loan.buf.len(), loan.filled);
-    assert!(loan.recv_buf().iter().all(|&b| b == 0));
+    // A zero completion exposes nothing: the spare window is still bounded by the frame end.
+    assert_eq!(loan.spare_capacity_mut().len(), 92);
     assert_eq!(loan.buf.as_ptr(), pointer);
-    loan.recv_buf()[..3].copy_from_slice(b"saf");
-    loan.commit(3);
+    write_spare(&mut loan, b"saf");
     write_spare(&mut loan, b"tail");
     assert_eq!(&loan.buf[..], b"headnextsaftail");
     assert_eq!(loan.buf.len(), loan.filled);
@@ -62,9 +88,6 @@ fn overlarge_commits_reject_before_mutating_initialized_prefix() {
         }))
         .is_err()
     );
-    assert_eq!(loan.filled, 4);
-    assert_eq!(loan.buf, before);
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loan.commit(97))).is_err());
     assert_eq!(loan.filled, 4);
     assert_eq!(loan.buf, before);
 }
@@ -96,13 +119,8 @@ fn decoder_spare_growth_retained_frames_and_following_safe_input_authenticate() 
                 prefix
             );
             let identity = loan.buf.as_ptr();
-            for (i, chunk) in wire[prefix..].chunks(4001).enumerate() {
-                if i % 2 == 0 {
-                    write_spare(&mut loan, chunk);
-                } else {
-                    loan.recv_buf()[..chunk.len()].copy_from_slice(chunk);
-                    loan.commit(chunk.len());
-                }
+            for chunk in wire[prefix..].chunks(4001) {
+                write_spare(&mut loan, chunk);
                 assert_eq!(loan.buf.as_ptr(), identity);
             }
             decoder.secure_put(loan).unwrap();

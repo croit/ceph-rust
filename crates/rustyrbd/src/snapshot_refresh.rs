@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Batched per-snapshot observation on one image header version.
@@ -18,14 +18,6 @@ use rustyrados::{Access, CompoundRequest, ReadCompletion, RequestContext, Reques
 pub struct SnapshotRefreshReceipt {
     snapshot_id: u64,
     header_version: u64,
-    max_snapshot_info_bytes: Option<u32>,
-}
-
-impl SnapshotRefreshReceipt {
-    /// Exact per-class output caps in snapshot refresh order.
-    pub fn reply_capacities(&self) -> Option<[usize; 4]> {
-        Some([self.max_snapshot_info_bytes? as usize, 8, 9, 1])
-    }
 }
 
 /// A per-snapshot getter failed, or its version cannot join the head.
@@ -102,7 +94,6 @@ pub fn snapshot_refresh_query(
         SnapshotRefreshReceipt {
             snapshot_id,
             header_version: head.user_version(),
-            max_snapshot_info_bytes: Some(max_snapshot_info_bytes),
         },
     ))
 }
@@ -116,7 +107,7 @@ pub fn snapshot_refresh_query_allocated(
     image_id: &[u8],
     snapshot_id: u64,
 ) -> Result<(CompoundRequest, SnapshotRefreshReceipt), QueryError> {
-    let (mut request, mut receipt) = snapshot_refresh_query(
+    let (mut request, receipt) = snapshot_refresh_query(
         head,
         pool,
         namespace,
@@ -125,7 +116,6 @@ pub fn snapshot_refresh_query_allocated(
         MIN_SNAPSHOT_REPLY_BYTES,
     )?;
     request.max_output_bytes = u32::MAX;
-    receipt.max_snapshot_info_bytes = None;
     Ok((request, receipt))
 }
 
@@ -272,10 +262,8 @@ mod tests {
         assert_eq!(request.target.object, b"rbd_header.image1");
         assert_eq!(request.target.namespace, b"ns");
         assert_eq!(request.access, Access::Read);
-        assert_eq!(
-            receipt.reply_capacities().unwrap().iter().sum::<usize>(),
-            request.max_output_bytes as usize
-        );
+        // The allowance covers every class in the batch.
+        assert_eq!(request.max_output_bytes as usize, 4096 + 8 + 9 + 1);
         let methods: Vec<_> = request
             .operations
             .iter()

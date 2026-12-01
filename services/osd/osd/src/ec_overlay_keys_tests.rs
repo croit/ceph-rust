@@ -184,7 +184,7 @@ impl Fixture {
             store: &mut node.store,
             spg: self.spg,
             now: self.s.now,
-            wall: UTime::default(),
+            wall: Time::default(),
             map: None,
             whoami: self.primary,
             rest: Vec::new(),
@@ -199,6 +199,7 @@ impl Fixture {
             send_first: false,
             late: None,
             obj_cache: 0,
+            dedup: &Default::default(),
             share: None,
         };
         env.ov_omap_keys_range(self.spg, &self.h, after, prefix, max, bytes)
@@ -225,7 +226,7 @@ impl Fixture {
             store: &mut node.store,
             spg: self.spg,
             now: self.s.now,
-            wall: UTime::default(),
+            wall: Time::default(),
             map: None,
             whoami: self.primary,
             rest: Vec::new(),
@@ -240,6 +241,7 @@ impl Fixture {
             send_first: false,
             late: None,
             obj_cache: 0,
+            dedup: &Default::default(),
             share: None,
         };
         let info = opwire::OpInfo::classify(&ops, opwire::flag::READ, &|c, m| {
@@ -279,16 +281,23 @@ impl Fixture {
             pool_full: false,
             pool_full_quota: false,
             no_room: false,
-            removed_snaps: Vec::new(),
+            removed_snaps: opexec::snap::RemovedSnaps::empty(),
             ec_pool: true,
             ec_caps: opexec::EcCaps {
                 allows_optimizations: true,
                 requires_aligned_append: false,
                 required_alignment: 0,
+                ..Default::default()
             },
             require_osd_release: osdmap::consts::release::UMBRELLA,
             copy: None,
             cls_map: opexec::ClsMap::default(),
+            link_since: None,
+            link_ec: false,
+            dedup_internal: false,
+            link: None,
+            unlink: false,
+            promote: false,
         };
         let pre = opexec::exec::load_state(&env, self.spg, &self.h).unwrap();
         let mut exec = opexec::exec::Exec::new(&env, &msg, self.h.clone(), &pre);
@@ -466,7 +475,7 @@ fn actual_pg_large_values_do_not_allocate_for_op_and_cls_key_listing() {
 }
 
 #[test]
-#[ignore = "paired actual PgEnv CPU probe; run perf4-plain-allocator alone"]
+#[ignore = "T4: paired actual PgEnv CPU probe; run perf4-plain-allocator alone"]
 fn perf4_ec_overlay_keys_cpu() {
     assert!(black_box(cfg!(feature = "perf4-plain-allocator")));
     assert!(!black_box(cfg!(feature = "perf4-overlay-allocations")));
@@ -487,7 +496,7 @@ fn perf4_ec_overlay_keys_cpu() {
 }
 
 #[test]
-#[ignore = "allocation-only actual PgEnv probe; perf4-overlay-allocations, separate from CPU"]
+#[ignore = "T4: allocation-only actual PgEnv probe; perf4-overlay-allocations, separate from CPU"]
 fn perf4_ec_overlay_keys_allocations() {
     assert!(black_box(cfg!(feature = "perf4-overlay-allocations")));
     assert!(!black_box(cfg!(feature = "perf4-plain-allocator")));

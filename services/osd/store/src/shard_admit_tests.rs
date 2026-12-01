@@ -84,10 +84,11 @@ fn the_window_starts_at_the_upper_bound() {
 }
 
 /// Shard 0's large txn holds the window; a pre-write of shard 1 would pass its waiting tickets and is refused; shard
-/// 1's later txn is admitted (not Busy) and its data waits in arrival order, while its read and its WAL unit go to the
-/// device at once and complete without shard 0 being polled. Shard 1's data goes out only after all of shard 0's.
+/// 1's later txn is admitted (not Busy): its first write goes on its reserve (one largest write beyond the window,
+/// STORE-1), the second waits, while its read and its WAL unit go to the device at once. Shard 1's txn completes
+/// without shard 0 being polled; while shard 0's data waits, shard 1 never has more than its reserve on the device.
 #[test]
-fn later_data_waits_in_arrival_order_and_reads_and_wal_bypass_the_window() {
+fn later_data_waits_in_arrival_order_beyond_the_reserve_and_reads_and_wal_bypass_the_window() {
     let (mut clk, mut sh, dev_idle) = two(2 * 256 * KIB);
     let xfer = (sh[0].max_xfer_blk * BLK) as u64;
     let w = dev_idle.admit.window();
@@ -102,12 +103,12 @@ fn later_data_waits_in_arrival_order_and_reads_and_wal_bypass_the_window() {
         sh[1].pre_write(&piece).is_none(),
         "a pre-write passed waiting tickets"
     );
-    let t1 = data_txn(&mut sh[1], 2, xfer / KIB);
+    let t1 = data_txn(&mut sh[1], 2, 2 * xfer / KIB);
     sh[1].submit(t1).unwrap();
     assert_eq!(
         (sh[1].data_backlog.0.len(), sh[1].adm.inflight),
-        (1, 0),
-        "behind shard 0's ticket"
+        (1, xfer),
+        "one write on the reserve, one behind shard 0's ticket"
     );
     assert_eq!(sh[1].data_backlog.1, Stop::Window);
     assert_eq!(sh[1].adm.stats.waits, 1);
@@ -121,40 +122,34 @@ fn later_data_waits_in_arrival_order_and_reads_and_wal_bypass_the_window() {
         read |= out
             .iter()
             .any(|e| matches!(e, Event::Read { token: 77, .. }));
-        let wal = sh[1].pipeline.front().is_some_and(|u| u.wal_done);
-        if read && wal {
+        if read && acked(&out, 2) {
             break;
         }
         let h = sh[1].dev().next_deadline();
         clk.idle(h);
     }
     assert!(read, "the read waited for the window");
-    assert!(
-        sh[1]
-            .pipeline
-            .front()
-            .is_some_and(|u| u.wal_done && u.pending_data == 1),
-        "the WAL unit waited for the window"
-    );
-    assert_eq!(sh[1].adm.inflight, 0, "data passed shard 0's ticket");
-    // both polled: shard 1's data goes out only once all of shard 0's went out
+    assert!(acked(&out, 2), "shard 1 waited for unpolled shard 0");
+    // shard 1 again, both polled: beyond its reserve shard 1's data waits for shard 0's
+    let t3 = data_txn(&mut sh[1], 3, 4 * xfer / KIB);
+    sh[1].submit(t3).unwrap();
     for _ in 0..100_000 {
         for s in &mut sh {
             s.poll(clk.t, &mut out);
         }
-        if sh[1].adm.inflight > 0 {
+        if !sh[0].data_backlog.0.is_empty() {
             assert!(
-                sh[0].data_backlog.0.is_empty(),
-                "shard 1 passed shard 0's waiting data"
+                sh[1].adm.inflight <= xfer,
+                "shard 1 passed shard 0's waiting data beyond its reserve"
             );
         }
-        if acked(&out, 1) && acked(&out, 2) {
+        if acked(&out, 1) && acked(&out, 3) {
             break;
         }
         let h = sh.iter_mut().filter_map(|s| s.dev().next_deadline()).min();
         clk.idle(h);
     }
-    assert!(acked(&out, 1) && acked(&out, 2));
+    assert!(acked(&out, 1) && acked(&out, 3));
     assert_eq!(dev_idle.admit.outstanding(), 0);
     assert!(sh.iter().all(|s| s.failed.is_none()));
 }

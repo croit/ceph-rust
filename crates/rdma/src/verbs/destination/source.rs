@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! READ-only source grants using the existing type-2 window retirement owner.
@@ -8,13 +8,6 @@ use super::super::{Core, RemoteReadSource};
 use super::{
     AdvertisedWindow, LocalWindow, MemoryRange, UnboundWindow, WindowAttempt, WindowBindError,
     WindowState,
-};
-
-mod immutable;
-pub use immutable::{
-    AdvertisedSharedReadSource, LocalSharedReadSource, PreparedReadSource, ReadSourcePool,
-    ReadSourcePoolReturnError, ReadSourcePoolTicket, ReadSourceRegistrationError,
-    SharedReadSourceBindError,
 };
 
 /// Numeric source grant for one attempt. This is a distinct type from a placed
@@ -154,13 +147,13 @@ impl AdvertisedReadSource {
 impl Core {
     /// Give up an unpublished source without LOCAL_INV ([`Core::abandon_window`]).
     pub fn abandon_read_source(&mut self, source: LocalReadSource) {
-        self.abandon_window(source.local);
+        self.abandon_window(source.local, None);
     }
 
     /// Give up a published source without the peer's retirement proof ([`Core::abandon_window`]): the QP's
     /// teardown (ERR, then MW deallocation, then destroy) is the proof.
     pub fn abandon_published_read_source(&mut self, source: AdvertisedReadSource) {
-        self.abandon_window(source.window.into_abandoned());
+        self.abandon_window(source.window.into_abandoned(), None);
     }
 
     /// Bind one exclusive initialized host range as a READ-only source. The

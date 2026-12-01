@@ -111,6 +111,7 @@ fn np_merge_skipped_authoritative_write(rollbackable: bool) {
         &info_for(&authoritative),
         &authoritative.log,
         ctx,
+        &mut Vec::new(),
     )
     .unwrap();
     assert_eq!(local.head(), ev(3, 3));
@@ -217,6 +218,7 @@ fn extending_merge_rolls_common_omap_forward_to_divergent_delete_stash() {
         &info_for(&authoritative),
         &authoritative.log,
         ctx,
+        &mut Vec::new(),
     )
     .unwrap();
     let shard_ops: Vec<_> = ops
@@ -914,6 +916,8 @@ fn extra_requests_survive_adoption_trim_and_backfill_slice() {
     check(&adopted);
     // The copied entry is excluded from the slice; all three request ids must be represented as dup records.
     let slice = IndexedLog::new(adopted.copy_up_to(1, 100));
+    // the slice tail is the version just before its first sent entry
+    assert_eq!((slice.log.log.len(), slice.log.tail), (1, ev(1, 1)));
     assert_eq!(slice.log.dups.len(), 3);
     check(&slice);
     adopted.trim(ev(1, 1), &Config::new(0));
@@ -960,4 +964,327 @@ fn extra_requests_append_rewind_and_newest_result() {
     log.trim(ev(1, 1), &Config::new(0));
     assert_eq!(log.find_reqid(&rid), Some((ev(2, 2), 30, 0)));
     assert!(log.find_op_returns(&rid).is_empty());
+}
+
+// GitHub #3: the first locally logged divergence can name an unseen divergent predecessor.
+#[test]
+fn issue3_sparse_divergence_requires_authoritative_version() {
+    let authoritative = ev(1, 1);
+    let unseen_divergent = ev(2, 2);
+    let mut last = ent(LogOp::MODIFY, "a", ev(2, 3), unseen_divergent);
+    last.mod_desc = ObjectModDesc::unrollbackable();
+    last.written_shards.0[0] = 0b1111;
+    let mut local = mk(
+        vec![
+            ent(LogOp::MODIFY, "a", authoritative, Eversion::default()),
+            last,
+        ],
+        Eversion::default(),
+    );
+    let mut info = info_for(&local);
+    let mut missing = MissingSet::new(true);
+    let mut ops = Vec::new();
+    let ctx = peering::ecroll::EcCtx {
+        stripe_width: 8192,
+        chunk: 4096,
+        shard: 1,
+        opt: true,
+        k: 2,
+        raw: 1,
+        np: true,
+        np_set: 0b10,
+        epoch: 3,
+    };
+    rewind_divergent_log_ec(
+        &mut local,
+        &mut info,
+        &mut missing,
+        &mut ops,
+        authoritative,
+        ctx,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(removed(&ops), vec!["a"]);
+    let item = missing.get(&h("a")).expect("removed shard needs recovery");
+    assert_eq!(item.have, Eversion::default());
+    assert_eq!(
+        item.need, authoritative,
+        "must not ask recovery for a version outside the authoritative history"
+    );
+}
+
+fn sparse_ctx() -> peering::ecroll::EcCtx {
+    peering::ecroll::EcCtx {
+        stripe_width: 8192,
+        chunk: 4096,
+        shard: 1,
+        opt: true,
+        k: 2,
+        raw: 1,
+        np: true,
+        np_set: 0b10,
+        epoch: 4,
+    }
+}
+
+#[test]
+fn sparse_divergence_does_not_clear_missing_for_a_phantom_have() {
+    for have in [Some(ev(2, 2)), Some(ev(2, 3))] {
+        let mut builder = ec::moddesc::ModDescBuilder::new();
+        builder.append(8192);
+        let (bl, version, _) = builder.finish();
+        let mut divergent = ent(LogOp::MODIFY, "a", ev(2, 3), ev(2, 2));
+        divergent.mod_desc = ObjectModDesc {
+            version,
+            can_local_rollback: true,
+            rollback_info_completed: true,
+            bl,
+        };
+        let mut log = mk(
+            vec![
+                ent(LogOp::MODIFY, "a", ev(1, 1), Eversion::default()),
+                divergent,
+            ],
+            Eversion::default(),
+        );
+        log.log.can_rollback_to = ev(1, 1);
+        let mut info = info_for(&log);
+        let mut missing = MissingSet::new(true);
+        if let Some(v) = have {
+            missing.add(h("a"), ev(2, 3), v, false);
+        }
+        let mut ops = Vec::new();
+        rewind_divergent_log_ec(
+            &mut log,
+            &mut info,
+            &mut missing,
+            &mut ops,
+            ev(1, 1),
+            sparse_ctx(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(removed(&ops), vec!["a"]);
+        assert_eq!(
+            (
+                missing.get(&h("a")).unwrap().need,
+                missing.get(&h("a")).unwrap().have
+            ),
+            (ev(1, 1), Eversion::default())
+        );
+        assert!(!ops.iter().any(|o| matches!(o, StoreOp::Shard(v)
+            if v.iter().any(|s| matches!(s, peering::store::ShardOp::Truncate { .. })))));
+    }
+}
+
+#[test]
+fn sparse_divergence_distinguishes_unknown_and_trimmed_authoritative_history() {
+    for (tail, prior, need) in [
+        (Eversion::default(), ev(2, 2), ev(0, 1)),
+        (ev(1, 5), ev(1, 4), ev(1, 4)),
+    ] {
+        let mut log = mk(
+            vec![
+                ent(LogOp::MODIFY, "b", ev(1, 6), Eversion::default()),
+                ent(LogOp::MODIFY, "a", ev(2, 9), prior),
+            ],
+            tail,
+        );
+        let mut info = info_for(&log);
+        let mut missing = MissingSet::new(true);
+        let mut ops = Vec::new();
+        rewind_divergent_log_ec(
+            &mut log,
+            &mut info,
+            &mut missing,
+            &mut ops,
+            ev(1, 6),
+            sparse_ctx(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(missing.get(&h("a")).unwrap().need, need);
+        assert_eq!(removed(&ops), vec!["a"]);
+    }
+}
+
+#[test]
+fn sparse_divergence_keeps_an_authoritative_delete_absent() {
+    let mut log = mk(
+        vec![
+            ent(LogOp::DELETE, "a", ev(1, 1), ev(1, 0)),
+            ent(LogOp::MODIFY, "a", ev(2, 3), ev(2, 2)),
+        ],
+        Eversion::default(),
+    );
+    let mut info = info_for(&log);
+    let mut missing = MissingSet::new(true);
+    let mut ops = Vec::new();
+    rewind_divergent_log_ec(
+        &mut log,
+        &mut info,
+        &mut missing,
+        &mut ops,
+        ev(1, 1),
+        sparse_ctx(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(missing.is_empty());
+    assert_eq!(removed(&ops), vec!["a"]);
+}
+
+#[test]
+fn same_head_ec_merge_and_peer_prediction_repair_a_persisted_phantom_need() {
+    let authoritative = mk(
+        vec![ent(LogOp::MODIFY, "a", ev(1, 1), Eversion::default())],
+        Eversion::default(),
+    );
+    let ai = info_for(&authoritative);
+    let mut log = authoritative.clone();
+    let mut info = ai.clone();
+    let mut missing = MissingSet::new(true);
+    missing.add(h("a"), ev(2, 2), ev(2, 2), false);
+    let mut ops = Vec::new();
+    assert!(
+        merge_log_ec(
+            &mut log,
+            &mut info,
+            &mut missing,
+            &mut ops,
+            &ai,
+            &authoritative.log,
+            sparse_ctx(),
+            &mut Vec::new()
+        )
+        .unwrap()
+    );
+    let item = missing.get(&h("a")).unwrap();
+    assert_eq!((item.need, item.have), (ev(1, 1), Eversion::default()));
+    missing.take_ops(&mut ops);
+    assert!(ops.iter().any(|op| matches!(op, StoreOp::Missing(v)
+        if v.iter().any(|(o, item)| *o == h("a") && item.as_ref().is_some_and(|i|
+            i.need == ev(1, 1) && i.have == Eversion::default())))));
+    let mut peer_missing = MissingSet::new(true);
+    peer_missing.add(h("a"), ev(2, 2), Eversion::default(), false);
+    proc_replica_log_ec(
+        &authoritative,
+        &mut info,
+        &authoritative.log,
+        &mut peer_missing,
+        sparse_ctx(),
+    );
+    assert_eq!(peer_missing.get(&h("a")).unwrap().need, ev(1, 1));
+}
+
+#[test]
+fn extending_ec_merge_uses_the_authoritative_object_history() {
+    let common = ent(LogOp::MODIFY, "a", ev(1, 1), Eversion::default());
+    let mut local = mk(
+        vec![common.clone(), ent(LogOp::MODIFY, "a", ev(2, 3), ev(2, 2))],
+        Eversion::default(),
+    );
+    let auth = mk(
+        vec![
+            common,
+            ent(LogOp::MODIFY, "b", ev(3, 4), Eversion::default()),
+        ],
+        Eversion::default(),
+    );
+    let mut info = info_for(&local);
+    let mut missing = MissingSet::new(true);
+    let mut ops = Vec::new();
+    merge_log_ec(
+        &mut local,
+        &mut info,
+        &mut missing,
+        &mut ops,
+        &info_for(&auth),
+        &auth.log,
+        sparse_ctx(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(missing.get(&h("a")).unwrap().need, ev(1, 1));
+    assert_eq!(local.head(), ev(3, 4));
+}
+
+#[test]
+fn a_skipped_authoritative_write_keeps_valid_local_rollback_available() {
+    let common = ent(LogOp::MODIFY, "a", ev(1, 1), Eversion::default());
+    let mut divergent = ent(LogOp::MODIFY, "a", ev(2, 3), ev(2, 2));
+    let mut builder = ec::moddesc::ModDescBuilder::new();
+    builder.append(8192);
+    let (bl, version, _) = builder.finish();
+    divergent.mod_desc = ObjectModDesc {
+        version,
+        can_local_rollback: true,
+        rollback_info_completed: true,
+        bl,
+    };
+    let mut local = mk(vec![common.clone(), divergent], Eversion::default());
+    local.log.can_rollback_to = ev(1, 1);
+    let mut replacement = ent(LogOp::MODIFY, "a", ev(3, 5), ev(1, 1));
+    replacement.written_shards.0[0] = 0b101; // valid bytes of NP1 unchanged
+    let mut auth = mk(
+        vec![
+            common,
+            ent(LogOp::MODIFY, "b", ev(3, 4), Eversion::default()),
+            replacement,
+        ],
+        Eversion::default(),
+    );
+    auth.log.can_rollback_to = ev(1, 1);
+    auth.log.rollback_info_trimmed_to = ev(1, 1);
+    let mut info = info_for(&local);
+    let mut missing = MissingSet::new(true);
+    let mut ops = Vec::new();
+    merge_log_ec(
+        &mut local,
+        &mut info,
+        &mut missing,
+        &mut ops,
+        &info_for(&auth),
+        &auth.log,
+        sparse_ctx(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(!missing.contains(&h("a")));
+    assert!(removed(&ops).is_empty());
+    assert!(ops.iter().any(|o| matches!(o, StoreOp::Shard(v)
+        if v.iter().any(|s| matches!(s, peering::store::ShardOp::Truncate { .. })))));
+}
+
+#[test]
+fn persisted_needs_in_a_sparse_gap_use_a_source_generation_without_guessing_deletion() {
+    let mut log = mk(
+        vec![ent(LogOp::MODIFY, "b", ev(3, 4), Eversion::default())],
+        ev(1, 1),
+    );
+    let ai = info_for(&log);
+    let mut info = ai.clone();
+    let mut missing = MissingSet::new(true);
+    missing.add(h("gap"), ev(2, 2), ev(2, 2), false);
+    missing.add(h("trimmed"), ev(1, 1), Eversion::default(), false);
+    missing.add(h("deleted"), ev(2, 3), Eversion::default(), true);
+    let auth = log.log.clone();
+    let mut ops = Vec::new();
+    merge_log_ec(
+        &mut log,
+        &mut info,
+        &mut missing,
+        &mut ops,
+        &ai,
+        &auth,
+        sparse_ctx(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(missing.get(&h("gap")).unwrap().need, ev(0, 1));
+    assert_eq!(missing.get(&h("gap")).unwrap().have, Eversion::default());
+    assert_eq!(missing.get(&h("trimmed")).unwrap().need, ev(1, 1));
+    assert!(missing.get(&h("deleted")).unwrap().is_delete());
+    assert!(removed(&ops).is_empty());
 }

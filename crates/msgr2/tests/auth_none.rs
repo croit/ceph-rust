@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! AUTH_NONE on the msgr2 layer (doc/spec/auth-none.md): control-frame vectors, crc-only handshake,
@@ -181,4 +181,52 @@ fn none_with_secure_only_modes_is_rejected_with_crc_list() {
         Box::new(AuthNoneServer::default()),
     );
     assert_eq!(got, [(1, -95, vec![1], vec![1])]);
+}
+
+/// The accept path is the cephx NONE verifier: the authorizer mode range is `1..=9` (not only 1),
+/// truncation is rejected, and a non-numeric id is accepted — cephx keeps the string name, so
+/// msgr2's numeric `peer_name` mapping yields `None` for it.
+#[test]
+fn none_server_accepts_the_cephx_authorizer() {
+    let admin = cephx::none::EntityName {
+        ty: u32::from(EntityName::CLIENT),
+        id: "admin".to_owned(),
+    };
+    let payload = cephx::none::none_authorizer(&admin, 0);
+    let mut s = AuthNoneServer::default();
+    assert_eq!(
+        s.handle_auth_request(8, false, AUTH_METHOD_NONE, MODE_CRC, &payload),
+        AuthServerStep::Done {
+            reply: vec![],
+            global_id: 4096,
+            peer_name: None,
+            secrets: AuthSecrets::default(),
+        }
+    );
+    assert_eq!(s.next_global_id, 4097);
+    let mut numbered = payload.clone();
+    numbered[0] = 9;
+    assert!(matches!(
+        s.handle_auth_request(8, false, AUTH_METHOD_NONE, MODE_CRC, &numbered),
+        AuthServerStep::Done {
+            global_id: 4097,
+            ..
+        }
+    ));
+    for n in 0..payload.len() {
+        assert_eq!(
+            s.handle_auth_request(8, false, AUTH_METHOD_NONE, MODE_CRC, &payload[..n]),
+            AuthServerStep::Reject(-22),
+            "len {n}"
+        );
+    }
+    for first in [0u8, 10, 19, 20, 255] {
+        let mut p = payload.clone();
+        p[0] = first;
+        assert_eq!(
+            s.handle_auth_request(8, false, AUTH_METHOD_NONE, MODE_CRC, &p),
+            AuthServerStep::Reject(-22),
+            "mode byte {first}"
+        );
+    }
 }

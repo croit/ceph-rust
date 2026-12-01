@@ -3,15 +3,8 @@
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Classic legacy index placement of a non-identity chunk mapping (spec ec-parity.md 3.2-3.4).
 //!
-//! A classic legacy primary of an isa / jerasure / clay pool places client chunk `r` at index `M'[r]` (= its shard)
-//! and then runs the plugin's encode on indices: `0..k` are the inputs, `k..n` are overwritten with parity. With a
-//! non-identity `M'` the stored shards form a codeword of the plugin code in SHARD index space; a client chunk placed
-//! at an index `>= k` is replaced by parity and an input index no client chunk lands on holds whatever the buffer
-//! held (classic: uninitialised memory, oracle `pools/isamap_DD` shard 0; here: zeros). Reads return shard `M'[r]`
-//! as client chunk `r`, so the read data differs from the written data exactly like classic (readback MISMATCH).
-//!
-//! [`Placed`] speaks RAW (client chunk) indices like every [`Code`]: raw `r` = inner index `M'[r]`. Decode, read
-//! planning and repair translate to the inner code; [`Placed::encode_all`] also rewrites data chunks.
+//! The inner code works in shard index space. A placement may permute data and parity independently, preserving
+//! all client chunks. [`Placed`] translates between raw chunk indices and the inner code's indices.
 
 use crate::code::Code;
 use crate::gf::DecodeError;
@@ -25,36 +18,16 @@ pub struct Placed {
     of: Vec<usize>,
 }
 
-thread_local! {
-    /// Zero chunk followed by the m parity chunks of the last call (grown, never shrunk): the literal sequence needs
-    /// them on every stripe and they are chunk-sized.
-    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Run `f` with a zeroed chunk of `len` bytes and `m` writable chunk-sized parity areas.
-fn with_scratch<T>(len: usize, m: usize, f: impl FnOnce(&[u8], &mut [&mut [u8]]) -> T) -> T {
-    SCRATCH.with_borrow_mut(|buf| {
-        let need = len * (m + 1);
-        if buf.len() < need {
-            buf.resize(need, 0);
-        }
-        let (zero, par) = buf[..need].split_at_mut(len);
-        zero.fill(0);
-        let mut p: Vec<&mut [u8]> = Vec::with_capacity(m);
-        if len == 0 {
-            p.extend((0..m).map(|_| &mut [][..]));
-        } else {
-            p.extend(par.chunks_mut(len).take(m));
-        }
-        f(zero, &mut p)
-    })
+/// A completed mapping would put a client chunk in a slot the inner encoder overwrites with parity.
+pub(crate) fn rewrites_data(mapping: &[u32], k: usize) -> bool {
+    mapping[..k].iter().any(|&s| s as usize >= k)
 }
 
 impl Placed {
-    /// `None` unless `mapping` is a permutation of `0..n` of `inner`.
+    /// `None` unless `mapping` is a data-preserving permutation of `0..n`.
     pub fn new(inner: Code, mapping: &[u32]) -> Option<Placed> {
         let n = inner.n();
-        if mapping.len() != n {
+        if mapping.len() != n || rewrites_data(mapping, inner.k()) {
             return None;
         }
         let mut of = vec![usize::MAX; n];
@@ -80,50 +53,18 @@ impl Placed {
         &mut self.inner
     }
 
-    /// Some client data chunk lands on a parity index: [`Self::encode_all`] must be used (data chunks change).
-    pub fn rewrites_data(&self) -> bool {
-        let k = self.inner.k();
-        self.at[..k].iter().any(|&s| s >= k)
-    }
-
-    /// Inner input slots (index s < k: the client chunk placed there, else zeros), run the inner encode, then hand
-    /// the inputs and the parity chunks to `f`.
-    fn run<T>(&self, data: &[&[u8]], f: impl FnOnce(&[&[u8]], &mut [&mut [u8]]) -> T) -> T {
-        let k = self.inner.k();
-        let len = data.first().map_or(0, |d| d.len());
-        with_scratch(len, self.inner.m(), |zero, par| {
-            let ins: Vec<&[u8]> = (0..k)
-                .map(|s| match self.of[s] {
-                    r if r < k => data[r],
-                    _ => zero,
-                })
-                .collect();
-            self.inner.encode(&ins, par);
-            f(&ins, par)
-        })
-    }
-
-    /// Every raw chunk (`out.len() == n`) of the client chunks `data`: raw r = inner index M'[r] after the literal
-    /// classic sequence (place, encode indices 0..k -> k..n).
-    pub fn encode_all(&self, data: &[&[u8]], out: &mut [&mut [u8]]) {
-        let k = self.inner.k();
-        self.run(data, |ins, par| {
-            for (r, o) in out.iter_mut().enumerate() {
-                let s = self.at[r];
-                o.copy_from_slice(if s < k { ins[s] } else { par[s - k] });
-            }
-        });
-    }
-
-    /// Raw parity chunks k..n only (data chunks unchanged: valid when ![`Self::rewrites_data`]).
+    /// Encode parity in shard index order, writing directly into the caller's raw parity buffers.
     pub fn encode(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) {
         let k = self.inner.k();
-        self.run(data, |ins, par| {
-            for (j, o) in parity.iter_mut().enumerate() {
-                let s = self.at[k + j];
-                o.copy_from_slice(if s < k { ins[s] } else { par[s - k] });
-            }
-        });
+        let m = self.inner.m();
+        assert_eq!(data.len(), k);
+        assert_eq!(parity.len(), m);
+        let inputs: Vec<&[u8]> = self.of[..k].iter().map(|&r| data[r]).collect();
+        let mut outputs: Vec<&mut [u8]> = (0..m).map(|_| &mut [][..]).collect();
+        for (j, out) in parity.iter_mut().enumerate() {
+            outputs[self.at[k + j] - k] = out;
+        }
+        self.inner.encode(&inputs, &mut outputs);
     }
 
     fn to_inner(&self, raws: &[usize]) -> Option<Vec<usize>> {

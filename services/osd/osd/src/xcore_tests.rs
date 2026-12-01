@@ -7,9 +7,12 @@
 //! by hand, clients and the mon played by the test. No sockets: frames are fed to / read from the cores' links.
 use crate::meta::{Identity, MetaStore};
 use crate::nvmestore::{Nvme, NvmeMeta, open_nvme, open_nvme_pgs};
-use crate::osd::{Listener, Osd, OsdConfig, State};
+use crate::osd::{DrainGate, ExitCk, Init, Listener, Osd, OsdConfig, State};
 use crate::xcore::{ConnInfo, CoreSpec, XMsg};
-use denc::types::{EntityAddr, EntityAddrVec, EntityName, PgT, SpgT, Uuid};
+use denc::types::{
+    EntityAddr, EntityAddrVec, EntityName, Eversion, Hobject, PgShard, PgT, ShardId, SnapId, SpgT,
+    Time, Uuid,
+};
 use messages::{CompatSet, MOSDMap, OsdSuperblock};
 use opexec::caps::Caps;
 use opwire::{ClientMsg, MOSDOp, MOSDOpReply, OsdOp};
@@ -25,6 +28,8 @@ use store::dev::{SimClock, SimConfig, SimDev, SimDisk};
 use store::layout::{MkfsParams, mkfs};
 use store::obj::{Store, StoreCfg};
 
+#[path = "compressopt_tests.rs"]
+mod compressopt_tests;
 #[path = "crcopt_tests.rs"]
 mod crcopt_tests;
 #[path = "ctrsnap_tests.rs"]
@@ -33,6 +38,8 @@ mod ctrsnap_tests;
 mod omap_stats;
 #[path = "omap_threshold_runtime_tests.rs"]
 mod omap_threshold_runtime;
+#[path = "oob_delivery_tests.rs"]
+mod oob_delivery;
 #[path = "op_limits_tests.rs"]
 mod op_limits;
 #[path = "oversize_tests.rs"]
@@ -40,7 +47,69 @@ mod oversize;
 
 type B = Nvme<SimDev, SimClock>;
 
+/// The session of a test link to peer `name` (all features, `global_id` 1).
+pub(crate) fn peer_info(name: EntityName, addrs: EntityAddrVec, lossy: bool) -> msgr2::PeerInfo {
+    msgr2::PeerInfo {
+        name,
+        addrs,
+        features: u64::MAX,
+        lossy,
+        resumed: false,
+        global_id: 1,
+        auth_name: None,
+    }
+}
+
 const S: u32 = 8;
+
+#[test]
+fn worker_wal_tail_loss_report_retries_until_acknowledged() {
+    let mut mc = Mc::new(2);
+    mc.osds.clear();
+    let mut dev = mc.disk.queue();
+    let mut clk = SimClock::default();
+    let (sb, dirs) = store::layout::read_super(&mut dev, &mut clk).unwrap();
+    let dir = &dirs[1];
+    let root = store::layout::read_root(&mut dev, &mut clk, dir).unwrap();
+    let lpb = store::BLK as u64 / u64::from(sb.lba_size);
+    mc.disk
+        .fail_reads((dir.wal_start + root.wal_tail_pos) * lpb, lpb);
+
+    mc.delay = Some(|_, msg| matches!(msg, XMsg::WalTailLossLog { .. }));
+    mc.boot();
+    mc.disk.clear_faults();
+    let origin = mc.osds[1].pg.store.wal_tail_loss_origins().pop().unwrap();
+    let id = origin.id();
+    assert!(!mc.osds[1].pg.store.wal_tail_loss_reported(&id));
+    assert!(mc.osds[0].cmds.wal_tail_loss_logs.is_empty());
+    let (from, dst, log) = mc.delayed.pop().unwrap();
+    assert_eq!((from, dst), (1, 0));
+    mc.osds[0].on_xmsg(from, log, mc.t);
+    mc.osds[0].poll_wal_tail_loss();
+    mc.settle();
+    assert_eq!(mc.osds[0].cmds.wal_tail_loss_logs.len(), 1);
+    assert!(!mc.osds[1].pg.store.wal_tail_loss_reported(&id));
+
+    // Restart with a log accepted by core 0 but still waiting for the monitor.
+    mc.delay = None;
+    mc.restart();
+    assert_eq!(mc.osds[0].cmds.wal_tail_loss_logs.len(), 1);
+    assert!(!mc.osds[1].pg.store.wal_tail_loss_reported(&id));
+
+    // Deliver the notification that core 0 sends after the monitor ACK.
+    mc.osds[1].on_xmsg(
+        0,
+        XMsg::WalTailLossLogged {
+            shard: origin.shard,
+            id: id.clone().into_boxed_str(),
+        },
+        mc.t,
+    );
+    mc.settle();
+    assert!(mc.osds[1].pg.store.wal_tail_loss_reported(&id));
+    mc.restart();
+    assert!(mc.osds[0].cmds.wal_tail_loss_logs.is_empty());
+}
 
 fn helper_batch(batch: usize) -> BTreeMap<Vec<u8>, Vec<u8>> {
     (batch * 1024..(batch + 1) * 1024)
@@ -103,6 +172,47 @@ fn helper_read(mc: &mut Mc, client: u64, tid: u64) -> BTreeMap<Vec<u8>, Vec<u8>>
     panic!("helper read pagination did not terminate");
 }
 
+/// `osd_scrub_queued_snaptrims_limit` (spec scrub.md 12.1.3): the control core sums the cores' reported snap-trim
+/// queue lengths, holds the OSD-wide value in its own gate and broadcasts it to the other cores.
+#[test]
+fn snap_trim_queue_length_reaches_the_scrub_gate() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    mc.osds[0].cl.stats[1] = Some(crate::xcore::CoreStats {
+        snap_trimq: 7,
+        ..Default::default()
+    });
+    mc.osds[0].sync_scrub_snaptrims();
+    assert_eq!(mc.osds[0].pg.set.scrub_snaptrims(), 7, "own gate");
+    mc.settle();
+    assert_eq!(
+        mc.osds[1].pg.set.scrub_snaptrims(),
+        7,
+        "the other core learned the OSD-wide value"
+    );
+}
+
+/// A worker core must not overwrite the broadcast OSD-wide value with its local count: core 0 holds trims above the
+/// limit, core 1 has none and must still refuse low-urgency scrub starts.
+#[test]
+fn worker_keeps_broadcast_snap_trim_total() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    mc.osds[0].cl.stats[1] = Some(crate::xcore::CoreStats {
+        snap_trimq: 600,
+        ..Default::default()
+    });
+    mc.osds[0].sync_scrub_snaptrims();
+    mc.settle();
+    assert_eq!(mc.osds[1].pg.set.scrub_snaptrims(), 600);
+    mc.osds[1].sync_scrub_snaptrims();
+    assert_eq!(
+        mc.osds[1].pg.set.scrub_snaptrims(),
+        600,
+        "worker keeps the broadcast value"
+    );
+}
+
 #[test]
 fn failsafe_space_growth_failure_logs_without_fullness_and_retains_failure_context() {
     let mut mc = Mc::new(2);
@@ -144,7 +254,10 @@ fn failsafe_space_growth_failure_logs_without_fullness_and_retains_failure_conte
     };
     let o = &mut mc.osds[0];
     o.logs.clear();
-    o.log_level = 0;
+    o.levels.set(
+        crate::loglevel::Subsys::Osd,
+        crate::loglevel::Level::new(0, 0),
+    );
     o.on_xmsg(1, XMsg::Stats(Box::new(stats.clone())), mc.t);
     assert!(
         !o.pg.failsafe,
@@ -225,7 +338,10 @@ fn failsafe_ratio_in_percent_is_normalized() {
     });
     mc.osds[0].cl.stats[1] = Some(stats);
     let o = &mut mc.osds[0];
-    o.log_level = 0;
+    o.levels.set(
+        crate::loglevel::Subsys::Osd,
+        crate::loglevel::Level::new(0, 0),
+    );
     o.conf
         .set(
             crate::config::Level::Override,
@@ -259,7 +375,10 @@ fn failsafe_space_transition_reports_exact_inputs_age_missing_core_and_shards() 
     mc.osds[0].cl.stats[1] = Some(stats);
     mc.osds[0].cl.stats[2] = None;
     let o = &mut mc.osds[0];
-    o.log_level = 0; // protection transitions remain visible even when ordinary logs are suppressed
+    o.levels.set(
+        crate::loglevel::Subsys::Osd,
+        crate::loglevel::Level::new(0, 0),
+    ); // protection transitions remain visible even when ordinary logs are suppressed
     o.conf
         .set(
             crate::config::Level::Override,
@@ -678,7 +797,7 @@ fn utilization_diagnostics_show_hot_pg_without_changing_mgr_catalogue() {
 }
 
 #[test]
-#[ignore = "PG dispatch instrumentation benchmark; run explicitly"]
+#[ignore = "T4: PG dispatch instrumentation benchmark; run explicitly"]
 fn utilization_dispatch_bench() {
     let mut mc = Mc::new(1);
     mc.up();
@@ -701,7 +820,7 @@ fn utilization_dispatch_bench() {
 /// Cost breakdown of the counter dumps and the periodic reports on the control core: 4 cores, `NV_PD_PGS` (128) PGs.
 /// `cargo test --release -p osd --lib perf_dump_cost_bench -- --ignored --nocapture`
 #[test]
-#[ignore = "admin counter dump cost breakdown; run explicitly"]
+#[ignore = "T4: admin counter dump cost breakdown; run explicitly"]
 fn perf_dump_cost_bench() {
     use std::hint::black_box;
     let mut mc = Mc::new(4);
@@ -822,7 +941,7 @@ fn perf_dump_cost_bench() {
 /// (reply bodies as the socket sends them): byte comparison of two builds (doc/perf/perfdump-offcore-20261101.md).
 /// `NV_PD_OUT=dir cargo test --release -p osd --lib perf_dump_golden_capture -- --ignored`
 #[test]
-#[ignore = "writes command outputs for a byte comparison of two builds; run explicitly"]
+#[ignore = "T4: writes command outputs for a byte comparison of two builds; run explicitly"]
 fn perf_dump_golden_capture() {
     let out = std::path::PathBuf::from(std::env::var("NV_PD_OUT").expect("NV_PD_OUT"));
     std::fs::create_dir_all(&out).unwrap();
@@ -942,6 +1061,8 @@ fn cfg(whoami: i32) -> OsdConfig {
         rdma: false,
         placement: false,
         source_pull: false,
+        net_steer_cpu: false,
+        net_port_steer: false,
     }
 }
 
@@ -967,11 +1088,12 @@ struct Mc {
     /// Test hook: messages (destination core, message) this returns true for are lost.
     lose: Option<fn(usize, &XMsg) -> bool>,
     /// Pool run (`with_pool`): elastic lending/reclaim on.
-    #[cfg(feature = "elastic")]
     pool: bool,
     /// Test hook: messages this returns true for wait in `delayed` (until `release_delayed`): cross-ring reordering.
     delay: Option<fn(usize, &XMsg) -> bool>,
     delayed: Vec<(usize, usize, XMsg)>,
+    /// Local config (`config file`/command-line level) [`Self::boot`] applies: startup options a test needs.
+    local_cfg: Vec<(String, String)>,
 }
 
 impl Mc {
@@ -1001,8 +1123,7 @@ impl Mc {
         Mc::with_pool(whoami, n, shards, wal_blocks, false)
     }
 
-    /// [`Self::with_layout`]; `pool` = a chunked store (1 MiB chunks, half the data space as base) run with the elastic pool on
-    /// (only effective with the `elastic` feature).
+    /// [`Self::with_layout`]; `pool` = a chunked store (1 MiB chunks, half the data space as base) run with the elastic pool on.
     fn with_pool(whoami: i32, n: usize, shards: u32, wal_blocks: u64, pool: bool) -> Mc {
         Mc::with_pool_placement(whoami, n, shards, wal_blocks, pool, false, false)
     }
@@ -1045,30 +1166,36 @@ impl Mc {
             let (st, _) =
                 Store::mount(move || d.queue(), SimClock::default(), StoreCfg::default()).unwrap();
             let st = Rc::new(RefCell::new(st));
-            let mut meta = NvmeMeta::new(st.clone()).unwrap();
+            let mut meta = NvmeMeta::new(st.clone(), &store::Mounting::for_tests()).unwrap();
             let key = cephx::CryptoKey::generate(
                 cephx::KeyType::Aes256Krb5,
                 denc::types::UTime::new(1, 0),
             )
             .unwrap();
-            meta.store_identity(&Identity {
-                whoami,
-                cluster_fsid: fsid,
-                osd_fsid: Uuid([9; 16]),
-                key: key.to_base64().unwrap(),
-                crush_device_class: "nvme".into(),
-                created_at: "t".into(),
-                ceph_version_when_created: "v".into(),
-            })
+            meta.store_identity(
+                &store::Mounting::for_tests(),
+                &Identity {
+                    whoami,
+                    cluster_fsid: fsid,
+                    osd_fsid: Uuid([9; 16]),
+                    key: key.to_base64().unwrap(),
+                    crush_device_class: "nvme".into(),
+                    created_at: "t".into(),
+                    ceph_version_when_created: "v".into(),
+                },
+            )
             .unwrap();
-            meta.store_superblock(&OsdSuperblock {
-                cluster_fsid: fsid,
-                whoami,
-                osd_fsid: Uuid([9; 16]),
-                compat_features: CompatSet::osd_initial(),
-                purged_snaps_last: 1000,
-                ..Default::default()
-            })
+            meta.store_superblock(
+                &store::Mounting::for_tests(),
+                &OsdSuperblock {
+                    cluster_fsid: fsid,
+                    whoami,
+                    osd_fsid: Uuid([9; 16]),
+                    compat_features: CompatSet::osd_initial(),
+                    purged_snaps_last: 1000,
+                    ..Default::default()
+                },
+            )
             .unwrap();
             // a deallocate in flight (adr 0642) completes before this store goes: the sim keeps a dropped queue's IO in
             // flight and `settle` waits for an idle device
@@ -1089,7 +1216,6 @@ impl Mc {
             fsid,
             epoch: 0,
             next_port: 40000,
-            #[cfg(feature = "elastic")]
             pool,
             pool4: 32,
             ec4: false,
@@ -1098,6 +1224,7 @@ impl Mc {
             lose: None,
             delay: None,
             delayed: Vec::new(),
+            local_cfg: Vec::new(),
         };
         m.boot();
         m
@@ -1116,7 +1243,6 @@ impl Mc {
             cfg.shard.dirty_soft_pages = p / 8;
             cfg.shard.dirty_hard_pages = p * 3 / 8;
         }
-        #[cfg(feature = "elastic")]
         {
             cfg.shard.lend_auto = self.pool;
         }
@@ -1134,6 +1260,7 @@ impl Mc {
     fn boot(&mut self) {
         let spec = |id| CoreSpec::new(id, self.n, self.n, self.shards).unwrap();
         let mut config = cfg(self.whoami);
+        config.local_config.extend(self.local_cfg.iter().cloned());
         config.rdma = self.placement;
         config.placement = self.placement;
         // The simulated transport serves the READ, so the harness OSD offers source-pull
@@ -1146,6 +1273,10 @@ impl Mc {
         let ingress = crate::input_credits(self.shards);
         o0.set_ingress_credits(ingress.clone());
         o0.start(self.t);
+        // The simulation plays the mon by hand (`deliver` feeds its map messages): no socket here serves the mon
+        // address `cfg` names, so the client must not hunt it (`monc::MonClient::harness_mon_by_hand`) — a hunt for a
+        // mon nothing answers reports a loud `WARNING TIMEOUT mon hunt round` on every round of every long test.
+        o0.mc.harness_mon_by_hand();
         o0.state = State::Booting;
         osds.push(o0);
         for c in 1..self.n {
@@ -1154,6 +1285,7 @@ impl Mc {
                 Osd::<B>::worker(config.clone(), id.clone(), sb.clone(), pg, spec(c)).unwrap();
             o.set_ingress_credits(ingress.clone());
             o.start(self.t);
+            o.mc.harness_mon_by_hand();
             osds.push(o);
         }
         self.osds = osds;
@@ -1184,12 +1316,25 @@ impl Mc {
 
     /// Move cross-core messages, reap store commits, run due timers; until nothing moves.
     fn settle(&mut self) {
+        self.settle_but(None)
+    }
+
+    /// [`Self::settle`] with core `frozen` not reached: its messages stay in their sender's outbox (a core that stopped
+    /// draining its inbox).
+    fn settle_but(&mut self, frozen: Option<usize>) {
         let mut quiet = 0;
         for _ in 0..100_000 {
             let mut progress = false;
             for i in 0..self.n {
                 progress |= self.osds[i].resume_inputs(self.t);
-                while let Some((dst, m)) = self.osds[i].poll_xmsg() {
+                loop {
+                    let next = match frozen {
+                        None => self.osds[i].poll_xmsg(),
+                        Some(f) => self.osds[i]
+                            .poll_xmsg_ready(|dst, _, _| dst != f)
+                            .map(|(dst, m)| (dst, m.value)),
+                    };
+                    let Some((dst, m)) = next else { break };
                     progress = true;
                     if self.lose.is_some_and(|f| f(dst, &m)) {
                         continue;
@@ -1212,6 +1357,20 @@ impl Mc {
             }
             quiet += 1;
             if quiet > 3 && self.disk.inflight() == 0 {
+                // TEST ONLY: an idle core holds no request read session in its store (adr 0756 am. 21): a session left
+                // behind keeps a `ROLLING_READS` slot and its place in the slot queue until the prefetch TTL and starves
+                // later requests. The store belongs to the core, so this is checked only when none of the core's engines
+                // has an op at the gate or parked (the ways out of the refusal cycle release the session).
+                for (i, o) in self.osds.iter().enumerate() {
+                    if o.pg.eng.values().any(|e| e.has_parked()) {
+                        continue;
+                    }
+                    let keys = o.pg.store.with_store(|st| st.client_session_keys());
+                    assert!(
+                        keys.is_empty(),
+                        "idle core {i} left request read sessions {keys:?} in its store"
+                    );
+                }
                 return;
             }
             // nothing to do now: let simulated time pass (device completions, timers)
@@ -1224,6 +1383,22 @@ impl Mc {
             }
         }
         panic!("simulation did not settle");
+    }
+
+    /// Settle a single listing request, including its recorded admission timer.
+    fn settle_listing(&mut self) {
+        self.settle();
+        // Quiescent I/O is not a reply barrier: measured work can leave this
+        // request behind the previous listing's duty-cycle cooldown.
+        if let Some(due) = self.osds[0].listing.deadline() {
+            self.t = self.t.max(due);
+            for o in &mut self.osds {
+                if o.next_timer().is_some_and(|t| t <= self.t) {
+                    o.on_timer(self.t);
+                }
+            }
+            self.settle();
+        }
     }
 
     /// Deliver what the `delay` hook held back (in order) and go on without delaying.
@@ -1312,19 +1487,24 @@ impl Mc {
 
     /// The mon sends `map` (full map message) to core 0.
     fn deliver(&mut self, map: OsdMap) {
+        self.deliver_with_trim_bound(map, 1);
+    }
+
+    /// [`Self::deliver`] with the mon's `cluster_osdmap_trim_lower_bound`.
+    fn deliver_with_trim_bound(&mut self, map: OsdMap, bound: u32) {
         let e = map.epoch;
         let blob = map.encode_full().unwrap();
         let msg = MOSDMap {
             fsid: self.fsid,
             incremental_maps: BTreeMap::new(),
             maps: BTreeMap::from([(e, blob)]),
-            cluster_osdmap_trim_lower_bound: 1,
+            cluster_osdmap_trim_lower_bound: bound,
             newest_map: e,
         };
         self.epoch = e;
         let o = &mut self.osds[0];
         o.mc.set_osdmap(map.clone());
-        o.on_osdmap_event(Arc::new(map), &msg);
+        o.on_osdmap_event(Arc::new(map), msg);
         self.settle();
     }
 
@@ -1354,15 +1534,7 @@ impl Mc {
         let id = o.on_accept(Listener::Public, crate::osd::sock4(ip, port), t);
         let caps = Arc::new(Caps::parse(caps).unwrap_or_else(|e| panic!("{caps}: {e}")));
         let l = o.links.get_mut(&id).unwrap();
-        l.peer = Some(msgr2::PeerInfo {
-            name,
-            addrs: addr(ip, port, 1),
-            features: u64::MAX,
-            lossy: true,
-            resumed: false,
-            global_id: 1,
-            auth_name: None,
-        });
+        l.peer = Some(peer_info(name, addr(ip, port, 1), true));
         l.caps = Some(caps.clone());
         l.info = Some(Arc::new(ConnInfo {
             who: name,
@@ -1371,6 +1543,8 @@ impl Mc {
             peer_addr: EntityAddr::v4(EntityAddr::TYPE_MSGR2, 1, ip, port),
             caps: Some(caps),
         }));
+        // the test plays this client's side of the wire itself: its session is up, not handshaking
+        l.conn.harness_established(t);
         id
     }
 
@@ -1633,6 +1807,599 @@ fn map_requests_are_deduplicated_per_epoch_never_repeated_by_time() {
     );
 }
 
+/// Set an option on every core (runtime `config set` semantics).
+fn set_all(mc: &mut Mc, k: &str, v: &str) {
+    for o in &mut mc.osds {
+        o.conf.set(crate::config::Level::Override, k, v).unwrap();
+        o.conf_changed();
+    }
+}
+
+/// The control core's map re-ask check, driven the way the 1 s tick would (the harness never finishes the mon init
+/// that gates `tick`, like the PG tick of the hard-limit test): the interval logic itself is under test here, the
+/// tick wiring in `Osd::tick`'s up-state arm.
+fn map_reask_tick(mc: &mut Mc) {
+    mc.osds[0].map_reask_tick();
+    mc.settle();
+}
+
+/// Mon creates / peering messages parked for a newer osdmap epoch, over all cores.
+fn parked_for_map(mc: &Mc) -> (u32, u32) {
+    mc.osds
+        .iter()
+        .map(|o| {
+            let w = o.pg.set.map_wait(o.pg_mono());
+            (w.parked_creates, w.parked_msgs)
+        })
+        .fold((0, 0), |(c, m), (pc, pm)| {
+            (c.saturating_add(pc), m.saturating_add(pm))
+        })
+}
+
+/// The mon drops the map answer (the harness plays the mon's side): nothing repeats a map ask on its own — the
+/// `last_map_req` latch, peering's `map_req` and the monc dedup all no-op — so the parked creates would stay parked
+/// forever. The re-ask (2 s here) forces the subscription again (counted by the monc itself, not a hand record the
+/// re-ask pushed into the test hooks: a `subscribe` degraded to the dedup would leave it at zero), resets the
+/// latches and warns with the epochs and counts; the answer to the re-asked sub then releases the creates on every
+/// core (adr 0022 am. 3).
+#[test]
+fn a_lost_map_reply_is_reasked_until_the_creates_run() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    let n_pgs = mc.pgs().iter().map(Vec::len).sum::<usize>();
+    // a create stamped with a future epoch parks on every core and asks; the ask dedups against the standing sub
+    // and is NOT progress — the wait runs from the map and from the first tick that sees it, whichever is later
+    // (adr 0022 am. 3)
+    mc.create_pgs_at(4, 0..4, 15, 15);
+    assert_eq!(parked_for_map(&mc), (2, 0), "the create parks on both cores");
+    // the standing sub's answer arrives: progress, and the sub entry moves past it (start 12)
+    mc.deliver(mc.map(11, 11));
+    assert_eq!(parked_for_map(&mc), (2, 0), "15 is still ahead of 11");
+    // before the interval: nothing
+    mc.run_for(Duration::from_millis(1500));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0);
+    assert_eq!(parked_for_map(&mc), (2, 0));
+    // one re-ask per interval: the sub is forced again from after our (and the monc's) newest epoch, the latches
+    // drop, one WARN line
+    mc.run_for(Duration::from_secs(2));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1);
+    assert_eq!(mc.osds[0].pg.map_reasks, 1);
+    // the entry the forced sub carries: standing (ACTIVE), from epoch 12 — what the mon's answer must cover
+    assert_eq!(
+        mc.osds[0].mc.subscription("osdmap"),
+        Some(messages::SubItem { start: 12, flags: 0 })
+    );
+    let warn: Vec<_> = mc
+        .osds
+        .iter()
+        .flat_map(|o| o.logs.iter())
+        .filter(|l| l.contains("WARNING osdmap"))
+        .collect();
+    assert_eq!(warn.len(), 1, "{warn:?}");
+    assert!(warn[0].contains("re-asking the mon for epochs after 11"), "{warn:?}");
+    assert!(warn[0].contains("2 mon create(s)"), "{warn:?}");
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| o.pg.set.map_wait(o.pg_mono()).latched == 0),
+        "the re-ask dropped every core's ask latch"
+    );
+    // `status` reports the same wait (the epochs, counts and the re-ask count); a worker tick first, so its
+    // stats sample is newer than the latch reset the re-ask broadcast
+    mc.run_for(Duration::from_secs(1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    mc.osds[0].cmds.seq += 1;
+    let tok = mc.osds[0].cmds.seq;
+    mc.osds[0].cmds.pending.insert(tok, tx);
+    let t = mc.t;
+    mc.osds[0].set_now(t);
+    mc.osds[0]
+        .exec_command(r#"{"prefix":"status"}"#, crate::tell::ReplyTo::Asok(tok));
+    mc.settle();
+    let (r, _, out) = rx.try_recv().expect("status answered");
+    assert_eq!(r, 0);
+    let v: serde_json::Value = serde_json::from_slice(&out.into_bytes()).unwrap();
+    assert_eq!(v["map_reask"]["reasks"], 1, "{}", v["map_reask"]);
+    assert_eq!(v["map_reask"]["parked_creates"], 2);
+    assert_eq!(v["map_reask"]["parked_scrub_cmds"], 0);
+    assert_eq!(v["map_reask"]["parked_client_ops"], 0);
+    assert_eq!(v["map_reask"]["newest_parked_epoch"], 15);
+    assert_eq!(v["map_reask"]["latched_epoch"], 0);
+    assert!(v["map_reask"]["oldest_parked_s"].as_u64().unwrap() >= 1);
+    // the answer to the re-asked sub (start 12, above) releases the parked creates on every core (the PGs of the
+    // message exist since `up()`, so their create is a dedup no-op — the release itself is the point)
+    mc.deliver(mc.map(15, 15));
+    assert_eq!(parked_for_map(&mc), (0, 0));
+    assert_eq!(mc.pgs().iter().map(Vec::len).sum::<usize>(), n_pgs);
+}
+
+/// The re-ask never fires while the OSD is current (nothing parked, no ask outstanding — the standing sub brings
+/// the next epoch), and at most once per interval while behind: the re-ask itself counts as map-wait progress.
+#[test]
+fn map_reasks_fire_once_per_interval_and_never_while_current() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    for _ in 0..6 {
+        mc.run_for(Duration::from_secs(1));
+        map_reask_tick(&mut mc);
+    }
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "current: no re-ask");
+    assert_eq!(mc.osds[0].pg.map_reasks, 0);
+    // behind: a parked create starts the wait; its deduped ask is not progress, the applied map is
+    mc.create_pgs_at(4, 0..2, 20, 20);
+    assert_eq!(parked_for_map(&mc), (2, 0));
+    mc.deliver(mc.map(11, 11));
+    assert_eq!(parked_for_map(&mc), (2, 0), "20 is still ahead of 11");
+    mc.run_for(Duration::from_millis(1500));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "inside the interval since the map");
+    mc.run_for(Duration::from_secs(2));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "re-asked once");
+    mc.run_for(Duration::from_millis(1500));
+    map_reask_tick(&mut mc);
+    assert_eq!(
+        mc.osds[0].mc.resubscribes(),
+        1,
+        "the interval has not passed since the re-ask"
+    );
+    mc.run_for(Duration::from_millis(1000));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 2, "the next one");
+    assert_eq!(mc.osds[0].pg.map_reasks, 2);
+}
+
+/// `flashstore_map_reask_s = 0` disables the check: a lost answer stays parked until the mon sends maps on its own
+/// (the operator turned the safety net off).
+#[test]
+fn map_reask_zero_disables_the_reask() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "0");
+    mc.up();
+    mc.create_pgs_at(4, 0..2, 15, 15);
+    for _ in 0..5 {
+        mc.run_for(Duration::from_secs(2));
+        map_reask_tick(&mut mc);
+    }
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0);
+    assert_eq!(mc.osds[0].pg.map_reasks, 0);
+    assert_eq!(parked_for_map(&mc), (2, 0));
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| o.logs.iter().all(|l| !l.contains("WARNING osdmap")))
+    );
+}
+
+/// The re-ask runs from the real 1 s tick (`Osd::tick`'s up-state arm), not only when a test drives it directly: the
+/// control core finishes its mon init (`Init::Done`), `run_for` drives `on_timer`, and the interval logic fires the
+/// same forced resubscribe — a standing sub while `Active`, a one-shot while `WaitingForHealthy` (the state's own
+/// osdmap sub lapses when it is answered, so the re-ask must not lean on it, adr 0022 am. 3).
+#[test]
+fn the_reask_runs_from_the_real_tick_in_both_up_states() {
+    // Active: the standing sub covers the next epoch, the re-ask forces it again
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    assert_eq!(mc.osds[0].state, State::Active);
+    mc.osds[0].init = Init::Done;
+    mc.create_pgs_at(4, 0..2, 15, 15);
+    // the applied map is the wait's progress: delivered after the park, it postpones the re-ask by the interval
+    // (the wait itself is first seen by the 1 s tick right after, which is when it begins)
+    mc.deliver(mc.map(11, 11));
+    mc.run_for(Duration::from_millis(1500));
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "inside the interval");
+    mc.run_for(Duration::from_secs(2));
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "the real tick fired the re-ask");
+    assert_eq!(mc.osds[0].pg.map_reasks, 1);
+    assert_eq!(
+        mc.osds[0].mc.subscription("osdmap"),
+        Some(messages::SubItem { start: 12, flags: 0 }),
+        "a standing sub while Active"
+    );
+    let warn: Vec<_> = mc
+        .osds[0]
+        .logs
+        .iter()
+        .filter(|l| l.contains("WARNING osdmap"))
+        .collect();
+    assert_eq!(warn.len(), 1, "{warn:?}");
+    assert!(warn[0].contains("re-asking the mon for epochs after 11"), "{warn:?}");
+    // WaitingForHealthy: the same tick arm, but the re-ask subscribes one-shot
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    mc.create_pgs_at(4, 0..2, 15, 15);
+    mc.deliver(mc.map(11, 11));
+    {
+        let o = &mut mc.osds[0];
+        o.init = Init::Done;
+        o.state = State::WaitingForHealthy;
+        // an unhealthy peer and a markdown keep the state: `is_healthy` stays false, no boot starts (the peer must
+        // come after the map delivery — `after_map` rebuilds the peer set on every map)
+        o.markdown_log.push(o.now);
+        o.hb.peers.clear();
+        o.hb.peers.insert(999, crate::hb::HbPeer::default());
+    }
+    mc.run_for(Duration::from_millis(1500));
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "inside the interval");
+    mc.run_for(Duration::from_secs(2));
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "the real tick fired the re-ask");
+    assert_eq!(mc.osds[0].state, State::WaitingForHealthy, "the state held");
+    assert_eq!(
+        mc.osds[0].mc.subscription("osdmap"),
+        Some(messages::SubItem {
+            start: 12,
+            flags: messages::SubItem::ONETIME
+        }),
+        "a one-shot sub while WaitingForHealthy"
+    );
+}
+
+/// A map the OSD already holds resets the wait's progress even when the parked work stays parked: a create arriving
+/// before the map parks at 15, the map 11 arrives inside the wait — 15 stays ahead, but the wait now runs from the
+/// map, so the re-ask fires an interval after it, not an interval after the park's (deduped, progress-less) ask.
+#[test]
+fn a_map_applied_inside_the_interval_postpones_the_re_ask() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    mc.create_pgs_at(4, 0..2, 15, 15);
+    assert_eq!(parked_for_map(&mc), (2, 0));
+    // the wait begins: the first tick that sees it (the park's ask deduped, so nothing has progressed yet)
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0);
+    mc.run_for(Duration::from_millis(1000));
+    // the map 11 arrives inside the wait, a second after the park's ask: it is progress (adr 0022 am. 3), so the
+    // re-ask fires an interval after it, not an interval after the ask
+    mc.deliver(mc.map(11, 11));
+    assert_eq!(parked_for_map(&mc), (2, 0), "15 is still ahead of 11");
+    mc.run_for(Duration::from_millis(1500));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "the map reset the wait");
+    mc.run_for(Duration::from_secs(1));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "an interval after the map");
+    // the answer releases the creates
+    mc.deliver(mc.map(15, 15));
+    assert_eq!(parked_for_map(&mc), (0, 0));
+}
+
+/// The wait runs from when it began, not from the last applied map: after a quiet period past the interval, a
+/// message stamped with a future epoch parks (its ask dedups against the standing sub — not progress), and the
+/// first tick must not re-ask at once off the back of the stale map — no forced MMonSubscribe, no WARN naming an
+/// hours-old map while the oldest park is 0 s old. The re-ask comes one interval after the wait began (adr 0022
+/// am. 3).
+#[test]
+fn a_wait_that_began_after_the_last_map_waits_the_interval_before_the_re_ask() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    // idle past the interval: current, nothing parked, the last map is seconds old
+    mc.run_for(Duration::from_secs(3));
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0);
+    // a create stamped with a future epoch parks on every core and asks; the ask dedups — the wait begins now
+    mc.create_pgs_at(4, 0..2, 15, 15);
+    assert_eq!(parked_for_map(&mc), (2, 0));
+    // the tick at once: no re-ask, no WARN (the park is 0 s old, the map 3 s — the wait counts, not the map)
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "no re-ask the moment the wait began");
+    assert_eq!(mc.osds[0].pg.map_reasks, 0);
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| o.logs.iter().all(|l| !l.contains("WARNING osdmap"))),
+        "no WARN for a wait that just began"
+    );
+    // one interval after the wait began: the re-ask fires
+    mc.run_for(Duration::from_secs(2));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "re-asked an interval after the wait began");
+    assert_eq!(mc.osds[0].pg.map_reasks, 1);
+    // the answer releases the creates
+    mc.deliver(mc.map(15, 15));
+    assert_eq!(parked_for_map(&mc), (0, 0));
+}
+
+/// A latch holds `have` — an ask for `have + 1` — so a wait of only a latch at our own epoch (the parked item that
+/// asked is gone, its answer lost) is a mon question, not a PG-move gate: the re-ask must fire, and its WARN must
+/// name the latch (adr 0022 am. 3).
+#[test]
+fn a_latch_only_map_wait_is_not_a_gate_and_re_asks() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    // the control core's own ask latch at our own epoch, nothing parked: the ask dedups against the standing sub
+    // (not progress)
+    mc.osds[0].pg_request_map(10);
+    let w = mc.osds[0].pg_map_wait_all();
+    assert_eq!(w.latched, 10, "the latch holds our own epoch: {w:?}");
+    assert_eq!(
+        (w.parked_msgs, w.parked_creates, w.parked_scrub_cmds, w.parked_client_ops),
+        (0, 0, 0, 0),
+        "nothing is parked: {w:?}"
+    );
+    // the first tick sees the wait begin: no re-ask yet
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "the wait just began");
+    // an interval later: the latch asked for an epoch we do not hold (latched == have, not below our own), so the
+    // wait is not classed as a gate — the mon is asked again
+    mc.run_for(Duration::from_secs(2));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "the latch-only wait re-asks");
+    assert_eq!(mc.osds[0].pg.map_reasks, 1);
+    let warn: Vec<_> = mc.osds[0]
+        .logs
+        .iter()
+        .filter(|l| l.contains("WARNING osdmap"))
+        .collect();
+    assert_eq!(warn.len(), 1, "{warn:?}");
+    assert!(warn[0].contains("map request latched at 10"), "{warn:?}");
+    assert!(warn[0].contains("re-asking the mon for epochs after 10"), "{warn:?}");
+}
+
+/// Finding 3, the gate: a parked peering message for an epoch the OSD already holds does not re-ask the mon — the
+/// map is here, the PG set has not admitted it yet (a PG move's round holds the set back: its completion reports
+/// are in flight). One WARN states the gate (rate-limited while the wait stays the same), the ask never leaves, and
+/// the round completing releases the message without any map traffic.
+#[test]
+fn a_gate_wait_for_an_epoch_we_hold_never_asks_the_mon() {
+    let mut mc = Mc::new(3);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    merge_setup(&mut mc);
+    let parked = |mc: &Mc| -> usize {
+        mc.osds
+            .iter()
+            .map(|o| {
+                let (w, p, _) = o.pg.set.parked_msgs();
+                w + p
+            })
+            .sum()
+    };
+    // a peering message for a PG the round will not move (a merge target), stamped with the incoming epoch: it
+    // parks on its core's set, which is at the current map
+    let spg = SpgT {
+        pgid: PgT::new(4, 0),
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    peer_notify(&mut mc, 2, spg, 11);
+    assert_eq!(parked(&mc), 1, "the message parks for the incoming epoch");
+    // the map arrives and starts its move round: the cores' round reports (MigDone) are held in flight, so no set
+    // adopts 11 — the control core holds the map while every set stays at 10, and the parked message waits on the
+    // round (nothing carries it anywhere: its PG is not moving)
+    mc.delay = Some(|_, m| matches!(m, XMsg::MigDone { .. }));
+    mc.deliver(pool4(&mc, 11, 10, 32, 5));
+    assert_eq!(mc.osds[0].epoch(), 11, "the control core holds the new map");
+    assert_eq!(
+        parked(&mc),
+        1,
+        "the message waits: the round holds a set short of the map"
+    );
+    // the wait begins at the first tick that sees it: no ask, no WARN at once, however stale the last map is
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "the mon is not asked");
+    // past the re-ask interval since the wait began: no mon ask, one WARN stating the gate — and the second
+    // check stays silent
+    mc.run_for(Duration::from_millis(2500));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "the mon is not asked");
+    assert_eq!(mc.osds[0].pg.map_reasks, 0);
+    let warn = |mc: &Mc| {
+        mc.osds
+            .iter()
+            .flat_map(|o| o.logs.iter())
+            .filter(|l| l.contains("WARNING osdmap"))
+            .count()
+    };
+    assert_eq!(warn(&mc), 1, "one WARN, stating the gate");
+    assert!(
+        mc.osds[0]
+            .logs
+            .iter()
+            .any(|l| l.contains("waiting for the PG-move gate")),
+        "the WARN names the gate"
+    );
+    assert!(
+        !mc.osds[0]
+            .logs
+            .iter()
+            .any(|l| l.contains("re-asking the mon")),
+        "not the re-ask WARN"
+    );
+    mc.run_for(Duration::from_secs(2));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "still no ask");
+    assert_eq!(warn(&mc), 1, "the rate limit holds while the wait is unchanged");
+    // the round completes: the reports arrive, every set adopts 11, the parked message releases, nothing asked the
+    // mon on the way
+    mc.release_delayed();
+    mc.run_for(Duration::from_secs(1));
+    assert_eq!(mc.osds[0].pg.set.epoch(), 11, "the round let the set adopt the map");
+    assert_eq!(parked(&mc), 0, "the message released with the round");
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0);
+    assert_eq!(mc.osds[0].pg.map_reasks, 0);
+}
+
+/// Finding 4, the wait's full census: parked scrub commands and map-parked client ops keep the re-ask going after
+/// the ask latches are gone (the first re-ask clears them; the parked work itself must carry the wait). The WARN
+/// and `status` report the two counts.
+#[test]
+fn parked_scrub_commands_and_client_ops_keep_the_re_ask_going() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    // an operator scrub stamped with the mgr's next epoch parks on every core; a client op stamped ahead of our
+    // map parks on its PG's owner core (client-ops 5.1)
+    for o in &mut mc.osds {
+        o.pg_scrub2_local(replwire::MOSDScrub2 {
+            fsid: mc.fsid.0,
+            epoch: 15,
+            scrub_pgs: vec![],
+            repair: false,
+            deep: true,
+        });
+    }
+    let link = mc.client(1);
+    let mut op = mc.op(1, "ahead", vec![OsdOp::write(0, vec![0u8; 4])]);
+    op.osdmap_epoch = 15;
+    assert!(mc.call(1, link, 1, op).is_empty(), "the op parks");
+    // the applied map restarts the wait (the park asks dedup against the standing sub)
+    mc.deliver(mc.map(11, 11));
+    mc.run_for(Duration::from_secs(1));
+    let w = mc.osds[0].pg_map_wait_all();
+    assert_eq!(w.parked_scrub_cmds, 2, "{w:?}");
+    assert_eq!(w.parked_client_ops, 1, "{w:?}");
+    assert_eq!(w.newest_parked, 15, "{w:?}");
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "inside the interval");
+    // the first re-ask: the latches clear, the WARN names both counts
+    mc.run_for(Duration::from_secs(2));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "the first re-ask");
+    assert!(
+        mc.osds[0]
+            .logs
+            .iter()
+            .any(|l| l.contains("2 scrub command(s) and 1 client op(s) parked")),
+        "the WARN counts the scrub commands and client ops"
+    );
+    // the parked work itself carries the wait: the next interval re-asks again, latches or not
+    mc.run_for(Duration::from_millis(1500));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "inside the interval since the re-ask");
+    mc.run_for(Duration::from_millis(1000));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 2, "the second re-ask: latches were gone");
+    // the answer releases both: the scrub commands run, the op executes
+    mc.deliver(mc.map(15, 15));
+    mc.run_for(Duration::from_secs(1));
+    let w = mc.osds[0].pg_map_wait_all();
+    assert_eq!((w.parked_scrub_cmds, w.parked_client_ops), (0, 0), "{w:?}");
+}
+
+/// The control core holds a newer map than a worker: it drops a worker's ask when ahead — the worker's
+/// `XMsg::ReqMap` needs no mon round-trip, the broadcast of that very map was queued to the worker's ordered lane
+/// before the request, so the ask is dropped and the broadcast delivers the map (adr 0022 am. 3). An ask for an
+/// epoch the control core does not hold either is forwarded to the mon as before.
+#[test]
+fn the_control_core_drops_a_workers_ask_when_ahead() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    // the broadcast is in flight to the worker (a PG-move gate or a busy ordered lane): every map to core 1's lane
+    // is held back — the broadcast, and with the old memory answer any separate `XMsg::Map` answer would join it
+    mc.delay = Some(|dst, m| dst == 1 && matches!(m, XMsg::Map(_)));
+    mc.deliver(mc.map(11, 11));
+    assert_eq!(mc.osds[0].epoch(), 11);
+    assert_eq!(mc.osds[1].epoch(), 10, "the broadcast has not reached the worker");
+    let maps_to_1 = |mc: &Mc| {
+        mc.delayed
+            .iter()
+            .filter(|(_, d, m)| *d == 1 && matches!(m, XMsg::Map(_)))
+            .count()
+    };
+    assert_eq!(maps_to_1(&mc), 1, "the broadcast alone is in flight");
+    let subs = |mc: &Mc| mc.osds[0].t.subs.iter().filter(|s| s.0 == "osdmap").count();
+    let before = subs(&mc);
+    // a peering message stamped ahead parks on the worker and asks: the ask is dropped — the queued broadcast
+    // already answers it
+    let link = mc.client_as(1, EntityName::osd(1));
+    mc.osds[1].links.get_mut(&link).unwrap().msgr = crate::osd::MsgrId::Cluster;
+    let pgid = (0..32)
+        .map(|seed| PgT::new(1, seed))
+        .find(|&p| mc.owner(1, p.seed) == 1)
+        .unwrap();
+    let spg = SpgT {
+        pgid,
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    let body = peering::Body::Peering(
+        pgwire::MOSDPGNotify2 {
+            spgid: spg,
+            notify: pgwire::PgNotify {
+                epoch_sent: 11,
+                query_epoch: 11,
+                info: pgwire::PgInfo::dne(spg),
+                ..Default::default()
+            },
+        }
+        .into(),
+    );
+    let (ty, version, _, segments) = body.encode(u64::MAX).unwrap();
+    mc.osds[1].on_unknown_message(link, 1, ty, version, &segments);
+    mc.settle();
+    assert_eq!(
+        maps_to_1(&mc),
+        1,
+        "the ask earned no map answer of its own: the queued broadcast carries the map"
+    );
+    assert_eq!(subs(&mc), before, "answered from memory, no mon subscription");
+    // the broadcast delivers: the worker catches up and the parked message releases
+    mc.release_delayed();
+    assert_eq!(mc.osds[1].epoch(), 11, "the broadcast carried the map");
+    assert_eq!(parked_for_map(&mc), (0, 0));
+    // an ask for an epoch the control core does not have either is forwarded to the mon as before
+    mc.osds[1].pg_request_map(11);
+    mc.settle();
+    assert_eq!(subs(&mc), before + 1);
+}
+
+/// A peering message stamped with a future epoch parks (its sub-write has no resend while the interval stays, so it
+/// waits unbounded like classic's session `waiting_on_map`): the re-ask answers the wait, the next map releases the
+/// message to its PG (adr 0022 am. 3).
+#[test]
+fn parked_peering_messages_wait_for_their_epoch_and_reask() {
+    let mut mc = Mc::new(2);
+    set_all(&mut mc, "flashstore_map_reask_s", "2");
+    mc.up();
+    // a cluster link of peer osd.1 landing on core 1, for a PG core 1 owns
+    let link = mc.client_as(1, EntityName::osd(1));
+    mc.osds[1].links.get_mut(&link).unwrap().msgr = crate::osd::MsgrId::Cluster;
+    let pgid = (0..32)
+        .map(|seed| PgT::new(1, seed))
+        .find(|&p| mc.owner(1, p.seed) == 1)
+        .unwrap();
+    let spg = SpgT {
+        pgid,
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    let body = peering::Body::Peering(
+        pgwire::MOSDPGNotify2 {
+            spgid: spg,
+            notify: pgwire::PgNotify {
+                epoch_sent: mc.epoch + 1,
+                query_epoch: mc.epoch + 1,
+                info: pgwire::PgInfo::dne(spg),
+                ..Default::default()
+            },
+        }
+        .into(),
+    );
+    let (ty, version, _, segments) = body.encode(u64::MAX).unwrap();
+    mc.osds[1].on_unknown_message(link, 1, ty, version, &segments);
+    mc.settle();
+    assert_eq!(parked_for_map(&mc), (0, 1), "the message parks on its owner core");
+    // the park's ask dedups against the standing sub (the harness records it, the monc need not resend: a forced
+    // identical resubscribe does reach the wire, but the park alone does not force one)
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0);
+    // the wait began with the park (its first tick sees it now): an interval after it, the re-ask answers it
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 0, "the wait just began");
+    mc.run_for(Duration::from_millis(2500));
+    map_reask_tick(&mut mc);
+    assert_eq!(mc.osds[0].mc.resubscribes(), 1, "re-asked");
+    // the next map releases the parked message to its PG
+    mc.deliver(mc.map(11, 11));
+    assert_eq!(parked_for_map(&mc), (0, 0));
+    assert!(
+        mc.pgs()[1].contains(&(1, pgid.seed)),
+        "the PG of the released message is here"
+    );
+}
+
 #[test]
 fn pgs_spread_over_cores_by_shard() {
     let mut mc = Mc::new(4);
@@ -1661,14 +2428,15 @@ fn pgs_spread_over_cores_by_shard() {
     }
 }
 
-/// Two OSDs (osd.0 with `na` cores, osd.1 with `nb` cores) wired by moving their cluster-link frames; size 2 pools.
-struct Pair {
-    a: Mc,
-    b: Mc,
+/// Hand-moved wire between the OSDs of a test cluster ([`Pair`], `ecnet_tests::Net`): `nodes[i]` is osd.i. Cluster-link
+/// frames go to the peer they name, client links of one OSD to another (source reads of copy-from, dedup source calls,
+/// master fetches) to the OSD they were dialed to, as an accepted `osd.N` session.
+#[derive(Default)]
+struct Wire {
     /// Accepted fake cluster links: (receiver whoami, sender whoami, core) -> link id.
     acc: BTreeMap<(i32, i32, usize), u64>,
-    /// Client links of one OSD to the other (source reads of copy-from): `(sender, sender core, sender link)` ->
-    /// `(receiver core, accepted link)`, and the way back `(receiver, receiver core, accepted link)` -> sender side.
+    /// Client links of one OSD to another: `(sender, sender core, sender link)` -> `(receiver core, accepted link)`, and
+    /// the way back `(receiver, receiver core, accepted link)` -> sender side.
     cl_fwd: BTreeMap<(i32, usize, u64), (usize, u64)>,
     cl_back: BTreeMap<(i32, usize, u64), (i32, usize, u64)>,
     /// Receiver core of each sending cluster link `(sender, sender core, link)`: a msgr2 connection lives on one core,
@@ -1681,62 +2449,44 @@ struct Pair {
     pre_wire: bool,
 }
 
-impl Pair {
-    fn new(na: usize, nb: usize) -> Pair {
-        Pair::of(Mc::with(0, na), Mc::with(1, nb))
-    }
-
-    fn of(a: Mc, b: Mc) -> Pair {
-        Pair {
-            a,
-            b,
-            acc: BTreeMap::new(),
-            cl_fwd: BTreeMap::new(),
-            cl_back: BTreeMap::new(),
-            wire_core: BTreeMap::new(),
-            rr: 0,
-            frames: 0,
-            held_peer: VecDeque::new(),
-            pre_wire: false,
-        }
-    }
-
-    /// Client-link traffic: mark dialed client links up, carry their requests to the other OSD's public side (as an
-    /// accepted `osd.N` session) and the answers back.
-    fn exchange_clients(&mut self) -> bool {
+impl Wire {
+    /// Mark the client links `node` dialed up (an `osd.N` session); true = there were some.
+    fn clients_up(node: &mut Mc) -> bool {
         let mut moved = false;
-        for who in [0i32, 1] {
-            let x = self.node(who);
-            for o in x.osds.iter_mut() {
-                for (osd, link) in o.pg.cp.unready() {
-                    if let Some(l) = o.links.get_mut(&link) {
-                        l.peer = Some(msgr2::PeerInfo {
-                            name: EntityName::osd(i64::from(osd)),
-                            addrs: EntityAddrVec::default(),
-                            features: u64::MAX,
-                            lossy: true,
-                            resumed: false,
-                            global_id: 1,
-                            auth_name: None,
-                        });
-                    }
-                    o.copy_link_ready(osd, link);
-                    moved = true;
+        for o in node.osds.iter_mut() {
+            for (osd, link) in o.pg.calls.unready() {
+                if let Some(l) = o.links.get_mut(&link) {
+                    l.peer = Some(peer_info(
+                        EntityName::osd(i64::from(osd)),
+                        EntityAddrVec::default(),
+                        true,
+                    ));
                 }
+                o.client_link_ready(osd, link);
+                moved = true;
             }
         }
-        for from in [0i32, 1] {
-            let to = 1 - from;
-            let back: std::collections::BTreeSet<_> = self.cl_back.keys().copied().collect();
+        moved
+    }
+
+    /// Client-link traffic: mark dialed client links up, carry their requests to the OSD they were dialed to (as an
+    /// accepted `osd.N` session) and the answers back.
+    fn exchange_clients(&mut self, nodes: &mut [&mut Mc]) -> bool {
+        let mut moved = false;
+        for n in nodes.iter_mut() {
+            moved |= Wire::clients_up(n);
+        }
+        for from in 0..nodes.len() as i32 {
+            let back: BTreeSet<_> = self.cl_back.keys().copied().collect();
             let mut reqs = Vec::new();
             let mut answers = Vec::new();
             {
-                let x = self.node(from);
+                let x = &mut nodes[from as usize];
                 for (c, o) in x.osds.iter_mut().enumerate() {
                     let out = std::mem::take(&mut o.t.out);
                     for f in out {
                         match o.links.get(&f.0).map(|l| l.purpose) {
-                            Some(crate::osd::Purpose::Copy(_)) => reqs.push((c, f)),
+                            Some(crate::osd::Purpose::Copy(to)) => reqs.push((to, c, f)),
                             Some(crate::osd::Purpose::Accepted)
                                 if back.contains(&(from, c, f.0)) =>
                             {
@@ -1747,30 +2497,49 @@ impl Pair {
                     }
                 }
             }
-            for (c, (link, tid, (ty, ver, _), segs)) in reqs {
+            for (to, c, (link, tid, (ty, ver, _), segs)) in reqs {
                 moved = true;
-                let (rc, rl) = match self.cl_fwd.get(&(from, c, link)) {
-                    Some(x) => *x,
+                // an accepted session the receiver closed meanwhile (its test, the idle timeout) is accepted anew
+                let live = self
+                    .cl_fwd
+                    .get(&(from, c, link))
+                    .copied()
+                    .filter(|(rc, rl)| nodes[to as usize].osds[*rc].links.contains_key(rl));
+                let (rc, rl) = match live {
+                    Some(x) => x,
                     None => {
+                        if let Some((rc, rl)) = self.cl_fwd.remove(&(from, c, link)) {
+                            self.cl_back.remove(&(to, rc, rl));
+                        }
                         self.rr += 1;
-                        let rc = self.rr % self.node(to).n;
-                        let rl = self
-                            .node(to)
-                            .client_as(rc, EntityName::osd(i64::from(from)));
+                        let rc = self.rr % nodes[to as usize].n;
+                        let rl = nodes[to as usize].client_as(rc, EntityName::osd(i64::from(from)));
                         self.cl_fwd.insert((from, c, link), (rc, rl));
                         self.cl_back.insert((to, rc, rl), (from, c, link));
                         (rc, rl)
                     }
                 };
-                let y = self.node(to);
+                let y = &mut nodes[to as usize];
                 let t = y.t;
                 y.osds[rc].set_now(t);
-                y.osds[rc].on_unknown_message(rl, tid, ty, ver, &segs);
+                // known message types arrive decoded (the receive path's `decode_with_header_owned`): dedup source calls
+                match messages::decode_any(
+                    ty,
+                    ver,
+                    &segs.front_bytes().unwrap(),
+                    &segs.middle,
+                    &segs.data,
+                ) {
+                    Ok(m) if !matches!(m, messages::AnyMessage::Unknown { .. }) => {
+                        y.osds[rc].on_link_message(rl, crate::osd::Purpose::Accepted, tid, m)
+                    }
+                    _ => y.osds[rc].on_unknown_message(rl, tid, ty, ver, &segs),
+                }
             }
             for (c, (link, tid, (ty, ver, compat), segs)) in answers {
                 moved = true;
                 let (sf, sc, sl) = self.cl_back[&(from, c, link)];
-                let x = self.node(sf);
+                let x = &mut nodes[sf as usize];
                 let t = x.t;
                 x.osds[sc].set_now(t);
                 x.osds[sc].on_link_message(
@@ -1787,6 +2556,185 @@ impl Pair {
             }
         }
         moved
+    }
+
+    /// Move peer frames between the nodes: each frame lands on the next core of the receiver (round robin), as if a
+    /// flow of the peer's link had been steered there. True if any frame moved.
+    fn exchange(&mut self, nodes: &mut [&mut Mc]) -> bool {
+        let mut moved = false;
+        let mut blocked = BTreeSet::new();
+        for _ in 0..self.held_peer.len() {
+            let (to, core, link, tid, ty, ver, segs) = self.held_peer.pop_front().unwrap();
+            let y = &mut nodes[to as usize];
+            let t = y.t;
+            if !y.osds[core].links.contains_key(&link) {
+                continue;
+            }
+            if blocked.contains(&(to, core, link)) || !y.osds[core].input_ready(link) {
+                blocked.insert((to, core, link));
+                self.held_peer
+                    .push_back((to, core, link, tid, ty, ver, segs));
+            } else {
+                y.osds[core].on_unknown_message(link, tid, ty, ver, &segs);
+                y.osds[core].set_now(t);
+                moved = true;
+            }
+        }
+        // accepted cluster links answer the peer that dialed them (it may use them for its own sends, see peer_transmit)
+        let accepted: BTreeMap<(i32, usize, u64), i32> = self
+            .acc
+            .iter()
+            .map(|(&(r, s, c), &l)| ((r, c, l), s))
+            .collect();
+        for from in 0..nodes.len() as i32 {
+            let mut frames = Vec::new();
+            {
+                let x = &mut nodes[from as usize];
+                for (c, o) in x.osds.iter_mut().enumerate() {
+                    let out = std::mem::take(&mut o.t.out);
+                    for f in out {
+                        match o.links.get(&f.0).map(|l| l.purpose) {
+                            Some(crate::osd::Purpose::Peer(to)) => frames.push((to, c, f)),
+                            Some(crate::osd::Purpose::Accepted)
+                                if let Some(&to) = accepted.get(&(from, c, f.0)) =>
+                            {
+                                frames.push((to, c, f))
+                            }
+                            _ => o.t.out.push(f),
+                        }
+                    }
+                }
+            }
+            for (to, sc, (sl, tid, (ty, ver, _), segs)) in frames {
+                moved = true;
+                self.frames += 1;
+                let n = nodes[to as usize].n;
+                let core = match self.wire_core.get(&(from, sc, sl)) {
+                    Some(&c) => c,
+                    None => {
+                        self.rr += 1;
+                        let c = self.rr % n;
+                        self.wire_core.insert((from, sc, sl), c);
+                        c
+                    }
+                };
+                let y = &mut nodes[to as usize];
+                let t = y.t;
+                let key = (to, from, core);
+                // an accepted link the receiver closed meanwhile (stale incarnation) is accepted anew
+                let live = self
+                    .acc
+                    .get(&key)
+                    .copied()
+                    .filter(|l| y.osds[core].links.contains_key(l));
+                let link = match live {
+                    Some(l) => l,
+                    None => {
+                        let ip = [10, 1, 0, 4 + from as u8];
+                        let l = y.osds[core].on_accept(
+                            Listener::Cluster,
+                            crate::osd::sock4(ip, 41000),
+                            t,
+                        );
+                        y.osds[core].links.get_mut(&l).unwrap().peer = Some(msgr2::PeerInfo {
+                            name: EntityName::osd(i64::from(from)),
+                            addrs: addr(ip, 6801, 555 + from as u32),
+                            features: u64::MAX,
+                            lossy: false,
+                            resumed: false,
+                            global_id: 1,
+                            auth_name: None,
+                        });
+                        // the wire carries decoded frames for this session: it is up, not handshaking
+                        y.osds[core]
+                            .links
+                            .get_mut(&l)
+                            .unwrap()
+                            .conn
+                            .harness_established(t);
+                        self.acc.insert(key, l);
+                        l
+                    }
+                };
+                let held = self
+                    .held_peer
+                    .iter()
+                    .any(|f| (f.0, f.1, f.2) == (to, core, link));
+                y.osds[core].set_now(t);
+                let segs = if self.pre_wire && ty == replwire::ty::REPOP {
+                    prewrite_tests::receive_on(&mut y.osds[core], tid, ty, ver, &segs)
+                } else {
+                    segs
+                };
+                if held || !y.osds[core].input_ready(link) {
+                    self.held_peer
+                        .push_back((to, core, link, tid, ty, ver, segs));
+                } else {
+                    y.osds[core].on_unknown_message(link, tid, ty, ver, &segs);
+                }
+            }
+        }
+        moved
+    }
+
+    /// Settle every node and move frames until nothing moves.
+    fn settle(&mut self, nodes: &mut [&mut Mc]) {
+        for _ in 0..10_000 {
+            for n in nodes.iter_mut() {
+                n.settle();
+            }
+            let peers = self.exchange(nodes);
+            let clients = self.exchange_clients(nodes);
+            if !peers && !clients {
+                return;
+            }
+        }
+        panic!("cluster did not settle");
+    }
+
+    /// Advance every node's virtual time by `d` in 100 ms steps, running due timers and settling after each step.
+    fn run_for(&mut self, nodes: &mut [&mut Mc], d: Duration) {
+        let end = nodes[0].t + d;
+        while nodes[0].t < end {
+            for n in nodes.iter_mut() {
+                n.t += Duration::from_millis(100);
+                let t = n.t;
+                for o in &mut n.osds {
+                    if o.next_timer().is_some_and(|x| x <= t) {
+                        o.on_timer(t);
+                    }
+                }
+            }
+            self.settle(nodes);
+        }
+    }
+
+    /// OSD `who` restarted: its accepted links and client sessions are gone.
+    fn forget(&mut self, who: i32) {
+        self.acc.retain(|k, _| k.0 != who);
+        self.cl_fwd.retain(|k, _| k.0 != who);
+        self.cl_back.retain(|k, v| k.0 != who && v.0 != who);
+    }
+}
+
+/// Two OSDs (osd.0 with `na` cores, osd.1 with `nb` cores) wired by moving their cluster-link frames; size 2 pools.
+struct Pair {
+    a: Mc,
+    b: Mc,
+    w: Wire,
+}
+
+impl Pair {
+    fn new(na: usize, nb: usize) -> Pair {
+        Pair::of(Mc::with(0, na), Mc::with(1, nb))
+    }
+
+    fn of(a: Mc, b: Mc) -> Pair {
+        Pair {
+            a,
+            b,
+            w: Wire::default(),
+        }
     }
 
     /// Both OSDs know the other as croit-flashstore-osd (metadata answer): sender credits (switched on here, default off)
@@ -1849,148 +2797,27 @@ impl Pair {
         self.settle();
     }
 
-    /// Move peer frames between the nodes: each frame lands on the next core of the receiver (round robin), as if a
-    /// flow of the peer's link had been steered there. True if any frame moved.
+    /// [`Wire::exchange`] of the two nodes.
     fn exchange(&mut self) -> bool {
-        let mut moved = false;
-        let mut blocked = BTreeSet::new();
-        for _ in 0..self.held_peer.len() {
-            let (to, core, link, tid, ty, ver, segs) = self.held_peer.pop_front().unwrap();
-            let y = self.node(to);
-            let t = y.t;
-            if !y.osds[core].links.contains_key(&link) {
-                continue;
-            }
-            if blocked.contains(&(to, core, link)) || !y.osds[core].input_ready(link) {
-                blocked.insert((to, core, link));
-                self.held_peer
-                    .push_back((to, core, link, tid, ty, ver, segs));
-            } else {
-                y.osds[core].on_unknown_message(link, tid, ty, ver, &segs);
-                y.osds[core].set_now(t);
-                moved = true;
-            }
-        }
-        // accepted cluster links answer the peer that dialed them (it may use them for its own sends, see peer_transmit)
-        let accepted: BTreeMap<(i32, usize, u64), i32> = self
-            .acc
-            .iter()
-            .map(|(&(r, s, c), &l)| ((r, c, l), s))
-            .collect();
-        for from in [0i32, 1] {
-            let mut frames = Vec::new();
-            {
-                let x = self.node(from);
-                for (c, o) in x.osds.iter_mut().enumerate() {
-                    let out = std::mem::take(&mut o.t.out);
-                    for f in out {
-                        match o.links.get(&f.0).map(|l| l.purpose) {
-                            Some(crate::osd::Purpose::Peer(to)) => frames.push((to, c, f)),
-                            Some(crate::osd::Purpose::Accepted)
-                                if let Some(&to) = accepted.get(&(from, c, f.0)) =>
-                            {
-                                frames.push((to, c, f))
-                            }
-                            _ => o.t.out.push(f),
-                        }
-                    }
-                }
-            }
-            for (to, sc, (sl, tid, (ty, ver, _), segs)) in frames {
-                moved = true;
-                self.frames += 1;
-                let n = self.node(to).n;
-                let core = match self.wire_core.get(&(from, sc, sl)) {
-                    Some(&c) => c,
-                    None => {
-                        self.rr += 1;
-                        let c = self.rr % n;
-                        self.wire_core.insert((from, sc, sl), c);
-                        c
-                    }
-                };
-                let y = self.node(to);
-                let t = y.t;
-                let key = (to, from, core);
-                // an accepted link the receiver closed meanwhile (stale incarnation) is accepted anew
-                let live = self
-                    .acc
-                    .get(&key)
-                    .copied()
-                    .filter(|l| self.node(to).osds[core].links.contains_key(l));
-                let link = match live {
-                    Some(l) => l,
-                    None => {
-                        let y = self.node(to);
-                        let ip = [10, 1, 0, 4 + from as u8];
-                        let l = y.osds[core].on_accept(
-                            Listener::Cluster,
-                            crate::osd::sock4(ip, 41000),
-                            t,
-                        );
-                        y.osds[core].links.get_mut(&l).unwrap().peer = Some(msgr2::PeerInfo {
-                            name: EntityName::osd(i64::from(from)),
-                            addrs: addr(ip, 6801, 555 + from as u32),
-                            features: u64::MAX,
-                            lossy: false,
-                            resumed: false,
-                            global_id: 1,
-                            auth_name: None,
-                        });
-                        self.acc.insert(key, l);
-                        l
-                    }
-                };
-                let held = self
-                    .held_peer
-                    .iter()
-                    .any(|f| (f.0, f.1, f.2) == (to, core, link));
-                let pre_wire = self.pre_wire;
-                let y = self.node(to);
-                y.osds[core].set_now(t);
-                let segs = if pre_wire && ty == replwire::ty::REPOP {
-                    prewrite_tests::receive_on(&mut y.osds[core], tid, ty, ver, &segs)
-                } else {
-                    segs
-                };
-                if held || !y.osds[core].input_ready(link) {
-                    self.held_peer
-                        .push_back((to, core, link, tid, ty, ver, segs));
-                } else {
-                    y.osds[core].on_unknown_message(link, tid, ty, ver, &segs);
-                }
-            }
-        }
-        moved
+        self.w.exchange(&mut [&mut self.a, &mut self.b])
+    }
+
+    /// [`Wire::exchange_clients`] of the two nodes.
+    fn exchange_clients(&mut self) -> bool {
+        self.w.exchange_clients(&mut [&mut self.a, &mut self.b])
+    }
+
+    /// [`Wire::clients_up`] of OSD `who`.
+    fn clients_up(&mut self, who: i32) -> bool {
+        Wire::clients_up(self.node(who))
     }
 
     fn settle(&mut self) {
-        for _ in 0..10_000 {
-            self.a.settle();
-            self.b.settle();
-            let peers = self.exchange();
-            let clients = self.exchange_clients();
-            if !peers && !clients {
-                return;
-            }
-        }
-        panic!("pair did not settle");
+        self.w.settle(&mut [&mut self.a, &mut self.b]);
     }
 
     fn run_for(&mut self, d: Duration) {
-        let end = self.a.t + d;
-        while self.a.t < end {
-            for n in [&mut self.a, &mut self.b] {
-                n.t += Duration::from_millis(100);
-                let t = n.t;
-                for o in &mut n.osds {
-                    if o.next_timer().is_some_and(|x| x <= t) {
-                        o.on_timer(t);
-                    }
-                }
-            }
-            self.settle();
-        }
+        self.w.run_for(&mut [&mut self.a, &mut self.b], d);
     }
 
     /// Create every PG of `pool` at the primary the map gives it.
@@ -2121,6 +2948,765 @@ fn replicated_pgs_across_cores_of_two_osds() {
     assert_eq!(sum(|c| c.subop_w), 48);
     assert_eq!(sum(|c| c.subop_w_lat.n), 48);
     assert!(sum(|c| c.subop_w_in) > 48 * 8192);
+}
+
+/// A pool-1 object of a [`Pair`] whose acting primary is `primary` (the other OSD holds the replica): name, PG, hash.
+fn pair_obj(p: &Pair, primary: i32) -> (String, PgT, u32) {
+    pair_obj_on(p, primary, None)
+}
+
+/// [`pair_obj`] whose PG runs on core `replica_core` of the replica OSD (`None` = any core).
+fn pair_obj_on(p: &Pair, primary: i32, replica_core: Option<usize>) -> (String, PgT, u32) {
+    let map = p.a.osds[0].osdmap().unwrap().clone();
+    let cores = (if primary == 0 { p.b.n } else { p.a.n }) as u32;
+    (0..)
+        .map(|i| format!("drain{i}"))
+        .find_map(|name| {
+            let raw = map
+                .object_to_raw_pg(1, name.as_bytes(), b"", b"", -1)
+                .unwrap();
+            let pg = PgT::new(1, pgwire::pgmath::object_pg(raw.seed, 32));
+            let core = peering::pg_core(1, pg.seed, cores, S);
+            (map.pg_to_up_acting(pg).acting_primary == primary
+                && replica_core.is_none_or(|c| c == core))
+            .then_some((name, pg, raw.seed))
+        })
+        .unwrap()
+}
+
+/// Object `name` of pool 1 (PG `pg`, hash `hash`) as the store of core `core` of OSD `who` holds it.
+fn pair_read(
+    p: &mut Pair,
+    who: i32,
+    core: usize,
+    name: &str,
+    pg: PgT,
+    hash: u32,
+) -> Result<Vec<u8>, i32> {
+    let spg = SpgT {
+        pgid: pg,
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    let mut h =
+        denc::types::Hobject::new(name.as_bytes(), denc::types::SnapId::NOSNAP, hash, 1, b"");
+    h.set_key(b"");
+    opexec::ObjView::ov_read(&p.node(who).osds[core].pg.store, spg, &h, 0, 8192)
+}
+
+/// Start a tracked client op on `o` that never finishes by itself: it holds `o`'s drain window open.
+fn hold_drain(o: &mut Osd<B>) {
+    let held = MOSDOp {
+        oid: b"held".to_vec(),
+        flags: opwire::flag::WRITE,
+        ops: vec![OsdOp::new(opwire::op::WRITE)],
+        ..Default::default()
+    };
+    let at = o.now.as_nanos() as u64;
+    o.tracker.start(crate::optrack::OpRec::new(
+        9,
+        9,
+        EntityName::client(7),
+        EntityAddr::default(),
+        &held,
+        at,
+    ));
+}
+
+/// The shutdown drain of `o` is over (mark-down sent, exit checkpoint begun or exited) and never timed out.
+fn drain_ended_in_time(o: &Osd<B>) -> bool {
+    let over =
+        o.shutdown_deadline.is_some() || o.exit_ck != ExitCk::Idle || o.exit_code().is_some();
+    over && !o
+        .logs
+        .iter()
+        .any(|l| l.text.contains("shutdown drain exceeded"))
+}
+
+/// adr 0034 am. 16: a replica draining for shutdown is still up and acting. It applies a peer's sub-write durably and
+/// acks it, so the primary's client write completes inside the drain window (it used to be discarded and the write
+/// waited for the map that marks the replica down); a new client op at the draining OSD is still refused.
+#[test]
+fn a_draining_replica_serves_sub_writes_and_still_refuses_client_ops() {
+    let mut p = Pair::new(1, 1);
+    p.up();
+    // osd.1 drains; an op of its own keeps its window open
+    let t = p.b.t;
+    p.b.osds[0].set_now(t);
+    hold_drain(&mut p.b.osds[0]);
+    p.b.osds[0].shutdown(t);
+    assert_eq!(p.b.osds[0].state, State::Stopping);
+    assert!(p.b.osds[0].drain_until.is_some() && p.b.osds[0].shutdown_deadline.is_none());
+    // (1) osd.0 writes an object osd.1 holds the replica of
+    let (name, pg, hash) = pair_obj(&p, 0);
+    let data = vec![0x5a; 8192];
+    let cl = p.a.client(0);
+    let op = p.a.op(1, &name, vec![OsdOp::writefull(data.clone())]);
+    assert!(
+        p.a.call(0, cl, 1, op).is_empty(),
+        "no ack before the replica answered"
+    );
+    p.settle();
+    let r = p.a.replies(0, cl);
+    assert_eq!(
+        r.len(),
+        1,
+        "the primary's write completes during the replica's drain"
+    );
+    assert_eq!(r[0].1.result, 0);
+    assert_eq!(p.a.osds[0].tracker.len(), 0, "nothing left on the primary");
+    assert_eq!(
+        pair_read(&mut p, 1, 0, &name, pg, hash),
+        Ok(data),
+        "the draining replica applied the sub-write"
+    );
+    // (3) a new client op at the draining OSD is refused (no reply; the client resends after the mark-down)
+    let stopping = opexec::DropReason::OsdStopping.index();
+    let before = p.b.osds[0].perf.op.dropped_noreply[stopping];
+    let (name1, _, _) = pair_obj(&p, 1);
+    let cl1 = p.b.client(0);
+    let op = p.b.op(1, &name1, vec![OsdOp::writefull(vec![1; 4096])]);
+    assert!(p.b.call(0, cl1, 2, op).is_empty());
+    p.settle();
+    assert!(p.b.replies(0, cl1).is_empty(), "a new client op is refused");
+    assert_eq!(p.b.osds[0].perf.op.dropped_noreply[stopping], before + 1);
+    // its own op ends: the drain ends at once, far inside its 5 s window
+    let now = p.b.t.as_nanos() as u64;
+    p.b.osds[0].tracker.finish(9, 9, now, 0, 0);
+    p.run_for(Duration::from_millis(300));
+    assert!(drain_ended_in_time(&p.b.osds[0]), "{:?}", p.b.osds[0].logs);
+}
+
+/// adr 0034 am. 16: every OSD stops at once (cold restart between bench cells) while each has a write in flight whose
+/// replica is the other: both drains serve the other's sub-write, both writes complete and both drains end well
+/// inside the limit (each used to wait out `osd_shutdown_drain_timeout` for a sub-write the other discarded).
+#[test]
+fn two_osds_draining_at_once_complete_each_others_writes() {
+    let mut p = Pair::new(1, 1);
+    p.up();
+    let (n0, _, _) = pair_obj(&p, 0);
+    let (n1, _, _) = pair_obj(&p, 1);
+    let c0 = p.a.client(0);
+    let c1 = p.b.client(0);
+    let op = p.a.op(1, &n0, vec![OsdOp::writefull(vec![2; 8192])]);
+    assert!(p.a.call(0, c0, 1, op).is_empty());
+    let op = p.b.op(1, &n1, vec![OsdOp::writefull(vec![3; 8192])]);
+    assert!(p.b.call(0, c1, 1, op).is_empty());
+    assert_eq!(p.a.osds[0].tracker.len(), 1);
+    assert_eq!(p.b.osds[0].tracker.len(), 1);
+    // both stop now; their sub-writes are still on the wire
+    let t = p.a.t;
+    p.a.osds[0].shutdown(t);
+    p.b.osds[0].shutdown(t);
+    assert!(p.a.osds[0].drain_until.is_some() && p.b.osds[0].drain_until.is_some());
+    p.settle();
+    for (who, cl) in [(0, c0), (1, c1)] {
+        let r = p.node(who).replies(0, cl);
+        assert_eq!(
+            r.len(),
+            1,
+            "osd.{who}: the write completes during both drains"
+        );
+        assert_eq!(r[0].1.result, 0);
+        assert_eq!(p.node(who).osds[0].tracker.len(), 0);
+    }
+    p.run_for(Duration::from_millis(300));
+    for (who, n) in [(0, &p.a), (1, &p.b)] {
+        assert!(
+            drain_ended_in_time(&n.osds[0]),
+            "osd.{who}: {:?}",
+            n.osds[0].logs
+        );
+    }
+}
+
+/// osd.0 (primary) writes `data` to `name`; the replies its client got after the wire settled.
+fn pair_write(p: &mut Pair, name: &str, tid: u64, data: &[u8]) -> Vec<(u64, MOSDOpReply)> {
+    let cl = p.a.client(0);
+    let op = p.a.op(1, name, vec![OsdOp::writefull(data.to_vec())]);
+    assert!(
+        p.a.call(0, cl, tid, op).is_empty(),
+        "no ack before the replica answered"
+    );
+    p.settle();
+    p.a.replies(0, cl)
+}
+
+/// adr 0034 am. 16, several cores: the replica's PG runs on a worker core. The control core's drain opens every core's
+/// gate (XMsg::Shutdown { drain: true }), a sub-write is served; like a classic OSD the gates stay open through the
+/// mark-down ack wait (a second sub-write is served); a map that marks the OSD down closes them all, a later sub-write is
+/// dropped (no reply, the replica's store unchanged).
+#[test]
+fn a_worker_core_serves_sub_writes_until_a_map_marks_the_osd_down() {
+    let mut p = Pair::new(1, 2);
+    p.up();
+    let (name, pg, hash) = pair_obj_on(&p, 0, Some(1));
+    let t = p.b.t;
+    p.b.osds[0].set_now(t);
+    hold_drain(&mut p.b.osds[0]);
+    p.b.osds[0].shutdown(t);
+    p.settle();
+    assert_eq!(p.b.osds[0].drain_gate, DrainGate::Open);
+    assert_eq!(
+        p.b.osds[1].drain_gate,
+        DrainGate::Open,
+        "the worker follows the control core"
+    );
+    let r = pair_write(&mut p, &name, 1, &[0x11; 8192]);
+    assert_eq!(r.len(), 1, "served during the drain");
+    assert_eq!(r[0].1.result, 0);
+    assert_eq!(
+        pair_read(&mut p, 1, 1, &name, pg, hash),
+        Ok(vec![0x11; 8192])
+    );
+    // the drain ends (its op finished): mark-down sent, the gates stay open while the ack is awaited
+    let now = p.b.t.as_nanos() as u64;
+    p.b.osds[0].tracker.finish(9, 9, now, 0, 0);
+    for _ in 0..30 {
+        if p.b.osds[0].shutdown_deadline.is_some() {
+            break;
+        }
+        p.run_for(Duration::from_millis(100));
+    }
+    assert!(p.b.osds[0].shutdown_deadline.is_some(), "mark-down sent");
+    assert!(p.b.osds.iter().all(|o| o.drain_gate == DrainGate::Open));
+    let r = pair_write(&mut p, &name, 2, &[0x22; 8192]);
+    assert_eq!(r.len(), 1, "served during the mark-down ack wait");
+    assert_eq!(r[0].1.result, 0);
+    assert_eq!(
+        pair_read(&mut p, 1, 1, &name, pg, hash),
+        Ok(vec![0x22; 8192])
+    );
+    // the mon's map marks osd.1 down (osd.0 has not seen it yet and still sends): every core's gate closes
+    let mut m = p.map(11, [10, 10]);
+    m.osd_state[1] = osd_state::EXISTS;
+    m.osd_info[1].down_at = 11;
+    p.b.deliver(m);
+    assert_eq!(p.b.osds[0].drain_gate, DrainGate::Closed);
+    assert_eq!(
+        p.b.osds[1].drain_gate,
+        DrainGate::Closed,
+        "the worker closed on the map"
+    );
+    assert!(
+        pair_write(&mut p, &name, 3, &[0x33; 8192]).is_empty(),
+        "dropped once marked down"
+    );
+    assert_eq!(
+        pair_read(&mut p, 1, 1, &name, pg, hash),
+        Ok(vec![0x22; 8192]),
+        "the dropped sub-write left the store unchanged"
+    );
+}
+
+/// adr 0034 am. 10: a fatal stop opens no drain window, on no core: no sub-write is applied.
+#[test]
+fn a_fatal_stop_serves_no_sub_write_on_any_core() {
+    let mut p = Pair::new(1, 2);
+    p.up();
+    let (name, pg, hash) = pair_obj_on(&p, 0, Some(1));
+    let t = p.b.t;
+    p.b.osds[0].set_now(t);
+    p.b.osds[0].begin_fatal_shutdown(true, "test");
+    p.settle();
+    assert_eq!(p.b.osds[0].drain_gate, DrainGate::Closed);
+    assert_eq!(
+        p.b.osds[1].drain_gate,
+        DrainGate::Closed,
+        "Shutdown {{ drain: false }}"
+    );
+    assert!(pair_write(&mut p, &name, 1, &[0x33; 8192]).is_empty());
+    assert!(pair_read(&mut p, 1, 1, &name, pg, hash) != Ok(vec![0x33; 8192]));
+}
+
+/// adr 0034 am. 16, one core: nothing to drain, the mark-down goes out at once; a sub-write during the ack wait is
+/// served. Once the exit checkpoint began (ack or its timeout) a sub-write gets no reply, leaves the store as it was and
+/// fences its PG shard.
+#[test]
+fn a_sub_write_is_served_in_the_ack_wait_and_dropped_after_the_exit_checkpoint() {
+    let mut p = Pair::new(1, 1);
+    p.up();
+    let (name, pg, hash) = pair_obj(&p, 0);
+    let t = p.b.t;
+    p.b.osds[0].shutdown(t);
+    assert!(
+        p.b.osds[0].shutdown_deadline.is_some(),
+        "nothing to drain: mark-down at once"
+    );
+    assert_eq!(p.b.osds[0].drain_gate, DrainGate::Open);
+    let r = pair_write(&mut p, &name, 1, &[0x44; 8192]);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].1.result, 0);
+    assert_eq!(
+        pair_read(&mut p, 1, 0, &name, pg, hash),
+        Ok(vec![0x44; 8192])
+    );
+    p.b.osds[0].finish_shutdown();
+    assert_eq!(p.b.osds[0].drain_gate, DrainGate::Closed);
+    assert!(pair_write(&mut p, &name, 2, &[0x55; 8192]).is_empty());
+    assert_eq!(
+        pair_read(&mut p, 1, 0, &name, pg, hash),
+        Ok(vec![0x44; 8192])
+    );
+    let spg = SpgT {
+        pgid: pg,
+        shard: ShardId::NO_SHARD,
+    };
+    assert!(p.b.osds[0].pg.drain_fenced.contains(&spg));
+}
+
+/// The gate is monotonic (a PG log must never skip an entry): Stopping seen before the window keeps it closed even when
+/// the drain starts later; an open gate closes on DrainEnd and on ExitCheckpoint and never reopens.
+#[test]
+fn the_drain_gate_never_reopens() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    let t = mc.t;
+    let up = mc.osds[1].up_epoch;
+    let o = &mut mc.osds[1];
+    o.on_xmsg(0, XMsg::State(State::Stopping, up), t);
+    assert_eq!(o.drain_gate, DrainGate::Closed);
+    o.on_xmsg(0, XMsg::Shutdown { drain: true }, t);
+    assert!(o.drain_until.is_some());
+    assert_eq!(o.drain_gate, DrainGate::Closed, "closed stays closed");
+    let mut mc = Mc::new(2);
+    mc.up();
+    let o = &mut mc.osds[1];
+    o.on_xmsg(0, XMsg::Shutdown { drain: true }, t);
+    assert_eq!(o.drain_gate, DrainGate::Open);
+    o.on_xmsg(0, XMsg::DrainEnd, t);
+    assert_eq!(o.drain_gate, DrainGate::Closed);
+    o.drain_begin();
+    assert_eq!(
+        o.drain_gate,
+        DrainGate::Closed,
+        "a second drain window does not reopen it"
+    );
+    let mut mc = Mc::new(2);
+    mc.up();
+    let o = &mut mc.osds[1];
+    o.on_xmsg(0, XMsg::Shutdown { drain: true }, t);
+    assert_eq!(o.drain_gate, DrainGate::Open);
+    o.on_xmsg(0, XMsg::ExitCheckpoint, t);
+    assert_eq!(o.drain_gate, DrainGate::Closed);
+}
+
+/// adr 0034 am. 16 (tests from the parallel fix/drain-accept-repops, adapted): a stopping replica refuses client ops,
+/// serves a peer's RepOp during the drain and through the mark-down ack wait (`cores` > 1: the link core forwards it to
+/// the owning core); a RepOp the link admitted that reaches its owner only after the exit checkpoint began is dropped
+/// (no ack, version unchanged) and fences its shard.
+fn shutdown_drain_replica_writes(cores: usize) {
+    let mut p = Pair::new(1, cores);
+    p.up();
+    let map = p.a.osds[0].osdmap().unwrap().clone();
+    let replica = cores - 1;
+    let op_for = |node: &Mc, primary| {
+        (0..512)
+            .map(|i| {
+                node.op(
+                    1,
+                    &format!("drain{primary}-{i}"),
+                    vec![OsdOp::writefull(vec![7; 4096])],
+                )
+            })
+            .find(|op| {
+                map.pg_to_up_acting(op.pgid.pgid).acting_primary == primary
+                    && p.b.osds[0].pg.set.core_of(op.pgid.pgid) == replica
+            })
+            .expect("object on the requested primary and replica core")
+    };
+    let peer_write = op_for(&p.a, 0);
+    let spg = peer_write.pgid;
+    let mut late_write = peer_write.clone();
+    late_write.ops = vec![OsdOp::writefull(vec![8; 4096])];
+    let client_write = op_for(&p.b, 1);
+    let ca = p.a.client(0);
+    let cb = p.b.client(0);
+    let now = p.b.t;
+    p.b.osds[0].set_now(now);
+    hold_drain(&mut p.b.osds[0]);
+    p.b.osds[0].shutdown(now);
+    assert!(p.b.osds[0].drain_until.is_some());
+    p.b.settle();
+
+    assert!(p.b.call(0, cb, 2, client_write).is_empty());
+    assert_eq!(
+        p.b.osds[replica].pg.c.dropped_ops.get("osd stopping"),
+        Some(&1)
+    );
+
+    let repop_replies = |node: &Mc| {
+        node.osds[replica]
+            .pg
+            .c
+            .out_by_type
+            .get(&replwire::ty::REPOP_REPLY)
+            .copied()
+            .unwrap_or(0)
+    };
+    let replies_before = repop_replies(&p.b);
+    let fwd_before = p.b.osds[0].cl.fwd_pg;
+    assert!(p.a.call(0, ca, 3, peer_write).is_empty());
+    let repop_link = p.a.osds[0]
+        .t
+        .out
+        .iter()
+        .find(|(_, _, (ty, _, _), _)| *ty == replwire::ty::REPOP)
+        .expect("primary sent RepOp")
+        .0;
+    p.w.wire_core.insert((0, 0, repop_link), 0);
+    p.settle();
+    assert_eq!(repop_replies(&p.b), replies_before + 1);
+    if cores > 1 {
+        assert!(
+            p.b.osds[0].cl.fwd_pg > fwd_before,
+            "link core forwarded RepOp to its owner"
+        );
+    }
+    let replies = p.a.replies(0, ca);
+    assert_eq!(replies.len(), 1, "primary received the replica's reply");
+    assert_eq!((replies[0].0, replies[0].1.result), (3, 0));
+    assert_eq!(
+        p.b.osds.iter().map(|o| o.tracker.len()).sum::<usize>(),
+        1,
+        "replica writes stay outside the drain count (only the held op)"
+    );
+
+    // the drain ends: mark-down sent, the ack wait keeps serving
+    let done = p.b.t.as_nanos() as u64;
+    p.b.osds[0].tracker.finish(9, 9, done, 0, 0);
+    for _ in 0..30 {
+        if p.b.osds[0].shutdown_deadline.is_some() {
+            break;
+        }
+        p.run_for(Duration::from_millis(100));
+    }
+    assert!(p.b.osds[0].shutdown_deadline.is_some());
+    assert!(p.b.osds.iter().all(|o| o.drain_gate == DrainGate::Open));
+
+    assert!(p.a.call(0, ca, 4, late_write.clone()).is_empty());
+    p.settle();
+    assert_eq!(repop_replies(&p.b), replies_before + 2);
+    let replies = p.a.replies(0, ca);
+    assert_eq!(
+        replies.len(),
+        1,
+        "replica served the write during the ack wait"
+    );
+    assert_eq!((replies[0].0, replies[0].1.result), (4, 0));
+
+    let replica_version = |node: &Mc| {
+        node.osds[replica]
+            .pg
+            .set
+            .pg(spg)
+            .unwrap()
+            .info()
+            .last_update
+    };
+    let version = replica_version(&p.b);
+    late_write.ops = vec![OsdOp::writefull(vec![9; 4096])];
+    assert!(p.a.call(0, ca, 5, late_write).is_empty());
+    assert!(
+        p.a.osds[0]
+            .t
+            .out
+            .iter()
+            .any(|(_, _, (ty, _, _), _)| *ty == replwire::ty::REPOP)
+    );
+    if cores > 1 {
+        // The link admits the frame during the ack wait. The owner sees it after ExitCheckpoint.
+        p.b.delay =
+            Some(|_, m| matches!(m, XMsg::Pg { body, .. } if crate::xcore::drain_log_write(body)));
+        p.exchange();
+        p.b.settle();
+        assert_eq!(p.b.delayed.len(), 1, "the RepOp is waiting for its owner");
+    }
+    p.b.osds[0].finish_shutdown();
+    p.b.settle();
+    assert!(p.b.osds.iter().all(|o| o.exit_ck != ExitCk::Idle));
+    p.b.release_delayed();
+    p.settle();
+    assert_eq!(repop_replies(&p.b), replies_before + 2);
+    assert_eq!(replica_version(&p.b), version);
+    assert!(
+        p.a.replies(0, ca).is_empty(),
+        "the write got no replica ack after ExitCheckpoint"
+    );
+    // several cores: the owner refused it and fenced the shard (one core: the link dropped it, nothing runs any more)
+    assert_eq!(p.b.osds[replica].pg.drain_fenced.contains(&spg), cores > 1);
+}
+
+#[test]
+fn shutdown_drain_accepts_replica_writes_and_refuses_client_ops() {
+    shutdown_drain_replica_writes(1);
+}
+
+#[test]
+fn shutdown_drain_routes_replica_writes_to_the_owning_core() {
+    shutdown_drain_replica_writes(2);
+}
+
+fn shutdown_replica_log_entry(spg: SpgT, prior: Eversion, version: Eversion) -> pgwire::LogEntry {
+    let name = format!("shutdown-write-{}", version.version);
+    let oid = Hobject::new(
+        name.as_bytes(),
+        SnapId::NOSNAP,
+        spg.pgid.seed,
+        spg.pgid.pool as i64,
+        b"",
+    );
+    pgwire::LogEntry::new(pgwire::LogOp::ERROR, oid, version, prior)
+}
+
+fn shutdown_repop(spg: SpgT, epoch: u32, entry: pgwire::LogEntry) -> peering::Body {
+    let mut m = replwire::MOSDRepOp {
+        pgid: spg,
+        map_epoch: epoch,
+        min_epoch: epoch,
+        version: entry.version,
+        poid: entry.soid.clone(),
+        logbl: denc::to_vec(&vec![entry]).unwrap().into(),
+        new_temp_oid: Hobject::MIN(),
+        discard_temp_oid: Hobject::MIN(),
+        from: PgShard {
+            osd: 0,
+            shard: ShardId::NO_SHARD,
+        },
+        ..Default::default()
+    };
+    m.set_txn(&replwire::Transaction::new()).unwrap();
+    peering::Body::Repl(replwire::ReplMsg::RepOp(m))
+}
+
+fn deliver_shutdown_peer(node: &mut Mc, from: i32, tid: u64, body: peering::Body) {
+    node.osds[0].pg_deliver_body_with_ingress(
+        0,
+        from,
+        tid,
+        body.priority(),
+        Box::new(body),
+        Default::default(),
+    );
+    node.settle();
+}
+
+/// H1 (adr 0034 am. 1): during the ack wait a sub-write of an older epoch in the same interval (incl. a log-only
+/// UpdateLogMissing) is applied; one of a future epoch takes the normal wait-for-map path and is applied once the map
+/// arrives. A refused log write fences its shard: a valid successor is refused too, even on a core whose gate is open
+/// (the destination of a PG core move), so the PG log never gets a hole.
+#[test]
+fn shutdown_replica_writes_wait_for_the_map_and_stop_after_a_drop() {
+    let mut p = Pair::new(1, 1);
+    p.up();
+    let mut map = p.b.osds[0].osdmap().unwrap().clone();
+    let spg = (0..map.pool(1).unwrap().pg_num)
+        .map(|seed| SpgT {
+            pgid: PgT::new(1, seed),
+            shard: ShardId::NO_SHARD,
+        })
+        .find(|s| map.pg_to_up_acting(s.pgid).acting_primary == 0)
+        .unwrap();
+    let node = &mut p.b;
+    let replica_version = |node: &Mc| node.osds[0].pg.set.pg(spg).unwrap().info().last_update;
+    let replies = |node: &Mc, ty| node.osds[0].pg.c.out_by_type.get(&ty).copied().unwrap_or(0);
+    let now = node.t;
+    node.osds[0].shutdown(now);
+    assert!(node.osds[0].shutdown_deadline.is_some());
+    let epoch = map.epoch;
+    let initial = replica_version(node);
+    let repop_before = replies(node, replwire::ty::REPOP_REPLY);
+    let log_before = replies(node, replwire::ty::UPDATE_LOG_MISSING_REPLY);
+    map.epoch += 1;
+    node.deliver(map.clone());
+    let older = Eversion::new(epoch, initial.version + 1);
+    deliver_shutdown_peer(
+        node,
+        0,
+        1,
+        peering::Body::Repl(replwire::ReplMsg::UpdateLogMissing(
+            replwire::MOSDPGUpdateLogMissing {
+                map_epoch: epoch,
+                min_epoch: epoch,
+                pgid: spg,
+                from: ShardId::NO_SHARD,
+                rep_tid: 1,
+                entries: denc::to_vec(&vec![shutdown_replica_log_entry(spg, initial, older)])
+                    .unwrap(),
+                ..Default::default()
+            },
+        )),
+    );
+    assert_eq!(replica_version(node), older);
+    assert_eq!(
+        replies(node, replwire::ty::UPDATE_LOG_MISSING_REPLY),
+        log_before + 1
+    );
+
+    map.epoch += 1;
+    let future = Eversion::new(map.epoch, older.version + 1);
+    let waiting = node.osds[0].pg.set.parked_msgs().0;
+    deliver_shutdown_peer(
+        node,
+        0,
+        2,
+        shutdown_repop(
+            spg,
+            map.epoch,
+            shutdown_replica_log_entry(spg, older, future),
+        ),
+    );
+    assert_eq!(node.osds[0].pg.set.parked_msgs().0, waiting + 1);
+    assert_eq!(replica_version(node), older);
+    assert_eq!(replies(node, replwire::ty::REPOP_REPLY), repop_before);
+    node.deliver(map.clone());
+    assert_eq!(replica_version(node), future);
+    assert_eq!(replies(node, replwire::ty::REPOP_REPLY), repop_before + 1);
+
+    // the gate closes (exit checkpoint): the next log write is refused and fences the shard
+    node.osds[0].drain_close();
+    let dropped = Eversion::new(map.epoch, future.version + 1);
+    deliver_shutdown_peer(
+        node,
+        0,
+        3,
+        shutdown_repop(
+            spg,
+            map.epoch,
+            shutdown_replica_log_entry(spg, future, dropped),
+        ),
+    );
+    assert!(node.osds[0].pg.drain_fenced.contains(&spg));
+    // a core whose gate is still open (a PG move's destination) refuses the successor all the same
+    node.osds[0].drain_gate = DrainGate::Open;
+    let next = Eversion::new(map.epoch, dropped.version + 1);
+    deliver_shutdown_peer(
+        node,
+        0,
+        4,
+        shutdown_repop(
+            spg,
+            map.epoch,
+            shutdown_replica_log_entry(spg, dropped, next),
+        ),
+    );
+    assert_eq!(replica_version(node), future);
+    assert_eq!(replies(node, replwire::ty::REPOP_REPLY), repop_before + 1);
+    assert!(!node.osds[0].pg.dead);
+}
+
+/// H1: a PG core move carries the shard fences of the moving PG (`XMsg::MigHandoff`).
+#[test]
+fn a_pg_core_move_carries_its_drain_fences() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    let t = mc.t;
+    let spg = SpgT {
+        pgid: PgT::new(1, 3),
+        shard: ShardId::NO_SHARD,
+    };
+    mc.osds[1].on_xmsg(
+        0,
+        XMsg::MigHandoff {
+            pgid: spg.pgid,
+            fenced: vec![spg],
+            push_acks: Vec::new(),
+        },
+        t,
+    );
+    assert!(mc.osds[1].pg.drain_fenced.contains(&spg));
+}
+
+/// M3: EC sub-reads and sub-writes reach the EC path during the mark-down ack wait and are answered as in normal
+/// operation.
+#[test]
+fn shutdown_replica_serves_ec_sub_reads_and_sub_writes_during_ack_wait() {
+    let mut net = ecnet_tests::Net::new(2, 1);
+    let pgid = PgT::new(ecnet_tests::EC_POOL as u64, 0);
+    let (acting, primary) = net.acting(pgid);
+    let replica = *acting.iter().find(|&&osd| osd != primary).unwrap();
+    let spg = net.spg_on(pgid, replica);
+    let from = PgShard {
+        osd: primary,
+        shard: net.spg_on(pgid, primary).shard,
+    };
+    let epoch = net.epoch;
+    let node = &mut net.n[replica as usize];
+    let pg = node.osds[0].pg.set.pg(spg).unwrap();
+    assert_eq!(pg.machine_state(), peering::St::ReplicaActive);
+    let stats = denc::to_vec(&pg.info().stats).unwrap();
+    let now = node.t;
+    node.osds[0].shutdown(now);
+    assert!(node.osds[0].shutdown_deadline.is_some());
+
+    let bodies = [
+        (
+            ecwire::ty::EC_READ_REPLY,
+            ecwire::EcMsg::Read(ecwire::MOSDECSubOpRead {
+                pgid: spg,
+                map_epoch: epoch,
+                min_epoch: epoch,
+                op: ecwire::ECSubRead {
+                    from,
+                    tid: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        ),
+        (
+            ecwire::ty::EC_WRITE_REPLY,
+            ecwire::EcMsg::Write(ecwire::MOSDECSubOpWrite {
+                pgid: spg,
+                map_epoch: epoch,
+                min_epoch: epoch,
+                op: ecwire::ECSubWrite {
+                    from,
+                    tid: 2,
+                    logbl: denc::to_vec(&Vec::<pgwire::LogEntry>::new())
+                        .unwrap()
+                        .into(),
+                    stats: stats.into(),
+                    txn_data: replwire::Transaction::new().encode_v9().unwrap().into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        ),
+    ];
+    for (ty, body) in bodies {
+        let replies = |node: &Mc| node.osds[0].pg.c.out_by_type.get(&ty).copied().unwrap_or(0);
+        let before = replies(node);
+        deliver_shutdown_peer(node, primary, 0, peering::Body::Ec(body));
+        assert_eq!(replies(node), before + 1, "reply type {ty}");
+    }
+    assert!(!node.osds[0].pg.dead);
+}
+
+/// L4: a worker logs its unfinished ops when core 0 says the drain timed out (`XMsg::DrainDiag`), not by comparing its
+/// own clock with core 0's deadline.
+#[test]
+fn shutdown_worker_logs_unfinished_ops_when_core_zero_ends_the_drain() {
+    let mut node = Mc::new(2);
+    let now = node.t;
+    let worker = &mut node.osds[1];
+    worker.tracker.start(crate::optrack::OpRec::new(
+        1,
+        1,
+        EntityName::client(7),
+        EntityAddr::default(),
+        &MOSDOp {
+            oid: b"pending".to_vec(),
+            ..Default::default()
+        },
+        now.as_nanos() as u64,
+    ));
+    worker.on_xmsg(0, XMsg::DrainDiag, now);
+    assert!(
+        worker
+            .logs
+            .iter()
+            .any(|line| line.prio == 0 && line.text.contains("shutdown: unfinished"))
+    );
 }
 
 /// Live hang (adr 0084 am. 2; rented 3x1 OSD, rados bench 4M rep3): the primary's client writes of one
@@ -2254,7 +3840,7 @@ fn congested_replica_shard(nv: bool) -> ([(usize, usize); 2], crate::utilization
     let during = count(&mut p);
     p.b.osds[0].pg.store.deny_admission_shard.set(None);
     p.run_for(Duration::from_secs(5));
-    let holds = p.b.osds[0].perf.util.holds[crate::utilization::HoldWhy::Store as usize];
+    let holds = p.b.osds[0].perf.util.holds[crate::utilization::HoldWhy::Store.index()];
     ([during, count(&mut p)], holds)
 }
 
@@ -2416,10 +4002,10 @@ fn replica_applies_an_omap_range_removal_and_acks() {
         let c = peering::pg_core(1, pg.seed, n.n as u32, S);
         let store = &n.osds[c].pg.store;
         let over = |l| peering::PgStoreOps::omap_keys_over(store, spg, &h, l);
-        assert_eq!(over(4999), Some(true), "osd.{who} holds 5000 keys");
+        assert_eq!(over(4999), Ok(true), "osd.{who} holds 5000 keys");
         assert_eq!(
             over(5000),
-            Some(false),
+            Ok(false),
             "osd.{who} holds no more than 5000 keys"
         );
     }
@@ -2484,7 +4070,7 @@ fn object_state_cache_serves_repeated_ops_through_the_real_write_path() {
 /// Large reads through the real store and reply path (adr 0043 am. 13: store buffers by reference -> reply pieces -> msgr2
 /// parts): READ (whole, unaligned), SPARSE_READ and a read together with a stat reply the stored bytes exactly.
 /// adr 0021 S8: a PGNLS of a PG that has writes in flight (queued, parked) runs non-blocking and replies with the whole
-/// PG; the writes keep arriving while it lists (live A/B on zen4a: PGNLS next to a steady write stream got no reply).
+/// PG; the writes keep arriving while it lists (live A/B on lab-c: PGNLS next to a steady write stream got no reply).
 #[test]
 fn pgnls_next_to_a_write_stream_replies() {
     let mut p = Pair::new(1, 1);
@@ -2837,6 +4423,251 @@ fn listing_holding_a_write_lists_whole() {
     );
 }
 
+/// adr 0817: with no point or control work for the core (only listing requests arrive) an omap listing lists its page in
+/// one pass instead of one CPU slice per 256 entries; the reply is the same. Once a point op arrives in the loop
+/// iteration, a listing slices again (`ListShare::alone`, unit test `listings_alone_only_without_point_demand`).
+#[test]
+fn listing_alone_lists_whole() {
+    let mut p = Pair::new(1, 1);
+    p.up();
+    let map = p.a.osds[0].osdmap().unwrap().clone();
+    let obj = (0..)
+        .map(|i| format!("big{i}"))
+        .find(|n| {
+            let raw = map.object_to_raw_pg(1, n.as_bytes(), b"", b"", -1).unwrap();
+            let pg = PgT::new(1, pgwire::pgmath::object_pg(raw.seed, 32));
+            map.pg_to_up_acting(pg).acting_primary == 0
+        })
+        .unwrap();
+    let cl = p.a.client(0);
+    let send = |p: &mut Pair, tid: u64, op: MOSDOp| {
+        let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+        let t = p.a.t;
+        p.a.osds[0].set_now(t);
+        p.a.osds[0].on_unknown_message(cl, tid, ty, ver, &segs);
+    };
+    let slices = |p: &Pair| {
+        p.a.osds[0].pg.store.with_store(|s| {
+            s.perf_counters()
+                .iter()
+                .find(|c| c.0 == "scan_slices")
+                .map(|c| c.2)
+                .unwrap()
+        })
+    };
+    let mut tid = 0u64;
+    for b in 0..6u32 {
+        let m: opwire::KvMap = (b * 500..(b + 1) * 500)
+            .map(|i| (format!("k{i:06}").into_bytes(), vec![1; 100]))
+            .collect();
+        tid += 1;
+        let op = p.a.op(1, &obj, vec![OsdOp::omap_set_vals(&m)]);
+        send(&mut p, tid, op);
+        p.settle();
+    }
+    p.run_for(Duration::from_secs(1));
+    assert!(!p.a.osds[0].pg.share.one_per_iteration);
+    let s0 = slices(&p);
+    let mut last = Vec::new();
+    for page in 0..2 {
+        tid += 1;
+        let op =
+            p.a.op(1, &obj, vec![OsdOp::omap_get_vals(&last, 1024, b"")]);
+        send(&mut p, tid, op);
+        p.settle();
+        p.run_for(Duration::from_millis(200));
+        let r = p.a.replies(0, cl);
+        let l = r
+            .iter()
+            .find(|(t, _)| *t == tid)
+            .expect("the listing replied");
+        assert_eq!(l.1.result, 0);
+        let v: opwire::OmapValsOut = denc::from_slice(&l.1.ops[0].outdata).unwrap();
+        assert_eq!(v.vals.len(), 1024, "page {page}");
+        let first = format!("k{:06}", page * 1024).into_bytes();
+        assert_eq!(v.vals.keys().next().map(|k| k.to_vec()), Some(first));
+        last = v.vals.keys().last().unwrap().to_vec();
+    }
+    assert_eq!(slices(&p) - s0, 0, "a listing alone sliced");
+}
+
+/// adr 0817: a PG listing (PGNLS) alone on the core keeps its CPU slice (its page bounds the objects it returns, not
+/// those it examines): 700 objects listed in more than one pass, the reply complete.
+#[test]
+fn pg_listing_alone_keeps_its_slice() {
+    let mut p = Pair::new(1, 1);
+    p.up();
+    let map = p.a.osds[0].osdmap().unwrap().clone();
+    let pg_of = |n: &str| {
+        let raw = map.object_to_raw_pg(1, n.as_bytes(), b"", b"", -1).unwrap();
+        PgT::new(1, pgwire::pgmath::object_pg(raw.seed, 32))
+    };
+    let pg = (0..32)
+        .map(|s| PgT::new(1, s))
+        .find(|&pg| map.pg_to_up_acting(pg).acting_primary == 0)
+        .unwrap();
+    let names: Vec<String> = (0..)
+        .map(|i| format!("o{i}"))
+        .filter(|s| pg_of(s) == pg)
+        .take(700)
+        .collect();
+    let cl = p.a.client(0);
+    let mut tid = 0u64;
+    let send = |p: &mut Pair, tid: u64, op: MOSDOp| {
+        let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+        let t = p.a.t;
+        p.a.osds[0].set_now(t);
+        p.a.osds[0].on_unknown_message(cl, tid, ty, ver, &segs);
+    };
+    for ch in names.chunks(100) {
+        for n in ch {
+            tid += 1;
+            let op = p.a.op(1, n, vec![OsdOp::create(false)]);
+            send(&mut p, tid, op);
+        }
+        p.settle();
+        p.run_for(Duration::from_secs(1));
+    }
+    let slices = |p: &Pair| {
+        p.a.osds[0].pg.store.with_store(|s| {
+            s.perf_counters()
+                .iter()
+                .find(|c| c.0 == "scan_slices")
+                .map(|c| c.2)
+                .unwrap()
+        })
+    };
+    assert!(!p.a.osds[0].pg.share.one_per_iteration);
+    let s0 = slices(&p);
+    tid += 1;
+    let ls = tid;
+    let mut op = p.a.op(
+        1,
+        "",
+        vec![OsdOp::pgnls(1024, &denc::types::Hobject::MIN())],
+    );
+    op.pgid.pgid = pg;
+    op.hash = pg.seed;
+    op.oid.clear();
+    op.flags = opwire::flag::READ | opwire::flag::IGNORE_OVERLAY | opwire::flag::ONDISK;
+    send(&mut p, ls, op);
+    p.settle();
+    p.run_for(Duration::from_secs(1));
+    let r = p.a.replies(0, cl);
+    let l = r.iter().find(|(t, _)| *t == ls).expect("the PGNLS replied");
+    assert_eq!(l.1.result, 1, "the PG listed to its end");
+    let resp: opwire::PgNlsResponse = denc::from_slice(&l.1.ops[0].outdata).unwrap();
+    assert_eq!(resp.entries.len(), names.len());
+    assert!(slices(&p) - s0 >= 1, "a PG listing alone listed whole");
+}
+
+/// adr 0818 end to end: cold omap listing pages (caches dropped before each) through the executor, the store wake
+/// check (`ov_listing_ready`) and the quick resume: every page is complete and in order, resumed passes take the object
+/// from their memo.
+#[test]
+fn cold_listing_pages_resume_from_their_memo() {
+    let mut p = Pair::new(1, 1);
+    p.up();
+    let map = p.a.osds[0].osdmap().unwrap().clone();
+    let obj = (0..)
+        .map(|i| format!("cold{i}"))
+        .find(|n| {
+            let raw = map.object_to_raw_pg(1, n.as_bytes(), b"", b"", -1).unwrap();
+            let pg = PgT::new(1, pgwire::pgmath::object_pg(raw.seed, 32));
+            map.pg_to_up_acting(pg).acting_primary == 0
+        })
+        .unwrap();
+    let cl = p.a.client(0);
+    let send = |p: &mut Pair, tid: u64, op: MOSDOp| {
+        let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+        let t = p.a.t;
+        p.a.osds[0].set_now(t);
+        p.a.osds[0].on_unknown_message(cl, tid, ty, ver, &segs);
+    };
+    let ctr = |p: &Pair, name: &str| {
+        p.a.osds[0].pg.store.with_store(|s| {
+            s.perf_counters()
+                .iter()
+                .find(|c| c.0 == name)
+                .map(|c| c.2)
+                .unwrap()
+        })
+    };
+    let mut tid = 0u64;
+    for b in 0..12u32 {
+        let m: opwire::KvMap = (b * 500..(b + 1) * 500)
+            .map(|i| (format!("k{i:06}").into_bytes(), vec![b as u8; 200]))
+            .collect();
+        tid += 1;
+        let op = p.a.op(1, &obj, vec![OsdOp::omap_set_vals(&m)]);
+        send(&mut p, tid, op);
+        p.settle();
+    }
+    p.run_for(Duration::from_secs(1));
+    // the batches are omap runs (adr 0476): an in-memory overlay a listing reads without the tree. Merge them into the
+    // tree so the pages below list cold omap leaves (with the runs live, only the tree walk of the object's empty key
+    // range could miss, and a native key that sorts the range into a leaf the lookup already loaded never does)
+    p.a.osds[0].pg.store.with_store(|s| {
+        for sh in s.shards.iter_mut() {
+            sh.sh.drain_runs();
+        }
+    });
+    p.run_for(Duration::from_secs(1));
+    assert_eq!(
+        ctr(&p, "run_live_ents"),
+        0,
+        "the omap batches were merged into the tree"
+    );
+    // written pages are clean (droppable) only after a checkpoint
+    p.a.osds[0]
+        .pg
+        .store
+        .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
+    let (q0, r0, h0) = (
+        ctr(&p, "scan_quick_resumes"),
+        ctr(&p, "scan_resumes"),
+        ctr(&p, "scan_wake_holds"),
+    );
+    let mut last = Vec::new();
+    for page in 0..5 {
+        let _ = p.a.osds[0].pg.store.with_store(|s| s.drop_caches());
+        tid += 1;
+        let op =
+            p.a.op(1, &obj, vec![OsdOp::omap_get_vals(&last, 1024, b"")]);
+        send(&mut p, tid, op);
+        p.settle();
+        p.run_for(Duration::from_millis(200));
+        let r = p.a.replies(0, cl);
+        let l = r
+            .iter()
+            .find(|(t, _)| *t == tid)
+            .expect("the listing replied");
+        assert_eq!(l.1.result, 0);
+        let v: opwire::OmapValsOut = denc::from_slice(&l.1.ops[0].outdata).unwrap();
+        assert_eq!(v.vals.len(), 1024, "page {page}");
+        let first = format!("k{:06}", page * 1024).into_bytes();
+        assert_eq!(v.vals.keys().next().map(|k| k.to_vec()), Some(first));
+        let lastk = format!("k{:06}", page * 1024 + 1023).into_bytes();
+        assert_eq!(
+            v.vals.keys().last().map(|k| k.to_vec()),
+            Some(lastk.clone())
+        );
+        assert!(v.vals.iter().all(|(k, val)| {
+            let i: u32 = std::str::from_utf8(&k[1..]).unwrap().parse().unwrap();
+            val[..] == [(i / 500) as u8; 200][..]
+        }));
+        last = lastk;
+    }
+    let (q, res, h) = (
+        ctr(&p, "scan_quick_resumes") - q0,
+        ctr(&p, "scan_resumes") - r0,
+        ctr(&p, "scan_wake_holds") - h0,
+    );
+    eprintln!("cold pages: {res} resumes, {q} quick, {h} wake holds");
+    assert!(res > 0, "cold pages never resumed");
+    assert_eq!(q, res, "a resumed pass loaded the onode again");
+}
+
 #[test]
 fn large_reads_reply_the_stored_bytes() {
     let mut p = Pair::new(2, 1);
@@ -2985,7 +4816,10 @@ fn copy_from_pulls_the_source_from_another_osd() {
     assert!(done_01 > 0 && done_10 > 0, "{done_01} {done_10}");
     // client links exist and nothing is left in flight
     assert!(
-        p.a.osds.iter().chain(&p.b.osds).all(|o| o.pg.cp.is_empty()),
+        p.a.osds
+            .iter()
+            .chain(&p.b.osds)
+            .all(|o| o.pg.calls.is_empty()),
         "reads left"
     );
 }
@@ -3081,7 +4915,10 @@ fn copy_from_a_big_object_across_osds_is_staged() {
     assert!(r.ops[2].outdata.len() > 100 * 8192, "omap keys");
     assert_eq!(r.ops[3].outdata, &b"HDR"[..]);
     assert!(
-        p.a.osds.iter().chain(&p.b.osds).all(|o| o.pg.cp.is_empty()),
+        p.a.osds
+            .iter()
+            .chain(&p.b.osds)
+            .all(|o| o.pg.calls.is_empty()),
         "reads left"
     );
 }
@@ -3134,7 +4971,7 @@ fn copy_from_survives_a_lost_client_link() {
     // the link was dialed but is not up yet: it dies
     let mut killed = 0;
     for o in &mut p.a.osds {
-        for (_, link) in o.pg.cp.unready() {
+        for (_, link) in o.pg.calls.unready() {
             o.close_link(link);
             killed += 1;
         }
@@ -3257,16 +5094,19 @@ fn damaged_primary_objects_are_repaired_from_the_replica_and_served() {
         );
         let data = t.encode_v9().unwrap();
         let oc = core_of(&oi_obj);
-        peering::PgStoreOps::submit(
-            &mut p.a.osds[oc].pg.store,
-            spg,
-            &peering::StoreTxn {
-                ops: vec![peering::StoreOp::ApplyTxn {
-                    middle: Default::default(),
-                    data: data.into(),
-                }],
-            },
-        );
+        // the store write goes through the PG's own queued path: its token, its persist route (adr 0756 step 13)
+        let o = &mut p.a.osds[oc];
+        let now = o.pg_mono();
+        let ops = vec![peering::StoreOp::ApplyTxn {
+            middle: Default::default(),
+            data: data.into(),
+        }];
+        let acts =
+            o.pg.set
+                .with_pg(now, spg, &o.pg.store, |pg| pg.queue_store_ops(ops))
+                .map(|(_, a)| a)
+                .unwrap_or_default();
+        o.pg_exec(acts);
         p.settle();
     }
     for n in [&data_obj, &oi_obj] {
@@ -3635,6 +5475,182 @@ fn merge_across_cores_moves_the_sources_first() {
 }
 
 #[test]
+fn wal_tail_loss_acknowledge_refuses_an_incident_with_a_final_export_in_flight() {
+    use crate::tell::ReplyTo;
+    use peering::store::MigOp;
+    use serde_json::json;
+    use store::obj::{OTxn, TOp};
+    use store::wal_tail_loss::{Change, Entry};
+
+    let mut mc = Mc::new(3);
+    merge_setup(&mut mc);
+    let cores = pool4_cores(&mc);
+    let seed = (5..32)
+        .find(|&seed| cores[&seed] != 0 && cores[&pgwire::pgmath::merge_target(seed, 5)] == 0)
+        .expect("a move from a worker to the control core");
+    let (src, moving) = pool4_instance(&mc, seed);
+    let (_, stationary) = pool4_instance(&mc, pgwire::pgmath::merge_target(seed, 5));
+    let incident = "00000001-1-0-3";
+    for (core, pg) in [(src, moving), (0, stationary)] {
+        mc.osds[core].pg.store.with_store(|st| {
+            let shard = st.shard_of(&storeadapt::pg_coll(pg)) as u32;
+            let mut t = OTxn::internal();
+            t.sys = true;
+            t.push(TOp::WalTailLoss {
+                shard,
+                changes: vec![Change::Put(Entry {
+                    local_shard: shard,
+                    incident: incident.into(),
+                    pending_pg: pg,
+                })],
+            });
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
+        });
+    }
+    mc.settle();
+    mc.restart();
+    mc.up();
+    let pending = |mc: &Mc, core: usize| {
+        mc.osds[core]
+            .pg
+            .store
+            .wal_tail_loss_entries()
+            .into_iter()
+            .filter(|e| e.incident == incident)
+            .map(|e| e.pending_pg)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pending(&mc, src), [moving]);
+    assert_eq!(pending(&mc, 0), [stationary]);
+
+    mc.delay = Some(|_, m| {
+        matches!(m, XMsg::MigData { last: true, ops, .. }
+            if ops.iter().any(|op| matches!(op, MigOp::WalTailLoss { .. })))
+    });
+    mc.deliver(pool4(&mc, 11, 10, 32, 5));
+    mc.run_for(Duration::from_secs(1));
+    assert!(mc.delayed.iter().any(|(from, to, m)| {
+        (*from, *to) == (src, 0) && matches!(m, XMsg::MigData { spg, .. } if *spg == moving)
+    }));
+    assert_eq!(pending(&mc, src), [moving]);
+    assert_eq!(pending(&mc, 0), [stationary]);
+
+    let acknowledge = |mc: &mut Mc, token| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let o = &mut mc.osds[0];
+        o.set_now(mc.t);
+        o.cmds.pending.insert(token, tx);
+        o.exec_command(
+            &json!({"prefix": "wal tail loss acknowledge", "incident": incident}).to_string(),
+            ReplyTo::Asok(token),
+        );
+        mc.run_for(Duration::from_secs(2));
+        rx.try_recv().expect("acknowledgement command answered")
+    };
+    let (code, message, _) = acknowledge(&mut mc, 1);
+    assert_eq!(code, crate::tellx::EAGAIN);
+    assert_eq!(
+        message,
+        format!("PG {} is migrating between cores, retry", moving.pgid)
+    );
+    assert_eq!(pending(&mc, src), [moving]);
+    assert_eq!(pending(&mc, 0), [stationary]);
+
+    mc.release_delayed();
+    mc.run_for(Duration::from_secs(1));
+    assert!(pending(&mc, src).is_empty());
+    assert!(pending(&mc, 0).contains(&moving));
+    assert!(pending(&mc, 0).contains(&stationary));
+    assert_eq!(acknowledge(&mut mc, 2).0, 0);
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| o.pg.store.wal_tail_loss_count() == 0)
+    );
+}
+
+/// OSD-5: an operator command that names a PG which is between cores (detached at the source, not adopted by the
+/// destination yet) is not lost: the destination applies it to the PG when it arrives. Without the fix no core held the
+/// PG at the time, so the scrub request vanished while `ceph pg scrub` answered "instructing pg".
+#[test]
+fn scrub_command_for_a_pg_in_a_move_reaches_its_destination() {
+    let mut mc = Mc::new(3);
+    merge_setup(&mut mc);
+    // hold the copies: every source detaches its PG before it sends the first batch
+    mc.delay = Some(|_, m| matches!(m, XMsg::MigData { .. }));
+    mc.deliver(pool4(&mc, 11, 10, 32, 5));
+    mc.run_for(Duration::from_secs(1));
+    let spg = mc
+        .delayed
+        .iter()
+        .find_map(|(_, _, m)| match m {
+            XMsg::MigData { spg, .. } => Some(*spg),
+            _ => None,
+        })
+        .expect("copies in flight");
+    assert!(
+        mc.osds.iter().all(|o| o.pg.set.pg(spg).is_none()),
+        "pg {spg} is between cores"
+    );
+    // the mgr command reaches every core (as the xbcast does), none of them holds the PG
+    for o in &mut mc.osds {
+        o.pg_scrub2_local(replwire::MOSDScrub2 {
+            fsid: mc.fsid.0,
+            epoch: o.pg.set.epoch(),
+            scrub_pgs: vec![spg],
+            repair: false,
+            deep: true,
+        });
+    }
+    mc.release_delayed();
+    mc.run_for(Duration::from_secs(3));
+    let (dst, got) = pool4_instance(&mc, spg.pgid.seed);
+    assert_eq!(got, spg, "adopted by the destination");
+    let req = mc.osds[dst]
+        .pg
+        .set
+        .pg(spg)
+        .and_then(|p| p.scrub_requested())
+        .expect("scrub scheduled on the destination");
+    assert!(req.deep && !req.repair, "{req:?}");
+}
+
+/// `tell osd.N deep-scrub <pgid>` of an EC PG reaches the acting primary's PG instance: EC instances carry a shard, so
+/// a request naming `NO_SHARD` matched none and the command answered "instructing pg" without scrubbing.
+#[test]
+fn tell_scrub_of_an_ec_pgid_reaches_the_primary_shard_instance() {
+    let mut mc = Mc::new(2);
+    mc.ec4 = true;
+    mc.up();
+    mc.run_for(Duration::from_secs(3));
+    let (core, spg) = pool4_instance(&mc, 0);
+    assert_ne!(
+        spg.shard,
+        denc::types::ShardId::NO_SHARD,
+        "EC instance carries a shard"
+    );
+    assert!(
+        mc.osds[core]
+            .pg
+            .set
+            .pg(spg)
+            .unwrap()
+            .scrub_requested()
+            .is_none()
+    );
+    let (r, rs) = mc.osds[0].pg_scrub_tell(true, false, Some("4.0"));
+    assert_eq!(r, 0, "{rs}");
+    mc.run_for(Duration::from_millis(500));
+    let req = mc.osds[core]
+        .pg
+        .set
+        .pg(spg)
+        .and_then(|p| p.scrub_requested())
+        .expect("deep scrub requested on the primary shard instance");
+    assert!(req.deep && !req.repair, "{req:?}");
+}
+
+#[test]
 fn merge_without_the_announcement_still_moves_before_applying() {
     let mut mc = Mc::new(3);
     merge_setup(&mut mc);
@@ -3676,6 +5692,755 @@ fn crash_after_the_copy_before_the_source_is_deleted() {
     mc.deliver(m);
     mc.run_for(Duration::from_secs(3));
     assert_merged(&mut mc, 5);
+}
+
+/// Build the exact interrupted-migration state without a merge retry changing placement afterwards:
+/// generation 0 on core 0 and a complete generation 1 import on core 1.
+fn boot_duplicate(mc: &mut Mc) -> (SpgT, denc::types::Hobject, Vec<u8>) {
+    use peering::PgStoreOps;
+    mc.up();
+    let spg = mc.osds[0]
+        .pg
+        .store
+        .list_pgs()
+        .into_iter()
+        .find(|s| s.pgid.pool == 4)
+        .expect("pool 4 PG on source core");
+    let (h, data) = duplicate_pg(mc, spg);
+    (spg, h, data)
+}
+
+/// [`boot_duplicate`] of pool-4 seed `seed` instead of the first stored pool-4 PG.
+fn boot_duplicate_of(mc: &mut Mc, seed: u32) -> (SpgT, denc::types::Hobject, Vec<u8>) {
+    use peering::PgStoreOps;
+    mc.up();
+    let spg = mc.osds[0]
+        .pg
+        .store
+        .list_pgs()
+        .into_iter()
+        .find(|s| s.pgid == PgT::new(4, seed))
+        .unwrap_or_else(|| panic!("pg 4.{seed} on the source core"));
+    let (h, data) = duplicate_pg(mc, spg);
+    (spg, h, data)
+}
+
+/// One object into PG `spg` on core 0, then every instance copied to core 1 (generation 1) with the source copy left
+/// in place: an interrupted migration, both copies complete on disk.
+fn duplicate_pg(mc: &mut Mc, spg: SpgT) -> (denc::types::Hobject, Vec<u8>) {
+    use peering::PgStoreOps;
+    let h = pool4_hobj("boot-duplicate", spg.pgid.seed);
+    let data = b"acknowledged size-1 data".to_vec();
+    mc.osds[0].pg.store.with_store(|st| {
+        let mut txn = store::obj::OTxn::new();
+        txn.write(storeadapt::pg_coll(spg), &storeadapt::gh(spg, &h), 0, &data);
+        st.commit(&store::Mounting::for_tests(), &txn).unwrap();
+    });
+    // Export all local EC instances together, just as migration does.
+    let instances: Vec<_> = mc.osds[0]
+        .pg
+        .store
+        .list_pgs()
+        .into_iter()
+        .filter(|s| s.pgid == spg.pgid)
+        .collect();
+    mc.osds[1].pg.store.place(spg.pgid, 1);
+    for s in instances {
+        assert_eq!(mc.osds[0].pg.store.mig_gen(s).unwrap(), 0);
+        let mut cur = peering::store::ExportCursor::default();
+        loop {
+            let (ops, last) = mc.osds[0]
+                .pg
+                .store
+                .export_chunk(s, &mut cur, 1 << 20)
+                .unwrap();
+            mc.osds[1].pg.store.import_ops(s, ops).unwrap();
+            if last {
+                break;
+            }
+        }
+        assert_eq!(mc.osds[1].pg.store.mig_gen(s).unwrap(), 1);
+        assert!(mc.osds[1].pg.store.pg_epoch(s).is_some());
+    }
+    (h, data)
+}
+
+fn damage_boot_log(mc: &Mc, core: usize, spg: SpgT) {
+    mc.osds[core].pg.store.with_store(|st| {
+        let mut txn = store::obj::OTxn::new();
+        // Valid digit-leading log key, undecodable LogEntry value. Completeness markers stay intact.
+        txn.omap_set(
+            storeadapt::pg_coll(spg),
+            &storeadapt::pgmeta(spg),
+            b"0000000010.00000000000000000001",
+            b"malformed",
+        );
+        st.commit(&store::Mounting::for_tests(), &txn).unwrap();
+    });
+}
+
+/// No removal marker is queued for `spg` in `core`'s store.
+fn assert_no_removal_marker(mc: &Mc, core: usize, spg: SpgT) {
+    mc.osds[core].pg.store.with_store(|st| {
+        let marker = st
+            .omap_get(
+                &storeadapt::pg_coll(spg),
+                &storeadapt::pgmeta(spg),
+                &[b"_remove".as_slice()],
+            )
+            .unwrap();
+        assert!(
+            marker.is_empty(),
+            "no removal marker may be queued or durable before validation"
+        );
+    });
+}
+
+/// `core`'s copy of `spg` still holds the object `h` byte for byte.
+fn assert_copy_intact(mc: &Mc, core: usize, spg: SpgT, h: &denc::types::Hobject, data: &[u8]) {
+    mc.osds[core].pg.store.with_store(|st| {
+        let got = st
+            .read(
+                &storeadapt::pg_coll(spg),
+                &storeadapt::gh(spg, h),
+                0,
+                data.len() as u64,
+            )
+            .unwrap();
+        assert_eq!(got, data, "copy of {spg} on core {core} keeps its bytes");
+    });
+}
+
+fn assert_boot_source_intact(mc: &Mc, spg: SpgT, h: &denc::types::Hobject, data: &[u8]) {
+    assert_no_removal_marker(mc, 0, spg);
+    assert_copy_intact(mc, 0, spg, h, data);
+}
+
+fn boot_duplicate_validation_case(corrupt: bool, ec: bool) {
+    use peering::PgStoreOps;
+    let mut mc = Mc::new(2);
+    mc.ec4 = ec;
+    let (spg, h, data) = boot_duplicate(&mut mc);
+    if corrupt {
+        damage_boot_log(&mc, 1, spg);
+    }
+    // The source keeps polling its store while the destination has not even decoded its log.
+    mc.delay = Some(|dst, m| dst == 1 && matches!(m, XMsg::BootValidate(_)));
+    mc.restart();
+    assert!(
+        mc.delayed
+            .iter()
+            .any(|(_, dst, m)| *dst == 1 && matches!(m, XMsg::BootValidate(_)))
+    );
+    mc.run_for(Duration::from_millis(100));
+    assert_boot_source_intact(&mc, spg, &h, &data);
+    mc.release_delayed();
+    mc.settle();
+    let winner = if corrupt { 0 } else { 1 };
+    assert!(
+        mc.osds[winner].pg.set.pg(spg).is_some(),
+        "validated copy activated"
+    );
+    assert!(mc.osds[1 - winner].pg.set.pg(spg).is_none());
+    assert!(mc.osds[winner].pg.store.list_pgs().contains(&spg));
+    mc.osds[winner].pg.store.with_store(|st| {
+        let got = st
+            .read(
+                &storeadapt::pg_coll(spg),
+                &storeadapt::gh(spg, &h),
+                0,
+                data.len() as u64,
+            )
+            .unwrap();
+        assert_eq!(got, data, "surviving copy retains all object bytes");
+    });
+    assert!(
+        !mc.osds[1 - winner].pg.store.list_pgs().contains(&spg),
+        "loser removed after validation"
+    );
+    assert!(
+        mc.osds.iter().all(|o| o.pg.store.failed().is_none()),
+        "bad duplicate must not poison a core"
+    );
+    if corrupt {
+        assert_boot_source_intact(&mc, spg, &h, &data);
+        assert!(
+            mc.osds[0]
+                .logs
+                .iter()
+                .any(|l| l.contains("ERROR") && l.contains("using validated copy on core 0"))
+        );
+    }
+}
+
+#[test]
+fn boot_corrupt_newer_duplicate_keeps_and_loads_source() {
+    boot_duplicate_validation_case(true, false);
+}
+
+#[test]
+fn boot_valid_newer_duplicate_deletes_source_only_after_load() {
+    boot_duplicate_validation_case(false, false);
+}
+
+#[test]
+fn boot_ec_corrupt_newer_duplicate_keeps_and_loads_source() {
+    boot_duplicate_validation_case(true, true);
+}
+
+#[test]
+fn boot_ec_valid_newer_duplicate_deletes_source_only_after_load() {
+    boot_duplicate_validation_case(false, true);
+}
+
+/// No copy validates: the boot refuses to start (exit 3, no restart loop) and deletes nothing on either core.
+fn boot_no_valid_duplicate_fail_stops(ec: bool) {
+    use peering::PgStoreOps;
+    let mut mc = Mc::new(2);
+    mc.ec4 = ec;
+    let (spg, h, data) = boot_duplicate(&mut mc);
+    damage_boot_log(&mc, 0, spg);
+    damage_boot_log(&mc, 1, spg);
+    mc.restart();
+    assert_eq!(
+        mc.osds[0].fail_code,
+        Some(crate::release::EXIT_REFUSED),
+        "unresolved copies stop the OSD without a restart loop"
+    );
+    assert_boot_source_intact(&mc, spg, &h, &data);
+    for c in 0..2 {
+        let o = &mc.osds[c];
+        assert!(o.pg.store.list_pgs().contains(&spg), "copy on core {c}");
+        assert!(o.pg.set.pg(spg).is_none(), "nothing loaded on core {c}");
+        assert!(o.pg.store.failed().is_none());
+        assert_no_removal_marker(&mc, c, spg);
+        assert_copy_intact(&mc, c, spg, &h, &data);
+    }
+    // one line per PG naming both copies and the command that retires one of them
+    let line = mc.osds[0]
+        .logs
+        .iter()
+        .find(|l| l.contains("ERROR pg") && l.contains("unresolved duplicate copies"))
+        .unwrap_or_else(|| panic!("no refusal line: {:?}", mc.osds[0].logs));
+    for want in [
+        "core 0 store shard",
+        "core 1 store shard",
+        "generation 0 epoch",
+        "generation 1 epoch",
+    ] {
+        assert!(line.contains(want), "{want} missing in {line}");
+    }
+    // no copy of the instance validates: nothing may be retired, both copies are the only truth left
+    assert_eq!(
+        line.matches(&format!("ONLY COPY of {spg}")).count(),
+        2,
+        "{line}"
+    );
+    assert!(
+        !line.contains("croit-flashstore-tool"),
+        "no retire command without a validated copy: {line}"
+    );
+    // the line carries the decode error the validating core reported
+    let why = mc.osds[0]
+        .logs
+        .iter()
+        .find_map(|l| {
+            l.split("boot duplicate validation failed on core 0: ")
+                .nth(1)
+        })
+        .expect("core 0 logged its decode error")
+        .to_owned();
+    assert!(line.contains(&why), "{why:?} missing in {line}");
+}
+
+#[test]
+fn boot_no_valid_duplicate_preserves_both_copies() {
+    boot_no_valid_duplicate_fail_stops(false);
+}
+
+#[test]
+fn boot_ec_no_valid_duplicate_preserves_both_copies() {
+    boot_no_valid_duplicate_fail_stops(true);
+}
+
+/// A failed copy is a retire candidate only when a validated copy of the SAME instance exists elsewhere; an instance
+/// without a validated copy is named "ONLY COPY" and gets no command (adr 0780).
+#[test]
+fn boot_unresolved_copy_is_retire_candidate_only_when_covered() {
+    use denc::types::{Eversion, ShardId};
+    use peering::{StoreOp, StoreTxn};
+    let mut mc = Mc::new(2);
+    mc.ec4 = true;
+    let (s0, _h, _data) = boot_duplicate(&mut mc);
+    // core 0 additionally holds a second instance of the PG (an EC remap moved the primary here): complete state only
+    let s1 = SpgT {
+        pgid: s0.pgid,
+        shard: ShardId(if s0.shard.0 == 0 { 1 } else { 0 }),
+    };
+    let mut info = pgwire::PgInfo::new(s1);
+    info.last_update = Eversion::new(10, 1);
+    info.last_complete = info.last_update;
+    for ops in [
+        vec![StoreOp::CreatePg],
+        vec![StoreOp::PutInfo(Box::new(info)), StoreOp::PutEpoch(10)],
+    ] {
+        mc.osds[0]
+            .pg
+            .store
+            .try_submit(&store::Mounting::for_tests(), s1, &StoreTxn { ops })
+            .unwrap();
+    }
+    // core 0: s0 does not decode, s1 does; core 1 holds the valid s0 (the PG is unresolved: the winner lacks s1)
+    damage_boot_log(&mc, 0, s0);
+    mc.restart();
+    assert_eq!(mc.osds[0].fail_code, Some(crate::release::EXIT_REFUSED));
+    let line = mc.osds[0]
+        .logs
+        .iter()
+        .find(|l| l.contains("unresolved duplicate copies"))
+        .unwrap_or_else(|| panic!("no refusal line: {:?}", mc.osds[0].logs))
+        .to_owned();
+    // every copy is listed: two on core 0 (generation 0), one on core 1 (generation 1)
+    assert_eq!(line.matches("generation 0 epoch").count(), 2, "{line}");
+    assert_eq!(line.matches("generation 1 epoch").count(), 1, "{line}");
+    // the corrupt s0 is covered by core 1's validated s0: retire it
+    assert_eq!(line.matches("retire:").count(), 1, "{line}");
+    assert!(line.contains(&format!("spg {s0}")), "{line}");
+    // s1 exists only on core 0: preserved, never a remove command for it
+    assert!(line.contains(&format!("ONLY COPY of {s1}")), "{line}");
+    assert!(!line.contains(&format!("--pgid {s1}")), "{line}");
+    // nothing was deleted
+    assert_no_removal_marker(&mc, 0, s0);
+    assert_no_removal_marker(&mc, 1, s0);
+}
+
+/// A merge source S (pg_num 8, a map lowering it to 4 is pending) has corrupt copies on cores 0 and 1, the target T is
+/// healthy: the boot fail-stops before any map is applied, S keeps its bytes on both cores and T is untouched.
+#[test]
+fn boot_unresolved_merge_source_fail_stops_before_maps() {
+    use peering::PgStoreOps;
+    let mut mc = Mc::new(2);
+    mc.pool4 = 8;
+    let seed = (4..8)
+        .find(|s| mc.owner(4, *s) == 0)
+        .expect("a merge source on the source core");
+    let (spg, h, data) = boot_duplicate_of(&mut mc, seed);
+    let target = pgwire::pgmath::merge_target(seed, 4);
+    assert!(pool4_cores(&mc).contains_key(&target), "target T is served");
+    damage_boot_log(&mc, 0, spg);
+    damage_boot_log(&mc, 1, spg);
+    let before: Vec<Vec<SpgT>> = mc.osds.iter().map(|o| o.pg.store.list_pgs()).collect();
+    // hold core 1's decode confirmation: every core sits at the boot barrier
+    mc.delay = Some(|_, m| matches!(m, XMsg::BootValidated { .. }));
+    mc.restart();
+    assert!(!mc.delayed.is_empty(), "core 1 is still decoding");
+    let epoch = mc.osds[0].epoch();
+    // the mon announces the merge while the boot arbitrates: the map must wait for the boot load
+    mc.deliver(pool4(&mc, 11, 10, 4, 4));
+    mc.run_for(Duration::from_millis(100));
+    mc.release_delayed();
+    assert_eq!(mc.osds[0].fail_code, Some(crate::release::EXIT_REFUSED));
+    assert_eq!(
+        mc.osds[0].epoch(),
+        epoch,
+        "no map applied before the refusal"
+    );
+    for (c, list) in before.iter().enumerate() {
+        assert_eq!(&mc.osds[c].pg.store.list_pgs(), list, "store on core {c}");
+        assert_eq!(mc.osds[c].pg.set.pgs().count(), 0, "no PG on core {c}");
+        assert_no_removal_marker(&mc, c, spg);
+    }
+    assert_copy_intact(&mc, 0, spg, &h, &data);
+    assert_copy_intact(&mc, 1, spg, &h, &data);
+    // no boot answer reached a core, no store job was queued, the target stayed served
+    for c in 1..mc.n {
+        assert!(mc.osds[c].cl.boot_wait, "core {c} still at the barrier");
+        assert!(!mc.osds[c].pg.set.loads_waiting());
+    }
+    assert!(!mc.osds[0].pg.set.loads_waiting(), "no store job queued");
+}
+
+/// A split child S (healthy parent P) has corrupt copies on cores 0 and 1 and a further split is pending at boot: the
+/// boot fail-stops before the map is applied, no core's PG list changes and both copies keep their bytes.
+#[test]
+fn boot_unresolved_split_child_fail_stops_before_maps() {
+    use peering::PgStoreOps;
+    let mut mc = Mc::new(2);
+    mc.pool4 = 8;
+    mc.up();
+    write_read_all(&mut mc, 4, "s", 48, 1);
+    // the split children of pg_num 16 inherit their parent's core
+    mc.deliver(pool4(&mc, 11, 10, 16, 16));
+    mc.run_for(Duration::from_secs(3));
+    let child = (8..16u32)
+        .find(|s| pool4_cores(&mc).get(s) == Some(&0))
+        .expect("a split child on the source core");
+    let parent = pgwire::pgmath::ancestor(child, 8);
+    let (pcore, pspg) = pool4_instance(&mc, parent);
+    assert!(mc.osds[pcore].pg.set.pg(pspg).is_some(), "parent P served");
+    let spg = SpgT {
+        pgid: PgT::new(4, child),
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    let (h, data) = duplicate_pg(&mut mc, spg);
+    damage_boot_log(&mc, 0, spg);
+    damage_boot_log(&mc, 1, spg);
+    let before: Vec<Vec<SpgT>> = mc.osds.iter().map(|o| o.pg.store.list_pgs()).collect();
+    mc.delay = Some(|_, m| matches!(m, XMsg::BootValidated { .. }));
+    mc.restart();
+    let epoch = mc.osds[0].epoch();
+    // a further split is announced while the boot arbitrates
+    mc.deliver(pool4(&mc, 20, 19, 32, 32));
+    mc.run_for(Duration::from_millis(100));
+    mc.release_delayed();
+    assert_eq!(mc.osds[0].fail_code, Some(crate::release::EXIT_REFUSED));
+    assert_eq!(
+        mc.osds[0].epoch(),
+        epoch,
+        "no map applied before the refusal"
+    );
+    for (c, list) in before.iter().enumerate() {
+        assert_eq!(&mc.osds[c].pg.store.list_pgs(), list, "store on core {c}");
+        assert_eq!(mc.osds[c].pg.set.pgs().count(), 0, "no PG on core {c}");
+    }
+    for c in 0..2 {
+        assert!(!mc.osds[c].pg.set.loads_waiting(), "no store job queued");
+    }
+    assert_copy_intact(&mc, 0, spg, &h, &data);
+    assert_copy_intact(&mc, 1, spg, &h, &data);
+    assert_no_removal_marker(&mc, 0, spg);
+    assert_no_removal_marker(&mc, 1, spg);
+    // the healthy parent is still on disk, unloaded and untouched
+    assert!(mc.osds[pcore].pg.store.list_pgs().contains(&pspg));
+    assert_no_removal_marker(&mc, pcore, pspg);
+    // one refusal line names this PG (a PG on two cores is one line, never one per copy)
+    let refusals: Vec<&crate::LogLine> = mc.osds[0]
+        .logs
+        .iter()
+        .filter(|l| l.contains("unresolved duplicate copies"))
+        .collect();
+    let mine = refusals
+        .iter()
+        .filter(|l| l.contains(&format!("ERROR pg {}", spg.pgid)))
+        .count();
+    assert_eq!(mine, 1, "one line for {}: {refusals:?}", spg.pgid);
+}
+
+/// A valid duplicate plus a mon map, a mon create and a peer notify reaching the cores before the boot answer: no PG
+/// instance and no store write while the cores are at the barrier; after the release the maps apply in order, the PG
+/// exists exactly once and the mon create plus the peer notify converge on it. The corrupt variant refuses instead.
+fn boot_inputs_wait_for_boot_info_case(corrupt: bool) {
+    use peering::PgStoreOps;
+    let mut mc = Mc::new(2);
+    let (spg, h, data) = boot_duplicate(&mut mc);
+    if corrupt {
+        damage_boot_log(&mc, 0, spg);
+        damage_boot_log(&mc, 1, spg);
+    }
+    let seed = spg.pgid.seed;
+    mc.delay = Some(|_, m| matches!(m, XMsg::BootValidated { .. }));
+    mc.restart();
+    assert!(!mc.delayed.is_empty(), "core 1 is still decoding");
+    let epoch = mc.osds[0].epoch();
+    let before: Vec<Vec<SpgT>> = mc.osds.iter().map(|o| o.pg.store.list_pgs()).collect();
+    // the mon may not mark us up while a core still holds its PG input (adr 0780)
+    mc.osds[0].t.sent.clear();
+    mc.osds[0].send_boot();
+    assert!(
+        !sent_boot(&mc, 0),
+        "MOSDBoot before every core installed its boot answer"
+    );
+    // a map (a split), a mon create and a peer notify reach the cores before their boot answer
+    mc.deliver(pool4(&mc, 11, 10, 64, 64));
+    mc.deliver(pool4(&mc, 12, 11, 64, 64));
+    mc.create_pgs(4, [seed]);
+    for core in 0..2 {
+        peer_notify(&mut mc, core, spg, epoch);
+    }
+    mc.run_for(Duration::from_millis(100));
+    // nothing acts on the input: no map applied, no instance, no store write
+    assert_eq!(mc.osds[0].epoch(), epoch, "core 0 applied a map early");
+    for (c, o) in mc.osds.iter().enumerate() {
+        assert_eq!(o.pg.set.pgs().count(), 0, "core {c} has a PG");
+        assert!(o.pg.store.failed().is_none());
+        assert!(mc.osds[c].cl.boot_wait, "core {c} left the barrier");
+    }
+    let held: u64 = mc
+        .osds
+        .iter()
+        .map(|o| o.pg.set.held_input.values().sum::<u64>())
+        .sum();
+    assert!(
+        held >= 2,
+        "the create and the notify were not held ({held})"
+    );
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| !o.pg.set.dropped.contains_key("pg input before boot load")),
+        "held boot input was counted as a drop"
+    );
+    for (c, list) in before.iter().enumerate() {
+        assert_eq!(&mc.osds[c].pg.store.list_pgs(), list, "core {c} wrote");
+    }
+    mc.release_delayed();
+    if corrupt {
+        assert_eq!(mc.osds[0].fail_code, Some(crate::release::EXIT_REFUSED));
+        assert_eq!(
+            mc.osds[0].epoch(),
+            epoch,
+            "no map applied before the refusal"
+        );
+        for c in 0..2 {
+            assert_no_removal_marker(&mc, c, spg);
+            assert_copy_intact(&mc, c, spg, &h, &data);
+            assert_eq!(mc.osds[c].pg.set.pgs().count(), 0, "core {c} loaded");
+        }
+        return;
+    }
+    // the boot answer releases the barrier: the held maps apply in order, then the stored PG loads once
+    for (c, o) in mc.osds.iter().enumerate() {
+        assert_eq!(o.epoch(), 12, "core {c} did not apply both maps");
+        assert!(!o.cl.boot_wait, "core {c} still holds its input");
+    }
+    assert!(mc.osds[1].pg.set.pg(spg).is_some(), "the newer copy wins");
+    assert_copy_intact(&mc, 1, spg, &h, &data);
+    // the held create and notify were replayed: the PG exists once, nobody resends them
+    assert_eq!(instances_of(&mc, spg.pgid), 1, "the PG exists exactly once");
+    mc.run_for(Duration::from_secs(1));
+    assert_eq!(instances_of(&mc, spg.pgid), 1, "still exactly one instance");
+    // every core installed its answer: MOSDBoot may go out now
+    mc.osds[0].send_boot();
+    assert!(sent_boot(&mc, 0), "no MOSDBoot after the boot answer");
+    let (core, inst) = pool4_instance(&mc, seed);
+    assert_eq!(inst, spg);
+    assert!(
+        mc.osds[core]
+            .pg
+            .set
+            .pg_states()
+            .iter()
+            .any(|(s, st)| *s == spg && st.contains("active")),
+        "pg {} not active: {:?}",
+        spg,
+        mc.osds[core].pg.set.pg_states()
+    );
+}
+
+/// Did core `core` send a MOSDBoot (the mon may then mark this OSD up)?
+fn sent_boot(mc: &Mc, core: usize) -> bool {
+    mc.osds[core]
+        .t
+        .sent
+        .iter()
+        .any(|m| matches!(m, messages::AnyMessage::MOSDBoot(_)))
+}
+
+/// How many PG instances of `pgid` exist across all cores.
+fn instances_of(mc: &Mc, pgid: PgT) -> usize {
+    mc.osds
+        .iter()
+        .flat_map(|o| o.pg.set.pgs().map(|(s, _)| *s))
+        .filter(|s| s.pgid == pgid)
+        .count()
+}
+
+#[test]
+fn boot_inputs_wait_for_boot_info() {
+    boot_inputs_wait_for_boot_info_case(false);
+}
+
+#[test]
+fn boot_inputs_wait_for_boot_info_corrupt() {
+    boot_inputs_wait_for_boot_info_case(true);
+}
+
+/// A held Notify2 for a PG that does not exist yet, stamped older than the maps the boot loaded: the replay reaches
+/// the normal path, so its `NeedOldMaps` request is sent and answered and the PG is created; nothing stays parked and a
+/// later message for it is handled at once (adr 0780).
+#[test]
+fn boot_held_old_notify_answers_its_map_request() {
+    let mut mc = Mc::new(2);
+    mc.pool4 = 32;
+    let m = mc.map(9, 9);
+    mc.deliver(m);
+    let m = mc.map(10, 10);
+    mc.deliver(m);
+    mc.create_pgs(4, [0]);
+    mc.run_for(Duration::from_secs(1));
+    mc.deliver(pool4(&mc, 11, 10, 32, 32));
+    let seed = (2..32)
+        .find(|s| mc.owner(4, *s) == 1)
+        .expect("a pool 4 pg on the worker core");
+    let spg = SpgT {
+        pgid: PgT::new(4, seed),
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    assert_eq!(instances_of(&mc, spg.pgid), 0, "the pg does not exist yet");
+    mc.delay = Some(|_, m| matches!(m, XMsg::BootValidated { .. }));
+    mc.restart();
+    // the peer's notify arrives during the barrier: it is held, nothing is created yet
+    peer_notify(&mut mc, 1, spg, 9);
+    mc.run_for(Duration::from_millis(100));
+    assert_eq!(instances_of(&mc, spg.pgid), 0, "created during the barrier");
+    let held: u64 = mc
+        .osds
+        .iter()
+        .map(|o| o.pg.set.held_input.values().sum::<u64>())
+        .sum();
+    assert!(held >= 1, "the notify was not held ({held})");
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| !o.pg.set.dropped.contains_key("pg input before boot load")),
+        "held boot input was counted as a drop"
+    );
+    mc.release_delayed();
+    mc.run_for(Duration::from_secs(1));
+    let mut seen: Vec<String> = mc.osds[1].logs.iter().map(|l| l.to_string()).collect();
+    seen.extend(mc.osds[1].pg.set.take_trace());
+    let all = seen.join("\n");
+    // the replay asked for the stored map 9, the control core answered and the PG was created
+    assert_eq!(
+        instances_of(&mc, spg.pgid),
+        1,
+        "the PG was not created: {all}"
+    );
+    assert!(
+        all.contains(&format!("park {spg}: needs maps from 9")),
+        "the held notify never asked for the old map: {all}"
+    );
+    assert!(
+        all.contains(&format!("create {spg} from replay at epoch 9")),
+        "the old-map request was not answered: {all}"
+    );
+    // nothing stays parked: a later message for the PG is handled at once, never queued behind a stuck request
+    peer_notify(&mut mc, 1, spg, 11);
+    mc.run_for(Duration::from_millis(200));
+    let later: Vec<String> = mc.osds[1].pg.set.take_trace();
+    assert!(
+        !later.iter().any(|l| l.starts_with(&format!("park {spg}:"))),
+        "still parked: {later:?}"
+    );
+    assert_eq!(instances_of(&mc, spg.pgid), 1, "still exactly one instance");
+}
+
+/// A mon create of a linked pool's PG reaches a core with an empty store during the boot barrier, so the replay runs
+/// against the boot maps alone: the dedup classic guard knows the linked pool by then and drops it (passive, no
+/// instance, no message naming it).
+#[test]
+fn boot_empty_store_replayed_create_respects_dedup_guard() {
+    use peering::PgStoreOps;
+    const GUARD_DROP: &str = "create2 for a pg held passive by the dedup classic guard";
+    let mut mc = Mc::new(2);
+    let seed = (2..32)
+        .find(|s| mc.owner(4, *s) == 1)
+        .expect("a pool 4 pg on the worker core");
+    let pgid = PgT::new(4, seed);
+    let mut m = mc.map(10, 10);
+    // linked: pool 4 maps to tier pool 1; osd.1 lacks the link feature and is in the PG's acting set
+    m.pools.get_mut(&4).unwrap().opts.0.insert(
+        crate::dedupmaster::POOL_OPT_DEDUP_TIER,
+        osdmap::pool::OptVal::Int(1),
+    );
+    m.pg_upmap.insert(pgid, vec![0, 1]);
+    m.osd_xinfo[0].features = messages::FEATUREMASK_OSD_DEDUP_LINK;
+    m.osd_xinfo[1].features = 0;
+    m.osd_weight[1] = 0x10000;
+    m.osd_state[1] = osd_state::EXISTS | osd_state::UP;
+    mc.deliver(m);
+    mc.delay = Some(|_, m| matches!(m, XMsg::BootValidated { .. }));
+    mc.restart();
+    // no stored PG on any core: the held create is replayed against the boot maps, never against a loaded PG
+    assert!(
+        mc.osds.iter().all(|o| o.pg.store.list_pgs().is_empty()),
+        "the empty-store boot is not exercised"
+    );
+    for o in &mut mc.osds {
+        o.t.out.clear();
+    }
+    mc.create_pgs(4, [seed]);
+    mc.run_for(Duration::from_millis(100));
+    let held: u64 = mc
+        .osds
+        .iter()
+        .map(|o| o.pg.set.held_input.values().sum::<u64>())
+        .sum();
+    assert!(held >= 1, "the create was not held ({held})");
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| !o.pg.set.dropped.contains_key("pg input before boot load")),
+        "held boot input was counted as a drop"
+    );
+    assert_eq!(instances_of(&mc, pgid), 0, "created during the barrier");
+    mc.release_delayed();
+    mc.run_for(Duration::from_secs(1));
+    assert_eq!(
+        instances_of(&mc, pgid),
+        0,
+        "the replayed create made an instance: {:?}",
+        mc.pgs()
+    );
+    // the guard knows the linked pool from the boot maps: the create was dropped at replay, not created and parked
+    assert!(
+        mc.osds[1].pg.set.guard_holds(pgid),
+        "the guard does not hold a linked PG with a classic OSD in its acting set"
+    );
+    let dropped: u64 = mc
+        .osds
+        .iter()
+        .filter_map(|o| o.pg.set.dropped.get(GUARD_DROP))
+        .sum();
+    assert_eq!(
+        dropped, 1,
+        "the replayed create reached the PG set instead of the guard"
+    );
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| !o.pg.set.guard_parked().any(|s| s.pgid == pgid)),
+        "nothing is stored, so nothing is parked"
+    );
+    let named: Vec<String> = mc
+        .osds
+        .iter()
+        .enumerate()
+        .flat_map(|(c, o)| {
+            o.t.out.iter().filter_map(move |f| {
+                let b = peering::Body::decode(f.2.0, f.2.1, &f.3).ok().flatten()?;
+                peering::body_spgs(&b)
+                    .iter()
+                    .any(|s| s.pgid == pgid)
+                    .then(|| format!("core {c} type {}", f.2.0))
+            })
+        })
+        .collect();
+    assert!(named.is_empty(), "messages of the held PG: {named:?}");
+}
+
+#[test]
+fn boot_duplicate_confirmation_gates_deletion_and_retains_decoded_state() {
+    let mut mc = Mc::new(2);
+    let (spg, h, data) = boot_duplicate(&mut mc);
+    mc.delay = Some(|_, m| matches!(m, XMsg::BootValidated { .. }));
+    mc.restart();
+    assert!(
+        mc.delayed
+            .iter()
+            .any(|(_, _, m)| matches!(m, XMsg::BootValidated { .. }))
+    );
+    mc.run_for(Duration::from_millis(100));
+    assert_boot_source_intact(&mc, spg, &h, &data);
+    // A second log read during activation would fail. The retained valid state must be consumed instead.
+    damage_boot_log(&mc, 1, spg);
+    mc.release_delayed();
+    mc.settle();
+    assert!(
+        mc.osds[1].pg.set.pg(spg).is_some(),
+        "activate the retained state without rereading its log"
+    );
+    assert!(mc.osds[0].pg.set.pg(spg).is_none());
 }
 
 #[test]
@@ -3747,7 +6512,7 @@ fn populate_pool4(mc: &mut Mc, n: usize) -> Vec<(String, u32, Vec<u8>)> {
         mc.osds[core].pg.store.with_store(|st| {
             let mut t = store::obj::OTxn::new();
             t.write(storeadapt::pg_coll(spg), &storeadapt::gh(spg, &h), 0, &data);
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
         });
         v.push((name, raw.seed, data));
     }
@@ -3933,11 +6698,112 @@ fn mig_crash_matrix_strided() {
     mig_crash_matrix(stride);
 }
 
-/// Soak: every cut point (lab/mig-crash.sh).
+/// Soak: every cut point (internal/mig-crash.sh).
 #[test]
-#[ignore]
+#[ignore = "T4: soak: migration crash matrix at every cut point"]
 fn mig_crash_matrix_every_message() {
     mig_crash_matrix(1);
+}
+
+/// adr 0756 step 13: the round's held-instance listing is store work the core waits for as state. With every listing
+/// refused for cold pages (the store's test knob stands in for them) a merge across cores still completes: a source
+/// core keeps its moves as state, the listing runs again once the store moved, the round ends only after it (no MigDone
+/// ahead of its moves) and every byte arrives.
+#[test]
+fn a_refused_migration_listing_waits_as_state_and_every_byte_arrives() {
+    let mut mc = Mc::new(3);
+    mc.up();
+    let objs = populate_pool4(&mut mc, 32);
+    for o in &mc.osds {
+        o.pg.store.mig_pgs_waits.set(3);
+    }
+    mc.deliver(pool4(&mc, 11, 10, 32, 5));
+    mc.run_for(Duration::from_secs(3));
+    assert!(
+        mc.osds.iter().any(|o| o.pg.store.mig_pgs_waits.get() == 0),
+        "no held-instance listing was refused"
+    );
+    assert!(
+        mc.osds.iter().all(|o| !o.pg.dead),
+        "a core stopped on a refused listing"
+    );
+    assert!(
+        mc.osds.iter().map(|o| o.cl.mig.moved).sum::<u64>() > 0,
+        "no PG moved"
+    );
+    assert_colocated(&mc, 5);
+    verify_pool4(&mc, &objs, 32);
+    let m = pool4(&mc, 12, 12, 5, 5);
+    mc.deliver(m);
+    mc.run_for(Duration::from_secs(3));
+    assert_eq!(pool4_cores(&mc).len(), 5);
+    verify_pool4(&mc, &objs, 5);
+    mc.restart();
+    verify_pool4(&mc, &objs, 5);
+}
+
+/// adr 0756 step 13 am. 22: a held-instance listing that makes no progress runs out of its time bound on the core's
+/// clock. The store's knob stands in for a store that keeps refusing the batch (re-armed every simulated second, so
+/// the listing's cursor never moves for 35 s of simulated time): at the bound one WARN fires - once per episode, not
+/// once per refusal: the refusals after it stay silent - and the listing's residency pins are dropped once at the
+/// bound while its progress is kept (the round is never aborted: it ends only after the listing completes). The stall
+/// ends (the knob turned off on every OSD), the listing completes, and every byte still arrives.
+#[test]
+fn a_refused_listing_runs_out_its_time_bound_warns_once_and_the_round_still_completes() {
+    let mut mc = Mc::new(3);
+    mc.up();
+    let objs = populate_pool4(&mut mc, 32);
+    // armed before the round opens, so the listing's first batch is refused and its episode starts with it
+    for o in &mc.osds {
+        o.pg.store.mig_pgs_waits.set(1_000);
+    }
+    mc.deliver(pool4(&mc, 11, 10, 32, 5));
+    // the stall: the knob re-armed every simulated second keeps every listing refused, its cursor still; the
+    // simulated clock (run_for) runs 35 s past the episode's first refusal
+    for _ in 0..35 {
+        for o in &mc.osds {
+            o.pg.store.mig_pgs_waits.set(1_000);
+        }
+        mc.run_for(Duration::from_secs(1));
+    }
+    let warns: Vec<usize> = mc
+        .osds
+        .iter()
+        .map(|o| {
+            o.logs
+                .iter()
+                .filter(|l| l.starts_with("WARNING TIMEOUT held-instance listing"))
+                .count()
+        })
+        .collect();
+    assert!(
+        warns.iter().any(|w| *w > 0),
+        "the no-progress bound of a refused listing never fired"
+    );
+    assert!(
+        warns.iter().all(|w| *w <= 1),
+        "a stalled listing WARNed more than once per episode: {warns:?}"
+    );
+    // the stall ends: the knob is turned off explicitly (the listing completes and the round moves every PG within
+    // the run's time, not at the knob's drain cadence)
+    for o in &mc.osds {
+        o.pg.store.mig_pgs_waits.set(0);
+    }
+    mc.run_for(Duration::from_secs(30));
+    assert!(
+        mc.osds.iter().all(|o| !o.pg.dead),
+        "a core stopped on a bounded listing"
+    );
+    assert!(
+        mc.osds.iter().all(|o| o.pg.store.mig_pgs_waits.get() == 0),
+        "a held-instance listing was still refused"
+    );
+    assert!(
+        mc.osds.iter().map(|o| o.cl.mig.moved).sum::<u64>() > 0,
+        "no PG moved"
+    );
+    assert_colocated(&mc, 5);
+    verify_pool4(&mc, &objs, 32);
 }
 
 // ---------------------------------------------------------------- merge migration: headroom (near-full destination)
@@ -3966,7 +6832,7 @@ fn fill_targets(mc: &mut Mc, lo: u32) -> Vec<(usize, SpgT, denc::types::Hobject)
                 mc.osds[core].pg.store.with_store(|st| {
                     let mut t = store::obj::OTxn::new();
                     t.write(c, &storeadapt::gh(spg, &h), 0, &data);
-                    st.commit(&t).unwrap();
+                    st.commit(&store::Mounting::for_tests(), &t).unwrap();
                 });
                 v.push((core, spg, h));
             }
@@ -3981,7 +6847,7 @@ fn unfill(mc: &mut Mc, fill: Vec<(usize, SpgT, denc::types::Hobject)>) {
         mc.osds[core].pg.store.with_store(|st| {
             let mut t = store::obj::OTxn::new();
             t.remove(storeadapt::pg_coll(spg), &storeadapt::gh(spg, &h));
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
         });
     }
 }
@@ -4060,6 +6926,99 @@ fn strands(mc: &Mc) -> Vec<(usize, SpgT)> {
         .enumerate()
         .flat_map(|(c, o)| o.cl.mig.strands.iter().map(move |s| (c, *s)))
         .collect()
+}
+
+#[test]
+fn stranded_source_waits_for_a_loaded_complete_target() {
+    use peering::{PgStoreOps, StoreOp, StoreTxn};
+
+    let mut mc = Mc::new(2);
+    mc.deliver(pool4(&mc, 10, 10, 2, 1));
+    let mut merge_map = pool4(&mc, 11, 10, 1, 1);
+    // Hold the newly created primary in peering until the mon records up_thru for this interval.
+    merge_map.osd_info[0].up_thru = 10;
+    mc.deliver(merge_map);
+
+    // Seed the unmerged source on the other core, with its pre-merge epoch.
+    let source = SpgT {
+        pgid: PgT::new(4, 1),
+        shard: ShardId::NO_SHARD,
+    };
+    let target = PgT::new(4, 0);
+    let target_core = mc.owner(target.pool, target.seed);
+    let source_core = 1 - target_core;
+    let store = &mc.osds[source_core].pg.store;
+    store.place(source.pgid, source_core as u32);
+    let mut info = pgwire::PgInfo::new(source);
+    info.history = pgwire::PgHistory::new_pg(10, denc::types::UTime::new(1, 0));
+    store
+        .try_submit(
+            &store::Mounting::for_tests(),
+            source,
+            &StoreTxn {
+                ops: vec![
+                    StoreOp::CreatePg,
+                    StoreOp::PutInfo(Box::new(info)),
+                    StoreOp::PutEpoch(10),
+                ],
+            },
+        )
+        .unwrap();
+    let object = pool4_hobj("stranded-source", source.pgid.seed);
+    let data = b"stranded data";
+    store.with_store(|st| {
+        let mut txn = store::obj::OTxn::new();
+        txn.write(
+            storeadapt::pg_coll(source),
+            &storeadapt::gh(source, &object),
+            0,
+            data,
+        );
+        st.commit(&store::Mounting::for_tests(), &txn).unwrap();
+    });
+
+    mc.restart();
+    assert_eq!(strands(&mc), vec![(source_core, source)]);
+    assert_eq!(mc.osds[target_core].pg.set.core_of(target), target_core);
+    assert!(!mc.osds[target_core].pg.set.holds(target));
+    mc.osds[target_core].mig_tick();
+    mc.settle();
+    assert!(mc.osds[0].cl.mig.deferred.contains_key(&source.pgid));
+    assert_copy_intact(&mc, source_core, source, &object, data);
+
+    let spg = SpgT {
+        pgid: target,
+        shard: ShardId::NO_SHARD,
+    };
+    peer_notify(&mut mc, target_core, spg, 11);
+    let pg = mc.osds[target_core].pg.set.pg(spg).unwrap();
+    assert!(!pg.is_active(), "the empty target is still peering");
+    assert_eq!(pg.info().last_backfill, Hobject::MAX());
+    assert!(
+        opexec::ObjView::ov_read(
+            &mc.osds[target_core].pg.store,
+            spg,
+            &object,
+            0,
+            data.len() as u64
+        )
+        .is_err(),
+        "the target has none of the stranded data"
+    );
+    mc.osds[target_core].mig_tick();
+    mc.settle();
+    assert!(
+        mc.osds[0].cl.mig.deferred.contains_key(&source.pgid),
+        "the empty target must not obsolete the stranded source"
+    );
+    assert_copy_intact(&mc, source_core, source, &object, data);
+
+    let mut deleted = pool4(&mc, 12, 10, 1, 1);
+    deleted.pools.remove(&4);
+    mc.deliver(deleted);
+    mc.run_for(Duration::from_secs(5));
+    assert!(!mc.osds[0].cl.mig.deferred.contains_key(&source.pgid));
+    assert!(!mc.osds[source_core].pg.store.list_pgs().contains(&source));
 }
 
 /// The objects of `objs` that belong to a stranded source (at 32 PGs) still have every byte in its unloaded copy; the
@@ -4224,7 +7183,6 @@ fn merge_import_nospace(ec: bool) {
 /// Queue filler objects (256 KiB, then 16 KiB, then 4 KiB) into collection `c` of `core`'s store (the elastic path:
 /// the shard borrows from the shared pool through the owner core) until the store refuses them with NoSpace; returns
 /// the filler objects.
-#[cfg(feature = "elastic")]
 fn fill_queued(
     mc: &mut Mc,
     core: usize,
@@ -4272,7 +7230,6 @@ fn fill_queued(
 /// are deferred (warning, counters, no stop), also across a restart; space freed on the targets' shards lets the
 /// control core retry them; every byte survives. (Borrowing for a deferred move: store test
 /// `mig_want_borrows_until_the_copy_fits`.)
-#[cfg(feature = "elastic")]
 fn merge_pool_exhausted(ec: bool) {
     let mut mc = Mc::with_pool(0, 3, S, 2048, true);
     mc.ec4 = ec;
@@ -4331,13 +7288,11 @@ fn merge_pool_exhausted(ec: bool) {
     verify_pool4(&mc, &objs, 5);
 }
 
-#[cfg(feature = "elastic")]
 #[test]
 fn ec_merge_pool_exhausted_defers_and_keeps_every_byte() {
     merge_pool_exhausted(true);
 }
 
-#[cfg(feature = "elastic")]
 #[test]
 fn replicated_merge_pool_exhausted_defers_and_keeps_every_byte() {
     merge_pool_exhausted(false);
@@ -4491,7 +7446,7 @@ fn control_plane_stays_on_core_0() {
     let cmd = messages::MCommand {
         fsid: mc.fsid,
         cmd: vec![r#"{"prefix":"version"}"#.into()],
-        data: vec![],
+        data: vec![].into(),
     };
     mc.osds[2].on_link_message(cl, crate::osd::Purpose::Accepted, 77, cmd.into());
     mc.settle();
@@ -4620,6 +7575,81 @@ fn worker_creates_pg_from_an_old_message_via_the_control_cores_maps() {
     );
 }
 
+/// OSD-1 (rev5): a worker core that has not sent its first stats report yet has PG epochs the control core cannot
+/// know. The map trim must then not run at all — also not for the operator's `trim stale osdmaps` — else a mon bound
+/// far above the worker's epoch deletes the maps its boot load asks for. The worker's report resumes the trim.
+#[test]
+fn trim_keeps_the_maps_a_worker_without_stats_needs() {
+    let mut mc = Mc::new(2);
+    // the worker's stats never reach the control core: it is still booting after a long outage, its epochs unknown
+    mc.lose = Some(|dst, m| dst == 0 && matches!(m, XMsg::Stats(_)));
+    mc.restart();
+    assert!(
+        mc.osds[0].cl.stats[1].is_none(),
+        "the worker has not reported"
+    );
+    for e in 40..=100 {
+        mc.deliver(mc.map(e, 40));
+    }
+    let n = mc.osds[0].osdmap().unwrap().pool(1).unwrap().pg_num;
+    let seed = (0..n)
+        .find(|s| mc.owner(1, *s) == 1)
+        .expect("a PG of core 1");
+    mc.create_pgs_at(1, [seed], 100, 100);
+    for e in 101..=110 {
+        mc.deliver(mc.map(e, 40));
+    }
+    let e_pg = mc.osds[1].pg.set.min_pg_epoch().expect("the worker's PG");
+    assert!(e_pg >= 64, "above the trim's batching threshold: {e_pg}");
+    // a booting worker asks for the stored maps from its `lo` up (here the whole history is still stored)
+    const LO: u32 = 40;
+    let stored = |mc: &mut Mc, from: u32| -> Vec<u32> {
+        mc.osds[0]
+            .pg_load_maps(from, 111)
+            .iter()
+            .map(|m| m.epoch)
+            .collect()
+    };
+    assert_eq!(stored(&mut mc, LO), (LO..=110).collect::<Vec<u32>>());
+    // the worker has not caught up with the newest map yet (like a booting one), its maps stay parked on the way
+    mc.delay = Some(|dst, m| dst == 1 && matches!(m, XMsg::Map(_)));
+    // the mon's trim bound jumps far above the worker's epoch (the maps of the outage are still stored here)
+    mc.deliver_with_trim_bound(mc.map(111, 40), 120);
+    assert_eq!(
+        stored(&mut mc, LO),
+        (LO..=111).collect::<Vec<u32>>(),
+        "the maps a booting worker asks for survive while it has not reported (worker PG at {e_pg})"
+    );
+    let oldest = |mc: &Mc| mc.osds[0].sb.mapc.keys().next().copied();
+    assert_eq!(
+        oldest(&mc),
+        Some(LO),
+        "nothing trimmed while a core has not reported"
+    );
+    // the operator's forced trim refuses in the same state
+    let got = std::rc::Rc::new(std::cell::Cell::new(Some(0)));
+    let g = got.clone();
+    mc.osds[0]
+        .trim_maps_inner(true, move |_, oldest| g.set(oldest))
+        .unwrap();
+    assert_eq!(got.get(), None);
+    assert_eq!(oldest(&mc), Some(LO), "the forced trim refused too");
+    // the worker reports: its epochs bound the trim now, and the stale maps go
+    mc.lose = None;
+    mc.osds[1].push_stats();
+    mc.settle();
+    assert_eq!(
+        mc.osds[0].cl.stats[1].as_ref().unwrap().min_epoch,
+        Some(e_pg)
+    );
+    assert_eq!(
+        oldest(&mc),
+        Some(e_pg),
+        "the maps below the worker's epoch are trimmed now"
+    );
+    assert_eq!(stored(&mut mc, e_pg), (e_pg..=111).collect::<Vec<u32>>());
+}
+
 /// A worker's core map runs ahead of its PG set while the control core's gate for the new epoch is in flight. An op of
 /// the new epoch that arrives in that window waits for the PG set like the earlier parked one: it never runs against
 /// the older map and never overtakes a parked op of its client (ceph_test_rados "finished tid 1 when last_acked_tid
@@ -4672,6 +7702,40 @@ fn new_epoch_ops_wait_for_the_pg_set_in_order() {
     assert!(r[0].1.replay_version < r[1].1.replay_version, "{r:?}");
 }
 
+/// OSD-1: a client ahead of our map is never dropped for a full parked list. 5000 4 KiB ops (far above the old 4096
+/// count bound) wait on one core; each holds its ingress reservation, so the input window is the bound (the sockets
+/// pause) and nothing is discarded - the client re-sends nothing, an unanswerable op would hang.
+#[test]
+fn parked_ops_are_never_dropped_for_a_full_list() {
+    let mut mc = Mc::new(1);
+    mc.up();
+    let link = mc.client(0);
+    let epoch = mc.osds[0].epoch() + 1;
+    let gate = mc.osds[0].cl.ingress.frame_gate(0);
+    let total = 5000u64;
+    let t = mc.t;
+    mc.osds[0].set_now(t);
+    for tid in 1..=total {
+        let mut op = mc.op(1, "parked", vec![OsdOp::read(0, 4096)]);
+        op.osdmap_epoch = epoch;
+        let mut wait = None;
+        op.ingress.0 = gate.admit(4096, false, &mut wait, t.as_nanos() as u64);
+        assert!(op.ingress.0.is_some(), "admitted through the frame window");
+        mc.osds[0].admit_client_op(link, tid, op, 4096);
+    }
+    assert_eq!(mc.osds[0].pg_parked_len() as u64, total, "all wait");
+    // the map arrives: every parked op runs and is answered
+    mc.deliver(mc.map(epoch, 10));
+    let mut tids: Vec<u64> = mc.replies(0, link).into_iter().map(|(t, _)| t).collect();
+    tids.sort_unstable();
+    assert_eq!(tids, (1..=total).collect::<Vec<_>>(), "every op answered");
+    assert!(
+        !mc.osds[0].pg.c.dropped_ops.contains_key("park list full"),
+        "{:?}",
+        mc.osds[0].pg.c.dropped_ops
+    );
+}
+
 #[test]
 fn stale_client_gets_maps_on_its_own_core() {
     let mut mc = Mc::new(4);
@@ -4694,6 +7758,39 @@ fn stale_client_gets_maps_on_its_own_core() {
         1,
         "pg {pg:?} owner {}: {out:?}",
         mc.owner(1, pg.pgid.seed)
+    );
+}
+
+/// OSD-2: after a map change, sharing it with a client is a memory read on every core, the control core included. Its
+/// `cl.recent` keeps the blobs it ingested, so the event loop that also serves the mon session and heartbeats never
+/// stats and reads the meta store per client and epoch.
+#[test]
+fn map_sharing_does_not_read_the_store() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    let a = mc.client(0);
+    let b = mc.client(0);
+    let e = mc.osds[0].epoch() + 1;
+    mc.deliver(mc.map(e, 10));
+    mc.osds[0].t.map_reads.set(0);
+    let before = mc.osds[0].t.out.len();
+    for link in [a, b] {
+        mc.osds[0].pg_share_map(link, e - 1);
+    }
+    let ty = <MOSDMap as messages::Message>::MSG_TYPE;
+    let shared = mc.osds[0].t.out[before..]
+        .iter()
+        .filter(|f| f.2.0 == ty && (f.0 == a || f.0 == b))
+        .count();
+    assert_eq!(
+        shared, 2,
+        "both clients get the map: {:?}",
+        mc.osds[0].t.out
+    );
+    assert_eq!(
+        mc.osds[0].t.map_reads.get(),
+        0,
+        "the share read the meta store"
     );
 }
 
@@ -4736,6 +7833,23 @@ fn pool_compression_mode_is_noted_once() {
         .filter(|l| l.contains("compression_mode aggressive algorithm snappy"))
         .count();
     assert_eq!(notes, 1, "once per pool and mode: {:?}", mc.osds[0].logs);
+    // a changed mode is noted again, and exactly once (the recorded mode follows the change)
+    for epoch in [13, 14] {
+        let mut m = with_pg_num(&mc, epoch, 1, n);
+        m.pools
+            .get_mut(&1)
+            .unwrap()
+            .opts
+            .0
+            .insert(6, osdmap::pool::OptVal::Str("force".into()));
+        mc.deliver(m);
+    }
+    let forced = mc.osds[0]
+        .logs
+        .iter()
+        .filter(|l| l.contains("compression_mode force algorithm snappy"))
+        .count();
+    assert_eq!(forced, 1, "once per change: {:?}", mc.osds[0].logs);
     let cl = mc.client(0);
     let op = mc.op(1, "c", vec![OsdOp::writefull(vec![7; 8192])]);
     assert_eq!(mc.call(0, cl, 1, op)[0].1.result, 0);
@@ -4981,6 +8095,236 @@ fn pool_snapshot_clones_come_from_the_map() {
     assert_eq!(clones(&mut mc, 8), 1, "only the head after trimming");
 }
 
+/// adr 0037 am. 5 (adr 0752 am. 5 for the logger): the trim engine's counters are `osd` logger counters, summed over
+/// the cores: a committed step (`snaptrim_steps`) with its clone deletion (`snaptrim_clones_removed`), the empty queued
+/// snap the pre-slot batch retired (`snaptrim_snaps_purged_empty`, ids) and the error count (`snaptrim_errors`).
+#[test]
+fn perf_dump_reports_the_snap_trim_counters() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    let cl = mc.client(0);
+    let n = mc.osds[0].osdmap().unwrap().pool(1).unwrap().pg_num;
+    let w = |mc: &mut Mc, tid: u64, data: &[u8]| {
+        let op = mc.op(1, "snaptrimperf", vec![OsdOp::writefull(data.to_vec())]);
+        mc.call(0, cl, tid, op)[0].1.result
+    };
+    assert_eq!(w(&mut mc, 1, b"first"), 0);
+    // mksnap 1 (pool snaps): the next write clones for it
+    let mut m = with_pg_num(&mc, 11, 1, n);
+    let p = m.pools.get_mut(&1).unwrap();
+    p.flags |= osdmap::pool::flags::POOL_SNAPS;
+    p.snap_seq = 1;
+    p.snap_epoch = 11;
+    p.snaps.insert(
+        1,
+        osdmap::pool::PoolSnapInfo {
+            snapid: 1,
+            stamp: denc::types::UTime::new(1, 0),
+            name: b"s1".to_vec(),
+        },
+    );
+    mc.deliver(m);
+    assert_eq!(w(&mut mc, 2, b"second"), 0);
+    // rmsnap 1 (its clone is trimmed) and the queued snap 2, which has no clone in the PG (pre-slot batch)
+    let mut m = with_pg_num(&mc, 12, 1, n);
+    let p = m.pools.get_mut(&1).unwrap();
+    p.flags |= osdmap::pool::flags::POOL_SNAPS;
+    p.snap_seq = 1;
+    p.snap_epoch = 12;
+    m.removed_snaps_queue.entry(1).or_default().0.insert(1, 1);
+    m.removed_snaps_queue.entry(1).or_default().0.insert(2, 1);
+    mc.deliver(m);
+    mc.run_for(Duration::from_secs(5));
+    // the PG observer samples the engines once a second; the harness never ticks the control core (its mon init never
+    // completes), so its own PGs' engines are sampled by hand here
+    mc.run_for(Duration::from_secs(2));
+    mc.osds[0].pg_tick();
+    mc.settle();
+    let c = mc.osds[0].counters_now();
+    let v = |name: &str| {
+        c.get(&format!("osd.{name}"))
+            .unwrap_or_else(|| panic!("counter osd.{name} missing"))
+            .1
+            .value
+    };
+    assert_eq!(v("snaptrim_steps"), 1, "one committed step");
+    assert_eq!(v("snaptrim_clones_removed"), 1, "its clone deletion");
+    assert_eq!(v("snaptrim_errors"), 0);
+    // the logger counts what the PGs' trim engines counted, summed over the cores (the object's PG is one of them;
+    // every PG this OSD leads retires the empty snap id in its own pre-slot pass, ids not runs)
+    let engines = |f: fn(&opexec::Counters) -> u64| -> u64 {
+        mc.osds
+            .iter()
+            .flat_map(|o| o.pg.eng.values())
+            .map(|e| f(&e.c))
+            .sum()
+    };
+    assert_eq!(v("snaptrim_steps"), engines(|c| c.trim_committed));
+    assert_eq!(
+        v("snaptrim_clones_removed"),
+        engines(|c| c.trim_clones_removed)
+    );
+    assert_eq!(v("snaptrim_errors"), engines(|c| c.trim_errors));
+    let purged = engines(|c| c.trim_purged_empty);
+    assert!(purged > 0, "no PG retired the empty snap 2");
+    assert_eq!(
+        v("snaptrim_snaps_purged_empty"),
+        purged,
+        "one id per PG that had no clone of it"
+    );
+}
+
+/// PG `num_bytes` counts a head at `oi.size` and a clone only at its unique bytes `clone_size - |clone_overlap|`
+/// (spec replication.md 5.4 "Stats of clones"): 4096 bytes, snapshot S, a 1-byte overwrite with S in the write
+/// SnapContext is 4097, not 8192 (the store counts the clone as a full object). The same counter follows a head
+/// delete (whiteout), a rollback and the trim of S, and survives a restart (it is persisted with the `pg_info` in the
+/// write's own store transaction).
+#[test]
+fn pg_num_bytes_counts_clone_unique_bytes() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    let n_pg = mc.osds[0].osdmap().unwrap().pool(1).unwrap().pg_num;
+    // the object's PG and the core that owns it (adr 0031), like `Mc::op` places it
+    let pg_of = |mc: &Mc, oid: &str| -> (SpgT, usize) {
+        let map = mc.osds[0].osdmap().unwrap();
+        let raw = map
+            .object_to_raw_pg(1, oid.as_bytes(), b"", b"", -1)
+            .unwrap();
+        let seed = pgwire::pgmath::object_pg(raw.seed, n_pg);
+        let spg = SpgT {
+            pgid: PgT::new(1, seed),
+            shard: denc::types::ShardId::NO_SHARD,
+        };
+        (spg, mc.owner(1, seed))
+    };
+    let (spg, core) = pg_of(&mc, "snapobj");
+    // the client's session lives on the core that owns the PG
+    let cl = mc.client(core);
+    let bytes = |mc: &Mc| -> i64 {
+        mc.osds[core]
+            .pg
+            .set
+            .pg(spg)
+            .expect("pg active")
+            .info()
+            .stats
+            .stats
+            .sum
+            .num_bytes
+    };
+    let clones = |mc: &Mc| -> i64 {
+        mc.osds[core]
+            .pg
+            .set
+            .pg(spg)
+            .expect("pg active")
+            .info()
+            .stats
+            .stats
+            .sum
+            .num_object_clones
+    };
+    let snap = |mc: &mut Mc, tid: u64, snap: u64, mut op: MOSDOp| {
+        op.snap_seq = snap;
+        op.snaps = vec![snap].into();
+        mc.call(core, cl, tid, op)[0].1.result
+    };
+    assert_eq!(
+        mc.call(
+            core,
+            cl,
+            1,
+            mc.op(1, "snapobj", vec![OsdOp::writefull(vec![7u8; 4096])])
+        )[0]
+        .1
+        .result,
+        0
+    );
+    assert_eq!(bytes(&mc), 4096, "the head alone");
+    assert_eq!(clones(&mc), 0, "no clone yet");
+    // snapshot S, then a 1-byte overwrite with S in the SnapContext: the clone's unique bytes are 4096 - 4095 = 1
+    let op = mc.op(1, "snapobj", vec![OsdOp::write(0, vec![9u8])]);
+    assert_eq!(snap(&mut mc, 2, 1, op), 0);
+    assert_eq!(bytes(&mc), 4097, "head 4096 + the clone's 1 unique byte");
+    assert_eq!(clones(&mc), 1, "the overwrite created a clone");
+    // trimming S deletes the clone: only the head is left
+    let mut m = with_pg_num(&mc, 12, 1, n_pg);
+    m.removed_snaps_queue.entry(1).or_default().0.insert(1, 1);
+    mc.deliver(m);
+    mc.run_for(Duration::from_secs(5));
+    assert_eq!(bytes(&mc), 4096, "the clone's unique byte left with it");
+    assert_eq!(clones(&mc), 0, "the trim removed the clone");
+    // S2, then a 1-byte overwrite (clone unique 1) and a grow past the clone: the uncovered range leaves the
+    // overlap alone, so the clone keeps its 1 byte while the head grows to 8192
+    let op = mc.op(1, "snapobj", vec![OsdOp::write(0, vec![9u8])]);
+    assert_eq!(snap(&mut mc, 3, 2, op), 0);
+    assert_eq!(bytes(&mc), 4097);
+    assert_eq!(clones(&mc), 1);
+    let op = mc.op(1, "snapobj", vec![OsdOp::write(4096, vec![7u8; 4096])]);
+    assert_eq!(snap(&mut mc, 4, 2, op), 0);
+    assert_eq!(bytes(&mc), 8193, "head 8192 + the clone's 1 unique byte");
+    assert_eq!(clones(&mc), 1, "a grow creates no clone");
+    // rollback to S2: the head becomes the 4096-byte clone copy again
+    assert_eq!(
+        mc.call(core, cl, 5, mc.op(1, "snapobj", vec![OsdOp::rollback(2)]))[0]
+            .1
+            .result,
+        0
+    );
+    assert_eq!(bytes(&mc), 4097, "the clone's unique byte stays");
+    assert_eq!(clones(&mc), 1, "a rollback keeps the clone");
+    // the counter is persisted with the write's own transaction, not recomputed from the store on restart (the store
+    // holds the head's 4096 bytes and the full 4096-byte clone)
+    mc.restart();
+    mc.deliver(mc.map(13, 13));
+    mc.run_for(Duration::from_secs(3));
+    let (spg, core) = pg_of(&mc, "snapobj");
+    let cl = mc.client(core);
+    let bytes = |mc: &Mc| -> i64 {
+        mc.osds[core]
+            .pg
+            .set
+            .pg(spg)
+            .expect("pg active")
+            .info()
+            .stats
+            .stats
+            .sum
+            .num_bytes
+    };
+    let clones = |mc: &Mc| -> i64 {
+        mc.osds[core]
+            .pg
+            .set
+            .pg(spg)
+            .expect("pg active")
+            .info()
+            .stats
+            .stats
+            .sum
+            .num_object_clones
+    };
+    assert_eq!(bytes(&mc), 4097, "the persisted sum, not the store's 8192");
+    assert_eq!(clones(&mc), 1, "the persisted clone count");
+    // deleting the head whiteouts it (the clone holds S2): its 4096 bytes are gone, so the clone no longer shares any
+    // byte and counts at its full size
+    assert_eq!(
+        mc.call(core, cl, 6, mc.op(1, "snapobj", vec![OsdOp::delete()]))[0]
+            .1
+            .result,
+        0
+    );
+    assert_eq!(bytes(&mc), 4096, "a whiteout head counts nothing");
+    assert_eq!(clones(&mc), 1, "a whiteout keeps its clone");
+    // trimming S2 removes the last clone and then the whiteout head
+    let mut m = with_pg_num(&mc, 14, 1, n_pg);
+    m.removed_snaps_queue.entry(1).or_default().0.insert(1, 2);
+    mc.deliver(m);
+    mc.run_for(Duration::from_secs(5));
+    assert_eq!(bytes(&mc), 0, "nothing left");
+    assert_eq!(clones(&mc), 0, "no clone left");
+}
+
 /// copy-from: the destination PG pulls its source from the PG that holds it (same core, another core, same PG).
 #[test]
 fn copy_from_routes_source_reads_across_pgs_and_cores() {
@@ -5068,7 +8412,10 @@ fn copy_from_routes_source_reads_across_pgs_and_cores() {
     let op = mc.op(1, "dst-ghost", vec![cp]);
     let r = mc.call(0, clients[0], 999, op);
     assert_eq!(r[0].1.result, -opwire::errno::ENOENT);
-    assert!(mc.osds.iter().all(|o| o.pg.cp.is_empty()), "no read left");
+    assert!(
+        mc.osds.iter().all(|o| o.pg.calls.is_empty()),
+        "no read left"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -5282,32 +8629,33 @@ mod obs {
         assert_eq!(mc.osds[1].tracker.len(), 0);
     }
 
+    /// State visits are timed by the transitions themselves (not by a 1 s sample): a PG that activated has a completed
+    /// `creating` and `activating` visit, and `active` (still open) has none. EC pools are included; only the scrub
+    /// counters are replicated-only.
     #[test]
-    fn nt_health_ec_pg_observer_records_served_states() {
+    fn nt_health_state_visits_are_timed_by_their_transitions() {
         let mut mc = Mc::new(2);
         mc.ec4 = true;
         mc.up();
-        let mut ec_pgs = 0;
-        for o in &mut mc.osds {
-            o.set_now(mc.t);
-            let states: Vec<_> =
-                o.pg.set
-                    .pgs()
-                    .filter(|(_, pg)| pg.is_ec_pool())
-                    .map(|(spg, _)| (*spg, "peering".to_owned()))
-                    .collect();
-            ec_pgs += states.len();
-            o.pg_observe(&states);
-            o.set_now(mc.t + Duration::from_secs(3));
-            let states: Vec<_> = states
-                .into_iter()
-                .map(|(spg, _)| (spg, "active+clean".to_owned()))
-                .collect();
-            o.pg_observe(&states);
-            assert_eq!(o.perf.op.rs[0].n, states.len() as u64);
-            assert_eq!(o.perf.op.rs[0].sum_ns, states.len() as u64 * 3_000_000_000);
+        let (r, d) = ask(
+            &mut mc,
+            r#"{"prefix":"perf dump","logger":"recoverystate_perf"}"#,
+        );
+        assert_eq!(r, 0);
+        let rs = &d["recoverystate_perf"];
+        let n = |k: &str| rs[k]["avgcount"].as_u64().unwrap_or(0);
+        for k in ["creating_latency", "activating_latency"] {
+            assert!(n(k) >= 1, "{k}: {rs}");
+            assert!(rs[k]["sum"].as_f64().unwrap() > 0.0, "{k}: {rs}");
         }
-        assert!(ec_pgs > 0);
+        // still in these states: their visit is open and not counted yet
+        assert_eq!(n("active_latency"), 0, "{rs}");
+        let ec_pgs: usize = mc
+            .osds
+            .iter()
+            .map(|o| o.pg.set.pgs().filter(|(_, pg)| pg.is_ec_pool()).count())
+            .sum();
+        assert!(ec_pgs > 0, "the map has EC PGs");
     }
 
     #[test]
@@ -5493,16 +8841,24 @@ mod obs {
             [(_, ClientMsg::Backoff(b))] if b.op == bo::BLOCK => b.clone(),
             other => panic!("expected one BLOCK: {other:?}"),
         };
+        // the path counters of this core's engines: one BLOCK out, one live record (the gauge)
+        let sent = |mc: &Mc, f: fn(&opexec::Counters) -> u64| -> u64 {
+            mc.osds[1].pg.eng.values().map(|e| f(&e.c)).sum()
+        };
+        assert_eq!(sent(&mc, |c| c.backoff_block_sent), 1);
+        assert_eq!(mc.osds[1].op_perf_local().backoffs_live, 1);
         // sent before the client processed the BLOCK (another interval, another re-registration): dropped without a
         // message; the client cancels it locally and never resends tid 4
         let op = ClientMsg::Op(watch(&mc, watch_op::RECONNECT));
         send(&mut mc, 4, op);
         assert!(frames(&mut mc).is_empty(), "dropped inside the backoff");
+        assert_eq!(sent(&mc, |c| c.backoff_covered_drop), 1);
         let ack = opwire::MOSDBackoff {
             op: bo::ACK_BLOCK,
             ..block
         };
         send(&mut mc, 0, ClientMsg::Backoff(ack));
+        assert_eq!(sent(&mc, |c| c.backoff_ack_rcvd), 1);
         // min_size 1 again: active, UNBLOCK; the client re-registers once more under a new tid
         let m = mc.map(12, 10);
         mc.deliver(m);
@@ -5510,6 +8866,7 @@ mod obs {
             .iter()
             .any(|(_, m)| matches!(m, ClientMsg::Backoff(b) if b.op == bo::UNBLOCK));
         assert!(unblocked, "UNBLOCK on activation");
+        assert_eq!(sent(&mc, |c| c.backoff_unblock_sent), 1);
         let op = watch(&mc, watch_op::RECONNECT);
         assert_eq!(mc.call(1, cl, 5, op)[0].1.result, 0);
         // no record outlives its op: nothing live, no SLOW_OPS once the complaint time has passed
@@ -5519,6 +8876,161 @@ mod obs {
             o.set_now(later);
         }
         assert_eq!(mc.osds[1].op_perf_local().slow_n, 0);
+        // a drained OSD holds no backoff record (the liveness suite's `backoffs_live` must be 0)
+        assert_eq!(mc.osds[1].op_perf_local().backoffs_live, 0);
+    }
+
+    /// A client's ACK_BLOCK and the ops it releases are one ordered stream: the ops it resends after its ACK must not
+    /// overtake that ACK to the PG core. Lanes are independent FIFOs and the receiver serves them round-robin, so an
+    /// ACK routed on a lane of its own can arrive after the op it releases. The op then meets its own backoff record
+    /// while it is DELETING (UNBLOCK sent, ACK not applied yet), `covers()` drops it without a reply, and the client
+    /// never sends it again (it resends only on UNBLOCK): a permanent stall on an active, clean PG.
+    #[test]
+    fn backoff_ack_is_ordered_with_the_ops_it_releases() {
+        use opwire::consts::backoff as bo;
+        let mut mc = Mc::new(2);
+        mc.up();
+        // an object of a PG core 0 does not own: the op and its ACK cross the mesh
+        let name = (0..)
+            .map(|i| format!("rbd_header.{i}"))
+            .find(|n| {
+                let op = mc.op(1, n, vec![OsdOp::stat()]);
+                mc.owner(1, op.pgid.pgid.seed) == 1
+            })
+            .unwrap();
+        let tid = 9;
+        // the client link lives on core 0; every frame for it, whichever core produced it, goes out there
+        let cl = mc.client(0);
+        let frames = |mc: &mut Mc| -> Vec<(u64, ClientMsg)> {
+            let out = std::mem::take(&mut mc.osds[0].t.out);
+            let (mine, keep): (Vec<_>, Vec<_>) = out.into_iter().partition(|f| f.0 == cl);
+            mc.osds[0].t.out = keep;
+            mine.into_iter()
+                .filter_map(|(_, tid, (ty, ver, _), segs)| {
+                    match opwire::decode_client(ty, ver, &segs) {
+                        Ok(m @ (ClientMsg::OpReply(_) | ClientMsg::Backoff(_))) => Some((tid, m)),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        let send = |mc: &mut Mc, tid: u64, m: ClientMsg| {
+            let (ty, ver, _c, segs) = m.encode(u64::MAX).unwrap();
+            let t = mc.t;
+            mc.osds[0].set_now(t);
+            mc.osds[0].on_unknown_message(cl, tid, ty, ver, &segs);
+        };
+        // min_size 2 on the size-1 pool: the PG peers and cannot go active, the client op gets a PG-wide BLOCK
+        let mut m = mc.map(11, 10);
+        m.pools.get_mut(&1).unwrap().min_size = 2;
+        mc.deliver(m);
+        let _ = frames(&mut mc);
+        let op = mc.op(1, &name, vec![OsdOp::create(false)]);
+        send(&mut mc, tid, ClientMsg::Op(op.clone()));
+        mc.settle();
+        let f = frames(&mut mc);
+        let block = match &f[..] {
+            [(_, ClientMsg::Backoff(b))] if b.op == bo::BLOCK => b.clone(),
+            other => panic!("expected one BLOCK: {other:?}"),
+        };
+        // min_size 1: the PG activates and releases the backoff. The client has not acked yet, so the record is
+        // DELETING (ops of the session sent before the ACK stay dropped, client-ops 6.5)
+        let m = mc.map(12, 10);
+        mc.deliver(m);
+        let f = frames(&mut mc);
+        assert!(
+            f.iter().any(|(_, m)| matches!(m, ClientMsg::Backoff(b) if b.op == bo::UNBLOCK && b.id == block.id)),
+            "UNBLOCK of the block on activation: {f:?}"
+        );
+        // the client acks the BLOCK and resends the op it was blocked on, on its one connection
+        let ack = opwire::MOSDBackoff {
+            op: bo::ACK_BLOCK,
+            ..block
+        };
+        send(&mut mc, 0, ClientMsg::Backoff(ack));
+        let mut resend = mc.op(1, &name, vec![OsdOp::create(false)]);
+        resend.retry_attempt += 1;
+        send(&mut mc, tid, ClientMsg::Op(resend));
+        // hand both to the PG core as a lane-scheduling receiver may: the lanes are independent FIFOs, so the lane of
+        // the op can be served before the lane of the ACK. Send order within one lane holds.
+        let mut q: Vec<(usize, XMsg)> = Vec::new();
+        while let Some(x) = mc.osds[0].poll_xmsg() {
+            q.push(x);
+        }
+        let op_lane = q
+            .iter()
+            .find_map(|(_, m)| matches!(m, XMsg::Op { .. }).then(|| mc.osds[0].xroute(m)))
+            .expect("the resent op goes to the PG core");
+        let ack_lanes: Vec<String> = q
+            .iter()
+            .filter(|(_, m)| matches!(m, XMsg::BackoffAck { .. }))
+            .map(|(_, m)| format!("{:?}", mc.osds[0].xroute(m)))
+            .collect();
+        eprintln!(
+            "backoff ack lanes: op {op_lane:?}, acks {}",
+            ack_lanes.join(", ")
+        );
+        q.sort_by_key(|(_, m)| mc.osds[0].xroute(m) != op_lane);
+        let t = mc.t;
+        for (dst, m) in q {
+            mc.osds[dst].on_xmsg(0, m, t);
+        }
+        mc.settle();
+        let r = mc.replies(0, cl);
+        assert!(
+            r.iter().any(|(t, rep)| *t == tid && rep.result == 0),
+            "the resent op must be answered, not dropped inside its DELETING backoff: {r:?}"
+        );
+        // counters: the ACK was live (not unknown) and the resent op was answered, never dropped by its own record
+        let sent = |mc: &Mc, f: fn(&opexec::Counters) -> u64| -> u64 {
+            mc.osds[1].pg.eng.values().map(|e| f(&e.c)).sum()
+        };
+        assert_eq!(sent(&mc, |c| c.backoff_ack_rcvd), 1);
+        assert_eq!(sent(&mc, |c| c.backoff_ack_unknown), 0);
+        assert_eq!(
+            sent(&mc, |c| c.backoff_covered_drop),
+            0,
+            "an op released by its ACK is no covered drop"
+        );
+    }
+
+    /// A BLOCK's ACK must travel on the lane of the ops it releases: lanes are independent FIFOs, so an ACK on a lane
+    /// of its own can be served after an op the client sent behind it (client-ops 6.5).
+    #[test]
+    fn a_backoff_ack_shares_the_lane_of_its_pgs_ops() {
+        use opwire::consts::backoff as bo;
+        let mut mc = Mc::new(2);
+        mc.up();
+        let cl = mc.client(0);
+        let info = mc.osds[0]
+            .links
+            .get(&cl)
+            .and_then(|l| l.info.clone())
+            .unwrap();
+        // any PG of the map: the lane is `input_shard(pgid)`, whatever it is
+        let op = mc.op(1, "lane", vec![OsdOp::stat()]);
+        let ack = opwire::MOSDBackoff {
+            pgid: op.pgid,
+            map_epoch: 0,
+            op: bo::ACK_BLOCK,
+            id: 1,
+            begin: denc::types::Hobject::MIN(),
+            end: denc::types::Hobject::MAX(),
+        };
+        let op_route = mc.osds[0].xroute(&XMsg::Op {
+            conn: cl,
+            tid: 1,
+            info,
+            op: Box::new(op),
+        });
+        let ack_route = mc.osds[0].xroute(&XMsg::BackoffAck {
+            conn: cl,
+            b: Box::new(ack),
+        });
+        assert_eq!(
+            op_route, ack_route,
+            "the ACK of a BLOCK shares the lane of the ops it releases"
+        );
     }
 
     #[test]
@@ -5591,8 +9103,269 @@ mod obs {
         o.refresh_obs_conf();
         o.logl(10, "chatty");
         assert_eq!(o.logs.len(), 1);
-        o.logl(11, "chattier");
+        assert!(!o.logs[0].ring_only);
+        // `N/M`: above N but within M the line is gathered into the recent ring only, above M it is dropped
+        o.logl(11, "gathered");
+        assert_eq!(o.logs.len(), 2);
+        assert!(o.logs[1].ring_only);
+        o.logl(21, "dropped");
+        assert_eq!(o.logs.len(), 2);
+    }
+
+    /// `config set` / `injectargs` of a per-subsystem level reach the running core at once (spec osd-lifecycle 9.2):
+    /// the observer pass re-reads every `debug_<subsys>` option, `N` alone means `N/N`, and a bad value is refused with
+    /// `-EINVAL` without changing the level.
+    #[test]
+    fn debug_subsystem_levels_change_at_runtime_and_bad_values_are_refused() {
+        use crate::loglevel::{Level as Lvl, Subsys};
+
+        let mut mc = Mc::new(1);
+        mc.up();
+        let o = &mut mc.osds[0];
+        assert_eq!(o.levels.get(Subsys::Ms), Lvl::new(0, 0));
+        let (r, _) = ask(
+            &mut mc,
+            r#"{"prefix":"config set","var":"debug_ms","val":"10"}"#,
+        );
+        assert_eq!(r, 0);
+        assert_eq!(
+            mc.osds[0].levels.get(Subsys::Ms),
+            Lvl::new(10, 10),
+            "`N` sets N/N"
+        );
+        let (r, _) = ask(
+            &mut mc,
+            r#"{"prefix":"config set","var":"debug_monc","val":"5/20"}"#,
+        );
+        assert_eq!(r, 0);
+        assert_eq!(mc.osds[0].levels.get(Subsys::Monc), Lvl::new(5, 20));
+        // injectargs takes the same path
+        let (r, _) = ask(
+            &mut mc,
+            r#"{"prefix":"injectargs","injected_args":"--debug_crush 7/9"}"#,
+        );
+        assert_eq!(r, 0);
+        assert_eq!(mc.osds[0].levels.get(Subsys::Crush), Lvl::new(7, 9));
+        // an unparsable level is refused and the running value stays
+        let (r, _) = ask(
+            &mut mc,
+            r#"{"prefix":"config set","var":"debug_ms","val":"chatty"}"#,
+        );
+        assert_eq!(r, -22);
+        assert_eq!(mc.osds[0].levels.get(Subsys::Ms), Lvl::new(10, 10));
+        let (r, _) = ask(
+            &mut mc,
+            r#"{"prefix":"config set","var":"debug_osd","val":"3/4/5"}"#,
+        );
+        assert_eq!(r, -22);
+        // the stored value is the canonical N/M, what `config get` answers
+        let (_, v) = ask(&mut mc, r#"{"prefix":"config get","var":"debug_monc"}"#);
+        assert_eq!(v["debug_monc"], "5/20");
+    }
+
+    /// A disabled `dout!` on the default levels costs one relaxed load and one compare per call: it is cheaper than
+    /// the same message with the level enabled (which formats), and no text is built. Prints ns/op for the perf notes.
+    #[test]
+    fn disabled_dout_costs_one_branch() {
+        use crate::loglevel::{Level as Lvl, Subsys, dout};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut mc = Mc::new(1);
+        let o = &mut mc.osds[0];
+        o.logs.clear();
+        // the default `debug_optracker` 0/5: the per-op line at level 20 is neither written nor gathered
+        assert_eq!(o.levels.get(Subsys::Optracker), Lvl::new(0, 5));
+        const N: u32 = 1_000_000;
+        let t = Instant::now();
+        for i in 0..N {
+            dout!(o, Subsys::Optracker, 20, "op {}:{} done in {} us", 1, i, 7);
+        }
+        let disabled = t.elapsed().as_nanos() as f64 / f64::from(N);
+        assert!(o.logs.is_empty(), "a disabled level writes nothing");
+        // the same call with the level enabled formats one line per call (and fills the bounded queue)
+        o.levels.set(Subsys::Optracker, Lvl::new(20, 20));
+        let t = Instant::now();
+        for i in 0..N / 10 {
+            dout!(o, Subsys::Optracker, 20, "op {}:{} done in {} us", 1, i, 7);
+        }
+        let enabled = t.elapsed().as_nanos() as f64 / f64::from(N / 10);
+        eprintln!(
+            "dout disabled {disabled:.2} ns/op, enabled {enabled:.2} ns/op ({N} calls each, black_box {})",
+            black_box(disabled)
+        );
+        assert!(
+            disabled < enabled,
+            "the disabled path ({disabled:.2} ns) must be cheaper than formatting ({enabled:.2} ns)"
+        );
+    }
+
+    /// A disabled subsystem level builds no text: the arguments are only evaluated when the level wants the message,
+    /// and a level between N and M is gathered without being written.
+    #[test]
+    fn a_disabled_subsystem_level_does_not_format() {
+        use crate::loglevel::{Level as Lvl, Subsys, dout};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static FORMATTED: AtomicU64 = AtomicU64::new(0);
+        fn bump() -> u64 {
+            FORMATTED.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+
+        let mut mc = Mc::new(1);
+        let o = &mut mc.osds[0];
+        o.logs.clear();
+        o.levels.set(Subsys::Ms, Lvl::new(0, 0));
+        dout!(o, Subsys::Ms, 10, "link {} quiet", bump());
+        assert_eq!(FORMATTED.load(Ordering::Relaxed), 0, "disabled: no format");
+        assert!(o.logs.is_empty());
+        o.levels.set(Subsys::Ms, Lvl::new(10, 20));
+        dout!(o, Subsys::Ms, 10, "link {} loud", bump());
+        assert_eq!(FORMATTED.load(Ordering::Relaxed), 1, "enabled: formatted");
         assert_eq!(o.logs.len(), 1);
+        assert!(!o.logs[0].ring_only);
+        o.levels.set(Subsys::Ms, Lvl::new(5, 20));
+        dout!(o, Subsys::Ms, 10, "link {} gathered", bump());
+        assert_eq!(FORMATTED.load(Ordering::Relaxed), 2, "gathered: formatted");
+        assert_eq!(o.logs.len(), 2);
+        assert!(o.logs[1].ring_only);
+    }
+
+    /// `debug_osd` 10 names every PG state change the 1 s tick observes (`pg <pgid> e<epoch> state <old> -> <new>`, the
+    /// peering state words, `unknown` for a PG seen the first time); the default `1/5` neither writes nor gathers it,
+    /// while the change itself is still recorded for `dump_pgstate_history`.
+    #[test]
+    fn pg_state_changes_are_named_at_debug_osd_10_only() {
+        use crate::loglevel::{Subsys, Want};
+
+        let mut mc = Mc::new(1);
+        let m = mc.map(10, 10);
+        mc.deliver(m);
+        let n = mc.osds[0].osdmap().unwrap().pool(1).unwrap().pg_num;
+        assert!(n >= 3, "three PGs of pool 1, got {n}");
+        let spg = |seed: u32| SpgT {
+            pgid: PgT::new(1, seed),
+            shard: denc::types::ShardId::NO_SHARD,
+        };
+        let state = |mc: &Mc, seed: u32| {
+            mc.osds[0]
+                .pg
+                .set
+                .pg(spg(seed))
+                .expect("pg exists")
+                .state_string()
+        };
+        // the level 10 state lines of pg 1.<seed>, in order
+        let lines = |mc: &Mc, seed: u32| -> Vec<String> {
+            mc.osds[0]
+                .logs
+                .iter()
+                .map(|l| l.text.clone())
+                .filter(|t| t.starts_with(&format!("pg 1.{seed} e10 state ")))
+                .collect()
+        };
+        mc.create_pgs(1, 0..1);
+        mc.run_for(Duration::from_secs(2));
+        mc.osds[0].pg_tick(); // the state history's baseline
+        // the default `debug_osd` 1/5: the next PG's state is recorded but neither written nor gathered
+        mc.osds[0].logs.clear();
+        assert_eq!(mc.osds[0].levels.want(Subsys::Osd, 10), Want::No);
+        mc.create_pgs(1, 1..2);
+        mc.run_for(Duration::from_secs(2));
+        mc.osds[0].pg_tick();
+        assert_eq!(
+            mc.osds[0].pg.state_hist[&spg(1)].back().unwrap().1,
+            state(&mc, 1)
+        );
+        assert!(lines(&mc, 1).is_empty(), "{:?}", mc.osds[0].logs);
+        // `debug_osd` 10/10: a PG seen for the first time is named `unknown -> <state>`, and every later line of it
+        // continues where the one before ended
+        mc.osds[0]
+            .conf
+            .set(crate::config::Level::Override, "debug_osd", "10/10")
+            .unwrap();
+        mc.osds[0].conf_changed();
+        assert_eq!(mc.osds[0].levels.want(Subsys::Osd, 10), Want::Write);
+        mc.osds[0].logs.clear();
+        mc.create_pgs(1, 2..3);
+        mc.run_for(Duration::from_secs(2));
+        mc.osds[0].pg_tick();
+        let named = lines(&mc, 2);
+        assert!(!named.is_empty(), "{:?}", mc.osds[0].logs);
+        let mut ended = String::from("unknown");
+        for l in &named {
+            let rest = l
+                .strip_prefix("pg 1.2 e10 state ")
+                .unwrap_or_else(|| panic!("{l}"));
+            let (old, new) = rest.split_once(" -> ").unwrap_or_else(|| panic!("{l}"));
+            assert_eq!(old, ended, "the lines chain: {named:?}");
+            ended = new.to_string();
+        }
+        assert_eq!(
+            ended,
+            state(&mc, 2),
+            "the last line ends in the current state"
+        );
+    }
+
+    /// The backfill / recovery words of `debug_osd` 10 come from the state bits alone: a bit that appears is `started`,
+    /// a bit that clears is `finished` (also for an aborted episode). The default `1/5` names none of them.
+    #[test]
+    fn backfill_and_recovery_lines_follow_the_state_bits() {
+        use crate::loglevel::{Subsys, Want};
+
+        let mut mc = Mc::new(1);
+        let spg = SpgT {
+            pgid: PgT::new(1, 0),
+            shard: denc::types::ShardId::NO_SHARD,
+        };
+        // the episode lines of pg 1.0, without the state line of the same change
+        let named = |mc: &Mc| -> Vec<String> {
+            mc.osds[0]
+                .logs
+                .iter()
+                .map(|l| l.text.clone())
+                .filter(|t| {
+                    t.starts_with("pg 1.0 e")
+                        && (t.contains("backfill ") || t.contains("recovery "))
+                })
+                .collect()
+        };
+        let e = mc.osds[0].epoch();
+        // the default `debug_osd` 1/5: neither written nor gathered
+        mc.osds[0].logs.clear();
+        assert_eq!(mc.osds[0].levels.want(Subsys::Osd, 10), Want::No);
+        mc.osds[0].pg_state_lines(spg, Some("active+backfilling"), "active+clean");
+        mc.osds[0].pg_state_lines(spg, Some("active+recovering"), "active+clean");
+        assert!(named(&mc).is_empty(), "{:?}", mc.osds[0].logs);
+        // `debug_osd` 10/10: both ends of both episodes
+        mc.osds[0]
+            .conf
+            .set(crate::config::Level::Override, "debug_osd", "10/10")
+            .unwrap();
+        mc.osds[0].conf_changed();
+        assert_eq!(mc.osds[0].levels.want(Subsys::Osd, 10), Want::Write);
+        let mut got = Vec::new();
+        for (old, new) in [
+            ("active+clean", "active+backfilling"),
+            ("active+backfilling", "active+clean"),
+            ("active+clean", "active+recovering"),
+            ("active+recovering", "active+clean"),
+        ] {
+            mc.osds[0].logs.clear();
+            mc.osds[0].pg_state_lines(spg, Some(old), new);
+            got.extend(named(&mc));
+        }
+        assert_eq!(
+            got,
+            [
+                format!("pg 1.0 e{e} backfill started"),
+                format!("pg 1.0 e{e} backfill finished"),
+                format!("pg 1.0 e{e} recovery started"),
+                format!("pg 1.0 e{e} recovery finished"),
+            ]
+        );
     }
 
     // ---------------------------------------------------------------- sampled op tracing (trace.rs)
@@ -6078,6 +9851,25 @@ fn peer_message_for_a_detached_pg_reaches_its_new_core() {
     // a peer still at epoch 10, its link on a core that routes by its old table
     let ty = peer_notify(&mut mc, other, spg, 10);
     assert!(mc.osds[src].pg.set.pg(spg).is_none(), "no second instance");
+    // Let the durable import and Release finish while delaying the ACK state handoff.
+    mc.delay = Some(|_, m| matches!(m, XMsg::MigHandoff { .. }));
+    deliver_delayed(&mut mc);
+    assert!(
+        mc.delayed.iter().any(|(_, d, m)| {
+            *d == dst && matches!(m, XMsg::MigHandoff { pgid, .. } if *pgid == spg.pgid)
+        }),
+        "the handoff is in flight"
+    );
+    assert!(mc.osds[dst].cl.mig.round.is_none(), "Release arrived");
+    assert!(
+        mc.osds[dst].pg.set.pg(spg).is_none(),
+        "adoption waits for handoff"
+    );
+    assert_eq!(
+        mc.osds[dst].pg.set.epoch(),
+        10,
+        "the map waits for adoption"
+    );
     mc.release_delayed();
     mc.run_for(Duration::from_secs(1));
     assert_eq!(pool4_cores(&mc).get(&seed), Some(&dst));
@@ -6190,7 +9982,10 @@ fn core_count_is_capped_at_the_mask_width() {
 #[test]
 fn active_line_is_logged_whatever_debug_osd_says() {
     let mut mc = Mc::new(1);
-    mc.osds[0].log_level = 0;
+    mc.osds[0].levels.set(
+        crate::loglevel::Subsys::Osd,
+        crate::loglevel::Level::new(0, 0),
+    );
     mc.up();
     assert_eq!(mc.osds[0].state, State::Active);
     assert!(
@@ -6588,7 +10383,6 @@ fn marked_cross_core_reply_without_live_attempt_is_suppressed() {
 
 #[test]
 fn forwarding_to_a_stalled_core_is_bounded_and_held_in_order() {
-    use crate::xcore::XOUT_MAX;
     let mut mc = Mc::new(2);
     mc.up();
     let link = mc.client(1);
@@ -6600,28 +10394,116 @@ fn forwarding_to_a_stalled_core_is_bounded_and_held_in_order() {
             mc.owner(1, op.pgid.pgid.seed) == 0
         })
         .unwrap();
-    let before = mc.osds[1].cl.out.len();
+    let before = mc.osds[1].cl.out.len_to(0);
     let t = mc.t;
-    let total = (XOUT_MAX + 50) as u64;
+    let lane = mc.osds[1].cl.xout_lane_max();
+    let total = (lane + 50) as u64;
     for tid in 0..total {
         let op = mc.op(1, &name, vec![OsdOp::read(0, 1)]);
         mc.osds[1].set_now(t);
         mc.osds[1].route_client_op(link, tid, op);
     }
-    assert!(mc.osds[1].cl.out.len() <= XOUT_MAX + before, "unbounded");
-    assert!(mc.osds[1].cl.xout_wait.len() >= 50, "overflow waits");
+    assert!(mc.osds[1].cl.out.len_to(0) <= lane + before, "unbounded");
+    assert!(mc.osds[1].cl.xout_wait[0].len() >= 50, "overflow waits");
     assert!(
         mc.replies(1, link).is_empty(),
         "no reply (no EAGAIN) while it waits"
     );
-    // new input of the link is held behind the waiting ops (arrival order)
+    // new input for the same destination is held behind the waiting ops (arrival order)
     let late = mc.op(1, &name, vec![OsdOp::read(0, 1)]);
     mc.osds[1].admit_client_op(link, total, late, 0);
     assert_eq!(mc.osds[1].cl.pending_count, 1);
+    assert_eq!(
+        mc.osds[1].links.get(&link).unwrap().held.1,
+        crate::utilization::HoldWhy::Xout(0),
+        "the hold names the full destination"
+    );
     mc.settle();
-    assert!(mc.osds[1].cl.xout_wait.is_empty());
+    assert!(mc.osds[1].cl.xout_wait[0].is_empty());
     let r = mc.replies(1, link);
     assert_eq!(r.len() as u64, total + 1, "every op answered");
+    assert!(r.iter().all(|(_, r)| r.result != -11), "no EAGAIN");
+    assert!(r.windows(2).all(|w| w[0].0 < w[1].0), "in order");
+}
+
+/// OSD-15: the cross-core bound applies per destination lane, so a core that stops draining its inbox only holds the
+/// input bound for it. Core 0 keeps serving its own PGs and a healthy worker's while the lane to the frozen core is full,
+/// and the input bound for the frozen core resumes and completes once it drains again.
+#[test]
+fn xout_full_lane_does_not_hold_other_cores() {
+    use crate::utilization::HoldWhy;
+    let frozen = 1;
+    let mut mc = Mc::new(3);
+    mc.up();
+    let link_b = mc.client(0);
+    let link_ok = mc.client(0);
+    // one object per destination: this core (0), the frozen worker (1), the healthy worker (2)
+    let mut names = [None, None, None];
+    for i in 0.. {
+        let name = format!("o{i}");
+        let op = mc.op(1, &name, vec![OsdOp::read(0, 1)]);
+        let owner = mc.owner(1, op.pgid.pgid.seed);
+        if names[owner].is_none() {
+            names[owner] = Some(name);
+        }
+        if names.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    let [Some(local), Some(stuck), Some(healthy)] = names else {
+        unreachable!()
+    };
+    // the frozen core never drains: its lane fills to the bound and stops there
+    let lane = mc.osds[0].cl.xout_lane_max();
+    let t = mc.t;
+    let before = mc.osds[0].cl.out.len_to(frozen);
+    for tid in 0..lane as u64 {
+        let op = mc.op(1, &stuck, vec![OsdOp::read(0, 1)]);
+        mc.osds[0].set_now(t);
+        mc.osds[0].route_client_op(link_b, tid, op);
+    }
+    assert_eq!(
+        mc.osds[0].cl.out.len_to(frozen),
+        before + lane,
+        "the lane to the frozen core is full"
+    );
+    // an op routed while the lane is full waits for that destination only
+    let op = mc.op(1, &stuck, vec![OsdOp::read(0, 1)]);
+    mc.osds[0].route_client_op(link_b, lane as u64, op);
+    assert_eq!(mc.osds[0].cl.xout_wait[frozen].len(), 1, "waits for it");
+    // client input bound for the frozen core is held, and the hold names the destination
+    let op = mc.op(1, &stuck, vec![OsdOp::read(0, 1)]);
+    let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+    mc.osds[0].on_unknown_message(link_b, lane as u64 + 1, ty, ver, &segs);
+    assert_eq!(mc.osds[0].cl.pending_count, 1, "held, not answered");
+    assert_eq!(
+        mc.osds[0].links.get(&link_b).unwrap().held.1,
+        HoldWhy::Xout(frozen)
+    );
+    // other destinations are unaffected: this core's own PGs and the healthy worker's answer while core 1 is frozen
+    for (tid, name) in [(1u64, &local), (2, &healthy)] {
+        let op = mc.op(1, name, vec![OsdOp::read(0, 1)]);
+        let t = mc.t;
+        mc.osds[0].set_now(t);
+        mc.osds[0].admit_client_op(link_ok, tid, op, 0);
+        assert_eq!(
+            mc.osds[0].cl.pending_count, 1,
+            "only the input for the full destination is held"
+        );
+        mc.settle_but(Some(frozen));
+        let r = mc.replies(0, link_ok);
+        assert_eq!(r.len(), 1, "answered while the other lane is full");
+        assert_ne!(r[0].1.result, -11, "served, not EAGAIN");
+    }
+    assert!(mc.osds[0].cl.out.len_to(frozen) <= before + lane, "bounded");
+    assert_eq!(mc.osds[0].cl.pending_count, 1, "still held for core 1");
+    assert_eq!(mc.osds[0].cl.xout_wait[frozen].len(), 1);
+    // core 1 drains again: the waiting and the held op complete, in order
+    mc.settle();
+    assert_eq!(mc.osds[0].cl.pending_count, 0, "the held input resumed");
+    assert!(mc.osds[0].cl.xout_wait[frozen].is_empty());
+    let r = mc.replies(0, link_b);
+    assert_eq!(r.len(), lane + 2, "every op for core 1 answered");
     assert!(r.iter().all(|(_, r)| r.result != -11), "no EAGAIN");
     assert!(r.windows(2).all(|w| w[0].0 < w[1].0), "in order");
 }
@@ -6646,7 +10528,8 @@ fn cold_read_is_not_parked_until_the_next_tick() {
         assert_eq!(r[0].1.result, 0);
     }
     for o in &mut mc.osds {
-        o.pg.store.with_store(|s| s.checkpoint().unwrap()); // restart then loads pages lazily
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap()); // restart then loads pages lazily
     }
     mc.restart(); // cold page cache
     let m = mc.map(12, 12);
@@ -6685,7 +10568,8 @@ fn a_burst_of_cold_reads_is_woken_by_page_tokens() {
         assert_eq!(r[0].1.result, 0, "fill {i}");
     }
     for o in &mut mc.osds {
-        o.pg.store.with_store(|s| s.checkpoint().unwrap());
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
     }
     mc.restart(); // cold page cache
     let m = mc.map(12, 12);
@@ -6726,6 +10610,142 @@ fn a_burst_of_cold_reads_is_woken_by_page_tokens() {
     );
 }
 
+/// GitHub #2: a full active gate queues BLOCK in the outer pg_run, while
+/// pg_exec's post pass can release it from a nested pg_run. Check the actual
+/// transport queue, including a client link owned by a different core.
+#[test]
+fn gate_overflow_sends_block_before_its_nested_unblock() {
+    use opwire::consts::backoff as bo;
+    for link_core in [0, 1] {
+        let mut mc = Mc::new(2);
+        mc.up();
+        let name = (0..)
+            .map(|i| format!("overflow{i}"))
+            .find(|n| mc.owner(1, mc.op(1, n, vec![OsdOp::stat()]).pgid.pgid.seed) == 0)
+            .unwrap();
+        let cl = mc.client(link_core);
+        let create = mc.op(1, &name, vec![OsdOp::writefull(vec![9; 8])]);
+        assert_eq!(mc.call(link_core, cl, 1, create)[0].1.result, 0);
+        let op = mc.op(1, &name, vec![OsdOp::read(0, 8)]);
+        let spg = op.pgid;
+        let shard = mc.osds[0].input_shard(spg.pgid) as u32;
+        mc.osds[0].pg.store.deny_admission_shard.set(Some(shard));
+        for tid in 2..4098 {
+            mc.osds[0].pg_client_primary(cl, tid, Box::new(op.clone()));
+        }
+        // A resend at a full gate must coalesce before overflow/backoff handling.
+        let mut duplicate = op.clone();
+        duplicate.retry_attempt = 5;
+        mc.osds[0].pg_client_primary(cl, 2, Box::new(duplicate));
+        assert_eq!(mc.osds[0].pg.eng[&spg].parked_len(), 4096);
+        assert!(mc.osds[0].pg.eng[&spg].quiet_without_wake());
+        assert!(!mc.osds[0].pg.eng_sticky.contains(&spg));
+        assert_eq!(mc.osds[0].pg.eng[&spg].c.backoffs, 0);
+        // Admission returns between events; the gate is still full when the next
+        // request enters. Its pg_exec post pass now releases the new backoff.
+        mc.osds[0].pg.store.deny_admission_shard.set(None);
+        mc.osds[0].pg_client_primary(cl, 4098, Box::new(op.clone()));
+        mc.settle();
+        let backoffs: Vec<_> = mc.osds[link_core]
+            .t
+            .out
+            .iter()
+            .filter(|f| f.0 == cl)
+            .filter_map(
+                |(_, _, (ty, ver, _), segs)| match opwire::decode_client(*ty, *ver, segs) {
+                    Ok(ClientMsg::Backoff(b)) => Some(b),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(backoffs.len(), 2, "link core {link_core}: {backoffs:?}");
+        assert_eq!(
+            backoffs.iter().map(|b| b.op).collect::<Vec<_>>(),
+            vec![bo::BLOCK, bo::UNBLOCK],
+            "link core {link_core}: backoff wire order"
+        );
+        assert_eq!(backoffs[0].id, backoffs[1].id);
+        assert_eq!(backoffs[0].begin, backoffs[1].begin);
+        assert_eq!(backoffs[0].end, backoffs[1].end);
+        // Late ACK consumes Deleting. The overflowed op can then be resent and
+        // answered, with no lingering backoff covering its session.
+        let ack = opwire::MOSDBackoff {
+            op: bo::ACK_BLOCK,
+            ..backoffs[0].clone()
+        };
+        mc.osds[0].pg_backoff_ack(cl, ack);
+        mc.settle();
+        let replies = mc.replies(link_core, cl);
+        assert_eq!(replies.len(), 4096);
+        assert!(replies.iter().all(|(_, r)| r.result == 0));
+        assert_eq!(
+            replies
+                .iter()
+                .find(|(tid, _)| *tid == 2)
+                .unwrap()
+                .1
+                .retry_attempt,
+            5
+        );
+        let reply = mc.call(link_core, cl, 4098, op);
+        assert_eq!(reply.len(), 1);
+        assert_eq!(reply[0].1.result, 0);
+        assert_eq!(mc.osds[0].pg.eng[&spg].parked_len(), 0);
+        assert!(
+            !mc.osds[0].pg.eng[&spg]
+                .dump_state()
+                .contains("backoffs_live=true")
+        );
+    }
+}
+
+/// A retained sweep must leave the host's sticky/pending scheduling while admission is closed.
+#[test]
+fn gate_continuation_sleeps_until_admission_wakes_the_host() {
+    use peering::wake::WakeSet;
+    let mut mc = Mc::new(1);
+    mc.up();
+    let cl = mc.client(0);
+    let create = mc.op(1, "admission-resume", vec![OsdOp::writefull(vec![9; 8])]);
+    assert_eq!(mc.call(0, cl, 1, create)[0].1.result, 0);
+    let op = mc.op(1, "admission-resume", vec![OsdOp::read(0, 8)]);
+    let spg = op.pgid;
+    let shard = mc.osds[0].input_shard(spg.pgid) as u32;
+    mc.osds[0].pg.store.deny_admission_shard.set(Some(shard));
+    for tid in 2..1002 {
+        mc.osds[0].pg_client_primary(cl, tid, Box::new(op.clone()));
+    }
+    mc.osds[0].pg.store.deny_admission_shard.set(None);
+    mc.osds[0].pg_run(spg, |e, env| e.retry_woken(env, &WakeSet::ALL));
+    assert!(mc.osds[0].pg.eng[&spg].runs_again());
+    mc.osds[0].pg.store.deny_admission_shard.set(Some(shard));
+    mc.osds[0].pg.share.pending = false;
+    mc.osds[0].pg_run(spg, |e, env| e.retry_woken(env, &WakeSet::NONE));
+    assert!(!mc.osds[0].pg.share.pending);
+    assert!(!mc.osds[0].pg.eng_sticky.contains(&spg));
+    let visits = mc.osds[0].pg.eng[&spg].c.gate_visit_steps;
+    for _ in 0..10 {
+        mc.osds[0].pg_post();
+    }
+    assert_eq!(mc.osds[0].pg.eng[&spg].c.gate_visit_steps, visits);
+    mc.osds[0].pg.store.deny_admission_shard.set(None);
+    mc.osds[0].pg.wake.push(999); // FIFO/admission wake, not any old read token
+    mc.osds[0].pg_post();
+    mc.settle();
+    let mut replies = mc.replies(0, cl);
+    replies.sort_by_key(|(tid, _)| *tid);
+    assert_eq!(
+        replies.iter().map(|(tid, _)| *tid).collect::<Vec<_>>(),
+        (2..1002).collect::<Vec<_>>()
+    );
+    assert!(
+        replies
+            .iter()
+            .all(|(_, r)| r.result == 0 && r.ops[0].outdata == vec![9; 8])
+    );
+    assert!(!mc.osds[0].pg.eng[&spg].has_parked());
+}
+
 /// Wake sources of parked ops without any other op arriving: reads gated only on store page loads are no sticky PG
 /// (visited only when the store woke); a PG pass with an empty wake and no state change leaves them alone, and the
 /// next store wake alone answers them.
@@ -6745,7 +10765,8 @@ fn cold_parked_reads_are_woken_by_the_store_wake_alone_and_not_swept_by_other_pa
         assert_eq!(r[0].1.result, 0, "fill {i}");
     }
     for o in &mut mc.osds {
-        o.pg.store.with_store(|s| s.checkpoint().unwrap());
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
     }
     mc.restart();
     let m = mc.map(12, 12);
@@ -6791,12 +10812,147 @@ fn cold_parked_reads_are_woken_by_the_store_wake_alone_and_not_swept_by_other_pa
     assert!(mc.osds[0].pg.eng_parked.is_empty());
 }
 
+/// OSD-4 (lost store wake-up): a read gated on a prefetch run of its cold data (tree pages warm, data not cached) is run
+/// by the store wake of that run's completion alone. The loop below moves only store completions and simulated device
+/// time, never a timer: no `pg_tick` (whose lost-wake check would run it, counted in `lost_wake`) can release it.
+#[test]
+fn a_prefetch_gated_read_runs_on_its_store_wake_without_pg_tick() {
+    let mut mc = Mc::new(1);
+    mc.up();
+    write_read_all(&mut mc, 1, "obj", 8, 1);
+    let c = mc.client(0);
+    let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+    let op = mc.op(1, "big", vec![OsdOp::writefull(data.clone())]);
+    assert_eq!(mc.call(0, c, 100, op)[0].1.result, 0);
+    for o in &mut mc.osds {
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
+    }
+    mc.restart(); // cold page and data caches
+    let m = mc.map(12, 12);
+    mc.deliver(m);
+    mc.run_for(Duration::from_secs(3));
+    let c = mc.client(0);
+    // tree pages and object state in: only the data is cold
+    let op = mc.op(1, "big", vec![OsdOp::stat()]);
+    assert_eq!(mc.call(0, c, 200, op)[0].1.result, 0);
+    let pf0 = store::dbg::PF_SUBMIT.load(std::sync::atomic::Ordering::Relaxed);
+    let op = mc.op(1, "big", vec![OsdOp::read(0, data.len() as u64)]);
+    let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+    let t = mc.t;
+    mc.osds[0].set_now(t);
+    mc.osds[0].on_unknown_message(c, 300, ty, ver, &segs);
+    assert!(
+        !mc.osds[0].pg.eng_parked.is_empty(),
+        "the cold read must park at the gate"
+    );
+    assert!(
+        store::dbg::PF_SUBMIT.load(std::sync::atomic::Ordering::Relaxed) > pf0,
+        "the gate probe must have submitted a prefetch run"
+    );
+    let lost0 = mc.osds[0].perf.op.lost_wake;
+    let mut got = Vec::new();
+    for _ in 0..2000 {
+        let t = mc.t;
+        let moved = mc.osds[0].poll_store(t);
+        got.extend(mc.replies(0, c));
+        if !got.is_empty() {
+            break;
+        }
+        if !moved {
+            mc.t += Duration::from_millis(1);
+            mc.osds[0].pg.store.with_store(|s| s.idle());
+        }
+    }
+    assert_eq!(got.len(), 1, "the store wake alone must answer the read");
+    assert_eq!(got[0].1.result, 0);
+    assert_eq!(got[0].1.ops[0].outdata, data);
+    assert!(mc.osds[0].pg.eng_parked.is_empty());
+    assert_eq!(
+        mc.osds[0].perf.op.lost_wake, lost0,
+        "no lost-wake check ran"
+    );
+}
+
+/// The leaf completion must release the refused lookup even when lazy free
+/// starts a read in the same poll and will finish without a gate wake.
+#[test]
+fn cold_omap_lookup_replies_while_a_detached_subtree_read_is_pending() {
+    let mut mc = Mc::new(1);
+    mc.up();
+    let client = mc.client(0);
+    let key = |i: u32| format!("{i:08}/{:x<96}", "").into_bytes();
+    let value = vec![7u8; 512];
+    let kv = (0..256).map(|i| (key(i), value.clone())).collect();
+    let write = mc.op(1, "cold-omap", vec![OsdOp::omap_set_vals(&kv)]);
+    let spg = write.pgid;
+    let shard = mc.osds[0]
+        .pg
+        .store
+        .with_store(|s| s.shard_of(&storeadapt::pg_coll(spg)));
+    mc.osds[0].pg.store.with_store(|s| {
+        s.shards[shard].omap_runs = false;
+        s.shards[shard].val_comp_min = 0;
+    });
+    assert_eq!(mc.call(0, client, 1, write)[0].1.result, 0);
+    mc.osds[0].pg.store.with_store(|s| {
+        s.checkpoint(&store::Mounting::for_tests()).unwrap();
+        s.drop_caches();
+    });
+    // Warm the object metadata and leave the last OMAP leaf cold.
+    mc.osds[0].pg.eng.get_mut(&spg).unwrap().drop_obj_cache();
+    let stat = mc.op(1, "cold-omap", vec![OsdOp::stat()]);
+    assert_eq!(mc.call(0, client, 2, stat)[0].1.result, 0);
+    let key = key(255);
+    let mut get = OsdOp::omap_rm_keys(&BTreeSet::from([key.clone()]));
+    get.op = opwire::consts::op::OMAP_GET_VALS_BY_KEYS;
+    let (ty, ver, _, segs) = ClientMsg::Op(mc.op(1, "cold-omap", vec![get]))
+        .encode(u64::MAX)
+        .unwrap();
+    let osd = &mut mc.osds[0];
+    let refused = osd.pg.eng[&spg].c.parked_scan;
+    let lost = osd.perf.op.lost_wake;
+    osd.pg.store.with_store(|s| s.take_rm_progress());
+    osd.set_now(mc.t);
+    osd.on_unknown_message(client, 3, ty, ver, &segs);
+    assert_eq!(osd.pg.eng[&spg].c.parked_scan, refused + 1);
+    assert_eq!(osd.pg.eng[&spg].parked_len(), 1);
+    osd.pg.store.with_store(|s| {
+        let sh = &mut s.shards[shard].sh;
+        assert_eq!(sh.page_reads_inflight(), 1);
+        // Seed one detached read for the poll that reaps the OMAP leaf.
+        // Block zero is outside the tree, so the drain drops this damaged entry.
+        sh.state_mut().tree.set_lazy(
+            true,
+            vec![store::tree::Dead {
+                addr: 0,
+                crc: 0,
+                level: 1,
+            }],
+        );
+        s.idle();
+    });
+    assert!(osd.poll_store(mc.t));
+    osd.pg.store.with_store(|s| {
+        let sh = &s.shards[shard].sh;
+        assert_eq!(sh.state().tree.dead_len(), 1);
+        assert_eq!(sh.page_reads_inflight(), 1);
+    });
+    let replies = mc.replies(0, client);
+    assert_eq!(replies.len(), 1, "the leaf completion alone must answer");
+    assert!(!mc.osds[0].pg.eng_parked.contains(&spg));
+    assert_eq!(mc.osds[0].perf.op.lost_wake, lost);
+    assert_eq!((replies[0].0, replies[0].1.result), (3, 0));
+    let got: BTreeMap<Vec<u8>, Vec<u8>> = denc::from_slice(&replies[0].1.ops[0].outdata).unwrap();
+    assert_eq!(got, BTreeMap::from([(key, value)]));
+}
+
 /// Cost per op of a warm PG while many OTHER PGs have ops parked on cold store loads (efficiency review #28): the
 /// parked PGs wait for store wakes only, so an op on the hot PG must not pay for them. Prints wall ns per `stat` op with
 /// 0 and with every other PG parked; the second must not grow with the number of parked PGs.
 /// `N=20000 ROUNDS=5 cargo test --release -p osd --lib perf_parked_walk -- --ignored --nocapture`
 #[test]
-#[ignore]
+#[ignore = "T4: cost per op of a warm PG while other PGs wait on cold store loads"]
 fn perf_parked_walk() {
     let env = |k: &str, d: usize| -> usize {
         std::env::var(k)
@@ -6829,7 +10985,8 @@ fn perf_parked_walk() {
         }
     }
     for o in &mut mc.osds {
-        o.pg.store.with_store(|s| s.checkpoint().unwrap());
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
     }
     let map = mc.osds[0].osdmap().unwrap().clone();
     let pg_of = |n: &str| {
@@ -6900,7 +11057,7 @@ fn perf_parked_walk() {
 /// the gate probes the wakes cost.
 /// `FILL=6000 N=512 ROUNDS=5 cargo test --release -p osd --lib perf_cold_burst -- --ignored --nocapture`
 #[test]
-#[ignore]
+#[ignore = "T4: cost of a burst of cold reads through the store"]
 fn perf_cold_burst() {
     let env = |k: &str, d: usize| -> usize {
         std::env::var(k)
@@ -6934,7 +11091,8 @@ fn perf_cold_burst() {
         assert_eq!(r[0].1.result, 0, "fill {i}");
     }
     for o in &mut mc.osds {
-        o.pg.store.with_store(|s| s.checkpoint().unwrap());
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
     }
     let (mut ns, mut probes, mut skips, mut alls) = (Vec::new(), 0u64, 0u64, 0u64);
     let mut lost = 0;
@@ -6946,7 +11104,6 @@ fn perf_cold_burst() {
         let m = mc.map(12 + round as u32, 12 + round as u32);
         mc.deliver(m);
         mc.run_for(Duration::from_secs(3));
-        mc.osds[0].pg.wake_diag = true;
         let c = mc.client(0);
         let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ round as u64;
         let mut msgs = Vec::new();
@@ -6988,7 +11145,7 @@ fn perf_cold_burst() {
         lost += mc.osds[0]
             .logs
             .iter()
-            .filter(|l| l.contains("wake diag"))
+            .filter(|l| l.contains("lost store wake-up"))
             .count();
         if got != n {
             for e in mc.osds[0].pg.eng.values() {
@@ -7094,6 +11251,182 @@ fn peer_frames_survive_a_link_core_with_an_older_map() {
     }
 }
 
+/// Connection race: the peer's dial won and is accepted on the link core. PG frames to that peer go over the accepted link
+/// instead of a second dial (a second dial on the same session resumes a session the peer no longer has: RESET, queue lost).
+#[test]
+fn peer_frames_use_an_accepted_link_of_the_same_incarnation_instead_of_dialing() {
+    let mut p = Pair::new(2, 2);
+    let m = p.map(10, [10, 10]);
+    p.a.deliver(m.clone());
+    p.b.deliver(m.clone());
+    p.a.settle();
+    // osd.1's connection into osd.0 on osd.0's link core for osd.1
+    let core = p.a.osds[0].cl.spec.peer_core(1);
+    let t = p.a.t;
+    let ip = [10, 1, 0, 5];
+    let l = p.a.osds[core].on_accept(Listener::Cluster, crate::osd::sock4(ip, 41000), t);
+    let addrs = m.cluster_addrs[1].clone();
+    // Main finds the session's registered carrier, including before Connected is delivered to the OSD.
+    // Establish the messenger session rather than assigning only the application peer metadata.
+    let o = &mut p.a.osds[core];
+    let cluster = &o.msgr[crate::osd::MsgrId::Cluster as usize];
+    let mut server = msgr2::Connection::server(
+        l,
+        cluster.cfg.clone(),
+        cluster.table.clone(),
+        Box::new(msgr2::auth::AuthNoneServer::default()),
+        addrs.0[0],
+        t,
+    );
+    let mut client = msgr2::Connection::client(
+        999_001,
+        msgr2::Config::new(EntityName::osd(1), addrs, cluster.cfg.policies.clone()),
+        msgr2::SessionTable::new(71),
+        Box::new(msgr2::auth::AuthNoneClient {
+            name: EntityName::osd(1),
+            global_id: 0,
+        }),
+        EntityName::OSD,
+        o.cluster_addrs.clone(),
+        o.cluster_addrs.0[0],
+    );
+    client.on_connected(t);
+    let mut ready = false;
+    for _ in 0..32 {
+        let bytes = client.poll_output();
+        if !bytes.is_empty() {
+            server.on_bytes(&bytes, t);
+        }
+        let bytes = server.poll_output();
+        if !bytes.is_empty() {
+            client.on_bytes(&bytes, t);
+        }
+        while let Some(event) = server.poll_event() {
+            ready |= matches!(event, msgr2::Event::Connected(_));
+        }
+        while client.poll_event().is_some() {}
+    }
+    assert!(ready, "accepted peer handshake reached READY");
+    o.links.get_mut(&l).unwrap().conn = server;
+    p.create_pool_pgs(1);
+    let o = &p.a.osds[core];
+    assert!(
+        !o.links
+            .values()
+            .any(|l| l.purpose == crate::osd::Purpose::Peer(1)),
+        "no second dial to osd.1"
+    );
+    assert!(
+        o.pg.c
+            .link_events
+            .get("tx_on_carrier")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "frames went out on the accepted link"
+    );
+}
+
+/// OQ 145 (spec osd-lifecycle 5.4 -> 3.9): a PING from an up OSD whose `map_epoch` lags ours earns it the incremental
+/// maps it lacks, over our cluster link to it (owned by `peer_core(osd)`, the control core forwards), once per epoch.
+/// A peer at our epoch gets nothing; a repeated ping does not resend.
+#[test]
+fn a_lagging_peers_ping_earns_it_the_missing_incrementals_once() {
+    use messages::{MOSDPing, Message};
+    const E: u32 = 15;
+    let mut p = Pair::new(2, 2);
+    let m = p.map(10, [10, 10]);
+    p.deliver(m);
+    p.create_pool_pgs(1);
+    p.run_for(Duration::from_secs(1));
+    let core = p.a.osds[0].cl.spec.peer_core(1);
+    assert_ne!(
+        core, 0,
+        "the link core is not the control core: the share is forwarded"
+    );
+    // epochs 11..=E arrive with their incrementals (opaque blobs: the share only forwards them)
+    for e in 11..=E {
+        let mut m = p.map(e, [10, 10]);
+        m.epoch = e;
+        let msg = MOSDMap {
+            fsid: p.a.fsid,
+            incremental_maps: BTreeMap::from([(e, vec![e as u8])]),
+            maps: BTreeMap::new(),
+            cluster_osdmap_trim_lower_bound: 1,
+            newest_map: e,
+        };
+        p.a.epoch = e;
+        for o in p.a.osds.iter_mut() {
+            o.mc.set_osdmap(m.clone());
+            o.on_osdmap_event(Arc::new(m.clone()), msg.clone());
+        }
+        p.a.settle();
+    }
+    let lk = p.a.osds[core]
+        .pg
+        .peers
+        .get(&1)
+        .expect("a cluster link to osd.1")
+        .link;
+    p.a.osds[core].links.get_mut(&lk).unwrap().peer = Some(peer_info(
+        EntityName::osd(1),
+        p.b.osds[0].cluster_addrs.clone(),
+        true,
+    ));
+    assert_eq!(p.a.osds[0].state, State::Active);
+    let t = p.a.t;
+    let ip = [10, 1, 0, 9];
+    let hb = p.a.osds[0].on_accept(Listener::HbBack, crate::osd::sock4(ip, 42000), t);
+    p.a.osds[0].links.get_mut(&hb).unwrap().peer =
+        Some(peer_info(EntityName::osd(1), addr(ip, 42000, 1), true));
+    let fsid = p.a.fsid;
+    let ping = |epoch: u32| MOSDPing {
+        fsid,
+        map_epoch: epoch,
+        op: MOSDPing::PING,
+        ping_stamp: denc::types::UTime::new(1, 0),
+        pad_len: 0,
+        up_from: 10,
+        mono_ping_stamp: messages::span_from_nanos(1),
+        mono_send_stamp: messages::span_from_nanos(1),
+        delta_ub: None,
+    };
+    let shared = |p: &mut Pair| -> Vec<Vec<u32>> {
+        p.a.settle();
+        let mut out = Vec::new();
+        for f in std::mem::take(&mut p.a.osds[core].t.out) {
+            if f.0 == lk && f.2.0 == <MOSDMap as Message>::MSG_TYPE {
+                let m = <MOSDMap as Message>::decode(f.2.1, &f.3.front, &[], &[]).unwrap();
+                assert_eq!(m.newest_map, E);
+                out.push(m.incremental_maps.keys().copied().collect());
+            }
+        }
+        out
+    };
+    let _ = shared(&mut p);
+    // at our epoch: nothing
+    p.a.osds[0].on_ping(hb, ping(E));
+    assert!(shared(&mut p).is_empty(), "a current peer gets no maps");
+    // E-5: incrementals E-4..=E, exactly one message
+    p.a.osds[0].on_ping(hb, ping(E - 5));
+    assert_eq!(shared(&mut p), vec![(E - 4..=E).collect::<Vec<u32>>()]);
+    // the same ping again, and one at an epoch the share already covered: nothing
+    p.a.osds[0].on_ping(hb, ping(E - 5));
+    p.a.osds[0].on_ping(hb, ping(E - 2));
+    assert!(
+        shared(&mut p).is_empty(),
+        "shared once per epoch, not per ping"
+    );
+    // no authenticated cluster link: nothing is sent and nothing is dialled for it
+    p.a.osds[core].links.get_mut(&lk).unwrap().peer = None;
+    p.a.osds[core].pg.proj.remove(&lk);
+    p.a.osds[0].on_ping(hb, ping(E - 5));
+    assert!(
+        shared(&mut p).is_empty(),
+        "an unauthenticated link carries no maps"
+    );
+}
+
 /// A client without the newest-encoding feature (older release) is never sent the stored map blobs: its decoder aborts on them
 /// (rados 19.2.6 vs Ceph main crashed on a pg_num change); it follows the mon's map stream.
 #[test]
@@ -7129,7 +11462,7 @@ fn an_older_client_gets_no_stored_map_blobs() {
 /// CPU cost of a 4 KiB client read through the whole op path (decode, PG gate, opexec, store on the simulated
 /// device, reply encode). Virtual device time: wall time here is pure CPU. `--ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "T4: CPU cost of a 4 KiB client read through the whole op path"]
 fn bench_read_4k_op_path() {
     // a fresh OSD per round (the harness stops answering after ~2000 ops of virtual time); NV_BENCH_ROUNDS for profiling
     let rounds: usize = std::env::var("NV_BENCH_ROUNDS")
@@ -7272,7 +11605,7 @@ fn crash_between_map_blobs_and_superblock_loses_nothing() {
         o.store
             .as_mut()
             .unwrap()
-            .commit_maps(&blobs[..cut], &sb)
+            .commit_maps(&store::Mounting::for_tests(), &blobs[..cut], &sb)
             .unwrap();
         mc.restart();
         assert_eq!(mc.osds[0].epoch(), 11, "cut {cut}");
@@ -7289,6 +11622,109 @@ fn crash_between_map_blobs_and_superblock_loses_nothing() {
     assert_eq!(epochs, vec![10, 11, 12, 13]);
     mc.restart();
     assert_eq!(mc.pgs(), before);
+}
+
+/// A shard FIFO head that stays parked until the flag is set (the store waits for a pool grant, WAL or window room),
+/// then finishes as a no-op.
+struct Gate(Rc<std::cell::Cell<bool>>);
+impl store::obj::QueueBuilder<SimDev, SimClock> for Gate {
+    fn build(
+        &mut self,
+        _: &mut Store<SimDev, SimClock>,
+    ) -> store::obj::Result<Option<store::obj::OTxn<'_>>> {
+        if self.0.get() {
+            Ok(None)
+        } else {
+            Err(store::obj::ObjError::WouldBlock)
+        }
+    }
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// Park the meta collection's shard (core 0) behind a closed [`Gate`]; set the returned flag to let it go on.
+fn park_meta(mc: &Mc) -> Rc<std::cell::Cell<bool>> {
+    let open = Rc::new(std::cell::Cell::new(false));
+    mc.osds[0].pg.store.with_store(|st| {
+        st.queue_builder(
+            &[denc::types::CollT::Meta],
+            u64::MAX,
+            Box::new(Gate(open.clone())),
+            false,
+        )
+        .unwrap();
+    });
+    open
+}
+
+/// adr 0756 step 5: a map commit behind a parked shard-0 head leaves core 0 serving (a command scattered over both
+/// cores is answered); the map is neither acted on nor published nor reported as stored, a later map waits behind it
+/// in order. Once the head moves the maps are persisted, then acted on, and survive a restart.
+#[test]
+fn a_map_commit_behind_a_parked_meta_shard_keeps_core_0_serving() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    let e0 = mc.osds[0].epoch();
+    let open = park_meta(&mc);
+    mc.deliver(mc.map(e0 + 1, 10));
+    let epochs = |mc: &Mc| (mc.osds[0].epoch(), mc.osds[1].epoch());
+    assert_eq!(epochs(&mc), (e0, e0), "acted on before durable");
+    assert_eq!(mc.osds[0].superblock().current_epoch, e0);
+    let (r, d) = tellx::ask(
+        &mut mc,
+        serde_json::json!({"prefix": "dump_blocked_ops_count"}),
+    );
+    assert_eq!(r, 0, "{d}");
+    mc.deliver(mc.map(e0 + 2, 10));
+    assert_eq!(epochs(&mc), (e0, e0), "the later map waits in order");
+    open.set(true);
+    // the head is tried again once its shard moved (as after the grant it waited for): a device read on it
+    let _ = mc.osds[0].pg.store.with_store(|s| s.drop_caches());
+    assert!(mc.osds[0].store.as_ref().unwrap().load_superblock().is_ok());
+    mc.settle();
+    assert_eq!(epochs(&mc), (e0 + 2, e0 + 2));
+    assert_eq!(mc.osds[0].superblock().current_epoch, e0 + 2);
+    mc.restart();
+    assert_eq!(mc.osds[0].epoch(), e0 + 2, "persisted");
+}
+
+/// adr 0756 step 5: a map rebuild on a cold meta store (caches dropped) is a form R load: the first run is refused
+/// with its reads submitted, the parked load completes once the store moved, with the maps the blocking rebuild finds.
+/// A cold share read misses at once (no wait) and hits once its load is in.
+#[test]
+fn a_cold_map_load_waits_and_completes() {
+    use crate::meta::MapKind;
+    let mut mc = Mc::new(1);
+    mc.up();
+    let e0 = mc.osds[0].epoch();
+    for e in e0 + 1..=e0 + 5 {
+        mc.deliver(mc.map(e, 10));
+    }
+    let want: Vec<u32> = mc.osds[0]
+        .pg_load_maps(e0, e0 + 5)
+        .iter()
+        .map(|m| m.epoch)
+        .collect();
+    assert_eq!(want, (e0..=e0 + 5).collect::<Vec<_>>());
+    let _ = mc.osds[0].pg.store.with_store(|s| s.drop_caches());
+    let Err(l) = mc.osds[0].map_load_try(e0, e0 + 5, false) else {
+        panic!("a cold load is refused, not waited for");
+    };
+    let got = Rc::new(RefCell::new(None));
+    let g = got.clone();
+    mc.osds[0].map_load_park(l, move |_, maps| {
+        *g.borrow_mut() = Some(maps.iter().map(|m| m.epoch).collect::<Vec<u32>>());
+    });
+    mc.settle();
+    assert_eq!(got.borrow().as_ref(), Some(&want));
+    let _ = mc.osds[0].pg.store.with_store(|s| s.drop_caches());
+    assert!(
+        mc.osds[0].meta_map(e0 + 3, MapKind::Full).is_none(),
+        "cold: a miss now"
+    );
+    mc.settle();
+    assert!(mc.osds[0].meta_map(e0 + 3, MapKind::Full).is_some());
 }
 
 /// A PG the mon told us to create (and that went active, i.e. was reported) must survive a crash right after.
@@ -7549,6 +11985,32 @@ fn waiting_ops_are_visible_as_slow_and_die_with_their_connection() {
     assert_eq!(mc.osds[0].slow_ops().0, 0);
 }
 
+/// A waiting op (far-future epoch) holds its ingress reservation while parked and releases it when its connection
+/// resets.
+#[test]
+fn parked_op_releases_its_ingress_reservation_on_connection_reset() {
+    let mut mc = Mc::new(1);
+    mc.up();
+    let m = map_with_pool5(&mc, 11);
+    mc.deliver(m);
+    let l = mc.client(0);
+    let mut op = mc.op(5, "held", vec![OsdOp::writefull(vec![1; 8])]);
+    op.osdmap_epoch = 1000; // far above our map: it parks
+    assert!(mc.call(0, l, 1, op).is_empty());
+    assert_eq!(mc.osds[0].pg_parked_len(), 1);
+    assert!(
+        !mc.osds[0].cl.ingress.idle(),
+        "parked op holds its reservation"
+    );
+    mc.osds[0].pg_link_closed(l, 0);
+    assert_eq!(mc.osds[0].pg_parked_len(), 0);
+    assert!(
+        mc.osds[0].cl.ingress.idle(),
+        "reservation released on connection reset"
+    );
+    assert!(mc.replies(0, l).is_empty());
+}
+
 #[path = "pgplace_tests.rs"]
 mod pgplace;
 
@@ -7566,6 +12028,9 @@ mod resend;
 
 #[path = "tellx_tests.rs"]
 mod tellx;
+
+#[path = "objblocks_tests.rs"]
+mod objblocks;
 
 /// The source OSD backs off the PG of a copy's read (MOSDBackoff BLOCK on the client link): the read is held (the peer
 /// drops every op of the session inside the backoff, a re-send would be lost) and goes again on the UNBLOCK.
@@ -7633,26 +12098,26 @@ fn copy_from_holds_its_read_while_the_source_backs_off() {
     let core =
         p.a.osds
             .iter()
-            .position(|o| o.pg.cp.link_state(1).is_some())
+            .position(|o| o.pg.calls.link_state(1).is_some())
             .expect("client link to osd.1");
-    let (link, ..) = p.a.osds[core].pg.cp.link_state(1).unwrap();
+    let (link, ..) = p.a.osds[core].pg.calls.link_state(1).unwrap();
     let (ty, v, _, segs) = backoff(opwire::consts::backoff::BLOCK);
-    p.a.osds[core].copy_link_message(link, 1, 0, ty, v, &segs);
+    p.a.osds[core].client_link_message(link, 1, 0, ty, v, &segs);
     p.settle();
     p.run_for(Duration::from_millis(600));
     assert!(p.a.replies(0, cl).is_empty(), "answered inside the backoff");
     assert_eq!(
-        p.a.osds[core].pg.cp.link_state(1),
+        p.a.osds[core].pg.calls.link_state(1),
         Some((link, 1, 0, 1)),
         "read held, nothing on the wire"
     );
     let (ty, v, _, segs) = backoff(opwire::consts::backoff::UNBLOCK);
-    p.a.osds[core].copy_link_message(link, 1, 0, ty, v, &segs);
+    p.a.osds[core].client_link_message(link, 1, 0, ty, v, &segs);
     p.settle();
     let r = p.a.replies(0, cl);
     assert_eq!(r.len(), 1, "copy unanswered after the UNBLOCK");
     assert_eq!(r[0].1.result, 0);
-    assert_eq!(p.a.osds[core].pg.cp.link_state(1).map(|s| s.3), Some(0));
+    assert_eq!(p.a.osds[core].pg.calls.link_state(1).map(|s| s.3), Some(0));
 }
 
 /// Retired origin reads must release their link-side MOSDOps even when other traffic keeps the link alive.
@@ -7673,30 +12138,209 @@ fn copy_retirement_releases_requests_on_a_busy_link() {
                         == 1
                 })
                 .unwrap();
-            p.a.osds[origin].copy_start(op.pgid, 1, op.clone());
+            p.a.osds[origin].call_start(
+                crate::clientop::Origin::Pg(op.pgid),
+                1,
+                crate::clientop::CallMsg::Op(Box::new(op.clone())),
+            );
             // Move only local messages: the remote source intentionally sends no answer.
             p.a.settle();
-            assert_eq!(p.a.osds[1].pg.cp.link_state(1).unwrap().1, 1);
+            assert_eq!(p.a.osds[1].pg.calls.link_state(1).unwrap().1, 1);
             p.a.t += Duration::from_secs(151);
             for o in &mut p.a.osds {
                 o.set_now(p.a.t);
             }
             // A different read keeps the same session active; idle close cannot mask the leak.
-            p.a.osds[1].copy_out(1, 999, op);
+            p.a.osds[1].call_out(1, 999, crate::clientop::CallMsg::Op(Box::new(op)));
             if expire {
-                p.a.osds[origin].copy_tick();
+                p.a.osds[origin].call_tick();
             } else {
-                p.a.osds[origin].copy_back(1, Err(opwire::errno::EAGAIN));
+                p.a.osds[origin].call_back(1, Err(opwire::errno::EAGAIN));
             }
             p.a.settle();
-            assert!(p.a.osds[origin].pg.cp.is_empty());
+            assert!(p.a.osds[origin].pg.calls.is_empty());
             assert_eq!(
-                p.a.osds[1].pg.cp.link_state(1).unwrap().1,
+                p.a.osds[1].pg.calls.link_state(1).unwrap().1,
                 1,
                 "retired request retained: origin={origin}, expire={expire}"
             );
         }
     }
+}
+
+/// A client op of pool 1 whose primary is osd.1 (a remote one: the test's calls stay unanswered), as the call of `origin`.
+fn remote_call_op(p: &Pair, name: &str) -> opwire::MOSDOp {
+    (0..)
+        .map(|i| p.a.op(1, &format!("{name}{i}"), vec![OsdOp::read(0, 1)]))
+        .find(|op| {
+            p.a.osds[0]
+                .osdmap()
+                .unwrap()
+                .pg_to_up_acting(op.pgid.pgid)
+                .acting_primary
+                == 1
+        })
+        .unwrap()
+}
+
+/// Engine step ids of the kinds the facility tells apart (opexec engine/client.rs `CallKind`).
+const STEP_BULK: u64 = 0x41 << 56;
+const STEP_FETCH: u64 = 0x42 << 56;
+
+/// A bulk call of the UNREF drain (its answers are of no interest to an engine) or, for a fetch step, of the PG.
+fn start_call(p: &mut Pair, op: &opwire::MOSDOp, step: u64) -> u64 {
+    let origin = if step & (0xff << 56) == STEP_FETCH {
+        crate::clientop::Origin::Pg(op.pgid)
+    } else {
+        crate::clientop::Origin::Unref
+    };
+    p.a.osds[0].call_start(
+        origin,
+        step,
+        crate::clientop::CallMsg::Op(Box::new(op.clone())),
+    );
+    p.a.osds[0].pg.calls.last_id()
+}
+
+/// Set every core's clock to `secs` after `base`.
+fn at(p: &mut Pair, base: Duration, secs: u64) -> Duration {
+    p.a.t = base + Duration::from_secs(secs);
+    for o in &mut p.a.osds {
+        o.set_now(p.a.t);
+    }
+    p.a.t
+}
+
+#[test]
+fn a_bulk_backlog_does_not_delay_a_link_fetch() {
+    let mut p = Pair::new(2, 2);
+    p.up();
+    let op = remote_call_op(&p, "bulk");
+    let bulk = crate::clientop::BULK_SLOTS;
+    for i in 0..(2 * bulk) as u64 {
+        start_call(&mut p, &op, STEP_BULK | i);
+    }
+    // bulk calls hold their share only, the rest wait
+    assert_eq!(p.a.osds[0].pg.calls.gate_state(), ([0, bulk], [0, bulk]));
+    // a fetch is sent at once on its reserved slot, behind none of them
+    let fetch = start_call(&mut p, &op, STEP_FETCH | 1);
+    p.a.settle();
+    assert_eq!(p.a.osds[0].pg.calls.gate_state(), ([1, bulk], [0, bulk]));
+    let t = p.a.t;
+    assert_eq!(
+        p.a.osds[0].pg.calls.call_state(fetch, t).map(|s| s.0),
+        Some(true)
+    );
+    assert_eq!(p.a.osds[1].pg.calls.link_state(1).unwrap().1, bulk + 1);
+}
+
+#[test]
+fn a_call_waiting_for_a_slot_is_not_aged_and_its_age_starts_when_it_is_sent() {
+    let mut p = Pair::new(2, 2);
+    p.up();
+    let op = remote_call_op(&p, "age");
+    let base = p.a.t;
+    let bulk = crate::clientop::BULK_SLOTS;
+    for i in 0..bulk as u64 {
+        start_call(&mut p, &op, STEP_BULK | i);
+    }
+    let waiting = start_call(&mut p, &op, STEP_BULK | 999);
+    let t = at(&mut p, base, 0);
+    assert_eq!(
+        p.a.osds[0].pg.calls.call_state(waiting, t),
+        Some((false, false, Duration::ZERO))
+    );
+    // 140 s later nothing is old: the waiting call is still queued, unexpired, with no age
+    let t = at(&mut p, base, 140);
+    p.a.osds[0].call_tick();
+    assert_eq!(
+        p.a.osds[0].pg.calls.call_state(waiting, t),
+        Some((false, false, Duration::ZERO))
+    );
+    // the sent calls reach the age limit (no answer: ETIMEDOUT); the waiting one takes a slot and starts its clock now
+    let t = at(&mut p, base, 151);
+    p.a.osds[0].call_tick();
+    assert_eq!(
+        p.a.osds[0].pg.calls.call_state(waiting, t),
+        Some((true, false, Duration::ZERO))
+    );
+    // not expired at 150 s after the queue began, only 150 s after it was sent
+    let t = at(&mut p, base, 290);
+    p.a.osds[0].call_tick();
+    assert!(p.a.osds[0].pg.calls.call_state(waiting, t).is_some());
+    let t = at(&mut p, base, 302);
+    p.a.osds[0].call_tick();
+    assert!(p.a.osds[0].pg.calls.call_state(waiting, t).is_none());
+}
+
+#[test]
+fn a_call_parked_for_a_retry_holds_no_slot() {
+    let mut p = Pair::new(2, 2);
+    p.up();
+    let op = remote_call_op(&p, "park");
+    let base = p.a.t;
+    let bulk = crate::clientop::BULK_SLOTS;
+    let first = start_call(&mut p, &op, STEP_BULK);
+    for i in 1..=bulk as u64 {
+        start_call(&mut p, &op, STEP_BULK | i);
+    }
+    // `bulk` sent, one waiting
+    assert_eq!(p.a.osds[0].pg.calls.gate_state(), ([0, bulk], [0, 1]));
+    // the first call is answered -EAGAIN (target not ready): it parks and its slot goes to the waiting call
+    p.a.osds[0].call_back(first, Err(opwire::errno::EAGAIN));
+    assert_eq!(p.a.osds[0].pg.calls.gate_state(), ([0, bulk], [0, 0]));
+    let t = p.a.t;
+    let (slot, parked, _) = p.a.osds[0].pg.calls.call_state(first, t).unwrap();
+    assert!(!slot && parked);
+    // due: it asks for a slot again, none is free: it queues (and is not parked any more)
+    let t = at(&mut p, base, 1);
+    p.a.osds[0].call_tick();
+    assert_eq!(p.a.osds[0].pg.calls.gate_state(), ([0, bulk], [0, 1]));
+    assert_eq!(
+        p.a.osds[0]
+            .pg
+            .calls
+            .call_state(first, t)
+            .map(|s| (s.0, s.1)),
+        Some((false, false))
+    );
+}
+
+#[test]
+fn a_huge_backlog_of_calls_without_a_route_is_dispatched_without_nesting() {
+    let mut p = Pair::new(2, 2);
+    p.up();
+    let op = remote_call_op(&p, "wait");
+    let n = 10_000u64;
+    let first = start_call(&mut p, &op, STEP_FETCH);
+    for i in 1..n {
+        start_call(&mut p, &op, STEP_FETCH | i);
+    }
+    assert_eq!(p.a.osds[0].pg.calls.gate_state().1[0] as u64, n - 128);
+    // the tier PG loses its primary (every OSD down in the new map): each call that takes a freed slot finds no route
+    // and parks at once, freeing the slot for the next one; the whole backlog must pass without recursion
+    let mut map = p.a.osds[0].osdmap().unwrap().clone();
+    map.epoch += 1;
+    map.osd_state.fill(osd_state::EXISTS);
+    p.a.osds[0].map = Some(Arc::new(map));
+    p.a.osds[0].call_back(first, Err(opwire::errno::EAGAIN));
+    // the 127 calls still sent keep their slots, nobody waits
+    assert_eq!(p.a.osds[0].pg.calls.gate_state(), ([127, 0], [0, 0]));
+    let t = p.a.t;
+    let parked = (1..=n)
+        .filter(|id| {
+            p.a.osds[0]
+                .pg
+                .calls
+                .call_state(*id, t)
+                .is_some_and(|s| !s.0 && s.1)
+        })
+        .count();
+    assert_eq!(
+        parked as u64,
+        n - 127,
+        "everything past the 127 still sent is parked"
+    );
 }
 
 #[test]
@@ -7714,18 +12358,22 @@ fn copy_retarget_releases_the_old_links_request() {
                 == 1
         })
         .unwrap();
-    p.a.osds[0].copy_start(op.pgid, 1, op.clone());
+    p.a.osds[0].call_start(
+        crate::clientop::Origin::Pg(op.pgid),
+        1,
+        crate::clientop::CallMsg::Op(Box::new(op.clone())),
+    );
     p.a.settle();
-    assert_eq!(p.a.osds[1].pg.cp.link_state(1).unwrap().1, 1);
+    assert_eq!(p.a.osds[1].pg.calls.link_state(1).unwrap().1, 1);
     let mut map = p.a.osds[0].osdmap().unwrap().clone();
     map.epoch += 1;
     map.pg_temp.insert(op.pgid.pgid, vec![0, 1]);
     map.primary_temp.insert(op.pgid.pgid, 0);
     assert_eq!(map.pg_to_up_acting(op.pgid.pgid).acting_primary, 0);
     p.a.osds[0].map = Some(Arc::new(map));
-    p.a.osds[0].copy_after_map();
+    p.a.osds[0].call_after_map();
     p.a.settle();
-    assert_eq!(p.a.osds[1].pg.cp.link_state(1).unwrap().1, 0);
+    assert_eq!(p.a.osds[1].pg.calls.link_state(1).unwrap().1, 0);
 }
 
 /// A new client session of `core` with the given cap text (caps are fixed for a session, as after
@@ -8365,22 +13013,22 @@ fn a_cold_parked_write_leaves_the_core_free_for_network_mesh_and_another_shard()
         for cid in [c, hot] {
             let mut t = OTxn::new();
             t.mkcoll(cid);
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
         }
         for batch in 0..20 {
             let mut t = OTxn::new();
             for i in batch * 50..(batch + 1) * 50 {
                 t.write(c, &object(i), 0, &[0x31; 4096]);
             }
-            st.commit(&t).unwrap();
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
         }
-        st.checkpoint().unwrap();
+        st.checkpoint(&store::Mounting::for_tests()).unwrap();
     });
     mc.osds[0].pg.store = storeadapt::StoreAdapter::new(mc.mount(0));
     mc.osds[0].pg.store.with_store(|st| {
         let mut t = OTxn::new();
         t.write(hot, &object(1), 0, &[0x31; 4096]);
-        st.commit(&t).unwrap();
+        st.commit(&store::Mounting::for_tests(), &t).unwrap();
     });
     let before = mc.osds[0].pg.store.with_store(|st| st.clk.t);
     mc.osds[0].pg.store.with_store(|st| {
@@ -8442,7 +13090,7 @@ fn core_count_changes_across_restarts_with_six_shards() {
     let pgs: usize = mc.pgs().iter().map(Vec::len).sum();
     let mut written = vec![("c4-", 24usize)];
     for (k, n) in [6usize, 5, 1, 3, 2, 6].into_iter().enumerate() {
-        let epoch = 12 + k as u32;
+        let epoch = 12 + u32::try_from(k).unwrap_or(0);
         mc.restart_with_cores(n);
         assert_eq!(
             mc.pgs().iter().map(Vec::len).sum::<usize>(),
@@ -8482,17 +13130,25 @@ fn shard_balance_warning_names_the_fix() {
     assert_eq!(CoreSpec::shard_balance(8, 8, 8), None);
     let w = CoreSpec::shard_balance(32, 8, 8).unwrap();
     assert!(
-        w.contains("4 WAL rings per core") && w.contains("redeploy"),
+        w.contains("suboptimal config")
+            && w.contains("redeploy this OSD with --store-shards 8")
+            && w.contains("4 WAL rings per core"),
         "{w}"
     );
     let w = CoreSpec::shard_balance(6, 4, 4).unwrap();
     assert!(
-        w.contains("unbalanced") && w.contains("cores 0..2 own 2 shards, the others 1"),
+        w.contains("suboptimal config")
+            && w.contains("redeploy this OSD with --store-shards 4")
+            && w.contains("unbalanced")
+            && w.contains("cores 0..2 own 2 shards, the others 1"),
         "{w}"
     );
     let w = CoreSpec::shard_balance(6, 6, 8).unwrap();
     assert!(
-        w.contains("8 cores configured") && w.contains("running on 6"),
+        w.contains("suboptimal config")
+            && w.contains("redeploy this OSD with --store-shards 8")
+            && w.contains("8 cores configured")
+            && w.contains("running on 6"),
         "{w}"
     );
     // non-dividing core counts are valid specs (core c owns the shards s % n == c)
@@ -8866,7 +13522,6 @@ fn update_log_missing_never_overtakes_its_pgs_repops_held_for_credit() {
 }
 
 // ---------------------------------------------------------------- adr 0021 am. 53: elastic pool across cores
-#[cfg(feature = "elastic")]
 mod pool {
     use super::*;
     use denc::types::{CollT, Ghobject, Hobject, ShardId, SnapId};
@@ -8932,9 +13587,13 @@ mod pool {
     /// Queue `n` 64 KiB objects into the PG on `shard` through its core's store (no PG layer), settling the OSD after each.
     fn fill(mc: &mut Mc, shard: usize, c: CollT, n: u32) {
         let core = shard % mc.n;
+        let exists = mc.osds[core]
+            .pg
+            .store
+            .with_store(|s| s.coll_exists(&c).unwrap());
         for i in 0..n {
             let mut t = OTxn::new();
-            if i == 0 {
+            if i == 0 && !exists {
                 t.mkcoll(c);
             }
             let d = data(i);
@@ -8982,6 +13641,34 @@ mod pool {
             let l = s.lending().expect("core 0 owns the pool");
             (l.geom.base * l.geom.chunk, l.geom.chunk, l.free_chunks())
         })
+    }
+
+    /// adr 0756 step 5: core 0 answers a worker shard's pool requests while its own map commit waits behind a parked
+    /// meta shard head (a blocking commit would hold core 0 in the store); the map is acted on once it is durable.
+    #[test]
+    fn core_0_grants_while_its_map_commit_waits() {
+        let mut mc = Mc::with_pool(0, 2, S, 2048, true);
+        mc.up();
+        mc.lose = Some(count);
+        let (base, chunk, _) = geom(&mc);
+        let e0 = mc.osds[0].epoch();
+        let open = super::park_meta(&mc);
+        mc.deliver(mc.map(e0 + 1, 10));
+        let c = coll_of(&mc, 1);
+        let n = ((base + 2 * chunk) as usize * 4096 / OBJ) as u32;
+        let (r0, g0, _) = seen();
+        fill(&mut mc, 1, c, n);
+        let (r1, g1, _) = seen();
+        assert!(r1 > r0 && g1 > g0, "requests {r0}->{r1}, grants {g0}->{g1}");
+        reads_back(&mc, 1, c, n);
+        assert_eq!(mc.osds[0].epoch(), e0, "acted on before durable");
+        open.set(true);
+        // the head is tried again once its shard moved (as after the grant it waited for): a device read on it
+        let _ = mc.osds[0].pg.store.with_store(|s| s.drop_caches());
+        assert!(mc.osds[0].store.as_ref().unwrap().load_superblock().is_ok());
+        mc.settle();
+        assert_eq!(mc.osds[0].epoch(), e0 + 1);
+        assert_eq!(mc.osds[0].superblock().current_epoch, e0 + 1);
     }
 
     /// A shard on a worker core outgrows its base: request to core 0, durable grant back, exactly one answer per request,
@@ -9221,9 +13908,13 @@ mod pool {
     #[test]
     fn worker_shard_at_its_base_keeps_the_osd_at_real_usage() {
         let mut mc = Mc::with_pool(0, 3, S, 2048, true);
+        // the PGs exist first: a `CreatePg` over a collection without PG state removes it as an interrupted copy's
+        // leftover (storeadapt, 51ce3e3b0e), so raw-filled collections would not survive `up()`
+        mc.up();
         let (base, chunk, pool0) = geom(&mc);
         let c = coll_of(&mc, 1);
-        let n = ((base - chunk) as usize * 4096 / OBJ) as u32;
+        // two chunks of headroom: the live PGs' own state (log, info) also draws on the base
+        let n = ((base - 2 * chunk) as usize * 4096 / OBJ) as u32;
         fill(&mut mc, 1, c, n);
         let (ctl, sf) = shard_state(&mc, 1);
         assert_eq!(ctl.grants, 0, "no chunk borrowed");
@@ -9240,7 +13931,6 @@ mod pool {
         }
         let (_, _, free) = geom(&mc);
         assert_eq!(free, pool0, "nobody borrowed");
-        mc.up();
         for core in 1..mc.n {
             mc.osds[core].push_stats();
         }
@@ -9437,6 +14127,52 @@ fn wrongly_marked_down_rebinds_every_core() {
     }
 }
 
+/// The public (client-facing) messenger binds every client session, lossy and lossless, to the cephx global id that
+/// authenticated the connection (`bind_client_identity`): another authenticated client cannot adopt or replace a
+/// victim's session by claiming its visible address vector. The OSD-to-OSD and heartbeat messengers are not
+/// client-facing and stay unbound.
+#[test]
+fn the_public_messenger_binds_client_sessions_to_the_authenticated_identity() {
+    use crate::osd::MsgrId;
+    let mut mc = Mc::new(1);
+    mc.up();
+    let o = &mc.osds[0];
+    assert!(
+        o.msgr[MsgrId::Public as usize].cfg.bind_client_identity,
+        "the public messenger serves clients"
+    );
+    // its default client policy is the lossy registered server (the default OSD public policy)
+    assert!(
+        o.msgr[MsgrId::Public as usize]
+            .cfg
+            .policies
+            .get(EntityName::CLIENT)
+            .lossy
+    );
+    for id in [
+        MsgrId::Cluster,
+        MsgrId::HbFrontSrv,
+        MsgrId::HbBackSrv,
+        MsgrId::HbFrontCli,
+        MsgrId::HbBackCli,
+    ] {
+        assert!(!o.msgr[id as usize].cfg.bind_client_identity, "{id:?}");
+    }
+    // with osd_placement the same messenger also serves LOSSLESS client sessions: the one binding config covers both
+    let mut mc = Mc::new_placement(1);
+    mc.up();
+    let o = &mc.osds[0];
+    assert!(o.msgr[MsgrId::Public as usize].cfg.bind_client_identity);
+    assert!(
+        !o.msgr[MsgrId::Public as usize]
+            .cfg
+            .policies
+            .get(EntityName::CLIENT)
+            .lossy,
+        "the placement policy is the lossless client server"
+    );
+}
+
 /// Every dial names the bind address of its messenger (classic `ms_bind_before_connect`): cluster and heartbeat back the
 /// cluster address, public, heartbeat front and the mon link the public one.
 #[test]
@@ -9593,6 +14329,16 @@ fn writefull_beyond_the_wal_ring_is_answered_with_an_error() {
 #[path = "prewrite_tests.rs"]
 mod prewrite_tests;
 
+#[path = "dedupmaster_tests.rs"]
+mod dedupmaster_tests;
+#[path = "dedupsrc_tests.rs"]
+mod dedupsrc_tests;
+#[path = "dedupwrec_tests.rs"]
+mod dedupwrec_tests;
+#[path = "ecdedup_tests.rs"]
+mod ecdedup_tests;
+#[path = "ecnet_tests.rs"]
+mod ecnet_tests;
 #[path = "mgrc_tests.rs"]
 mod mgrc_tests;
 
@@ -9612,6 +14358,8 @@ fn devicehealth_mgr_scrape_forms() {
         kernel: true,
         ident: nvme::health::Ident::from_raw(&mn, &sn, b"FW"),
         size_bytes: 4096 * 100,
+        iu_bytes: 0,
+        nows_bytes: 0,
     });
     nvme::health::set_smart_json(r#"{"temperature":{"current":30}}"#.into());
     let mut mc = Mc::new(1);
@@ -9649,8 +14397,220 @@ fn devicehealth_mgr_scrape_forms() {
     assert_eq!(md["bluestore_bdev_dev_node"], "/dev/nvme2n1");
 }
 
-/// adr 0593-dedup-deep-scrub-reformat (dedup-listing.md 3, 4): MOSDDedupList on a worker core link is validated there,
-/// scattered over every core by the control core and answered on the worker's link; errors per the fork's order.
+fn listing_throttle_admin(mc: &mut Mc) -> (u64, std::sync::mpsc::Receiver<crate::asok::CmdResult>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let o = &mut mc.osds[0];
+    o.cmds.seq += 1;
+    let tok = o.cmds.seq;
+    o.cmds.pending.insert(tok, tx);
+    o.set_now(mc.t);
+    o.exec_command(
+        &serde_json::json!({"prefix":"bluestore dedup list","pool":1,"max":1000}).to_string(),
+        crate::tell::ReplyTo::Asok(tok),
+    );
+    (tok, rx)
+}
+
+fn listing_throttle_wire(mc: &mut Mc, core: usize, link: u64, tid: u64) {
+    let req = messages::MOSDDedupList {
+        fsid: mc.fsid,
+        pool: 1,
+        max: 1000,
+        ..Default::default()
+    };
+    mc.osds[core].set_now(mc.t);
+    mc.osds[core].on_link_message(link, crate::osd::Purpose::Accepted, tid, req.into());
+}
+
+fn listing_throttle_wire_reply(
+    mc: &Mc,
+    core: usize,
+    link: u64,
+    tid: u64,
+) -> Option<messages::MOSDDedupListReply> {
+    use messages::Message;
+    mc.osds[core]
+        .t
+        .out
+        .iter()
+        .find(|f| f.0 == link && f.1 == tid && f.2.0 == 138)
+        .map(|f| messages::MOSDDedupListReply::decode(f.2.1, &f.3.front, &[], &[]).unwrap())
+}
+
+/// Advance to recorded eligibility deadlines, independent of real-time work cost.
+fn listing_throttle_drain(mc: &mut Mc) {
+    for _ in 0..8 {
+        mc.settle();
+        let status = mc.osds[0].listing.status(mc.t);
+        if status["queued"] == 0 && status["active"] == false {
+            return;
+        }
+        let due = mc.osds[0]
+            .listing
+            .deadline()
+            .expect("worker replies must be released before draining listing queue");
+        mc.t = mc.t.max(due);
+        for o in &mut mc.osds {
+            if o.next_timer().is_some_and(|t| t <= mc.t) {
+                o.on_timer(mc.t);
+            }
+        }
+    }
+    panic!("bounded listing queue did not drain");
+}
+
+#[test]
+fn listing_throttle_admin_and_worker_wire_share_one_active_request() {
+    let mut mc = Mc::new(4);
+    mc.up();
+    for o in &mut mc.osds {
+        o.conf
+            .set(
+                crate::config::Level::Override,
+                "flashstore_dedup_list",
+                "true",
+            )
+            .unwrap();
+    }
+    let link = mc.client(2);
+    mc.delay = Some(|_, m| matches!(m, XMsg::QueryReply { .. }));
+    let (_, first) = listing_throttle_admin(&mut mc);
+    mc.settle();
+    assert!(
+        first.try_recv().is_err(),
+        "active scatter waits for worker parts"
+    );
+    listing_throttle_wire(&mut mc, 2, link, 901);
+    let (_, last) = listing_throttle_admin(&mut mc);
+    mc.settle();
+    let status = mc.osds[0].listing.status(mc.t);
+    assert_eq!(status["active"], true);
+    assert_eq!(
+        status["queued"], 2,
+        "wire and admin requests share admission"
+    );
+    assert_eq!(status["completed_total"], 0);
+    assert!(last.try_recv().is_err());
+    assert!(listing_throttle_wire_reply(&mc, 2, link, 901).is_none());
+    assert_eq!(mc.osds[2].listing.status(mc.t)["queued"], 0);
+    mc.release_delayed();
+    listing_throttle_drain(&mut mc);
+    assert_eq!(first.try_recv().unwrap().0, 0);
+    assert_eq!(last.try_recv().unwrap().0, 0);
+    let reply =
+        listing_throttle_wire_reply(&mc, 2, link, 901).expect("reply reaches original worker link");
+    assert_eq!((reply.r, reply.result.completed), (0, true));
+    assert_eq!(mc.osds[0].listing.status(mc.t)["completed_total"], 3);
+}
+
+#[test]
+fn listing_throttle_disconnect_discards_only_that_links_queued_requests() {
+    let mut mc = Mc::new(4);
+    mc.up();
+    for o in &mut mc.osds {
+        o.conf
+            .set(
+                crate::config::Level::Override,
+                "flashstore_dedup_list",
+                "true",
+            )
+            .unwrap();
+    }
+    let gone = mc.client(2);
+    let kept = mc.client(3);
+    mc.delay = Some(|_, m| matches!(m, XMsg::QueryReply { .. }));
+    let (_, active) = listing_throttle_admin(&mut mc);
+    mc.settle();
+    listing_throttle_wire(&mut mc, 2, gone, 911);
+    listing_throttle_wire(&mut mc, 2, gone, 912);
+    listing_throttle_wire(&mut mc, 3, kept, 913);
+    mc.settle();
+    assert_eq!(mc.osds[0].listing.status(mc.t)["queued"], 3);
+    assert!(mc.osds[0].cl.rlinks.contains_key(&gone));
+    mc.osds[2].close_link(gone);
+    mc.settle();
+    let status = mc.osds[0].listing.status(mc.t);
+    assert_eq!(status["queued"], 1);
+    assert_eq!(
+        status["active"], true,
+        "unrelated active scatter stays charged"
+    );
+    assert!(!mc.osds[0].cl.rlinks.contains_key(&gone));
+    assert!(mc.osds[0].cl.rlinks.contains_key(&kept));
+    mc.release_delayed();
+    listing_throttle_drain(&mut mc);
+    assert_eq!(active.try_recv().unwrap().0, 0);
+    assert!(listing_throttle_wire_reply(&mc, 2, gone, 911).is_none());
+    assert!(listing_throttle_wire_reply(&mc, 2, gone, 912).is_none());
+    assert_eq!(listing_throttle_wire_reply(&mc, 3, kept, 913).unwrap().r, 0);
+    let status = mc.osds[0].listing.status(mc.t);
+    assert_eq!(status["completed_total"], 2);
+    assert_eq!(status["queued_bytes"], 0);
+}
+
+#[test]
+fn listing_throttle_shutdown_rejects_and_clears_queued_asok_requests() {
+    for drain in [false, true] {
+        let mut mc = Mc::new(2);
+        mc.up();
+        mc.delay = Some(|_, m| matches!(m, XMsg::QueryReply { .. }));
+        let (active_tok, active) = listing_throttle_admin(&mut mc);
+        mc.settle();
+        let (tok_a, queued_a) = listing_throttle_admin(&mut mc);
+        let (tok_b, queued_b) = listing_throttle_admin(&mut mc);
+        assert_eq!(mc.osds[0].listing.status(mc.t)["queued"], 2);
+        if drain {
+            mc.osds[0].drain_begin();
+        } else {
+            mc.osds[0].finish_shutdown();
+        }
+        assert_eq!(queued_a.try_recv().unwrap().0, -108);
+        assert_eq!(queued_b.try_recv().unwrap().0, -108);
+        assert!(!mc.osds[0].cmds.pending.contains_key(&tok_a));
+        assert!(!mc.osds[0].cmds.pending.contains_key(&tok_b));
+        assert!(mc.osds[0].cmds.pending.contains_key(&active_tok));
+        assert!(active.try_recv().is_err());
+        let (late_tok, late) = listing_throttle_admin(&mut mc);
+        assert_eq!(late.try_recv().unwrap().0, -108);
+        assert!(!mc.osds[0].cmds.pending.contains_key(&late_tok));
+        let status = mc.osds[0].listing.status(mc.t);
+        assert_eq!(status["queued"], 0);
+        assert_eq!(status["queued_bytes"], 0);
+    }
+}
+
+#[test]
+fn listing_throttle_scatter_timeout_does_not_charge_worker_wait_or_stale_replies() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    mc.delay = Some(|_, m| matches!(m, XMsg::QueryReply { .. }));
+    let (_, first) = listing_throttle_admin(&mut mc);
+    mc.settle();
+    let (_, second) = listing_throttle_admin(&mut mc);
+    assert_eq!(mc.osds[0].listing.status(mc.t)["queued"], 1);
+    mc.run_for(Duration::from_secs(6));
+    assert_eq!(
+        first.try_recv().unwrap().0,
+        -110,
+        "missing worker parts must not advance a successful listing cursor"
+    );
+    let status = mc.osds[0].listing.status(mc.t);
+    assert_eq!(status["completed_total"], 1);
+    assert_eq!(
+        status["active"], true,
+        "next request starts without a 45-second cooldown"
+    );
+    assert_eq!(status["queued"], 0);
+    assert!(second.try_recv().is_err());
+    // The first job's late parts and the current job's parts are delivered together.
+    mc.release_delayed();
+    listing_throttle_drain(&mut mc);
+    assert_eq!(second.try_recv().unwrap().0, 0);
+    assert_eq!(mc.osds[0].listing.status(mc.t)["completed_total"], 2);
+}
+
+/// MOSDDedupList on a worker link is validated there, scattered on the control core,
+/// and answered on the original link; validation errors preserve their ordering.
 #[test]
 fn dedup_list_request_on_a_worker_link() {
     use messages::{MOSDDedupList, MOSDDedupListReply, Message};
@@ -9666,9 +14626,15 @@ fn dedup_list_request_on_a_worker_link() {
             .unwrap();
     }
     let cl = mc.client(2);
+    // Prime a deterministic cooldown instead of relying on scheduling delays to
+    // expose the receiving helper's obligation to drive listing admission.
+    let (_, first) = listing_throttle_admin(&mut mc);
+    mc.osds[0].listing_part_work(Duration::from_millis(100).as_nanos() as u64);
+    mc.settle();
+    assert_eq!(first.try_recv().expect("priming listing answered").0, 0);
     let ask_list = |mc: &mut Mc, m: MOSDDedupList, tid: u64| -> MOSDDedupListReply {
         mc.osds[2].on_link_message(cl, crate::osd::Purpose::Accepted, tid, m.into());
-        mc.settle();
+        mc.settle_listing();
         let out = std::mem::take(&mut mc.osds[2].t.out);
         let f = out
             .iter()
@@ -9733,7 +14699,8 @@ fn dedup_list_request_on_a_worker_link() {
             "tid {tid}"
         );
     }
-    // caps: pool-wide read; pruning needs write too
+    // caps: the request covers every namespace and object key of the pool (the records are not namespace filtered);
+    // `namespace=""` is the default namespace, not the pool, and pruning needs write on the same scope
     let set_caps = |mc: &mut Mc, c: &str| {
         let caps = Arc::new(Caps::parse(c).unwrap());
         mc.osds[2].links.get_mut(&cl).unwrap().caps = Some(caps);
@@ -9746,6 +14713,13 @@ fn dedup_list_request_on_a_worker_link() {
         -1,
         "a namespace grant is not pool-wide"
     );
+    // (the every-namespace glob `namespace=""*` is pool-wide, asserted below)
+    set_caps(&mut mc, "allow rw namespace=\"\"");
+    assert_eq!(
+        ask_list(&mut mc, req.clone(), 116).r,
+        -1,
+        "an explicit empty namespace selector is not pool-wide"
+    );
     set_caps(&mut mc, "allow r");
     assert_eq!(ask_list(&mut mc, req.clone(), 17).r, 0);
     let prune = MOSDDedupList {
@@ -9754,7 +14728,59 @@ fn dedup_list_request_on_a_worker_link() {
     };
     assert_eq!(ask_list(&mut mc, prune.clone(), 18).r, -1);
     set_caps(&mut mc, "allow rw");
-    assert_eq!(ask_list(&mut mc, prune, 19).r, 0);
+    assert_eq!(ask_list(&mut mc, prune.clone(), 19).r, 0);
+    // the default namespace is one namespace, not every one: neither listing nor pruning
+    set_caps(&mut mc, "allow r pool=rbd namespace=\"\"");
+    assert_eq!(
+        ask_list(&mut mc, req.clone(), 21).r,
+        -1,
+        "the default namespace is not every namespace"
+    );
+    set_caps(&mut mc, "allow rw pool=rbd namespace=\"\"");
+    assert_eq!(
+        ask_list(&mut mc, prune.clone(), 22).r,
+        -1,
+        "nor may a default-namespace grant prune"
+    );
+    // an object prefix narrows the keys of the pool
+    set_caps(&mut mc, "allow rw pool=rbd object_prefix rbd_data.");
+    assert_eq!(
+        ask_list(&mut mc, req.clone(), 23).r,
+        -1,
+        "an object prefix is not every key"
+    );
+    // a pool-wide grant; the pool, application-tag and network selectors stay in force
+    set_caps(&mut mc, "allow r pool=rbd");
+    assert_eq!(ask_list(&mut mc, req.clone(), 24).r, 0);
+    set_caps(&mut mc, "allow rw pool=rbd");
+    assert_eq!(
+        ask_list(&mut mc, prune.clone(), 25).r,
+        0,
+        "a pool-wide write grant may prune"
+    );
+    set_caps(&mut mc, "allow r tag rbd *=*");
+    assert_eq!(
+        ask_list(&mut mc, req.clone(), 26).r,
+        0,
+        "the pool's application tag"
+    );
+    set_caps(&mut mc, "allow r tag cephfs *=*");
+    assert_eq!(
+        ask_list(&mut mc, req.clone(), 27).r,
+        -1,
+        "another application tag"
+    );
+    set_caps(&mut mc, "allow r pool=rbd network 10.9.0.0/24");
+    assert_eq!(
+        ask_list(&mut mc, req.clone(), 28).r,
+        0,
+        "the client's network"
+    );
+    set_caps(&mut mc, "allow r pool=rbd network 192.168.0.0/16");
+    assert_eq!(ask_list(&mut mc, req.clone(), 29).r, -1, "another network");
+    // the every-namespace glob covers the whole pool
+    set_caps(&mut mc, "allow r pool=rbd namespace=\"\"*");
+    assert_eq!(ask_list(&mut mc, req.clone(), 30).r, 0);
     // not served without the option
     for o in &mut mc.osds {
         o.conf
@@ -9859,42 +14885,44 @@ fn idle_pre_auth_links_never_block_another_listener() {
     assert_eq!(o.cl.preauth_used, held);
 }
 
+/// The bytes a public client sends first: its banner, the pre-auth transcript's first bytes on the wire.
+fn client_banner(target: EntityAddrVec, port: u16, global_id: i64, now: Duration) -> Vec<u8> {
+    use msgr2::auth::AuthNoneClient;
+    use msgr2::{Connection, PolicyTable, SessionTable};
+    let name = EntityName::client(global_id);
+    let mut c = Connection::client(
+        1,
+        msgr2::Config::new(
+            name,
+            addr([10, 9, 0, 1], port, 1),
+            PolicyTable::uniform(msgr2::Policy::lossy_client(0)),
+        ),
+        SessionTable::new(7),
+        Box::new(AuthNoneClient { name, global_id: 0 }),
+        EntityName::OSD,
+        target.clone(),
+        target.0[0],
+    );
+    while let Some(e) = c.poll_event() {
+        assert!(matches!(e, msgr2::Event::Dial { .. }), "{e:?}");
+    }
+    c.on_connected(now);
+    let b = c.poll_output();
+    assert!(!b.is_empty(), "the client sends its banner");
+    b
+}
+
 /// Pre-auth memory is bounded by the bytes actually buffered, per messenger: handshake bytes are charged to the
-/// listener's budget and the transcript that would exceed it closes its link (the peer retries). A public charge is
-/// not visible to the cluster listener's budget, so client handshakes never starve peer accepts.
+/// listener's budget and, over it, that messenger's largest holder closes (ties: the oldest link, so a newcomer never
+/// displaces an equally large one; the peer retries). A public charge is not visible to the cluster listener's budget,
+/// so client handshakes never starve peer accepts.
 #[test]
 fn pre_auth_transcript_bytes_are_bounded_per_messenger() {
     use crate::osd::MsgrId;
-    use msgr2::auth::AuthNoneClient;
-    use msgr2::{Connection, PolicyTable, SessionTable};
     let mut mc = Mc::new(1);
     mc.up();
     let t = mc.t;
-    // a client banner is the first pre-auth bytes on the wire
-    let banner = {
-        let name = EntityName::client(4300);
-        let target = mc.osds[0].public_addrs.clone();
-        let mut c = Connection::client(
-            1,
-            msgr2::Config::new(
-                name,
-                addr([10, 9, 0, 1], 4301, 1),
-                PolicyTable::uniform(msgr2::Policy::lossy_client(0)),
-            ),
-            SessionTable::new(7),
-            Box::new(AuthNoneClient { name, global_id: 0 }),
-            EntityName::OSD,
-            target.clone(),
-            target.0[0],
-        );
-        while let Some(e) = c.poll_event() {
-            assert!(matches!(e, msgr2::Event::Dial { .. }), "{e:?}");
-        }
-        c.on_connected(t);
-        let b = c.poll_output();
-        assert!(!b.is_empty(), "the client sends its banner");
-        b
-    };
+    let banner = client_banner(mc.osds[0].public_addrs.clone(), 4301, 4300, t);
     let o = &mut mc.osds[0];
     let first = o.on_accept(Listener::Public, crate::osd::sock4([10, 9, 0, 1], 7001), t);
     o.on_bytes(first, &banner, t);
@@ -9905,13 +14933,14 @@ fn pre_auth_transcript_bytes_are_bounded_per_messenger() {
         held,
         "the buffered transcript is charged"
     );
-    // room for exactly one transcript: the next public handshake crosses the budget and is closed
+    // room for exactly one transcript: the next public handshake takes the budget over. Both hold equally much, so the
+    // oldest link is the largest holder and closes; the new link keeps its share.
     o.cl.preauth_limit = held;
     let second = o.on_accept(Listener::Public, crate::osd::sock4([10, 9, 0, 1], 7002), t);
     o.on_bytes(second, &banner, t);
     assert!(
-        !o.links.contains_key(&second),
-        "the transcript over the budget closes its link"
+        !o.links.contains_key(&first),
+        "the oldest of the equally large holders closes over the budget"
     );
     assert_eq!(
         o.cl.preauth_used[MsgrId::Public as usize],
@@ -9919,8 +14948,8 @@ fn pre_auth_transcript_bytes_are_bounded_per_messenger() {
         "the closed link's share is released"
     );
     assert!(
-        o.links.contains_key(&first),
-        "the link inside the budget stays"
+        o.links.contains_key(&second),
+        "the newcomer stays inside the budget once the holder freed its room"
     );
     // the cluster listener has its own budget: the same bytes are charged there and never refused by the public use
     let cluster = o.on_accept(Listener::Cluster, crate::osd::sock4([10, 1, 0, 1], 7003), t);
@@ -9930,12 +14959,12 @@ fn pre_auth_transcript_bytes_are_bounded_per_messenger() {
     assert_eq!(o.cl.preauth_used[MsgrId::Public as usize], held);
     // authentication frees the public share
     let name = EntityName::client(4301);
-    o.links.get_mut(&first).unwrap().auth.borrow_mut().caps = Some("allow *".into());
+    o.links.get_mut(&second).unwrap().auth.borrow_mut().caps = Some("allow *".into());
     o.on_link_event(
-        first,
+        second,
         msgr2::Event::Connected(msgr2::PeerInfo {
             name,
-            addrs: addr([10, 9, 0, 1], 7001, 1),
+            addrs: addr([10, 9, 0, 1], 7002, 1),
             features: u64::MAX,
             lossy: true,
             resumed: false,
@@ -9948,6 +14977,85 @@ fn pre_auth_transcript_bytes_are_bounded_per_messenger() {
         0,
         "authentication releases the charge"
     );
+}
+
+/// A full pre-auth budget closes the largest holder of that messenger, not the link that tips the total: an
+/// unauthenticated peer that parks many transcripts just under the cap would otherwise make every new, legitimate
+/// handshake pay for the room it holds. Ties close the oldest link (ids are allocated monotonically, `alloc_link_id`).
+#[test]
+fn pre_auth_budget_closes_the_largest_holder_not_the_new_handshake() {
+    use crate::osd::MsgrId;
+    let mut mc = Mc::new(1);
+    mc.up();
+    let t = mc.t;
+    let banner = client_banner(mc.osds[0].public_addrs.clone(), 4301, 4300, t);
+    assert!(banner.len() > 16, "a transcript is bigger than a few bytes");
+    let o = &mut mc.osds[0];
+    // four unauthenticated public links, each holding a full handshake transcript
+    let mut holders = Vec::new();
+    for port in 0..4u16 {
+        let id = o.on_accept(
+            Listener::Public,
+            crate::osd::sock4([10, 9, 0, 1], 7100 + port),
+            t,
+        );
+        o.on_bytes(id, &banner, t);
+        assert!(
+            o.links.contains_key(&id),
+            "holder {port} stays inside the default budget"
+        );
+        holders.push(id);
+    }
+    assert!(
+        holders.windows(2).all(|w| w[0] < w[1]),
+        "link ids are allocated monotonically: the smallest id is the oldest link"
+    );
+    let held = o.links[&holders[0]].preauth_charged;
+    assert!(held > 0, "the transcripts are charged");
+    assert_eq!(
+        holders
+            .iter()
+            .map(|id| o.links[id].preauth_charged)
+            .collect::<Vec<_>>(),
+        vec![held; 4],
+        "the holders are equally large"
+    );
+    // one more public link with a small transcript; the budget then covers exactly the current state
+    let newcomer = o.on_accept(Listener::Public, crate::osd::sock4([10, 9, 0, 1], 7104), t);
+    let small = o.links[&newcomer].preauth_charged;
+    assert!(small < held, "the newcomer starts below the holders");
+    o.cl.preauth_limit = o.cl.preauth_used[MsgrId::Public as usize];
+    assert_eq!(o.cl.preauth_used[MsgrId::Public as usize], 4 * held + small);
+    // its first bytes tip the total: the largest holder pays for the room, not the new handshake
+    o.on_bytes(newcomer, &banner[..8], t);
+    assert!(
+        o.links.contains_key(&newcomer),
+        "the new handshake is not the one that pays"
+    );
+    assert_eq!(
+        o.links[&newcomer].preauth_charged,
+        small + 8,
+        "its transcript stays charged"
+    );
+    assert!(
+        !o.links.contains_key(&holders[0]),
+        "the oldest of the largest holders is closed"
+    );
+    for id in &holders[1..] {
+        assert!(o.links.contains_key(id), "the other holders stay");
+    }
+    let now_held: u64 = o
+        .links
+        .values()
+        .filter(|l| l.msgr == MsgrId::Public)
+        .map(|l| l.preauth_charged)
+        .sum();
+    assert_eq!(
+        o.cl.preauth_used[MsgrId::Public as usize],
+        now_held,
+        "the charge is exactly the sum of the remaining transcripts"
+    );
+    assert_eq!(now_held, 3 * held + small + 8);
 }
 
 /// Dial-failure warnings are per peer and family (the old key held only the purpose: after the first failed dial every
@@ -10137,14 +15245,14 @@ fn heartbeat_rtt_feeds_osd_stat_and_dump_osd_network() {
 
     let mut mc = Mc::new(1);
     mc.up();
-    let t0 = mc.osds[0].wall().sec;
+    let t0 = mc.osds[0].wall();
     let mut st = PingStats::default();
     // first closed window at t0-70: mean 200 us (100..300)
-    st.add(t0 - 130, 100, 60);
-    st.add(t0 - 120, 200, 60);
-    st.add(t0 - 70, 300, 60);
+    st.add(Time::new(t0.sec - 130, 0), 100, 60);
+    st.add(Time::new(t0.sec - 120, 0), 200, 60);
+    st.add(Time::new(t0.sec - 70, 0), 300, 60);
     // second closed window at t0-10: mean 300 us (300, 400), then an open window with 800
-    st.add(t0 - 10, 400, 60);
+    st.add(Time::new(t0.sec - 10, 0), 400, 60);
     st.add(t0, 800, 60);
     let peer = HbPeer {
         front: Some(1),
@@ -10157,7 +15265,7 @@ fn heartbeat_rtt_feeds_osd_stat_and_dump_osd_network() {
     assert_eq!(stat.hb_pingtime.len(), 1);
     let e = &stat.hb_pingtime[0];
     assert_eq!(e.osd, 7);
-    assert_eq!(e.last_update, t0 - 10);
+    assert_eq!(e.last_update, t0.to_wire().sec - 10);
     assert_eq!(e.back_pingtime, [300, 180, 160]);
     assert_eq!(e.back_min, [300, 100, 100]);
     assert_eq!(e.back_max, [300, 300, 300]);
@@ -10165,7 +15273,11 @@ fn heartbeat_rtt_feeds_osd_stat_and_dump_osd_network() {
     assert_eq!(e.front_pingtime, e.back_pingtime);
     assert_eq!(e.front_last, 800);
     // the stat entry is dropped past osd_mon_heartbeat_stat_stale
-    assert!(mc.osds[0].hb_pingtime(t0 + 200, 100).is_empty());
+    assert!(
+        mc.osds[0]
+            .hb_pingtime(Time::new(t0.sec + 200, 0), 100)
+            .is_empty()
+    );
 
     // run a JSON command on core 0 like an admin socket request (obs module helper)
     fn ask(mc: &mut Mc, cmd: &str) -> (i32, serde_json::Value) {
@@ -10218,6 +15330,98 @@ fn heartbeat_rtt_feeds_osd_stat_and_dump_osd_network() {
     let d = dump(&mut mc, serde_json::json!({"prefix": "dump_osd_network"}));
     assert_eq!(d["threshold"], 1000);
     assert_eq!(d["entries"].as_array().unwrap().len(), 0, "{d}");
+}
+
+/// `dump_peer_links`: per peer OSD the output still queued on the cluster links to it, the replica repops sent and not
+/// answered, and the age of the oldest of them. The parts of the cores are summed (bytes and credits) and the oldest
+/// age wins, so a link held on one core and the credits charged on another still make one row; a drained link and an
+/// answered repop read 0.
+#[test]
+fn dump_peer_links_reports_unsent_bytes_repop_inflight_and_oldest_age() {
+    /// Run `cmd` on the control core like an admin socket request, answering it from every core's part.
+    fn ask(mc: &mut Mc, cmd: &str) -> Vec<u8> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        mc.osds[0].cmds.seq += 1;
+        let tok = mc.osds[0].cmds.seq;
+        mc.osds[0].cmds.pending.insert(tok, tx);
+        let t = mc.t;
+        for o in &mut mc.osds {
+            o.set_now(t);
+        }
+        mc.osds[0].exec_command(cmd, crate::tell::ReplyTo::Asok(tok));
+        mc.settle();
+        let (r, rs, out) = rx.try_recv().expect("command answered");
+        assert_eq!(r, 0, "{rs}");
+        out.into_bytes()
+    }
+    fn dump(mc: &mut Mc, cmd: &str) -> serde_json::Value {
+        let b = ask(mc, cmd);
+        match serde_json::from_slice(&b) {
+            Ok(v) => v,
+            Err(e) => panic!("{e}: {}", String::from_utf8_lossy(&b)),
+        }
+    }
+    /// The hand-moved wire wrote nothing: every queued frame of this OSD counts as delivered.
+    fn drain(mc: &mut Mc) {
+        for o in &mut mc.osds {
+            for l in o.links.values_mut() {
+                l.conn.harness_delivered_all();
+            }
+        }
+    }
+    fn row(d: &serde_json::Value, peer: i64) -> Option<&serde_json::Value> {
+        d["peers"]
+            .as_array()?
+            .iter()
+            .find(|r| r["peer"].as_i64() == Some(peer))
+    }
+
+    // three cores on osd.0: the link to osd.1 lives on core 1, the PG and its repop credit on its own core
+    let mut p = Pair::new(3, 1);
+    p.up();
+    p.flashstore();
+    drain(&mut p.a);
+    let map = p.a.osds[0].osdmap().unwrap().clone();
+    let name = (0..)
+        .map(|i| format!("pl{i}"))
+        .find(|n| {
+            let raw = map.object_to_raw_pg(1, n.as_bytes(), b"", b"", -1).unwrap();
+            map.pg_to_up_acting(PgT::new(1, pgwire::pgmath::object_pg(raw.seed, 32)))
+                .acting_primary
+                == 0
+        })
+        .unwrap();
+    let cl = p.a.client(0);
+    let op = p.a.op(1, &name, vec![OsdOp::writefull(vec![6u8; 4096])]);
+    // the repop is charged and its frame waits on the cluster link to osd.1: nothing crossed the wire yet
+    assert!(p.a.call(0, cl, 1, op).is_empty(), "not answered");
+    // time passes without the replica answering: the oldest credit ages
+    p.a.t += Duration::from_millis(300);
+    let d = dump(&mut p.a, r#"{"prefix":"dump_peer_links"}"#);
+    let r = row(&d, 1).unwrap_or_else(|| panic!("osd.1 in {d}"));
+    assert!(r["unsent_bytes"].as_u64().unwrap() > 0, "{d}");
+    assert_eq!(r["repop_inflight"], 1, "{d}");
+    assert!(r["repop_oldest_ms"].as_u64().unwrap() >= 300, "{d}");
+    assert_eq!(d["cores"], 3, "{d}");
+    // plain is one line per peer with the three numbers
+    let b = ask(&mut p.a, r#"{"prefix":"dump_peer_links","format":"plain"}"#);
+    let plain = String::from_utf8(b).unwrap();
+    let head = "peer unsent_bytes repop_inflight repop_oldest_ms\n";
+    assert!(plain.starts_with(head), "{plain}");
+    assert!(
+        plain
+            .lines()
+            .any(|l| l.starts_with("1 ") && l.split(' ').count() == 4),
+        "{plain}"
+    );
+    // the replica answers and the link's queue drains: both numbers return to 0
+    p.settle();
+    drain(&mut p.a);
+    let d = dump(&mut p.a, r#"{"prefix":"dump_peer_links"}"#);
+    let r = row(&d, 1).unwrap_or_else(|| panic!("osd.1 in {d}"));
+    assert_eq!(r["unsent_bytes"], 0, "{d}");
+    assert_eq!(r["repop_inflight"], 0, "{d}");
+    assert_eq!(r["repop_oldest_ms"], 0, "{d}");
 }
 
 /// Scattered commands answer complete or not at all (spec ops-observability 6.7): while a missing core is alive the
@@ -10352,6 +15556,55 @@ fn pg_run_with_a_live_engine_does_not_allocate() {
     assert_eq!(allocs, 0, "pg_run allocated with the engine already there");
 }
 
+/// OSD-3: the EC direct-read gate runs per client op. It reads the cached switch (refreshed on config changes, like the
+/// repop-credit switch) and a config lookup of an option without a dash or space allocates nothing (norm borrows the
+/// key, the mclock switch is computed once per config version).
+#[test]
+fn direct_read_gate_and_config_lookup_do_not_allocate() {
+    let mut mc = Mc::new(1);
+    mc.ec4 = true;
+    mc.up();
+    let cl = mc.client(0);
+    mc.osds[0]
+        .conf
+        .set(
+            crate::config::Level::Override,
+            "ec_optimized_direct",
+            "true",
+        )
+        .unwrap();
+    mc.osds[0].conf_changed();
+    assert!(mc.osds[0].pg.ec_direct, "cached on the config change");
+    // a stale direct read of our own EC shard is dropped without a reply: nothing else on the measured path allocates
+    let mut op = mc.op(4, "direct", vec![OsdOp::read(0, 4096)]);
+    op.pgid = pool4_instance(&mc, op.pgid.pgid.seed).1;
+    op.osdmap_epoch = 1;
+    for tid in 1..=6 {
+        mc.osds[0].pg_direct_read(cl, tid, op.clone());
+    }
+    let last = op.clone();
+    let _ = wprof::take();
+    {
+        let _s = wprof::span(wprof::S::Gate);
+        mc.osds[0].pg_direct_read(cl, 7, last);
+    }
+    let allocs: u64 = wprof::take().iter().map(|s| s.2).sum();
+    assert_eq!(allocs, 0, "pg_direct_read allocated");
+    assert_eq!(mc.osds[0].pg.c.dropped_ops.get("stale epoch"), Some(&7));
+    // the same drops in the OSD perf counter (`client_ops_dropped_noreply_stale_epoch`), one per dropped op
+    assert_eq!(
+        mc.osds[0].perf.op.dropped_noreply[opexec::DropReason::StaleEpoch.index()],
+        7
+    );
+    let _ = wprof::take();
+    {
+        let _s = wprof::span(wprof::S::Gate);
+        assert!(mc.osds[0].conf.bool("ec_optimized_direct", false));
+    }
+    let allocs: u64 = wprof::take().iter().map(|s| s.2).sum();
+    assert_eq!(allocs, 0, "config lookup allocated");
+}
+
 /// Tracker 74943 alert: the text the operator reads (local log, cluster log, `tell status`) is single-spaced.
 #[test]
 fn isa_decode_cache_alert_text_has_no_runs_of_spaces() {
@@ -10398,31 +15651,70 @@ fn isa_decode_cache_alert_text_has_no_runs_of_spaces() {
     assert!(line.contains("older than ceph 21.1.2"), "{line}");
 }
 
-/// The dedup settings are store-wide (`flashstore_dedup_digest` / `flashstore_dedup_zero_objects`), not pool options:
-/// every map applies them once, a map without any pool too.
+/// The dedup settings are store-wide (`flashstore_dedup_zero_objects` / `flashstore_dedup_min_object_size`), not pool
+/// options: every map applies them once, a map without any pool too.
 #[test]
-fn dedup_digest_is_applied_by_a_map_without_pools() {
+fn dedup_settings_are_applied_by_a_map_without_pools() {
+    use peering::store::PgStoreOps as _;
     let mut mc = Mc::new(1);
     mc.up();
+    assert!(mc.osds[0].pg.store.dedup_ec_eligible(8192, false));
     mc.osds[0]
         .conf
         .set(
             crate::config::Level::Override,
-            "flashstore_dedup_digest",
-            "crc32",
+            "flashstore_dedup_min_object_size",
+            "65536",
         )
         .unwrap();
-    mc.osds[0].logs.clear();
     let mut m = mc.map(11, 10);
     m.pools.clear();
     m.pool_name.clear();
     mc.deliver(m);
-    let line = mc.osds[0]
-        .logs
-        .iter()
-        .find(|l| l.contains("flashstore_dedup_digest 'crc32' unknown"))
-        .unwrap_or_else(|| panic!("no digest complaint in {:?}", mc.osds[0].logs));
-    assert!(line.text.contains("kept the previous one"), "{line:?}");
+    assert!(!mc.osds[0].pg.store.dedup_ec_eligible(8192, false));
+    assert!(mc.osds[0].pg.store.dedup_ec_eligible(65536, false));
+}
+
+/// A client write to a data-rewriting EC pool is dropped before the acting primary can create or store a PG.
+#[test]
+fn data_rewriting_pool_never_stores_or_acks_client_writes() {
+    use peering::PgStoreOps;
+    let mut mc = Mc::new(1);
+    mc.ec4 = true;
+    let mut map = mc.map(10, 10);
+    map.erasure_code_profiles
+        .get_mut("mig")
+        .unwrap()
+        .insert("mapping".into(), "_DD".into());
+    for seed in 0..map.pools[&4].pg_num {
+        let pgid = PgT::new(4, seed);
+        map.pg_temp.insert(pgid, vec![0, 1, 2]);
+        map.primary_temp.remove(&pgid);
+    }
+    mc.deliver(map);
+    mc.osds[0].pg_apply_ec_cfg();
+    let client = mc.client(0);
+    let data = [vec![7; 4096], vec![9; 4096]].concat();
+    let op = mc.op(4, "distinct-chunks", vec![OsdOp::writefull(data)]);
+    let pgid = op.pgid.pgid;
+    assert_eq!(
+        mc.osds[0]
+            .osdmap()
+            .unwrap()
+            .pg_to_up_acting(pgid)
+            .acting_primary,
+        0
+    );
+    mc.create_pgs(4, [pgid.seed]);
+    assert!(mc.osds[0].pg.set.is_passive(4));
+    assert!(mc.call(0, client, 1, op).is_empty());
+    let o = &mc.osds[0];
+    assert_eq!(
+        o.pg.c.dropped_ops.get(opexec::DropReason::PassivePg.text()),
+        Some(&1)
+    );
+    assert!(o.pg.set.pgs().all(|(spg, _)| spg.pgid != pgid));
+    assert!(o.pg.store.list_pgs().iter().all(|spg| spg.pgid != pgid));
 }
 
 /// Excluding an unserved EC pool from this OSD clears its alert immediately, even inside the log suppression window.
@@ -10510,4 +15802,444 @@ fn local_reads_bound_listing_work_without_an_inbox() {
         "without new point demand listings remain work-conserving"
     );
     share.ran();
+}
+
+#[test]
+fn dedup_perf_dump_sums_cores_and_resets_latency_with_count() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    for (i, core) in mc.osds.iter_mut().enumerate() {
+        let n = i as u64 + 1;
+        let p = &mut core.perf.op;
+        p.dedup_promotes = n;
+        p.dedup_promote_bytes = n * 4096;
+        p.dedup_promote_ns = n * 1000;
+        p.dedup_master_reads = n * 2;
+        p.dedup_master_read_bytes = n * 512;
+        p.dedup_sources_linked = n * 4;
+    }
+    mc.run_for(Duration::from_secs(2));
+    let o = &mut mc.osds[0];
+    let dump = o.perf_dump(None, None);
+    let p = &dump["osd"];
+    assert_eq!(p["dedup_promotes"], 3);
+    assert_eq!(p["dedup_promote_bytes"], 12288);
+    assert_eq!(p["dedup_master_reads"], 6);
+    assert_eq!(p["dedup_master_read_bytes"], 1536);
+    assert_eq!(p["dedup_sources_linked"], 12);
+    assert_eq!(p["dedup_promote_latency"]["avgcount"], 3);
+    assert_eq!(p["dedup_promote_latency"]["sum"], 0.000003);
+    assert_eq!(p["dedup_promote_latency"]["avgtime"], 0.000001);
+    let counters = o.counters();
+    assert_eq!(
+        counters["osd.dedup_promote_bytes"].0.unit,
+        messages::pct::UNIT_BYTES
+    );
+    assert_eq!(
+        counters["osd.dedup_promote_latency"].0.ty,
+        messages::pct::TIME_AVG
+    );
+    assert!(o.perf_reset("osd"));
+    let reset = o.perf_dump(None, None);
+    assert_eq!(reset["osd"]["dedup_promotes"], 0);
+    assert_eq!(reset["osd"]["dedup_promote_bytes"], 0);
+    assert_eq!(reset["osd"]["dedup_promote_latency"]["avgcount"], 0);
+    assert_eq!(reset["osd"]["dedup_promote_latency"]["sum"], 0.0);
+}
+
+/// adr 0756 plan row 12: at shutdown every core asks its own store for the exit checkpoint and reports the result to
+/// core 0, which stops the process once every core reported. The checkpoints are queued on the core: a core keeps
+/// serving its loop (cross-core input, its own store polls) while they run, and the next start replays nothing.
+#[test]
+fn shutdown_waits_for_every_cores_exit_checkpoint_and_leaves_nothing_to_replay() {
+    let mut mc = Mc::new(2);
+    mc.up();
+    // data on both cores' shards: the exit checkpoints have records to persist
+    let c = mc.client(0);
+    for i in 0..8u64 {
+        let op = mc.op(
+            1,
+            &format!("shut{i}"),
+            vec![OsdOp::writefull(vec![7u8; 4096])],
+        );
+        assert_eq!(mc.call(0, c, 100 + i, op).len(), 1);
+    }
+    for o in &mut mc.osds {
+        o.conf
+            .set(
+                crate::config::Level::Override,
+                "osd_fast_shutdown_notify_mon",
+                "false",
+            )
+            .unwrap();
+    }
+    // records no checkpoint covers yet: without the exit checkpoint the next start would replay them
+    let uncheckpointed: u64 = (0..mc.n)
+        .map(|c| {
+            mc.osds[c].pg.store.with_store(|s| {
+                s.shards
+                    .iter()
+                    .map(|x| x.sh.next_lsn() - 1 - x.sh.ckpt_lsn())
+                    .sum::<u64>()
+            })
+        })
+        .sum();
+    assert!(
+        uncheckpointed > 0,
+        "the exit checkpoints have records to persist"
+    );
+    mc.osds[0].shutdown(mc.t);
+    assert_eq!(mc.osds[0].state, State::Stopping);
+    // one step of every core: the checkpoints are requested, none is done (a shard checkpoint takes device rounds)
+    let t = mc.t;
+    for o in &mut mc.osds {
+        o.poll_store(t);
+    }
+    assert!(
+        mc.osds.iter().all(|o| o.exit_code().is_none()),
+        "no core ends before its store checkpointed"
+    );
+    assert!(
+        mc.osds
+            .iter()
+            .all(|o| !o.logs.iter().any(|l| l.text.contains("store checkpointed"))),
+        "a checkpoint that is still running is not reported"
+    );
+    // the cores keep their loops while the device works: core 0 takes a cross-core message in between
+    mc.osds[0].on_xmsg(1, XMsg::ScrubRecovering(true), t);
+    assert!(mc.osds[0].scrub_recovering);
+    // the store's own device progress ends the checkpoints; every core reports, then the process ends
+    mc.run_for(Duration::from_secs(2));
+    assert_eq!(
+        mc.osds[0].exit_code(),
+        Some(0),
+        "core 0 stops the process once every core reported its exit checkpoint"
+    );
+    for (core, o) in mc.osds.iter().enumerate() {
+        assert!(
+            o.logs
+                .iter()
+                .any(|l| l.text.contains("shutdown: store checkpointed")),
+            "core {core} checkpointed its store"
+        );
+    }
+    // and the clean exit left nothing to replay
+    mc.osds.clear();
+    let d = mc.disk.clone();
+    let (_st, stats) =
+        Store::mount(move || d.queue(), SimClock::default(), StoreCfg::default()).unwrap();
+    assert_eq!(
+        stats.iter().map(|r| r.txns).sum::<u64>(),
+        0,
+        "a clean shutdown leaves nothing to replay"
+    );
+}
+
+/// adr 0756 plan row 12: core 0 waits for the last report, and one failed report ends the wait at once (the failed
+/// core's store keeps its WAL for the next start: it is logged loudly, never waited for).
+#[test]
+fn core_zero_ends_the_process_on_the_last_report_or_on_one_failure() {
+    let mut mc = Mc::new(3);
+    mc.up();
+    let o = &mut mc.osds[0];
+    o.state = State::Stopping;
+    o.exit_ck = ExitCk::Done; // core 0's own checkpoint ended
+    o.exit_report(1, None);
+    assert!(
+        o.exit_code().is_none(),
+        "core 2 has not reported its exit checkpoint yet"
+    );
+    o.exit_report(2, None);
+    assert_eq!(o.exit_code(), Some(0), "the last report ends the process");
+
+    let mut mc = Mc::new(3);
+    mc.up();
+    let o = &mut mc.osds[0];
+    o.state = State::Stopping;
+    o.exit_ck = ExitCk::Done;
+    o.logs.clear();
+    o.exit_report(1, Some("store failed: test".into()));
+    assert_eq!(
+        o.exit_code(),
+        Some(0),
+        "one failed checkpoint report ends the wait (the WAL replays at the next start)"
+    );
+    assert!(
+        o.logs
+            .iter()
+            .any(|l| l.prio == 0 && l.text.contains("core 1: store checkpoint skipped")),
+        "the failed core is named loudly"
+    );
+}
+
+#[test]
+fn map_resends_recheck_slots_after_synchronous_link_replacement() {
+    for no_route in [false, true] {
+        let mut p = Pair::new(1, 1);
+        p.up();
+        let a = remote_call_op(&p, "moved-a");
+        let b = (0..)
+            .map(|i| remote_call_op(&p, &format!("moved-b{i}")))
+            .find(|op| op.pgid != a.pgid)
+            .unwrap();
+        let mut map = p.a.osds[0].osdmap().unwrap().clone();
+        map.epoch += 1;
+        map.osd_state[2] = osd_state::EXISTS | osd_state::UP;
+        map.osd_weight[2] = 0x10000;
+        map.client_addrs[2] = map.client_addrs[1].clone();
+        map.pg_temp.insert(b.pgid.pgid, vec![2]);
+        map.primary_temp.insert(b.pgid.pgid, 2);
+        p.a.osds[0].map = Some(Arc::new(map.clone()));
+        let first = start_call(&mut p, &a, STEP_BULK);
+        let later = start_call(&mut p, &b, STEP_BULK | 1);
+        assert_eq!(p.a.osds[0].pg.calls.link_state(2).unwrap().1, 1);
+        map.epoch += 1;
+        map.client_addrs[2] = map.client_addrs[0].clone();
+        map.pg_temp.insert(a.pgid.pgid, vec![2]);
+        map.primary_temp.insert(a.pgid.pgid, 2);
+        map.pg_temp.insert(b.pgid.pgid, vec![1]);
+        map.primary_temp
+            .insert(b.pgid.pgid, if no_route { -1 } else { 1 });
+        p.a.osds[0].map = Some(Arc::new(map));
+        // A replaces osd.2's link inline, parking B while B is still in the moved snapshot.
+        p.a.osds[0].call_after_map();
+        let state = p.a.osds[0].pg.calls.call_state(later, p.a.t).unwrap();
+        assert_eq!((state.0, state.1), (false, true));
+        assert!(p.a.osds[0].pg.calls.call_state(first, p.a.t).unwrap().0);
+        assert_eq!(p.a.osds[0].pg.calls.gate_state(), ([0, 1], [0, 0]));
+        let base = p.a.t;
+        at(&mut p, base, 1);
+        p.a.osds[0].call_tick();
+        let state = p.a.osds[0].pg.calls.call_state(later, p.a.t).unwrap();
+        assert_eq!((state.0, state.1), (!no_route, no_route));
+    }
+}
+
+// ------------------------------------------------- one read session per client request (V_EXT value blocks, adr 0756 am. 21)
+/// Sum of store counter `name` over the cores of `m`.
+fn store_ctr(m: &Mc, name: &str) -> u64 {
+    m.osds
+        .iter()
+        .flat_map(|o| o.store_counters_local())
+        .filter(|c| c.0 == name)
+        .map(|c| c.2)
+        .sum()
+}
+
+/// TEST ONLY: every core's store panics on a non-blocking rolling read without a request read session
+/// (`Store::set_nb_session_strict`), so a path that reads one value twice per run (and so loses the retained block)
+/// fails loudly instead of livelocking. The `V_EXT` tests switch it on; not every simulated core, because recovery,
+/// scrub, backfill and EC read object data once per run without a request session — not the same shape (their re-runs
+/// are served by the lease/job session or complete from the read they submitted).
+fn strict_sessions(mc: &mut Mc) {
+    for o in &mut mc.osds {
+        o.pg.store.with_store(|st| st.set_nb_session_strict(true));
+    }
+}
+
+/// The stored record of attribute `attr` of `oid` in `core`'s copy of the PG holding it.
+fn stored_attr(mc: &Mc, core: usize, oid: &str, attr: &[u8]) -> Vec<u8> {
+    let map = mc.osds[0].osdmap().unwrap();
+    let raw = map
+        .object_to_raw_pg(1, oid.as_bytes(), b"", b"", -1)
+        .unwrap();
+    let n = map.pool(1).unwrap().pg_num;
+    let spg = SpgT {
+        pgid: PgT::new(1, pgwire::pgmath::object_pg(raw.seed, n)),
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    let h = denc::types::Hobject::new(
+        oid.as_bytes(),
+        denc::types::SnapId::NOSNAP,
+        raw.seed,
+        1,
+        b"",
+    );
+    mc.osds[core]
+        .pg
+        .store
+        .with_store(|st| st.getattr(&storeadapt::pg_coll(spg), &storeadapt::gh(spg, &h), attr))
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// A client write to a head whose SnapSet lives in a data block (`V_EXT`, >= `val_ext_min`) was refused and re-run
+/// forever: the state load and the write's clone size check read the same block, so each run consumed the block the
+/// previous run submitted and submitted a new one, one 4 KiB device read per re-run (livelock, PG core at 100 %). One
+/// read session per request makes the second read of the same run a retained hit.
+#[test]
+fn clone_write_of_a_head_with_an_extent_snapset_completes() {
+    let mut mc = Mc::new(1);
+    mc.up();
+    strict_sessions(&mut mc);
+    let cl = mc.client(0);
+    // 1. the head's data, no snapshots
+    let op = mc.op(1, "snapobj", vec![OsdOp::writefull(vec![1u8; 4096])]);
+    assert_eq!(mc.call(0, cl, 1, op)[0].1.result, 0);
+    // 2. a write with 250 snapshots in its SnapContext: one clone, a ~2.1 KiB SnapSet in a data block
+    let mut op = mc.op(1, "snapobj", vec![OsdOp::write(8192, vec![2u8; 4096])]);
+    op.snap_seq = 250;
+    op.snaps = (1..=250u64).rev().collect::<Vec<u64>>().into();
+    let r = mc.call(0, cl, 2, op);
+    assert_eq!(r.len(), 1, "snapshot write: {r:?}");
+    assert_eq!(r[0].1.result, 0);
+    let ss = stored_attr(&mc, 0, "snapobj", b"snapset");
+    assert!(ss.len() >= 2048, "snapset of {} bytes", ss.len());
+    // 3. cold store: checkpoint, restart, cold data and page caches
+    for o in &mut mc.osds {
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
+    }
+    mc.restart();
+    mc.deliver(mc.map(12, 12));
+    mc.run_for(Duration::from_secs(3));
+    strict_sessions(&mut mc); // the restart mounts new stores
+    // 4. one more snapshot write: the clone size check reads the SnapSet block a second time in the same run
+    let cl = mc.client(0); // a new connection: the restart dropped the old one
+    let ios = store_ctr(&mc, "dev_completions");
+    let miss = mc.osds[0].perf.op.obj_cache_miss;
+    let mut op = mc.op(1, "snapobj", vec![OsdOp::write(16384, vec![3u8; 4096])]);
+    op.snap_seq = 251;
+    op.snaps = (1..=251u64).rev().collect::<Vec<u64>>().into();
+    let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+    let t = mc.t;
+    mc.osds[0].set_now(t);
+    mc.osds[0].on_unknown_message(cl, 3, ty, ver, &segs);
+    mc.run_for(Duration::from_secs(2));
+    let r = mc.replies(0, cl);
+    assert_eq!(r.len(), 1, "exactly one reply, got {}", r.len());
+    assert_eq!(r[0].1.result, 0, "the write was refused");
+    let dev = store_ctr(&mc, "dev_completions") - ios;
+    assert!(dev <= 8, "{dev} device completions for one write");
+    let misses = mc.osds[0].perf.op.obj_cache_miss - miss;
+    assert!(misses <= 3, "{misses} object state loads for one write");
+    assert!(stored_attr(&mc, 0, "snapobj", b"snapset").len() >= 2048);
+    let op = mc.op(1, "snapobj", vec![OsdOp::read(16384, 4096)]);
+    let r = mc.call(0, cl, 4, op);
+    assert_eq!(r[0].1.ops[0].outdata, vec![3u8; 4096], "the write landed");
+}
+
+/// The clone dry run of a write (`Store::check_txn` -> `Stage::plan` -> `clone_obj`) copies the head's attributes, so
+/// two 3000 B user xattrs are two `V_EXT` reads in that run: inside the request's read session, not two more device
+/// reads per re-run.
+#[test]
+fn clone_write_of_a_head_with_two_extent_xattrs_completes() {
+    let mut mc = Mc::new(1);
+    mc.up();
+    strict_sessions(&mut mc);
+    let cl = mc.client(0);
+    let x = vec![7u8; 3000];
+    let y = vec![9u8; 3000];
+    let op = mc.op(
+        1,
+        "xattr-head",
+        vec![
+            OsdOp::writefull(vec![1u8; 4096]),
+            OsdOp::setxattr(b"x", &x),
+            OsdOp::setxattr(b"y", &y),
+        ],
+    );
+    assert_eq!(mc.call(0, cl, 1, op)[0].1.result, 0);
+    // the OSD stores a user attribute `n` under the store key `_n`
+    let xv = stored_attr(&mc, 0, "xattr-head", b"_x");
+    assert!(xv.len() >= 2048, "xattr x of {} bytes", xv.len());
+    assert_eq!(stored_attr(&mc, 0, "xattr-head", b"_y").len(), 3000);
+    for o in &mut mc.osds {
+        o.pg.store
+            .with_store(|s| s.checkpoint(&store::Mounting::for_tests()).unwrap());
+    }
+    mc.restart();
+    mc.deliver(mc.map(12, 12));
+    mc.run_for(Duration::from_secs(3));
+    strict_sessions(&mut mc); // the restart mounts new stores
+    let cl = mc.client(0);
+    // one snapshot write: its txn clones the head, the clone's dry run reads both attribute values
+    let ios = store_ctr(&mc, "dev_completions");
+    let mut op = mc.op(1, "xattr-head", vec![OsdOp::write(0, vec![2u8; 1])]);
+    op.snap_seq = 1;
+    op.snaps = vec![1u64].into();
+    let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+    let t = mc.t;
+    mc.osds[0].set_now(t);
+    mc.osds[0].on_unknown_message(cl, 2, ty, ver, &segs);
+    mc.run_for(Duration::from_secs(2));
+    let r = mc.replies(0, cl);
+    assert_eq!(r.len(), 1, "exactly one reply, got {}", r.len());
+    assert_eq!(r[0].1.result, 0, "the write was refused");
+    let dev = store_ctr(&mc, "dev_completions") - ios;
+    assert!(dev <= 12, "{dev} device completions for one write");
+}
+
+/// The write plan's prior version read (`Pg::write_entry_prior`) reads the head's `_` attribute when the PG log window
+/// no longer holds the object: with ~30 watchers that value lives in a data block, and the state load already read it
+/// in the same run. Inside the request's read session it is one read, not one more per re-run.
+#[test]
+fn write_of_an_object_with_an_extent_object_info_completes() {
+    let mut mc = Mc::new(1);
+    mc.up();
+    strict_sessions(&mut mc);
+    let cl = mc.client(0);
+    let mut tid = 0u64;
+    let op = mc.op(1, "watched", vec![OsdOp::writefull(vec![1u8; 4096])]);
+    tid += 1;
+    assert_eq!(mc.call(0, cl, tid, op)[0].1.result, 0);
+    // 30 watchers: the object_info (`_`) grows past val_ext_min
+    for i in 0..30u64 {
+        let op = mc.op(
+            1,
+            "watched",
+            vec![OsdOp::watch_op(
+                0x1000 + i,
+                opwire::consts::watch_op::WATCH,
+                30,
+            )],
+        );
+        tid += 1;
+        assert_eq!(mc.call(0, cl, tid, op)[0].1.result, 0, "watch {i}");
+    }
+    let oi = stored_attr(&mc, 0, "watched", b"_");
+    assert!(oi.len() >= 2048, "object_info of {} bytes", oi.len());
+    // a sibling object of the same PG: enough writes trim the log window past `watched`'s entry
+    let map = mc.osds[0].osdmap().unwrap();
+    let raw = map.object_to_raw_pg(1, b"watched", b"", b"", -1).unwrap();
+    let n = map.pool(1).unwrap().pg_num;
+    let seed = pgwire::pgmath::object_pg(raw.seed, n);
+    let spg = SpgT {
+        pgid: PgT::new(1, seed),
+        shard: denc::types::ShardId::NO_SHARD,
+    };
+    let other = (0..)
+        .map(|i| format!("fill{i}"))
+        .find(|name| {
+            map.object_to_raw_pg(1, name.as_bytes(), b"", b"", -1)
+                .map(|r| pgwire::pgmath::object_pg(r.seed, n))
+                == Ok(seed)
+        })
+        .expect("an object of the same PG");
+    for i in 0..400u64 {
+        let op = mc.op(1, &other, vec![OsdOp::write(0, vec![i as u8; 512])]);
+        tid += 1;
+        assert_eq!(mc.call(0, cl, tid, op)[0].1.result, 0, "fill {i}");
+    }
+    let core = mc.owner(1, seed);
+    let tail = mc.osds[core].pg.set.pg(spg).unwrap().log().tail().version;
+    assert!(tail > 2, "the log window did not trim: tail {tail}");
+    // the plain write's prior version now comes from the store
+    let ios = store_ctr(&mc, "dev_completions");
+    let op = mc.op(1, "watched", vec![OsdOp::write(4096, vec![2u8; 4096])]);
+    tid += 1;
+    let (ty, ver, _c, segs) = ClientMsg::Op(op).encode(u64::MAX).unwrap();
+    let t = mc.t;
+    mc.osds[core].set_now(t);
+    mc.osds[core].on_unknown_message(cl, tid, ty, ver, &segs);
+    mc.run_for(Duration::from_secs(2));
+    let r = mc.replies(core, cl);
+    assert_eq!(r.len(), 1, "exactly one reply, got {}", r.len());
+    assert_eq!(r[0].1.result, 0, "the write was refused");
+    let dev = store_ctr(&mc, "dev_completions") - ios;
+    assert!(dev <= 8, "{dev} device completions for one write");
+    let op = mc.op(1, "watched", vec![OsdOp::read(4096, 4096)]);
+    tid += 1;
+    let r = mc.call(core, cl, tid, op);
+    assert_eq!(r[0].1.ops[0].outdata, vec![2u8; 4096], "the write landed");
 }

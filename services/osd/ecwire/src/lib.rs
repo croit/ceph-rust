@@ -13,7 +13,9 @@ mod read;
 mod write;
 
 pub use read::{ECSubRead, ECSubReadReply, MOSDECSubOpRead, MOSDECSubOpReadReply};
-pub use write::{ECSubWrite, ECSubWriteReply, MOSDECSubOpWrite, MOSDECSubOpWriteReply};
+pub use write::{
+    ECSubWrite, ECSubWriteReply, EMPTY_LOG, MOSDECSubOpWrite, MOSDECSubOpWriteReply, default_stats,
+};
 
 use denc::Result;
 use denc::types::SpgT;

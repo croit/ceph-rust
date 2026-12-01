@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Validated Ceph 21.2.0 `object_map_load` reply for one RBD image.
@@ -197,6 +197,80 @@ impl LoadedObjectMap {
     }
 }
 
+/// Per-object answer of a whole-object diff derived from object maps
+/// (RBDIO-11). One entry per object of the selected revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectMapDiff {
+    changed: Vec<bool>,
+    exists: Vec<bool>,
+}
+
+impl ObjectMapDiff {
+    /// Derive the answer from the maps of the revisions between the
+    /// from-revision and the selected revision, oldest first. The first map is
+    /// the from-revision (absent for a beginning-of-time query), the last is
+    /// the selected revision; the answer covers the objects of the selected
+    /// revision. An object beyond an earlier revision's map did not exist in
+    /// that revision.
+    ///
+    /// A map entry `EXISTS` (or `PENDING`, an allocation in flight) means the
+    /// object was written since the previous snapshot; `EXISTS_CLEAN` means it
+    /// existed and was untouched. So an object changed when its existence
+    /// differs between two revisions or when any revision after the
+    /// from-revision marks it written.
+    pub fn new<'a>(
+        maps: impl IntoIterator<Item = &'a LoadedObjectMap>,
+        from_zero: bool,
+    ) -> Result<Self, ObjectMapDecodeError> {
+        let revisions: Vec<&LoadedObjectMap> = maps.into_iter().collect();
+        let Some(selected) = revisions.last() else {
+            return Err(ObjectMapDecodeError::Malformed);
+        };
+        let object_count = usize::try_from(selected.object_count())
+            .map_err(|_| ObjectMapDecodeError::Malformed)?;
+        let exists_in = |map: &LoadedObjectMap, object: usize| {
+            map.state(object as u64)
+                .is_some_and(|state| state != ObjectState::Nonexistent)
+        };
+        let mut exists: Vec<bool> = (0..object_count)
+            .map(|object| exists_in(revisions[0], object))
+            .collect();
+        let mut changed = vec![false; object_count];
+        let mut previous = exists.clone();
+        for map in &revisions[1..] {
+            for (object, slot) in exists.iter_mut().enumerate() {
+                let state = map.state(object as u64);
+                let now = state.is_some_and(|state| state != ObjectState::Nonexistent);
+                let dirty = matches!(state, Some(ObjectState::Exists | ObjectState::Pending));
+                if dirty || now != previous[object] {
+                    changed[object] = true;
+                }
+                *slot = now;
+                previous[object] = now;
+            }
+        }
+        if from_zero {
+            changed.copy_from_slice(&exists);
+        }
+        Ok(Self { changed, exists })
+    }
+
+    /// Whether the object changed between the two revisions.
+    pub fn changed(&self, object: u64) -> Option<bool> {
+        self.changed.get(usize::try_from(object).ok()?).copied()
+    }
+
+    /// Whether the object exists in the selected revision.
+    pub fn exists(&self, object: u64) -> Option<bool> {
+        self.exists.get(usize::try_from(object).ok()?).copied()
+    }
+
+    /// Number of tracked objects.
+    pub fn object_count(&self) -> u64 {
+        self.changed.len() as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +396,120 @@ mod tests {
         for index in 0..map.object_count() {
             assert_ne!(map.state(index), Some(ObjectState::Pending));
         }
+    }
+
+    /// A map with one explicit state per object.
+    fn map(states: &[ObjectState]) -> LoadedObjectMap {
+        let mut map =
+            LoadedObjectMap::filled(states.len() as u64, ObjectState::Nonexistent).unwrap();
+        for (object, state) in states.iter().enumerate() {
+            map.note_confirmed_state(object as u64, *state).unwrap();
+        }
+        map
+    }
+
+    #[test]
+    fn whole_object_diff_reads_the_map_revisions() {
+        use ObjectState::*;
+        // Beginning of time: every present object is changed by definition.
+        let selected = map(&[Exists, Nonexistent, ExistsClean, Pending]);
+        let diff = ObjectMapDiff::new([&selected], true).unwrap();
+        assert_eq!(
+            (0..4)
+                .map(|object| (diff.changed(object), diff.exists(object)))
+                .collect::<Vec<_>>(),
+            [
+                (Some(true), Some(true)),
+                (Some(false), Some(false)),
+                (Some(true), Some(true)),
+                (Some(true), Some(true)),
+            ]
+        );
+
+        // Two revisions: an untouched object (EXISTS_CLEAN in the newer
+        // revision) stays unchanged even though its raw state differs; a
+        // newly allocated object changed.
+        let from = map(&[Exists, Nonexistent, ExistsClean, Exists]);
+        let selected = map(&[ExistsClean, Exists, ExistsClean, ExistsClean]);
+        let diff = ObjectMapDiff::new([&from, &selected], false).unwrap();
+        assert_eq!(
+            (0..4)
+                .map(|object| (diff.changed(object), diff.exists(object)))
+                .collect::<Vec<_>>(),
+            [
+                (Some(false), Some(true)),
+                (Some(true), Some(true)),
+                (Some(false), Some(true)),
+                (Some(false), Some(true)),
+            ]
+        );
+
+        // Three revisions: a write between the older two is visible even
+        // though the newest revision only carries the clean marker, and a
+        // removal between the newer two is a changed, absent object.
+        let from = map(&[Exists, Exists, Exists]);
+        let middle = map(&[Exists, ExistsClean, ExistsClean]);
+        let selected = map(&[ExistsClean, ExistsClean, Nonexistent]);
+        let diff = ObjectMapDiff::new([&from, &middle, &selected], false).unwrap();
+        assert_eq!(
+            (0..3)
+                .map(|object| (diff.changed(object), diff.exists(object)))
+                .collect::<Vec<_>>(),
+            [
+                (Some(true), Some(true)),
+                (Some(false), Some(true)),
+                (Some(true), Some(false)),
+            ]
+        );
+        assert_eq!(diff.object_count(), 3);
+        assert_eq!(diff.changed(3), None);
+        assert_eq!(
+            ObjectMapDiff::new([], false),
+            Err(ObjectMapDecodeError::Malformed)
+        );
+    }
+
+    #[test]
+    fn whole_object_diff_covers_objects_added_by_a_later_grow() {
+        use ObjectState::*;
+        // The from-revision covers two objects, the selected revision four:
+        // the objects added by the grow are absent in the from-revision and
+        // written in the selected one.
+        let from = map(&[ExistsClean, ExistsClean]);
+        let selected = map(&[ExistsClean, ExistsClean, Exists, Exists]);
+        let diff = ObjectMapDiff::new([&from, &selected], false).unwrap();
+        assert_eq!(diff.object_count(), 4);
+        assert_eq!(
+            (0..4)
+                .map(|object| (diff.changed(object), diff.exists(object)))
+                .collect::<Vec<_>>(),
+            [
+                (Some(false), Some(true)),
+                (Some(false), Some(true)),
+                (Some(true), Some(true)),
+                (Some(true), Some(true)),
+            ]
+        );
+
+        // A revision that shrank below the from-revision leaves the objects
+        // beyond its map NONEXISTENT in that revision: a re-grown object that
+        // is absent again did not exist in either the from- or the selected
+        // revision, and is still reported changed.
+        let from = map(&[Exists, Exists, Exists]);
+        let shrunk = map(&[ExistsClean, ExistsClean]);
+        let selected = map(&[ExistsClean, ExistsClean, Nonexistent]);
+        let diff = ObjectMapDiff::new([&from, &shrunk, &selected], false).unwrap();
+        assert_eq!(diff.object_count(), 3);
+        assert_eq!(
+            (0..3)
+                .map(|object| (diff.changed(object), diff.exists(object)))
+                .collect::<Vec<_>>(),
+            [
+                (Some(false), Some(true)),
+                (Some(false), Some(true)),
+                (Some(true), Some(false)),
+            ]
+        );
     }
 
     #[test]

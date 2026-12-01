@@ -1,0 +1,4 @@
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: The containers/common authors (podman 5.4.2 default seccomp profile)
+SPDX-FileContributor: Martin Verges, croit GmbH (added the io_uring allow rule)
+Full text: COPYING-APACHE-2.0 in the repository root.

@@ -31,6 +31,26 @@ fn omap_txn(pg: SpgT, name: &str, keys: usize, vlen: usize, tag: u8) -> bytes::B
     t.encode_v9().unwrap().into()
 }
 
+/// A v9 client txn that removes `keys` distinct 2-byte keys from one object's omap (one removal op, whole txn in the
+/// data part: the middle stays empty).
+fn omap_rm_txn(pg: SpgT, name: &str, keys: u16) -> bytes::Bytes {
+    let h = Hobject::new(name.as_bytes(), SnapId::NOSNAP, 5, 1, b"");
+    let g = Ghobject::new(h, Ghobject::NO_GEN, ShardId::NO_SHARD);
+    let mut t = Transaction::new();
+    let c = t.coll(&CollT::Pg(pg));
+    let o = t.obj(&g);
+    t.push(c, TxnOp::Touch { oid: o });
+    let ks: Vec<[u8; 2]> = (0..keys).map(u16::to_be_bytes).collect();
+    t.push(
+        c,
+        TxnOp::OmapRmKeys {
+            oid: o,
+            keys: ks.iter().map(|k| k.as_slice()).collect(),
+        },
+    );
+    t.encode_v9().unwrap().into()
+}
+
 fn objects(ad: &Ad, pg: SpgT) -> usize {
     ad.with_store(|st| st.list(&CollT::Pg(pg), &Ghobject::MIN(), None, 1000))
         .map(|(v, _)| v.len())
@@ -56,6 +76,7 @@ fn oversized_txn_is_refused_before_it_is_logged() {
     assert_eq!(objects(&ad, pg), base, "nothing applied");
     // the same bytes WOULD be an input error of the store (what used to exit the OSD)
     let r = ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -74,6 +95,7 @@ fn oversized_txn_is_refused_before_it_is_logged() {
     assert!(ok.len() > 64 << 10);
     assert_eq!(ad.check_write(pg, &empty, &ok), Ok(()));
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -93,6 +115,68 @@ fn oversized_txn_is_refused_before_it_is_logged() {
         Err(WriteErr::TooBig(denc::errno::EINVAL))
     );
     assert!(ad.failure().is_none());
+}
+
+/// An omap txn whose own memtable growth can never be published is refused before the PG logs it, even when its
+/// bytes stay under the fast-path floors: 16,000 distinct 2-byte key removals (~96 KiB) fit `check_data_floor` of a
+/// 512-block ring, while the flush manifest credit of the growth they charge does not fit the ring's half (269
+/// blocks vs the 256 the limit allows). A refusal after the log write is a fail-stop of the whole OSD.
+#[test]
+fn omap_growth_over_the_publication_limit_is_refused_before_it_is_logged() {
+    with_omap_lsm(|| {
+        let mut sim = sim_cfg(256, 41);
+        // a device whose transfer limit allows the default 64-block (256 KiB) WAL unit, like a real NVMe
+        sim.max_xfer_lbas = 512;
+        let img = fresh_image(&sim, 1, 512);
+        let (_d, ad) = open(&img, &sim, &store::obj::StoreCfg::default());
+        let pg = spg(1, 0);
+        ad.submit_create(pg);
+        let empty = bytes::Bytes::new();
+        // the object exists and holds an omap (a removal of keys it never held charges the same tombstones)
+        ad.try_submit(
+            &store::Mounting::for_tests(),
+            pg,
+            &StoreTxn {
+                ops: vec![StoreOp::ApplyTxn {
+                    middle: empty.clone(),
+                    data: omap_txn(pg, "obj", 1, 8, 1),
+                }],
+            },
+        )
+        .unwrap();
+        let data = omap_rm_txn(pg, "obj", 16_000);
+        assert!(data.len() < 128 << 10, "a small txn: {} bytes", data.len());
+        // the dry run may first load the object's cold pages (the PG core never waits for them): retry after the wake
+        let mut r = ad.check_write(pg, &empty, &data);
+        for _ in 0..64 {
+            if !matches!(r, Err(WriteErr::Blocked)) {
+                break;
+            }
+            ad.shared().borrow_mut().wait_loads().unwrap();
+            r = ad.check_write(pg, &empty, &data);
+        }
+        assert_eq!(
+            r,
+            Err(WriteErr::TooBig(denc::errno::EMSGSIZE)),
+            "must be refused with EMSGSIZE before the PG log"
+        );
+        // the same bytes would be refused by the store after the log (what used to exit the OSD)
+        let r = ad.try_submit(
+            &store::Mounting::for_tests(),
+            pg,
+            &StoreTxn {
+                ops: vec![StoreOp::ApplyTxn {
+                    middle: empty.clone(),
+                    data,
+                }],
+            },
+        );
+        assert!(r.is_err(), "store refuses it too: {r:?}");
+        assert!(
+            ad.failure().is_none(),
+            "a refused txn is not a store failure"
+        );
+    });
 }
 
 #[test]
@@ -166,6 +250,7 @@ fn io_quiet_tracks_inflight_work() {
     assert!(settle(&mut ad, &mut done), "fresh store settles quiet");
     let t = omap_txn(pg, "q", 3, 10, 1);
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -229,9 +314,11 @@ fn cold_check_is_blocked_not_waited_for() {
             middle: empty.clone(),
             data: t,
         }];
-        ad.try_submit(pg, &StoreTxn { ops }).unwrap();
+        ad.try_submit(&store::Mounting::for_tests(), pg, &StoreTxn { ops })
+            .unwrap();
     }
-    ad.with_store(|st| st.checkpoint()).unwrap();
+    ad.with_store(|st| st.checkpoint(&store::Mounting::for_tests()))
+        .unwrap();
     drop(ad);
     // a fresh mount: every tree page below the roots is cold
     let (_d, ad) = open(&disk.image(), &sim, &store::obj::StoreCfg::default());
@@ -239,6 +326,11 @@ fn cold_check_is_blocked_not_waited_for() {
     let st = ad.shared();
     let t0 = st.borrow().clk.t;
     assert_eq!(ad.check_write(pg, &empty, &big), Err(WriteErr::Blocked));
+    // the store names the refusal for the PG's refused-write timeout line
+    assert_eq!(
+        opexec::view::ObjView::ov_refusal(&ad),
+        opexec::view::gate_why::CHECK_PAGE
+    );
     assert_eq!(st.borrow().clk.t, t0, "the check never waited");
     assert!(
         !st.borrow_mut().take_blocked(),

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -8,6 +8,7 @@
 use cephx::none::EntityName;
 use cephx::types::*;
 use cephx::{CryptoKey, KeyType, UTime};
+use denc::types::Time;
 use denc::{Decode, Encode, from_slice};
 use std::collections::BTreeMap;
 
@@ -113,7 +114,7 @@ fn roundtrips() {
                 i,
                 ExpiringCryptoKey {
                     key: key(ty, i as u32),
-                    expiration: UTime::new(1000 + i as u32, 0),
+                    expiration: Time::new(1000 + i as i64, 0).to_wire(),
                 },
             );
         }

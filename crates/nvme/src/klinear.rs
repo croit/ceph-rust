@@ -233,7 +233,8 @@ fn check_holders(
     Ok(())
 }
 fn backing_namespace(part: &Path) -> Result<&Path, String> {
-    if number(part.join("partition"))? == 0 {
+    // a whole disk or a mapped device has no `partition` attribute at all: that is the same refusal, not a sysfs error
+    if !part.join("partition").exists() || number(part.join("partition"))? == 0 {
         return Err("linear backing must be an NVMe partition".into());
     }
     let namespace = part.parent().ok_or("missing namespace parent")?;

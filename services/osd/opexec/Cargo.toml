@@ -29,3 +29,4 @@ foldhash = "0.2.0"
 
 [dev-dependencies]
 oprobe = { path = "../../../tools/oprobe" }
+sha2 = "0.11.1"

@@ -40,7 +40,8 @@ fn sparse_empty_and_attrless_objects_roundtrip() {
         oid: g2.clone(),
         header: b"only-a-header".to_vec().into(),
     });
-    a.ad.with_store(|st| st.commit(&t)).unwrap();
+    a.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let f = std::env::temp_dir().join(format!("ostool-sp-{}.export", std::process::id()));
     let fs = f.to_str().unwrap();
     let o = run(
@@ -64,7 +65,8 @@ fn sparse_empty_and_attrless_objects_roundtrip() {
     t.sys = true;
     t.touch(cid, &g3);
     t.write(cid, &g3, 0, b"data");
-    a.ad.with_store(|st| st.commit(&t)).unwrap();
+    a.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let o = run(
         &mut a,
         &["--op", "export", "--pgid", "1.2", "--file", fs],
@@ -100,7 +102,8 @@ fn big_omap_attrs_and_many_dups_roundtrip() {
     t.touch(cid, &g);
     t.setattr(cid, &g, b"_", &oi);
     t.setattr(cid, &g, b"snapset", &ss0);
-    a.ad.with_store(|st| st.commit(&t)).unwrap();
+    a.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let vals: Vec<Vec<u8>> = (0..12_000)
         .map(|i| pattern(100 + i % 50, i as u8))
         .collect();
@@ -111,7 +114,8 @@ fn big_omap_attrs_and_many_dups_roundtrip() {
         for i in lo..lo + 200 {
             t.omap_set(cid, &g, keys[i].as_bytes(), &vals[i]);
         }
-        a.ad.with_store(|st| st.commit(&t)).unwrap();
+        a.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+            .unwrap();
     }
     // 30 fat keys: one export omap section (25 pairs) carries ~500 KB, more than one WAL unit: the import splits it
     for i in 0..30 {
@@ -119,7 +123,8 @@ fn big_omap_attrs_and_many_dups_roundtrip() {
         t.sys = true;
         let (k, v) = (format!("zfat{i:03}"), pattern(20_000, i as u8));
         t.omap_set(cid, &g, k.as_bytes(), &v);
-        a.ad.with_store(|st| st.commit(&t)).unwrap();
+        a.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+            .unwrap();
     }
     // 5000 dup records (appended like the daemon's log trim does)
     let dups: Vec<pgwire::LogDup> = (1..=5000u64)
@@ -136,6 +141,7 @@ fn big_omap_attrs_and_many_dups_roundtrip() {
         })
         .collect();
     a.ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &peering::StoreTxn {
             ops: vec![peering::StoreOp::LogDups(dups.clone())],
@@ -183,7 +189,8 @@ fn pending_removal_is_reported_and_removal_resumes() {
     let pm = storeadapt::pgmeta(s);
     let mut t = OTxn::new();
     t.omap_set(cid, &pm, replwire::pgmeta::REMOVE_KEY.as_bytes(), &[1]);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     let o = run(&mut r, &["--op", "info", "--pgid", "1.0"], b"");
     assert_ne!(o.code, 0);
     assert!(o.err.contains("being removed"), "{}", o.err);

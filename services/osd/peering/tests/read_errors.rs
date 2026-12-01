@@ -7,7 +7,7 @@
 //! paths (adr 0042).
 mod common;
 use common::*;
-use denc::types::{Eversion, Hobject};
+use denc::types::{Eversion, Hobject, SpgT};
 use peering::{Body, WriteErr};
 use replwire::{MOSDPGPush, ObjectRecoveryInfo, ObjectRecoveryProgress, PushOp, ReplMsg};
 use std::collections::BTreeMap;
@@ -92,20 +92,9 @@ fn recovery_with_damaged_primary_copy_repulls_from_peer() {
     );
 }
 
-/// A partial push (kept ranges come from the local copy) onto an unreadable local copy is refused: applying it
-/// would zero the unpushed ranges.
-#[test]
-fn partial_push_onto_unreadable_local_copy_is_refused() {
-    let mut s = cluster(83, &[0, 1, 2], 1, 3, 2, 1);
-    let pg = spg(1, 0);
-    let big = vec![7u8; 4096];
-    let t = s.write_obj(1, 0, "x", &big).unwrap();
-    s.wait_writes(&[t], pg);
-    let primary = s.primary_of(pg.pgid);
-    let replica = s.acting_of(pg.pgid)[1];
-    damage(&mut s, replica, "x");
-    let before = s.nodes[&replica].store.objects(pg);
-    let v = s.pg(primary, pg).unwrap().info().last_update;
+/// Inject one partial push chunk of "x" (bytes 0..100 of a 4096-byte object) at version `v`: the kept range
+/// 100..4096 must come from the receiver's own copy at that version.
+fn partial_push(s: &mut Sim, pg: SpgT, primary: i32, replica: i32, v: Eversion) {
     let ri = ObjectRecoveryInfo {
         soid: hobj(1, "x"),
         version: v,
@@ -145,6 +134,10 @@ fn partial_push_onto_unreadable_local_copy_is_refused() {
     s.capture = true;
     s.inject(primary, replica, Body::Repl(ReplMsg::Push(m)));
     s.run_for(2_000 * MS);
+}
+
+/// The refused chunk applied nothing and was not acknowledged.
+fn assert_partial_push_refused(s: &Sim, pg: SpgT, replica: i32, before: Option<Vec<u8>>) {
     let r = s.pg(replica, pg).unwrap();
     assert!(
         r.counters()
@@ -155,10 +148,13 @@ fn partial_push_onto_unreadable_local_copy_is_refused() {
         r.counters().errors,
         r.counters().discards
     );
-    let after = s.nodes[&replica].store.objects(pg);
     assert_eq!(
-        before.get(&hobj(1, "x")).map(|o| &o.data),
-        after.get(&hobj(1, "x")).map(|o| &o.data),
+        before,
+        s.nodes[&replica]
+            .store
+            .objects(pg)
+            .get(&hobj(1, "x"))
+            .map(|o| o.data.clone()),
         "nothing applied"
     );
     assert!(
@@ -167,5 +163,55 @@ fn partial_push_onto_unreadable_local_copy_is_refused() {
             .any(|(_, _, b)| matches!(b, Body::Repl(ReplMsg::PushReply(_)))),
         "no ack for a refused push"
     );
+}
+
+/// A partial push (kept ranges come from the local copy) onto an unreadable local copy is refused: applying it
+/// would zero the unpushed ranges.
+#[test]
+fn partial_push_onto_unreadable_local_copy_is_refused() {
+    let mut s = cluster(83, &[0, 1, 2], 1, 3, 2, 1);
+    let pg = spg(1, 0);
+    let big = vec![7u8; 4096];
+    let t = s.write_obj(1, 0, "x", &big).unwrap();
+    s.wait_writes(&[t], pg);
+    let primary = s.primary_of(pg.pgid);
+    let replica = s.acting_of(pg.pgid)[1];
+    damage(&mut s, replica, "x");
+    let before = s.nodes[&replica].store.objects(pg);
+    let v = s.pg(primary, pg).unwrap().info().last_update;
+    partial_push(&mut s, pg, primary, replica, v);
+    assert_partial_push_refused(
+        &s,
+        pg,
+        replica,
+        before.get(&hobj(1, "x")).map(|o| o.data.clone()),
+    );
+    let _ = (Eversion::default(), Hobject::MIN());
+}
+
+/// A partial push onto an ABSENT local copy is refused: the push claims the receiver holds the base object
+/// (`object_exist`), so the kept ranges must come from it. Applying the chunk would install zeros for every range
+/// the sender did not send and acknowledge them as recovered (silent data loss).
+#[test]
+fn partial_push_onto_absent_local_copy_is_refused() {
+    let mut s = cluster(84, &[0, 1, 2], 1, 3, 2, 1);
+    let pg = spg(1, 0);
+    let big = vec![7u8; 4096];
+    let t = s.write_obj(1, 0, "x", &big).unwrap();
+    s.wait_writes(&[t], pg);
+    let primary = s.primary_of(pg.pgid);
+    let replica = s.acting_of(pg.pgid)[1];
+    let v = s.pg(primary, pg).unwrap().info().last_update;
+    s.nodes
+        .get_mut(&replica)
+        .unwrap()
+        .store
+        .pgs
+        .get_mut(&pg)
+        .unwrap()
+        .objects
+        .remove(&hobj(1, "x"));
+    partial_push(&mut s, pg, primary, replica, v);
+    assert_partial_push_refused(&s, pg, replica, None);
     let _ = (Eversion::default(), Hobject::MIN());
 }

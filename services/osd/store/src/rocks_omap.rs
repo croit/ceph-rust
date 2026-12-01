@@ -5,8 +5,12 @@
 //!
 //! The owner retains the native active/frozen memtables and WAL authority. Only a
 //! native-durable frozen table may cross this boundary. The worker atomically
-//! writes its final effects and watermark with RocksDB WAL and sync enabled.
-//! All blocking DB calls, including reads, execute on that worker, not the PG core.
+//! writes its final effects and watermark in one batch. By default the native WAL
+//! is the only log (ADR 0747): batches skip the RocksDB WAL and are reported
+//! applied (readable) at once, but persisted only after RocksDB flushed them to its
+//! tables; native publication, and with it native WAL release, waits for that.
+//! [`Tuning::wal`] restores the synced RocksDB WAL (each batch persisted when
+//! written). All blocking DB calls, including reads, execute on that worker, not the PG core.
 
 use self::mem::{Memtable, ObjMem};
 use crate::error::{Result, StoreError};
@@ -16,11 +20,11 @@ use crate::olsm::mem::Probe;
 pub(crate) mod mem;
 use bytes::Bytes;
 use rocksdb_lib::{
-    BlockBasedOptions, Cache, DB, DBCompressionType, Env, Options, ReadOptions, WriteBatch,
-    WriteOptions,
+    BlockBasedOptions, Cache, DB, DBCompressionType, Env, FlushOptions, Options, ReadOptions,
+    WriteBatch, WriteOptions,
 };
-use rtrb::{Consumer, Producer, RingBuffer};
-use std::collections::{HashMap, HashSet};
+use spsc::{Consumer, Producer};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +34,8 @@ use std::time::{Duration, Instant};
 const IDENTITY: &[u8] = b"\0identity";
 const WATERMARK: &[u8] = b"\0watermark";
 const QUEUE: usize = 16;
+/// Point keys per batched lookup: bounds the values pinned at once.
+const MULTI_GET: usize = 32;
 pub(crate) const PAGE: usize = 256;
 /// Worker batching is independent of the owner's fair CPU slice.
 pub(crate) const SCAN_BATCH: usize = 1024;
@@ -282,7 +288,8 @@ fn object_end(id: u64) -> Vec<u8> {
 
 /// Engine resource limits (`flashstore_rocksdb_*` tuning options). Defaults: two
 /// compaction threads and four background jobs (ADR 0726 am. 1; historically 1
-/// and 2); none of these change sync policy, ordering or durability.
+/// and 2); none of these change ordering or durability. [`wal`](Self::wal) only
+/// selects which log covers a batch until RocksDB flushes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tuning {
     /// Shared low-priority (compaction) pool threads, process-wide.
@@ -297,6 +304,9 @@ pub struct Tuning {
     pub l0_slowdown: u32,
     /// L0 file count that stops writes; 0 = library default.
     pub l0_stop: u32,
+    /// Also write each batch to a synced RocksDB WAL (pre-ADR 0747 behavior).
+    /// Default off: the native WAL alone covers batches until RocksDB flushes.
+    pub wal: bool,
 }
 
 impl Default for Tuning {
@@ -308,6 +318,7 @@ impl Default for Tuning {
             write_buffers: 2,
             l0_slowdown: 0,
             l0_stop: 0,
+            wal: false,
         }
     }
 }
@@ -607,11 +618,18 @@ enum Request {
         Option<(u64, u64)>,
         Option<Instant>,
     ),
+    /// Native ring pressure: start persisting applied batches now.
+    Persist,
 }
 
 #[derive(Debug)]
 enum Completion {
+    /// Written and persisted (RocksDB WAL mode).
     Flushed(u64, Vec<u64>, Option<Instant>),
+    /// Written and readable, not yet persisted (native WAL only mode).
+    Applied(u64, Vec<u64>, Option<Instant>),
+    /// Every batch up to this watermark is in RocksDB tables.
+    Persisted(u64),
     Read(Query, Arc<Answer>, Option<(u64, u64)>),
     Refused(Query, Option<(u64, u64)>),
     Failed(StoreError),
@@ -633,7 +651,7 @@ fn push_request_with(
     mut request: Request,
     profile: &metrics::Profile,
     clock: impl FnOnce() -> Instant,
-) -> std::result::Result<(), rtrb::PushError<Request>> {
+) -> std::result::Result<(), Request> {
     let mut profiled = false;
     if let Request::Page(_, _, _, _, stamp) = &mut request {
         *stamp = metrics::enqueue_stamp_with(profile, clock);
@@ -661,7 +679,7 @@ fn push_response_with(
     mut response: Response,
     profile: &metrics::Profile,
     clock: impl FnOnce() -> Instant,
-) -> std::result::Result<(), rtrb::PushError<Response>> {
+) -> std::result::Result<(), Response> {
     let profiled = response.handoff.is_some();
     if let Some(trace) = &mut response.handoff {
         trace.publishing_with(profile, clock);
@@ -688,21 +706,67 @@ impl std::fmt::Debug for Statistics {
     }
 }
 
+/// Read side of one shard database. The reader thread owns one (ADR 0748); the
+/// worker's [`Database`] derefs to its own for diagnostics and tests.
 #[derive(Debug)]
-struct Database {
+struct Reader {
     #[cfg(test)]
     page_visits: std::cell::Cell<usize>,
     #[cfg(test)]
     point_copied: std::cell::Cell<usize>,
     #[cfg(test)]
     point_visits: std::cell::Cell<usize>,
-    db: DB,
-    watermark: u64,
-    read_only: bool,
+    db: Arc<DB>,
     page_bytes: usize,
+    profile: Option<Arc<metrics::Metrics>>,
+}
+
+impl Reader {
+    fn new(db: Arc<DB>, page_bytes: usize, profile: Option<Arc<metrics::Metrics>>) -> Self {
+        Self {
+            #[cfg(test)]
+            page_visits: std::cell::Cell::new(0),
+            #[cfg(test)]
+            point_copied: std::cell::Cell::new(0),
+            #[cfg(test)]
+            point_visits: std::cell::Cell::new(0),
+            db,
+            page_bytes,
+            profile,
+        }
+    }
+
+    /// Another handle on the same database, for another thread.
+    fn share(&self) -> Self {
+        Self::new(self.db.clone(), self.page_bytes, self.profile.clone())
+    }
+}
+
+#[derive(Debug)]
+struct Database {
+    r: Reader,
+    /// Newest written (applied, readable) batch.
+    watermark: u64,
+    /// Newest batch known to be in RocksDB tables (or its synced WAL).
+    persisted: u64,
+    /// Synced RocksDB WAL per batch ([`Tuning::wal`]).
+    wal: bool,
+    /// Watermark covered by a started, unfinished table flush.
+    persisting: Option<u64>,
+    /// Batch bytes written since the last started flush.
+    unpersisted: usize,
+    /// Start a flush once this many batch bytes are unpersisted.
+    persist_bytes: usize,
+    read_only: bool,
     path: PathBuf,
     statistics: Option<Statistics>,
-    profile: Option<Arc<metrics::Metrics>>,
+}
+
+impl std::ops::Deref for Database {
+    type Target = Reader;
+    fn deref(&self) -> &Reader {
+        &self.r
+    }
 }
 
 impl Database {
@@ -751,10 +815,19 @@ impl Database {
             o.enable_statistics();
             o.set_statistics_level(rocksdb_lib::statistics::StatsLevel::ExceptHistogramOrTimers);
         }
+        // Open the default column family by descriptor with these same options,
+        // so the batched point lookup has a handle for it (a name-only open would
+        // give the family library defaults). Still the one-family database.
+        let cfs = || {
+            [rocksdb_lib::ColumnFamilyDescriptor::new(
+                rocksdb_lib::DEFAULT_COLUMN_FAMILY_NAME,
+                o.clone(),
+            )]
+        };
         let db = if read_only {
-            DB::open_for_read_only(&o, path, false)
+            DB::open_cf_descriptors_read_only(&o, path, cfs(), false)
         } else {
-            DB::open(&o, path)
+            DB::open_cf_descriptors(&o, path, cfs())
         }
         .map_err(err)?;
         if db.get(IDENTITY).map_err(err)?.as_deref() != Some(expected) {
@@ -769,20 +842,22 @@ impl Database {
                 .try_into()
                 .map_err(|_| err("bad watermark"))?,
         );
+        let statistics = profile.as_ref().map(|_| Statistics(o));
         Ok(Self {
-            #[cfg(test)]
-            page_visits: std::cell::Cell::new(0),
-            #[cfg(test)]
-            point_copied: std::cell::Cell::new(0),
-            #[cfg(test)]
-            point_visits: std::cell::Cell::new(0),
-            db,
+            r: Reader::new(Arc::new(db), (mem / 4).max(1), profile),
             watermark,
+            // Whatever a reopened DB holds is in its tables or recovered WAL.
+            persisted: watermark,
+            wal: tuning.wal,
+            persisting: None,
+            unpersisted: 0,
+            // Two write buffers' worth: RocksDB flushes full buffers on its own;
+            // each forced flush adds at most one partly filled table, so force
+            // one per two buffers rather than one per buffer.
+            persist_bytes: (mem / 2).max(1),
             read_only,
-            page_bytes: (mem / 4).max(1),
             path: path.to_owned(),
-            statistics: profile.as_ref().map(|_| Statistics(o)),
-            profile,
+            statistics,
         })
     }
 
@@ -844,11 +919,15 @@ impl Database {
         b.put(WATERMARK, mem.lsn_hi().to_le_bytes());
         drop(point_key);
         let mut w = WriteOptions::default();
-        w.set_sync(true);
-        let batch_bytes = self
-            .profile
-            .as_ref()
-            .map_or(0, |_| b.size_in_bytes() as u64);
+        if self.wal {
+            w.set_sync(true);
+        } else {
+            // The native WAL holds these records until `persist` reports the
+            // batch flushed into RocksDB tables (ADR 0747).
+            w.disable_wal(true);
+        }
+        let size = b.size_in_bytes();
+        let batch_bytes = self.profile.as_ref().map_or(0, |_| size as u64);
         let cpu_built = self.profile.as_ref().and_then(|_| metrics::thread_cpu_ns());
         let built = self.profile.as_ref().map(|_| Instant::now());
         let result = self.db.write_opt(b, &w);
@@ -873,9 +952,70 @@ impl Database {
         }
         result.map_err(err)?;
         self.watermark = mem.lsn_hi();
+        if self.wal {
+            self.persisted = self.watermark;
+        } else {
+            self.unpersisted = self.unpersisted.saturating_add(size);
+        }
         Ok(self.watermark)
     }
 
+    /// Applied batches not yet known to be in RocksDB tables.
+    fn unpersisted(&self) -> bool {
+        self.persisted < self.watermark
+    }
+
+    /// Enough unpersisted batch bytes for one table flush.
+    fn persist_due(&self) -> bool {
+        self.persisting.is_none() && self.unpersisted >= self.persist_bytes
+    }
+
+    /// Start one table flush of everything applied so far, without waiting. The
+    /// memtable switch happens inside this call, so every batch up to the current
+    /// watermark is in the memtables this flush (or an earlier one) writes out.
+    fn persist_start(&mut self) -> Result<()> {
+        if self.wal || self.read_only || self.persisting.is_some() || !self.unpersisted() {
+            return Ok(());
+        }
+        let mut f = FlushOptions::default();
+        f.set_wait(false);
+        self.db.flush_opt(&f).map_err(err)?;
+        self.persisting = Some(self.watermark);
+        self.unpersisted = 0;
+        Ok(())
+    }
+
+    /// The started flush finished: no unflushed immutable memtable remains, so
+    /// every batch up to its watermark is in synced tables named by the synced
+    /// MANIFEST. RocksDB installs flush results in memtable order, so a crash
+    /// leaves a prefix of whole batches. A background error fails the shard.
+    fn persist_poll(&mut self) -> Result<Option<u64>> {
+        let Some(target) = self.persisting else {
+            return Ok(None);
+        };
+        let pending = self
+            .db
+            .property_int_value("rocksdb.num-immutable-mem-table")
+            .map_err(err)?
+            .ok_or_else(|| err("missing immutable memtable count"))?;
+        if pending != 0 {
+            let errors = self
+                .db
+                .property_int_value("rocksdb.background-errors")
+                .map_err(err)?
+                .unwrap_or(0);
+            if errors != 0 {
+                return Err(err("RocksDB background flush failed"));
+            }
+            return Ok(None);
+        }
+        self.persisting = None;
+        self.persisted = self.persisted.max(target);
+        Ok(Some(self.persisted))
+    }
+}
+
+impl Reader {
     #[cfg(test)]
     fn read(&self, q: &Query) -> Result<Answer> {
         self.read_limit(q, usize::MAX)
@@ -889,24 +1029,35 @@ impl Database {
                     self.point_copied.set(0);
                     self.point_visits.set(0);
                 }
+                let cf = self
+                    .db
+                    .cf_handle("default")
+                    .ok_or_else(|| err("missing default column family"))?;
                 let mut out = Vec::new();
                 let mut bytes = 0usize;
-                for k in keys {
-                    #[cfg(test)]
-                    self.point_visits.set(self.point_visits.get() + 1);
-                    // Pin one value at a time: do not allocate an entire over-
-                    // budget MultiGet batch and only refuse it after completion.
-                    if let Some(v) = self.db.get_pinned(key(*id, k)).map_err(err)? {
-                        bytes = bytes
-                            .saturating_add(k.len())
-                            .saturating_add(v.len())
-                            .saturating_add(64);
-                        if bytes > limit {
-                            return Err(StoreError::TxnTooLarge);
-                        }
+                let mut full = Vec::with_capacity(MULTI_GET.min(keys.len()));
+                // One batched lookup per bounded chunk (ADR 0748): values stay
+                // pinned in the cache until copied one by one under the limit, so
+                // an over-budget answer is refused before it is materialized.
+                for chunk in keys.chunks(MULTI_GET) {
+                    full.clear();
+                    full.extend(chunk.iter().map(|k| key(*id, k)));
+                    let got = self.db.batched_multi_get_cf(cf, &full, false);
+                    for (k, v) in chunk.iter().zip(got) {
                         #[cfg(test)]
-                        self.point_copied.set(self.point_copied.get() + v.len());
-                        out.push((k.clone(), Bytes::copy_from_slice(&v)));
+                        self.point_visits.set(self.point_visits.get() + 1);
+                        if let Some(v) = v.map_err(err)? {
+                            bytes = bytes
+                                .saturating_add(k.len())
+                                .saturating_add(v.len())
+                                .saturating_add(64);
+                            if bytes > limit {
+                                return Err(StoreError::TxnTooLarge);
+                            }
+                            #[cfg(test)]
+                            self.point_copied.set(self.point_copied.get() + v.len());
+                            out.push((k.clone(), Bytes::copy_from_slice(&v)));
+                        }
                     }
                 }
                 Ok(Answer::Entries(out, false))
@@ -1019,7 +1170,7 @@ impl Database {
                     let covered = view
                         .iter()
                         .flatten()
-                        .find_map(|o| crate::olsm::ranges_find(&o.ranges, *id, base));
+                        .find_map(|o| o.covering_range(*id, base));
                     if let Some(r) = covered {
                         let end = r
                             .end
@@ -1067,7 +1218,7 @@ impl Database {
                         answer = Probe::Hit(v.clone());
                         break;
                     }
-                    if crate::olsm::ranges_find(&o.ranges, *id, k).is_some() {
+                    if o.covering_range(*id, k).is_some() {
                         answer = Probe::Covered;
                         break;
                     }
@@ -1190,6 +1341,45 @@ struct WorkerEnv {
     wake: WakeSlot,
     #[cfg(test)]
     hold: Arc<AtomicBool>,
+    /// Tests: hold only batch writes and persistence, not reads.
+    #[cfg(test)]
+    hold_writer: Arc<AtomicBool>,
+    /// Tests: never start a table flush (applied batches stay unpersisted).
+    #[cfg(test)]
+    hold_persist: Arc<AtomicBool>,
+}
+
+/// An idle worker persists applied batches after this long without a write, so
+/// native WAL release does not wait for the next write buffer to fill.
+const PERSIST_IDLE: Duration = Duration::from_millis(250);
+
+fn fail_worker(tx: &mut Producer<Response>, wake: &WakeSlot, e: StoreError) {
+    let _ = tx.push(Response::unprofiled(Completion::Failed(e)));
+    notify_owner(wake);
+}
+
+/// Publish one completion, retrying a full ring; `false` when stopped meanwhile.
+fn publish(
+    tx: &mut Producer<Response>,
+    mut c: Response,
+    profile: &metrics::Profile,
+    wake: &WakeSlot,
+    stop: &AtomicBool,
+) -> bool {
+    loop {
+        match push_response_with(tx, c, profile, Instant::now) {
+            Ok(()) => break,
+            Err(v) => c = v,
+        }
+        // Full ring: the owner has unconsumed completions; make sure it runs.
+        notify_owner(wake);
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+    notify_owner(wake);
+    true
 }
 
 /// Cold diagnostic work, not the authoritative free-space admission refresh.
@@ -1217,26 +1407,64 @@ fn worker(mut db: Database, mut rx: Consumer<Request>, mut tx: Producer<Response
         wake,
         #[cfg(test)]
         hold,
+        #[cfg(test)]
+        hold_writer,
+        #[cfg(test)]
+        hold_persist,
     } = env;
+    #[cfg(test)]
+    let persist_held = || hold_persist.load(Ordering::Acquire);
+    #[cfg(not(test))]
+    let persist_held = || false;
     let mut sampled = Instant::now();
+    let mut written = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if sampled.elapsed() >= Duration::from_millis(250) {
             if let Err(e) = observe_diagnostics(&db, &allocated, &metrics) {
-                let _ = tx.push(Response::unprofiled(Completion::Failed(e)));
-                notify_owner(&wake);
+                fail_worker(&mut tx, &wake, e);
                 return;
             }
             if let Err(e) = space.refresh(&root) {
-                let _ = tx.push(Response::unprofiled(Completion::Failed(e)));
-                notify_owner(&wake);
+                fail_worker(&mut tx, &wake, e);
                 return;
             }
             sampled = Instant::now();
         }
+        match db.persist_poll() {
+            Ok(Some(lsn)) => {
+                let c = Response::unprofiled(Completion::Persisted(lsn));
+                if !publish(&mut tx, c, &metrics.profile, &wake, &stop) {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                fail_worker(&mut tx, &wake, e);
+                return;
+            }
+        }
         let req = match rx.pop() {
-            Ok(r) => r,
-            Err(_) => {
-                std::thread::park_timeout(Duration::from_millis(10));
+            Some(Request::Persist) => {
+                if !persist_held()
+                    && let Err(e) = db.persist_start()
+                {
+                    fail_worker(&mut tx, &wake, e);
+                    return;
+                }
+                continue;
+            }
+            Some(r) => r,
+            None => {
+                if db.unpersisted()
+                    && written.elapsed() >= PERSIST_IDLE
+                    && !persist_held()
+                    && let Err(e) = db.persist_start()
+                {
+                    fail_worker(&mut tx, &wake, e);
+                    return;
+                }
+                let idle = if db.persisting.is_some() { 1 } else { 10 };
+                std::thread::park_timeout(Duration::from_millis(idle));
                 continue;
             }
         };
@@ -1249,7 +1477,9 @@ fn worker(mut db: Database, mut rx: Consumer<Request>, mut tx: Producer<Response
         let materialized = matches!(&req, Request::Flush(..));
         #[cfg(test)]
         {
-            while hold.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            while (hold.load(Ordering::Acquire) || hold_writer.load(Ordering::Acquire))
+                && !stop.load(Ordering::Acquire)
+            {
                 std::thread::park_timeout(Duration::from_millis(1));
             }
             if stop.load(Ordering::Acquire) {
@@ -1266,12 +1496,17 @@ fn worker(mut db: Database, mut rx: Consumer<Request>, mut tx: Producer<Response
             }
             Request::Read(..) => 1,
             Request::Page(..) => 2,
+            Request::Persist => unreachable!("handled at dequeue"),
         };
         let started = Instant::now();
         let out = match req {
-            Request::Flush(m, _) => db
-                .flush(&m)
-                .map(|lsn| Completion::Flushed(lsn, m.sorted_ids(), None)),
+            Request::Flush(m, _) => db.flush(&m).map(|lsn| {
+                if db.wal {
+                    Completion::Flushed(lsn, m.sorted_ids(), None)
+                } else {
+                    Completion::Applied(lsn, m.sorted_ids(), None)
+                }
+            }),
             Request::Read(q, session, limit) => match db.read_limit(&q, limit) {
                 Err(StoreError::TxnTooLarge) => Ok(Completion::Refused(q, session)),
                 r => r.map(|a| Completion::Read(q, Arc::new(a), session)),
@@ -1280,44 +1515,114 @@ fn worker(mut db: Database, mut rx: Consumer<Request>, mut tx: Producer<Response
                 Err(StoreError::TxnTooLarge) => Ok(Completion::Refused(q, session)),
                 r => r.map(|a| Completion::Read(q, Arc::new(a), None)),
             },
+            Request::Persist => unreachable!("handled at dequeue"),
         };
         metrics.record(kind, started);
         if materialized {
+            written = Instant::now();
             // Admission space is authoritative and refreshed after every write.
             // Properties/file accounting are diagnostics: the periodic path
             // above samples them without one directory walk per durable batch.
             // Do not reset sampled here: a busy writer must not starve sampling.
             if let Err(e) = space.refresh(&root) {
-                let _ = tx.push(Response::unprofiled(Completion::Failed(e)));
-                notify_owner(&wake);
+                fail_worker(&mut tx, &wake, e);
+                return;
+            }
+            // One write buffer's worth is unpersisted: flush it in the
+            // background so native WAL release keeps pace with writes.
+            if out.is_ok()
+                && db.persist_due()
+                && !persist_held()
+                && let Err(e) = db.persist_start()
+            {
+                fail_worker(&mut tx, &wake, e);
                 return;
             }
         }
         let failed = out.is_err();
         let mut c = out.unwrap_or_else(Completion::Failed);
         if metrics.profile.enabled
-            && let Completion::Flushed(_, _, at) = &mut c
+            && let Completion::Flushed(_, _, at) | Completion::Applied(_, _, at) = &mut c
         {
             *at = Some(Instant::now());
         }
         if let Some(trace) = &mut handoff {
             trace.ready(&metrics.profile);
         }
-        let mut c = Response { value: c, handoff };
-        loop {
-            match push_response_with(&mut tx, c, &metrics.profile, Instant::now) {
-                Ok(()) => break,
-                Err(rtrb::PushError::Full(v)) => c = v,
+        let c = Response { value: c, handoff };
+        if !publish(&mut tx, c, &metrics.profile, &wake, &stop) {
+            return;
+        }
+        if failed {
+            return;
+        }
+    }
+}
+
+/// Reader thread (ADR 0748): point reads, id listings and pages on its own handle
+/// of the shard database, so they never queue behind a batch write or flush on
+/// the worker. Same request/response protocol as the worker's read requests.
+fn reader(
+    r: Reader,
+    mut rx: Consumer<Request>,
+    mut tx: Producer<Response>,
+    stop: Arc<AtomicBool>,
+    metrics: Arc<metrics::Metrics>,
+    wake: WakeSlot,
+    #[cfg(test)] hold: [Arc<AtomicBool>; 2],
+) {
+    while !stop.load(Ordering::Acquire) {
+        let req = match rx.pop() {
+            Some(r) => r,
+            None => {
+                std::thread::park_timeout(Duration::from_millis(10));
+                continue;
             }
-            // Full ring: the owner has unconsumed completions; make sure it runs.
-            notify_owner(&wake);
+        };
+        let mut handoff = match &req {
+            Request::Page(_, _, _, _, queued) => {
+                metrics::Handoff::dequeued(&metrics.profile, *queued)
+            }
+            _ => None,
+        };
+        #[cfg(test)]
+        {
+            while hold.iter().any(|h| h.load(Ordering::Acquire)) && !stop.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            std::thread::park_timeout(Duration::from_millis(1));
         }
-        notify_owner(&wake);
-        if failed {
+        let started = Instant::now();
+        let (kind, out) = match req {
+            Request::Read(q, session, limit) => (
+                1,
+                match r.read_limit(&q, limit) {
+                    Err(StoreError::TxnTooLarge) => Ok(Completion::Refused(q, session)),
+                    a => a.map(|a| Completion::Read(q, Arc::new(a), session)),
+                },
+            ),
+            Request::Page(q, view, limit, session, _) => (
+                2,
+                match r.page_limit(&q, &view, limit) {
+                    Err(StoreError::TxnTooLarge) => Ok(Completion::Refused(q, session)),
+                    a => a.map(|a| Completion::Read(q, Arc::new(a), None)),
+                },
+            ),
+            Request::Flush(..) | Request::Persist => (
+                1,
+                Err(StoreError::Invalid("write request on the RocksDB reader")),
+            ),
+        };
+        metrics.record(kind, started);
+        let failed = out.is_err();
+        let c = out.unwrap_or_else(Completion::Failed);
+        if let Some(trace) = &mut handoff {
+            trace.ready(&metrics.profile);
+        }
+        let c = Response { value: c, handoff };
+        if !publish(&mut tx, c, &metrics.profile, &wake, &stop) || failed {
             return;
         }
     }
@@ -1328,17 +1633,41 @@ fn worker(mut db: Database, mut rx: Consumer<Request>, mut tx: Producer<Response
 /// until completions are consumed, including when no native device IO is pending.
 #[derive(Debug)]
 pub(crate) struct Client {
+    /// Worker: batch writes, persistence and diagnostics.
     tx: Producer<Request>,
     rx: Consumer<Response>,
     thread: Thread,
     join: Option<JoinHandle<()>>,
+    /// Reader: point reads, id listings and pages (ADR 0748).
+    rtx: Producer<Request>,
+    rrx: Consumer<Response>,
+    reader_thread: Thread,
+    reader_join: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     cache: HashMap<Query, Arc<Answer>>,
-    pending: HashSet<Query>,
+    /// In-flight reads with the write epoch at their issue.
+    pending: HashMap<Query, u64>,
+    /// Count of applied batches; a read issued before the batch that touched its
+    /// object became readable may hold older values and is discarded.
+    epoch: u64,
+    /// Epoch of the newest applied batch per object, while reads are in flight.
+    applied_at: HashMap<u64, u64>,
+    /// Epoch of the newest applied batch of any object (id listings).
+    touched_any: u64,
+    /// Read answers discarded because a later applied batch overtook them.
+    pub(crate) overtaken_reads: u64,
     cache_bytes: usize,
     budget: usize,
+    /// Newest batch written to (readable in) the database.
     pub watermark: u64,
+    /// Newest persisted batch awaiting native publication.
     pub flushed: Option<u64>,
+    /// Newest batch reported persisted (tables or synced RocksDB WAL).
+    pub persisted: u64,
+    /// Applied, not yet taken by the owner: its frozen table may go.
+    applied: Option<u64>,
+    /// A ring-pressure persist request is outstanding.
+    persist_requested: bool,
     flushing: bool,
     pub failure: Option<StoreError>,
     pub read_only: bool,
@@ -1365,6 +1694,12 @@ pub(crate) struct Client {
     wake: WakeSlot,
     #[cfg(test)]
     hold: Arc<AtomicBool>,
+    #[cfg(test)]
+    hold_reader: Arc<AtomicBool>,
+    #[cfg(test)]
+    hold_writer: Arc<AtomicBool>,
+    #[cfg(test)]
+    hold_persist: Arc<AtomicBool>,
     #[cfg(test)]
     credit_clock: Option<Instant>,
     #[cfg(test)]
@@ -1429,8 +1764,8 @@ impl Client {
         let subcompactions = cfg.subcompactions();
         let tuning = cfg.tuning;
         let read_only = cfg.read_only;
-        let (tx, req) = RingBuffer::new(QUEUE);
-        let (out, rx) = RingBuffer::new(QUEUE);
+        let (tx, req) = spsc::channel(QUEUE);
+        let (out, rx) = spsc::channel(QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker_space = space.clone();
@@ -1453,6 +1788,26 @@ impl Client {
         let hold = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let worker_hold = hold.clone();
+        #[cfg(test)]
+        let reader_hold = hold.clone();
+        #[cfg(test)]
+        let hold_reader = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let reader_hold_only = hold_reader.clone();
+        #[cfg(test)]
+        let hold_writer = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let worker_hold_writer = hold_writer.clone();
+        #[cfg(test)]
+        let hold_persist = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let worker_hold_persist = hold_persist.clone();
+        let reader_cpus = background_cpus.clone();
+        let reader_metrics = metrics.clone();
+        let reader_wake = wake.clone();
+        let reader_stop = stop.clone();
+        let (rtx, reader_req) = spsc::channel(QUEUE);
+        let (reader_out, rrx) = spsc::channel(QUEUE);
         let root = cfg.root.clone();
         let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel(1);
         let join = std::thread::Builder::new()
@@ -1501,7 +1856,7 @@ impl Client {
                             let _ = boot_tx.send(Err(e));
                             return;
                         }
-                        if boot_tx.send(Ok(db.watermark)).is_ok() {
+                        if boot_tx.send(Ok((db.watermark, db.r.share()))).is_ok() {
                             worker(
                                 db,
                                 req,
@@ -1515,6 +1870,10 @@ impl Client {
                                     wake: worker_wake,
                                     #[cfg(test)]
                                     hold: worker_hold,
+                                    #[cfg(test)]
+                                    hold_writer: worker_hold_writer,
+                                    #[cfg(test)]
+                                    hold_persist: worker_hold_persist,
                                 },
                             );
                         }
@@ -1525,11 +1884,45 @@ impl Client {
                 }
             })
             .map_err(err)?;
-        let watermark = match boot_rx.recv_timeout(Duration::from_secs(30)) {
+        let (watermark, shared_reader) = match boot_rx.recv_timeout(Duration::from_secs(30)) {
             Ok(r) => r?,
             Err(e) => {
                 stop.store(true, Ordering::Release);
                 return Err(err(format!("WARNING TIMEOUT RocksDB open: {e}")));
+            }
+        };
+        // Reads float over the selected service budget (the worker's CPU alone
+        // without one); the DB is already open and owned by the worker.
+        let reader_join = std::thread::Builder::new()
+            .name(format!("omap-rocksr-{shard}"))
+            .spawn(move || {
+                let placed = if reader_cpus.is_empty() {
+                    pin(cpu)
+                } else {
+                    pin_cpus(&reader_cpus)
+                };
+                if let Err(e) = placed {
+                    let mut out = reader_out;
+                    fail_worker(&mut out, &reader_wake, e);
+                    return;
+                }
+                reader(
+                    shared_reader,
+                    reader_req,
+                    reader_out,
+                    reader_stop,
+                    reader_metrics,
+                    reader_wake,
+                    #[cfg(test)]
+                    [reader_hold, reader_hold_only],
+                );
+            });
+        let reader_join = match reader_join {
+            Ok(j) => j,
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                join.thread().unpark();
+                return Err(err(e));
             }
         };
         Ok(Self {
@@ -1537,13 +1930,24 @@ impl Client {
             rx,
             thread: join.thread().clone(),
             join: Some(join),
+            rtx,
+            rrx,
+            reader_thread: reader_join.thread().clone(),
+            reader_join: Some(reader_join),
             stop,
             cache: HashMap::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
+            epoch: 0,
+            applied_at: HashMap::new(),
+            touched_any: 0,
+            overtaken_reads: 0,
             cache_bytes: 0,
             budget: mem / 4,
             watermark,
             flushed: None,
+            persisted: watermark,
+            applied: None,
+            persist_requested: false,
             flushing: false,
             failure: None,
             read_only,
@@ -1568,6 +1972,12 @@ impl Client {
             #[cfg(test)]
             hold,
             #[cfg(test)]
+            hold_reader,
+            #[cfg(test)]
+            hold_writer,
+            #[cfg(test)]
+            hold_persist,
+            #[cfg(test)]
             credit_clock: None,
             #[cfg(test)]
             credit_clock_reads: std::cell::Cell::new(0),
@@ -1584,25 +1994,65 @@ impl Client {
     /// [`poll`](Self::poll): the owner's idle re-check after it announced its
     /// sleep.
     pub fn has_completion(&self) -> bool {
-        !self.rx.is_empty()
+        !self.rx.is_empty() || !self.rrx.is_empty()
+    }
+
+    /// A read answer issued at `issued` that a later applied batch of its object
+    /// may have overtaken: discard it, the caller's retry reads again. Pages carry
+    /// the overlay view they merged, which covers every batch not yet applied.
+    fn overtaken(&self, q: &Query, issued: u64) -> bool {
+        match q {
+            Query::Keys { id, .. } => self.applied_at.get(id).is_some_and(|e| *e > issued),
+            Query::Ids { .. } => self.touched_any > issued,
+            Query::Page { .. } => false,
+        }
+    }
+
+    /// A batch of `ids` became readable in the DB.
+    fn note_applied(&mut self, ids: &[u64]) {
+        self.epoch += 1;
+        if !self.pending.is_empty() {
+            for id in ids {
+                self.applied_at.insert(*id, self.epoch);
+            }
+        }
+        self.touched_any = self.epoch;
+    }
+
+    /// Next completion: the worker's first, so an applied batch is noted before
+    /// any read answer that raced with it is judged.
+    fn next_completion(&mut self) -> Option<Response> {
+        self.rx.pop().or_else(|| self.rrx.pop())
     }
 
     pub fn poll(&mut self) -> bool {
         let mut wake = self.expire_session();
-        while let Ok(c) = self.rx.pop() {
+        while let Some(c) = self.next_completion() {
             if let Some(trace) = c.handoff {
                 let outcome = match &c.value {
                     Completion::Read(..) => Some(metrics::profile::HANDOFF_SUCCESS),
                     Completion::Refused(..) => Some(metrics::profile::HANDOFF_REFUSED),
                     Completion::Failed(..) => Some(metrics::profile::HANDOFF_FAILED),
-                    Completion::Flushed(..) => None,
+                    Completion::Flushed(..)
+                    | Completion::Applied(..)
+                    | Completion::Persisted(..) => None,
                 };
                 trace.consumed(&self.metrics.profile, outcome);
             }
             wake = true;
             self.metrics.event(13);
             match c.value {
+                Completion::Persisted(lsn) => {
+                    // Native publication (and WAL release) may now cover it.
+                    self.persisted = self.persisted.max(lsn);
+                    self.flushed = Some(self.flushed.map_or(lsn, |f| f.max(lsn)));
+                    self.persist_requested = false;
+                    if self.metrics.profile.enabled {
+                        self.publication_started = Some(Instant::now());
+                    }
+                }
                 Completion::Flushed(lsn, ids, completed) => {
+                    // Synced RocksDB WAL: persisted when written.
                     if let Some(completed) = completed {
                         self.metrics
                             .profile
@@ -1610,22 +2060,36 @@ impl Client {
                         self.publication_started = Some(Instant::now());
                     }
                     self.watermark = lsn;
+                    self.persisted = lsn;
                     self.flushed = Some(lsn);
                     self.flushing = false;
-                    self.cache.retain(|q, _| !q.touches(&ids));
-                    self.cache_bytes = self.cache.iter().map(|(q, a)| q.bytes() + a.bytes()).sum();
-                    self.retained.retain(|q, _| !q.touches(&ids));
-                    self.retained_bytes = self
-                        .retained
-                        .iter()
-                        .map(|(q, a)| q.bytes() + a.bytes())
-                        .sum();
-                    if self.refused.as_ref().is_some_and(|q| q.touches(&ids)) {
-                        self.refused = None;
+                    self.note_applied(&ids);
+                    self.invalidate(&ids);
+                }
+                Completion::Applied(lsn, ids, completed) => {
+                    // Readable in the DB: the frozen table may go and the next
+                    // batch may follow. Publication waits for `Persisted`.
+                    if let Some(completed) = completed {
+                        self.metrics
+                            .profile
+                            .elapsed(metrics::profile::COMPLETION_NS, completed);
                     }
+                    self.watermark = lsn;
+                    self.applied = Some(lsn);
+                    self.flushing = false;
+                    self.note_applied(&ids);
+                    self.invalidate(&ids);
                 }
                 Completion::Read(q, a, session) => {
-                    self.pending.remove(&q);
+                    let issued = self.pending.remove(&q).unwrap_or(self.epoch);
+                    let overtaken = self.overtaken(&q, issued);
+                    if self.pending.is_empty() {
+                        self.applied_at.clear();
+                    }
+                    if overtaken {
+                        self.overtaken_reads += 1;
+                        continue;
+                    }
                     if session.is_some() && session == self.retained_owner {
                         let bytes = a.bytes().saturating_add(q.bytes());
                         if (!self.retained.is_empty()
@@ -1650,7 +2114,16 @@ impl Client {
                     self.cache.insert(q, a);
                 }
                 Completion::Refused(q, session) => {
-                    self.pending.remove(&q);
+                    let issued = self.pending.remove(&q).unwrap_or(self.epoch);
+                    let overtaken = self.overtaken(&q, issued);
+                    if self.pending.is_empty() {
+                        self.applied_at.clear();
+                    }
+                    if overtaken {
+                        // Refused on older contents: judge the current ones.
+                        self.overtaken_reads += 1;
+                        continue;
+                    }
                     if session.is_some() && session == self.retained_owner {
                         self.retained_error = true;
                     } else {
@@ -1662,23 +2135,91 @@ impl Client {
                 }
             }
         }
-        if self.join.as_ref().is_some_and(|j| j.is_finished()) && self.failure.is_none() {
+        let exited = |j: &Option<JoinHandle<()>>| j.as_ref().is_some_and(|j| j.is_finished());
+        if (exited(&self.join) || exited(&self.reader_join)) && self.failure.is_none() {
             self.failure = Some(err("worker exited unexpectedly"));
             wake = true;
         }
         wake
     }
 
+    /// Cached answers touching written objects are stale once the DB holds the
+    /// batch (applied or flushed alike).
+    fn invalidate(&mut self, ids: &[u64]) {
+        self.cache.retain(|q, _| !q.touches(ids));
+        self.cache_bytes = self.cache.iter().map(|(q, a)| q.bytes() + a.bytes()).sum();
+        self.retained.retain(|q, _| !q.touches(ids));
+        self.retained_bytes = self
+            .retained
+            .iter()
+            .map(|(q, a)| q.bytes() + a.bytes())
+            .sum();
+        if self.refused.as_ref().is_some_and(|q| q.touches(ids)) {
+            self.refused = None;
+        }
+    }
+
+    /// The newest applied batch since the last call: its frozen table is now
+    /// readable from the DB and may be dropped by the owner.
+    pub fn take_applied(&mut self) -> Option<u64> {
+        self.applied.take()
+    }
+
+    /// Applied batches that are neither persisted nor published: the native
+    /// WAL must keep their records.
+    pub fn unpersisted(&self) -> bool {
+        self.persisted < self.watermark
+    }
+
+    /// Native ring pressure: ask the worker to persist applied batches now
+    /// instead of at the size/idle trigger. At most one request outstanding.
+    pub fn request_persist(&mut self) {
+        if self.persist_requested || !self.unpersisted() || self.read_only {
+            return;
+        }
+        if self.tx.push(Request::Persist).is_ok() {
+            self.persist_requested = true;
+            self.thread.unpark();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_hold_worker(&self, hold: bool) {
         self.hold.store(hold, Ordering::Release);
         self.thread.unpark();
+        self.reader_thread.unpark();
+    }
+
+    /// Hold reads only; batch writes and persistence keep running.
+    #[cfg(test)]
+    pub(crate) fn test_hold_reader(&self, hold: bool) {
+        self.hold_reader.store(hold, Ordering::Release);
+        self.reader_thread.unpark();
+    }
+
+    /// Hold batch writes and persistence only; reads keep running.
+    #[cfg(test)]
+    pub(crate) fn test_hold_writer(&self, hold: bool) {
+        self.hold_writer.store(hold, Ordering::Release);
+        self.thread.unpark();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_hold_persist(&self, hold: bool) {
+        self.hold_persist.store(hold, Ordering::Release);
+        self.thread.unpark();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_persist_requested(&self) -> bool {
+        self.persist_requested
     }
 
     #[cfg(test)]
     pub(crate) fn test_stop_worker(&self) {
         self.stop.store(true, Ordering::Release);
         self.thread.unpark();
+        self.reader_thread.unpark();
     }
 
     #[cfg(test)]
@@ -1728,7 +2269,9 @@ impl Client {
     /// Readiness polling is broader than materialization admission. A retained-
     /// credit waiter must not stop an otherwise idle worker flushing durable data.
     pub fn needs_poll(&self) -> bool {
-        self.busy() || self.waiting_for_credits
+        // An unconsumed completion (a background `Persisted` reaches an otherwise
+        // quiet shard) is work too; a flush still running is not polled for.
+        self.busy() || self.waiting_for_credits || self.has_completion()
     }
 
     pub fn allocated_bytes(&self) -> u64 {
@@ -1850,6 +2393,16 @@ impl Client {
 
     pub fn retained_session(&self) -> Option<(u64, u64)> {
         self.retained_owner
+    }
+
+    /// The current session cannot take the credit because another session of this core holds it. Unlike a worker
+    /// read this wait ends only when that session runs again (or is abandoned and expires), so the core must
+    /// yield instead of pumping: it cannot run the owner while it waits for it.
+    pub fn credit_blocked(&self) -> bool {
+        self.session.is_some_and(|s| {
+            self.retained_owner
+                .is_some_and(|owner| owner != self.credit_session(s))
+        })
     }
 
     fn credit_session(&self, session: (u64, u64)) -> (u64, u64) {
@@ -2037,10 +2590,10 @@ impl Client {
                     limit,
                 )
             };
-            if push_request_with(&mut self.tx, req, &self.metrics.profile, Instant::now).is_ok() {
+            if push_request_with(&mut self.rtx, req, &self.metrics.profile, Instant::now).is_ok() {
                 self.metrics.event(11);
-                self.pending.insert(q);
-                self.thread.unpark();
+                self.pending.insert(q, self.epoch);
+                self.reader_thread.unpark();
             }
         }
         if !self.pending.is_empty() {
@@ -2054,7 +2607,12 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.thread.unpark();
-        if let Some(j) = self.join.take() {
+        self.reader_thread.unpark();
+        // The reader first: the worker's database handle is the one that closes.
+        for j in [self.reader_join.take(), self.join.take()]
+            .into_iter()
+            .flatten()
+        {
             let until = Instant::now() + Duration::from_secs(30);
             while !j.is_finished() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(1));

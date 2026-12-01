@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -44,7 +44,7 @@ fn big_map(epoch: u32) -> OsdMap {
 }
 
 #[test]
-#[ignore]
+#[ignore = "T4: per-core versus shared decode RSS comparison, one mode per process"]
 fn per_core_decode_vs_shared() {
     const CORES: usize = 16;
     const EPOCHS: usize = 50;

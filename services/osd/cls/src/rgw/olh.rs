@@ -21,12 +21,10 @@ use super::types::*;
 use crate::ctx::ClsCtx;
 use crate::errno::*;
 use crate::registry::Reply;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 
-fn ns(t: UTime) -> u64 {
-    (t.sec as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(t.nsec as u64)
+fn ns(t: Time) -> u64 {
+    crate::ctx::nanos(t)
 }
 
 /// Header write that classic does when no bilog entry is appended: only while IN_LOGRECORD (the
@@ -235,7 +233,7 @@ fn convert_plain_entry_to_versioned<C: ClsCtx>(
         Err(ENOENT) => {}
         Err(e) => return Err(e),
         Ok(mut entry) => {
-            *versioned_epoch = ns(entry.meta.mtime);
+            *versioned_epoch = ns(Time::from_wire(entry.meta.mtime));
             entry.versioned_epoch = *versioned_epoch;
             entry.flags |= flag::VER;
             if demote_current {

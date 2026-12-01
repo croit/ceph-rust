@@ -9,18 +9,19 @@
 //! (single-core OSD, helpers stopping): one code path.
 //!
 //! A round ends when the task finished, its lease cannot hold the next block request ([`Ctx::need`]) or it needs an
-//! input chunk the owner has not supplied ([`Ctx::missed`]). The owner then queues the written blocks for its
-//! device, tops up the lease, reads the missing chunk and the read-ahead ([`Task::next_reads`]) and hands the task out
-//! again. A failed allocation or a missing chunk leaves the job where it was (see [`FlushJob`], [`MergeJob`]).
+//! input extent the owner has not supplied ([`Ctx::missed`]: a chunk, or the meta pages of a chunk's crcs
+//! starts and bloom words). The owner then queues the written blocks for its device, tops up the lease, reads the missing
+//! extents and the read-ahead ([`Task::next_reads`]) and hands the task out again. A failed allocation or a missing chunk leaves the job where it was (see [`FlushJob`], [`MergeJob`]).
 //!
-//! Memory while a task is away: its written blocks (at most the lease) and its supplied chunks (at most the
-//! read-ahead the owner chose); the frozen memtable and the input runs stay referenced by the owner as well.
+//! Memory while a task is away: its written blocks (at most the lease), its supplied extents (the missed ones and the
+//! read-ahead the owner chose: the owner drops the others at each round boundary) and its output builders' page
+//! starts, crcs and bloom words ([`Task::meta_bytes`]); the frozen memtable and the input runs stay referenced by the
+//! owner as well.
 
 use super::job::{FlushJob, MergeJob, MergeOut};
-use super::{BlockSink, ChunkRead, Memtable, RunMeta};
+use super::{BlockSink, ChunkRead, ExtMap, Memtable, RunMeta};
 use crate::{BLK, StoreError};
 use bytes::Bytes;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Blocks a task wrote: `(first block, data, per-block crcs)`.
@@ -35,10 +36,11 @@ pub struct Ctx {
     pub need: u32,
     /// Blocks written since the owner last collected them.
     pub out: Vec<Written>,
-    /// Input chunks the owner supplied, by extent; a read takes its chunk out.
-    pub chunks: HashMap<(u64, u32), Bytes>,
-    /// The chunk a read missed (the task cannot continue without it).
-    pub missed: Option<(u64, u32)>,
+    /// Input extents the owner supplied (chunks, meta pages) and whether their pages passed a crc check before; kept
+    /// until the owner's next round boundary drops what the task no longer wants.
+    pub chunks: ExtMap<(Bytes, bool)>,
+    /// The extents reads missed this round (the task cannot continue without them).
+    pub missed: Vec<(u64, u32)>,
     /// Chunks shorter than [`super::CHUNK_MAX`] blocks this job sealed (counter `olsm_chunks_lt16`).
     pub short_chunks: u64,
 }
@@ -103,11 +105,21 @@ impl BlockSink for Ctx {
 }
 
 impl ChunkRead for Ctx {
+    fn checked(&mut self, blk: u64, nblk: u32) {
+        if let Some((_, checked)) = self.chunks.get_mut(&(blk, nblk)) {
+            *checked = true;
+        }
+    }
     fn read(&mut self, blk: u64, nblk: u32) -> Result<Bytes, StoreError> {
-        match self.chunks.remove(&(blk, nblk)) {
-            Some(b) => Ok(b),
+        self.read_checked(blk, nblk).map(|(b, _)| b)
+    }
+    fn read_checked(&mut self, blk: u64, nblk: u32) -> Result<(Bytes, bool), StoreError> {
+        match self.chunks.get(&(blk, nblk)) {
+            Some(b) => Ok(b.clone()),
             None => {
-                self.missed = Some((blk, nblk));
+                if !self.missed.contains(&(blk, nblk)) {
+                    self.missed.push((blk, nblk));
+                }
                 Err(StoreError::Miss)
             }
         }
@@ -181,16 +193,50 @@ impl Task {
             Ok(true) => Ok(Stop::Done),
             Ok(false) => Ok(Stop::Budget),
             Err(StoreError::Busy) if cx.need > 0 => Ok(Stop::Owner),
-            Err(StoreError::Miss) if cx.missed.is_some() => Ok(Stop::Owner),
+            Err(StoreError::Miss) if !cx.missed.is_empty() => Ok(Stop::Owner),
             Err(e) => Err(e),
         }
     }
 
-    /// Input chunks a merge reads next (per input its next `ahead` chunks to rewrite, not loaded yet), appended to
+    /// Input extents a merge reads next (per input the chunks and meta pages of its next `ahead` chunks), appended to
     /// `out`; nothing for a flush.
     pub fn next_reads(&mut self, ahead: usize, out: &mut Vec<(u64, u32)>) {
         if let Task::Merge { job, out: None } = self {
             job.next_reads(ahead, out);
         }
+    }
+
+    /// Heap bytes of the task's open output builders (page starts, crcs, bloom words, the open chunk).
+    pub fn meta_bytes(&self) -> usize {
+        match self {
+            Task::Flush { job, .. } => job.meta_bytes(),
+            Task::Merge { job, .. } => job.meta_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_extents_survive_reads_but_not_eviction() {
+        let mut cx = Ctx::default();
+        cx.chunks
+            .insert((10, 1), (Bytes::from(vec![0; BLK]), false));
+        cx.chunks
+            .insert((11, 1), (Bytes::from(vec![0; BLK]), false));
+        assert!(!cx.read_checked(10, 1).unwrap().1);
+        cx.checked(10, 1);
+        for _ in 0..30 {
+            assert!(cx.read_checked(10, 1).unwrap().1);
+        }
+        assert!(!cx.read_checked(11, 1).unwrap().1);
+        cx.chunks.remove(&(10, 1));
+        cx.checked(10, 1);
+        assert!(matches!(cx.read_checked(10, 1), Err(StoreError::Miss)));
+        cx.chunks
+            .insert((10, 1), (Bytes::from(vec![0; BLK]), false));
+        assert!(!cx.read_checked(10, 1).unwrap().1);
     }
 }

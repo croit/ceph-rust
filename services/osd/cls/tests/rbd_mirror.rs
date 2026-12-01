@@ -12,7 +12,7 @@ use cls::mem::MemStore;
 use cls::rbd::mirror_types::*;
 use cls::rbd::types::*;
 use common::*;
-use denc::types::{EntityAddr, EntityInst, EntityName, UTime};
+use denc::types::{EntityAddr, EntityInst, EntityName, Time, UTime};
 use std::collections::{BTreeMap, BTreeSet};
 
 const POOL: &str = "rbd_mirroring";
@@ -372,13 +372,13 @@ fn ping() {
         (p.direction, txt(&p.site_name), txt(&p.mirror_uuid)),
         (DIR_TX, "siteX", "mx")
     );
-    assert_eq!(p.last_seen, st.env.now);
+    assert_eq!(p.last_seen, st.env.now.to_wire());
     let u = p.uuid.as_slice();
     assert_eq!(u.len(), 36);
     assert_eq!((u[8], u[13], u[18], u[23]), (b'-', b'-', b'-', b'-'));
     assert_eq!(u[14], b'4');
     // ping again: same peer, time updated
-    st.env.now = UTime::new(1_800_000_100, 0);
+    st.env.now = Time::new(1_800_000_100, 0);
     assert_eq!(ping(&mut st, "siteX", "mx", DIR_TX), 0);
     let l2: Vec<MirrorPeer> = d(&call_ok(&mut st, "mirror_peer_list", &[]));
     assert_eq!(l2.len(), 1);
@@ -510,7 +510,7 @@ fn status_lifecycle() {
         0
     );
     call_err(&mut st, "mirror_image_status_set", &s("g1"), EINVAL);
-    st.env.now = UTime::new(1_800_000_001, 7);
+    st.env.now = Time::new(1_800_000_001, 7);
     call_ok(
         &mut st,
         "mirror_image_status_set",

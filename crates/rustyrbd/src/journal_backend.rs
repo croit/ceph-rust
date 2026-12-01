@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Storage interface of the sans-IO journal engine.
@@ -17,38 +17,38 @@ use crate::{JournalGeometry, JournalObjectPosition};
 // backend returns them; independent of host libc.
 /// `EPERM`: the current tag is not owned by the local image (not
 /// promoted); a local writer cannot open.
-pub const EPERM: i32 = -1;
+pub const EPERM: i32 = -denc::errno::EPERM;
 /// `ENOENT`: journal header, client, tag or data object absent.
-pub const ENOENT: i32 = -2;
+pub const ENOENT: i32 = -denc::errno::ENOENT;
 /// `EIO`: storage failure, undecodable state during a scan, or a fault-plan
 /// crash in the testkit.
-pub const EIO: i32 = -5;
+pub const EIO: i32 = -denc::errno::EIO;
 /// `EBUSY`: replay idempotency code of snapshot protect.
-pub const EBUSY: i32 = -16;
+pub const EBUSY: i32 = -denc::errno::EBUSY;
 /// `EEXIST`: journal header, client or tag already present.
-pub const EEXIST: i32 = -17;
+pub const EEXIST: i32 = -denc::errno::EEXIST;
 /// `EINVAL`: malformed input, too many commit positions, set-order violation.
-pub const EINVAL: i32 = -22;
+pub const EINVAL: i32 = -denc::errno::EINVAL;
 /// `ERANGE`: replay idempotency code of the snapshot limit.
-pub const ERANGE: i32 = -34;
+pub const ERANGE: i32 = -denc::errno::ERANGE;
 /// `EOVERFLOW`: the journal data object reached its soft maximum.
-pub const EOVERFLOW: i32 = -75;
+pub const EOVERFLOW: i32 = -denc::errno::EOVERFLOW;
 /// `EILSEQ`: compare-and-write mismatch.
-pub const EILSEQ: i32 = -84;
+pub const EILSEQ: i32 = -denc::errno::EILSEQ;
 /// `ESTALE`: non-monotonic set move or out-of-order tag TID.
-pub const ESTALE: i32 = -116;
+pub const ESTALE: i32 = -denc::errno::ESTALE;
 /// `ENOMSG`: a record's entry TID is not `last + 1` within the current tag
 /// (mid-stream TID gap; stock `JournalPlayer::try_pop_front`).
-pub const ENOMSG: i32 = -42;
+pub const ENOMSG: i32 = -denc::errno::ENOMSG;
 /// `EOPNOTSUPP`: a replay target cannot re-execute this operation event;
 /// recovery fails instead of skipping it.
-pub const EOPNOTSUPP: i32 = -95;
+pub const EOPNOTSUPP: i32 = -denc::errno::EOPNOTSUPP;
 /// `EBLOCKLISTED` (Ceph's alias of `ESHUTDOWN`): this client is fenced by
 /// the cluster blocklist; the journal writer fails.
-pub const EBLOCKLISTED: i32 = -108;
+pub const EBLOCKLISTED: i32 = -denc::errno::EBLOCKLISTED;
 /// `EBADMSG`: malformed geometry, commit positions, record, padding or
 /// stream state during replay.
-pub const EBADMSG: i32 = -74;
+pub const EBADMSG: i32 = -denc::errno::EBADMSG;
 
 /// The cls `journal` header methods plus the journal data objects.
 ///

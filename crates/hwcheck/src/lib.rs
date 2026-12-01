@@ -190,6 +190,20 @@ pub(crate) struct Facts {
 }
 
 pub fn run(o: &Options) -> Report {
+    let wait = || std::thread::sleep(net::DROP_SAMPLE_INTERVAL);
+    report(o, net::SampleMode::Growth, wait)
+}
+
+/// The same report with one NIC statistics sample per interface and no wait (adr 0166 am. 2): for a caller that must not
+/// be delayed — a host reading inside a bench cell's barrier window. The drop verdict is the lifetime
+/// `rx_discards_phy / rx_packets` ratio, like the OSD startup.
+pub fn run_nowait(o: &Options) -> Report {
+    report(o, net::SampleMode::Lifetime, || {})
+}
+
+/// The report of one sampling mode; `wait` is the wait between the two samples of all interfaces (never called in the
+/// one-sample mode).
+fn report(o: &Options, mode: net::SampleMode, wait: impl FnOnce()) -> Report {
     let fsr = Fs::new(&o.root);
     let mut facts = Facts {
         live: fsr.live(),
@@ -201,7 +215,7 @@ pub fn run(o: &Options) -> Report {
     sections.push(mem::section(&fsr, &cfg, &mut facts));
     sections.push(iommu::section(&fsr, &mut facts));
     sections.push(nvmecheck::section(&fsr, &cfg, &mut facts));
-    sections.push(net::section(&fsr, &mut facts));
+    sections.push(net::section(&fsr, &mut facts, mode, wait));
     sections.push(rdma::section(&fsr));
     sections.push(oscheck::section(&fsr, &mut facts));
     sections.push(conf::section(&fsr, &cfg, &facts));

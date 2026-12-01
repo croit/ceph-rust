@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! EC parity against the classic v21.2.0 oracle `testdata/ec-parity/` (generator `gen.sh`, spec
-//! doc/spec/ec-parity.md 15): the gate serves the pool a classic mon created, encode reproduces the shard bytes a
-//! classic primary stored, and every loss the code can repair rebuilds those bytes.
+//! doc/spec/ec-parity.md 15): for admitted pools, encode reproduces the shard bytes a classic primary stored, and
+//! every loss the code can repair rebuilds those bytes.
 
+use ec::EcProfile;
+use ec::clay::ClayCodec;
 use ec::gate::literal_placement;
 use ec::{Code, EcFacts, EcMode, PoolEcInput, Verdict, evaluate};
 use sha2::{Digest, Sha256};
@@ -153,13 +155,11 @@ fn code_of(f: &EcFacts) -> Code {
 /// Raw chunk regions of an encode of `data` (data then parity).
 fn encode(code: &Code, data: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let len = data[0].len();
-    let mut all = vec![vec![0u8; len]; code.k() + code.m()];
-    {
-        let d: Vec<&[u8]> = data.iter().map(|v| &v[..]).collect();
-        let mut o: Vec<&mut [u8]> = all.iter_mut().map(|v| &mut v[..]).collect();
-        code.encode_all(&d, &mut o);
-    }
-    all
+    let mut parity = vec![vec![0u8; len]; code.m()];
+    let d: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+    let mut p: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+    code.encode(&d, &mut p);
+    data.iter().cloned().chain(parity).collect()
 }
 
 /// Encode equality: every shard the classic primary stored (raw chunk r on shard `chunk_mapping[r]`).
@@ -414,45 +414,503 @@ fn step2_lrc_explicit_and_shec_mapping() {
     assert_decodes(&p, &code, &raw);
 }
 
-/// Step 3: mapping completion (spec ec-parity.md 3.2) and the classic literal sequences (3.4 isa/clay placement on
-/// index space, 14.2 lrc layer coding into a data position). Classic leaves input slots no client chunk lands on
-/// uninitialised (oracle shard bytes vary per run), croit-flashstore-osd zeros them: the testable contract is the deterministic
-/// placed data shards plus the code relation on the stored shards (every plannable loss rebuilds the classic bytes).
+/// Step 3: identity completion (ec-parity.md 3.2).
 #[test]
-fn step3_mapping_completion_and_literal_placement() {
-    // `D` completes to identity (k=2 m=1): plain classic bytes
+fn step3_mapping_completes_to_identity() {
     let (p, f) = served("isamapD");
     assert_eq!(f.chunk_mapping, vec![0, 1, 2]);
     let code = code_of(&f);
-    assert!(!code.rewrites_data());
     let raw = assert_encode(&p, &f, &code);
     assert_decodes(&p, &code, &raw);
+}
 
-    // (pool, completed mapping, (shard, client data chunk) placed by classic, shards of uninitialised input slots)
-    let cases = [
-        ("isamap_DD", vec![1u32, 2, 0], (1usize, 0usize), 0usize),
-        ("claymap_DD_", vec![1, 2, 0, 3], (1, 0), 0),
-        ("lrccOnD", vec![0, 1, 2, 3], (1, 1), 2),
-    ];
-    for (name, mapping, (ps, pr), slot) in cases {
+/// Classic pools whose encoding destroys client chunks are unsupported in both legacy modes.
+#[test]
+fn step3_data_rewriting_profiles_are_declined() {
+    for name in ["isamap_DD", "claymap_DD_", "lrccOnD"] {
+        let p = pool(name);
+        for overwrites in [false, true] {
+            let mut i = p.input(p.size);
+            i.flag_overwrites = overwrites;
+            let v = evaluate(&i);
+            assert!(
+                matches!(&v, Verdict::Unsupported(r) if r.contains("rewrites client data")),
+                "{name}: {v:?}"
+            );
+        }
+    }
+}
+
+/// Step 4: shec at w = 16 / 32 (spec ec-parity.md 6). Classic's encode is the byte-exact target; its w != 8 decode
+/// feasibility is undefined (GF(2^8) tables on wider values), so the decoder here is our own rank-based one over
+/// GF(2^w): every loss the planner accepts must rebuild the classic bytes, the rest must be refused.
+#[test]
+fn step4_shec_wide() {
+    for (name, k, m, chunk, unit) in [
+        ("shecw16", 4u32, 3u32, 4096u32, 64usize),
+        ("shecw32", 4, 2, 4096, 128),
+    ] {
         let (p, f) = served(name);
-        assert_eq!(f.chunk_mapping, mapping, "{name}");
+        assert_eq!((f.k, f.m, f.chunk_size), (k, m, chunk), "{name}");
+        assert!(f.primary_ok, "{name}");
         let code = code_of(&f);
-        assert!(code.rewrites_data(), "{name}");
-        let raw_of = |s: usize| mapping.iter().position(|x| *x as usize == s).unwrap();
-        let data = p.data(f.k as usize, f.chunk_size as usize);
-        assert_eq!(p.shards[&ps], data[pr], "{name}: oracle placement");
-        let ours = encode(&code, &data);
-        assert_eq!(ours[raw_of(ps)], data[pr], "{name}: placed data shard");
+        assert_eq!(code.unit(), unit, "{name}");
+        let raw = assert_encode(&p, &f, &code);
+        assert_decodes(&p, &code, &raw);
+    }
+}
+
+/// Degraded read from the oracle's classic shards: rebuild the lost raw chunks from the stored shard bytes alone and
+/// require them byte-exact against those shards and, for a data chunk, against the oracle input object.
+fn assert_oracle_decodes(p: &Pool, f: &EcFacts, code: &Code, lost: &[usize]) {
+    let n = code.n();
+    let bytes: Vec<&[u8]> = (0..n)
+        .map(|r| &p.shards[&(f.chunk_mapping[r] as usize)][..])
+        .collect();
+    let avail: Vec<usize> = (0..n).filter(|r| !lost.contains(r)).collect();
+    let set = code
+        .read_set(lost, &avail)
+        .unwrap_or_else(|| panic!("{}: no read plan for {lost:?}", p.name));
+    let have: Vec<(usize, &[u8])> = set.iter().map(|&r| (r, bytes[r])).collect();
+    let mut out = vec![vec![0u8; bytes[0].len()]; lost.len()];
+    let mut o: Vec<&mut [u8]> = out.iter_mut().map(|v| &mut v[..]).collect();
+    code.decode_into(&have, lost, &mut o)
+        .unwrap_or_else(|e| panic!("{}: decode {lost:?} from {set:?}: {e:?}", p.name));
+    let data = p.data(f.k as usize, f.chunk_size as usize);
+    for (i, r) in lost.iter().enumerate() {
         assert!(
-            ours[raw_of(slot)].iter().all(|b| *b == 0),
-            "{name}: zero slot"
+            out[i] == bytes[*r],
+            "{}: rebuilt raw chunk {r} differs from the classic shard (lost {lost:?})",
+            p.name
         );
-        let oracle: Vec<Vec<u8>> = mapping
-            .iter()
-            .map(|s| p.shards[&(*s as usize)].clone())
-            .collect();
-        let n = assert_decodes(&p, &code, &oracle);
-        assert_eq!(n, assert_decodes(&p, &code, &ours), "{name}");
+        if *r < f.k as usize {
+            assert!(
+                out[i] == data[*r],
+                "{}: rebuilt data chunk {r} differs from the oracle input object (lost {lost:?})",
+                p.name
+            );
+        }
+    }
+}
+
+/// Step 6 (spec ec-parity.md 10): clay over the jerasure bit-matrix scalars is a primary. The sub-code regions are
+/// packets of 8 symbols, so encode must still reproduce the classic shard bytes (oracle sha256, shards > 16 KiB) and
+/// every loss up to m must rebuild them.
+#[test]
+fn step6_clay_bitmatrix_primary() {
+    for (name, k, m, d, tech, sub) in [
+        ("claycg425", 4u32, 2u32, 5u32, "cauchy_good", 8u32),
+        ("clayco425", 4, 2, 5, "cauchy_orig", 8),
+        ("clayl8425", 4, 2, 5, "liber8tion", 8),
+        ("claycg324", 3, 2, 4, "cauchy_good", 8),
+    ] {
+        let (p, f) = served(name);
+        assert_eq!(
+            (f.k, f.m, f.chunk_size, f.sub_chunks, f.primary_ok),
+            (k, m, 524288, sub, true),
+            "{name}"
+        );
+        let num = |key: &str| p.profile[key].parse::<u32>().unwrap();
+        assert_eq!(
+            (
+                num("k"),
+                num("m"),
+                num("d"),
+                p.profile["technique"].as_str()
+            ),
+            (k, m, d, tech),
+            "{name}"
+        );
+        let code = code_of(&f);
+        let raw = assert_encode(&p, &f, &code);
+        assert_decodes(&p, &code, &raw);
+    }
+}
+
+/// Step 5 (spec ec-parity.md 9): clay over a scalar shec with m >= 3 is a primary, not shard-only. The encode is the
+/// folded shec encode (ec-clay.md 4) and must reproduce the shard bytes a classic primary stored; the decode solves
+/// each lane (9.2), so the degraded reads classic recorded rebuild the lost shards exactly and the patterns with no
+/// decodable lane are refused (never classic garbage).
+#[test]
+fn step5_clay_shec_primary() {
+    for (name, chunk, sub) in [("clayshec435", 4096u32, 16u32), ("clayshec436", 4320, 27)] {
+        let (p, f) = served(name);
+        assert_eq!(
+            (f.k, f.m, f.chunk_size, f.sub_chunks),
+            (4, 3, chunk, sub),
+            "{name}"
+        );
+        assert!(f.primary_ok, "{name}");
+        let code = code_of(&f);
+        let raw = assert_encode(&p, &f, &code);
+        assert_decodes(&p, &code, &raw);
+        // destructive.tsv: degraded reads of these lost shard sets returned the object
+        for lost in [
+            vec![0usize],
+            vec![1],
+            vec![0, 1],
+            vec![0, 4],
+            vec![1, 5],
+            vec![2, 3],
+        ] {
+            assert_oracle_decodes(&p, &f, &code, &lost);
+        }
+        // every single loss reads back (spec 9.2), for both pools and on every shard, not only the probed 0 and 1
+        for r in 0..7usize {
+            assert_oracle_decodes(&p, &f, &code, &[r]);
+        }
+    }
+    // clayshec435 losing raw shards 0 and 4 fails in classic (destructive.tsv: rc=1, its per-plane decoder finds no
+    // plan) but the lane system has a solution: croit-flashstore-osd serves the correct bytes (spec 9.2, any correct
+    // method). Losing 0, 4 and 6 leaves no decodable lane; that must be refused, not guessed.
+    let (p, f) = served("clayshec435");
+    let code = code_of(&f);
+    assert_oracle_decodes(&p, &f, &code, &[0, 4]);
+    let avail: Vec<usize> = (0..7).filter(|r| ![0, 4, 6].contains(r)).collect();
+    assert_eq!(
+        code.read_set(&[0, 4, 6], &avail),
+        None,
+        "clayshec435: no decodable lane for 0,4,6"
+    );
+}
+
+/// Clay pools of the oracle (`testdata/ec-parity/pools/`).
+const CLAY_POOLS: [&str; 6] = [
+    "claycg324",
+    "claycg425",
+    "clayco425",
+    "clayl8425",
+    "clayshec435",
+    "clayshec436",
+];
+
+/// The committed table `crates/ec/tests/data/clay_decode_beyond_classic.tsv`: patterns whose recorded classic outcome
+/// is a refusal (`destructive.tsv`, rc != 0) while the croit decoder serves them.
+fn beyond_classic() -> Vec<(&'static str, Vec<usize>)> {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/clay_decode_beyond_classic.tsv");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    text.lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("pool\t"))
+        .map(|l| {
+            let w: Vec<&str> = l.split('\t').collect();
+            assert_eq!(w.len(), 4, "table row: {l}");
+            assert_eq!(w[2], "decode ok", "table row: {l}");
+            assert!(w[3].starts_with("rc=1"), "table row: {l}");
+            let name = *CLAY_POOLS
+                .iter()
+                .find(|n| **n == w[0])
+                .unwrap_or_else(|| panic!("table row: unknown pool {l}"));
+            let lost: Vec<usize> = w[1].split(',').map(|x| x.parse().unwrap()).collect();
+            (name, lost)
+        })
+        .collect()
+}
+
+/// Lead review: `clayshec435` losing raw shards 0 and 4 fails in classic (`destructive.tsv`: rc=1, its per-plane
+/// decoder finds no plan) while the lane system has a solution (spec ec-parity.md 9.2). Serving such a pattern is only
+/// acceptable with the bytes proven, so every row of `tests/data/clay_decode_beyond_classic.tsv` is rebuilt here from
+/// the oracle's stored shards alone and compared byte-exact with the oracle-encoded shards and with the oracle input
+/// object (`gen.sh`: `pattern(stripe_width * 2 + 7, seed)`); the encode of that input must reproduce the oracle shards
+/// in turn. The table is closed by a sweep (a classic refusal the decoder can plan and that has no proven row fails
+/// here) and every pattern up to m losses of the clay pools whose shards are stored raw must rebuild those bytes too:
+/// clay never serves unproven bytes, and a pool whose shards are not stored raw (shards > 16 KiB) cannot be proven and
+/// must be refused like classic instead.
+#[test]
+fn step5_clay_serves_beyond_classic() {
+    let table = beyond_classic();
+    assert!(!table.is_empty(), "empty clay_decode_beyond_classic.tsv");
+    let dest = std::fs::read_to_string(dir().join("destructive.tsv")).unwrap();
+    for (name, lost) in &table {
+        let (p, f) = served(name);
+        let code = code_of(&f);
+        // the classic refusal this row claims
+        let key = format!(
+            "degraded-read {name} lost shard(s) {}",
+            lost.iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let classic = dest
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find(|(probe, _)| *probe == key)
+            .unwrap_or_else(|| panic!("{name}: no recorded classic probe for {lost:?}"))
+            .1;
+        assert!(
+            classic.starts_with("rc=1"),
+            "{name}: classic did not refuse {lost:?}: {classic}"
+        );
+        // the oracle shards the proof rests on: stored raw and matching their recorded sha256
+        assert_eq!(f.chunk_mapping.len(), code.n(), "{name}");
+        for (r, &s) in f.chunk_mapping.iter().enumerate() {
+            let s = s as usize;
+            let b = p.shards.get(&s).unwrap_or_else(|| {
+                panic!(
+                    "{name}: oracle shard {s} (raw {r}) is not stored, its bytes cannot be proven"
+                )
+            });
+            let want = p
+                .sha
+                .get(&s)
+                .unwrap_or_else(|| panic!("{name}: no sha256 for oracle shard {s}"));
+            assert_eq!(
+                sha(b).as_str(),
+                want.as_str(),
+                "{name}: oracle shard {s} is not its sha256"
+            );
+        }
+        // decode from those shards alone: shard bytes and input object byte-exact
+        assert_oracle_decodes(&p, &f, &code, lost);
+        // and the encode of the oracle input reproduces every oracle shard
+        let data = p.data(f.k as usize, f.chunk_size as usize);
+        for (r, b) in encode(&code, &data).iter().enumerate() {
+            let s = f.chunk_mapping[r] as usize;
+            assert!(
+                p.matches(s, b),
+                "{name}: encode raw {r} differs from oracle shard {s}"
+            );
+        }
+    }
+    // the table is complete: every recorded classic refusal the decoder can plan must be proven in it
+    for name in CLAY_POOLS {
+        let (_, f) = served(name);
+        let code = code_of(&f);
+        let prefix = format!("degraded-read {name} ");
+        for (probe, res) in dest.lines().filter_map(|l| l.split_once('\t')) {
+            if !probe.starts_with(&prefix) || !res.starts_with("rc=1") {
+                continue;
+            }
+            let lost: Vec<usize> = probe
+                .split("lost shard(s) ")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            let avail: Vec<usize> = (0..code.n()).filter(|r| !lost.contains(r)).collect();
+            assert!(
+                code.read_set(&lost, &avail).is_none()
+                    || table.iter().any(|(n, l)| *n == name && *l == lost),
+                "{name}: {lost:?} is served beyond classic but not proven in \
+                 clay_decode_beyond_classic.tsv"
+            );
+        }
+    }
+    // and no unprobed pattern may serve wrong bytes: every pattern up to m losses of a clay pool whose shards are
+    // stored raw, whenever the codec plans it, must rebuild the oracle shards and the oracle input
+    for name in CLAY_POOLS {
+        let (p, f) = served(name);
+        let code = code_of(&f);
+        let n = code.n();
+        if (0..n).any(|r| !p.shards.contains_key(&(f.chunk_mapping[r] as usize))) {
+            continue; // shards > 16 KiB are not stored raw: no oracle bytes to prove against
+        }
+        let mut planned = 0usize;
+        for mask in 1u32..(1 << n) {
+            if mask.count_ones() as usize > code.m() {
+                continue;
+            }
+            let lost: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 1).collect();
+            let avail: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 0).collect();
+            if code.read_set(&lost, &avail).is_none() {
+                continue;
+            }
+            assert_oracle_decodes(&p, &f, &code, &lost);
+            planned += 1;
+        }
+        assert!(planned > 0, "{name}: no decodable pattern");
+    }
+}
+
+/// Clay pools that store only the sha256 of their shards (shards > 16 KiB).
+const CLAY_SHA_ONLY_POOLS: [&str; 4] = ["claycg324", "claycg425", "clayco425", "clayl8425"];
+
+/// The committed table `crates/ec/tests/data/clay_decode_proven_unprobed.tsv`: every erasure pattern of size 1..=m of
+/// the sha-only clay pools with the decoder's outcome (`decode proven` / `refused`). These patterns are not probes of
+/// `destructive.tsv`, so no classic outcome exists for them and they are not rows of
+/// `clay_decode_beyond_classic.tsv`.
+fn proven_unprobed() -> Vec<(&'static str, Vec<usize>, String)> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/clay_decode_proven_unprobed.tsv");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    text.lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("pool\t"))
+        .map(|l| {
+            let w: Vec<&str> = l.split('\t').collect();
+            assert_eq!(w.len(), 3, "table row: {l}");
+            assert!(
+                w[2] == "decode proven" || w[2] == "refused",
+                "table row: {l}"
+            );
+            let name = *CLAY_SHA_ONLY_POOLS
+                .iter()
+                .find(|n| **n == w[0])
+                .unwrap_or_else(|| panic!("table row: unknown pool {l}"));
+            let lost: Vec<usize> = w[1].split(',').map(|x| x.parse().unwrap()).collect();
+            (name, lost, w[2].to_string())
+        })
+        .collect()
+}
+
+/// Lead review follow-up: the sha-only clay pools store no shard bytes, only their sha256. The encode of the oracle
+/// input regenerated from `pools/<pool>/meta` (gen.sh `pattern`) must reproduce every stored sha256; then our encoded
+/// shards are the oracle's bytes and decoding them proves the decode against oracle bytes. Every erasure pattern of
+/// size 1..=m is decoded from the remaining encoded shards and the rebuilt chunks are compared byte-exact with the
+/// oracle input (data chunks) and with the encoded shards (all chunks). A pattern the codec refuses must be a typed
+/// refusal (no read plan, or a decode error), never a panic; it is recorded as `refused`. A sha mismatch fails here
+/// (with the pool name) before any pattern is proven, and in that case the pool must not be served.
+#[test]
+fn step5_clay_sha_only_pools_proven() {
+    let mut rows: Vec<(&'static str, Vec<usize>, String)> = Vec::new();
+    for name in CLAY_SHA_ONLY_POOLS {
+        let (p, f) = served(name);
+        let code = code_of(&f);
+        // 1. the encode of the oracle input is the oracle's bytes: every stored shard sha256 matches
+        let raw = assert_encode(&p, &f, &code);
+        let data = p.data(f.k as usize, f.chunk_size as usize);
+        // 2. every erasure pattern of size 1..=m, decoded from the remaining encoded shards
+        let n = code.n();
+        for mask in 1u32..(1 << n) {
+            if mask.count_ones() as usize > code.m() {
+                continue;
+            }
+            let lost: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 1).collect();
+            let avail: Vec<usize> = (0..n).filter(|r| mask >> r & 1 == 0).collect();
+            let outcome = match code.read_set(&lost, &avail) {
+                None => "refused".to_string(),
+                Some(set) => {
+                    let known: Vec<(usize, &[u8])> =
+                        set.iter().map(|&r| (r, &raw[r][..])).collect();
+                    let mut out = vec![vec![0u8; raw[0].len()]; lost.len()];
+                    let mut o: Vec<&mut [u8]> = out.iter_mut().map(|v| &mut v[..]).collect();
+                    match code.decode_into(&known, &lost, &mut o) {
+                        Err(_) => "refused".to_string(),
+                        Ok(()) => {
+                            for (i, r) in lost.iter().enumerate() {
+                                assert!(
+                                    out[i] == raw[*r],
+                                    "{name}: rebuilt raw {r} differs from the oracle shard (lost {lost:?})"
+                                );
+                                if *r < f.k as usize {
+                                    assert!(
+                                        out[i] == data[*r],
+                                        "{name}: rebuilt data chunk {r} differs from the oracle input (lost {lost:?})"
+                                    );
+                                }
+                            }
+                            "decode proven".to_string()
+                        }
+                    }
+                }
+            };
+            rows.push((name, lost, outcome));
+        }
+    }
+    assert_eq!(
+        rows,
+        proven_unprobed(),
+        "crates/ec/tests/data/clay_decode_proven_unprobed.tsv"
+    );
+}
+
+/// Helper read buffer of raw chunk `shard` for repairing `lost` (spec ec-clay.md 6.3): the repair sub-chunk ranges of
+/// every stripe of the chunk, ascending.
+fn repair_helper(cc: &ClayCodec, chunk: usize, shard: &[u8], lost: usize) -> Vec<u8> {
+    let sc = chunk / cc.sub_chunk_count();
+    let ranges = cc.repair_subchunks(lost);
+    let mut v = Vec::new();
+    for st in (0..shard.len()).step_by(chunk) {
+        for (f, c) in &ranges {
+            v.extend_from_slice(&shard[st + f * sc..st + (f + c) * sc]);
+        }
+    }
+    v
+}
+
+/// Lead review item b: repair one lost chunk from helper shards that are oracle-encoded bytes, and compare the repaired
+/// chunk byte-exact with the oracle's shard. `clayshec435` stores its shards raw, so the helpers are those files; the
+/// sha-only pools (claycg425, clayco425) store only sha256, so the helpers are our encode of the regenerated oracle
+/// input, which `assert_encode` proves equal to every stored sha256 (and thus to the oracle bytes). The helper set is
+/// the one the repair plan requests (`minimum_to_repair`, spec 6.2); its sub-chunks come from `repair_subchunks`
+/// (spec 6.1). `clayshec435` runs a shingled shec sub-code, which is not MDS, so it has no 6.4 repair plan: there the
+/// whole-chunk recovery path is checked instead, and the split is asserted per pool (planned vs fallback).
+#[test]
+fn step5_clay_repair_against_oracle() {
+    for (name, files, plan) in [
+        ("clayshec435", true, false),
+        ("claycg425", false, true),
+        ("clayco425", false, true),
+    ] {
+        let (p, f) = served(name);
+        let code = code_of(&f);
+        let raw = assert_encode(&p, &f, &code);
+        let n = code.n();
+        let chunk = f.chunk_size as usize;
+        // oracle-encoded bytes of every raw chunk: the stored shard files, or the sha-verified encode
+        let shards: Vec<Vec<u8>> = if files {
+            (0..n)
+                .map(|r| p.shards[&(f.chunk_mapping[r] as usize)].clone())
+                .collect()
+        } else {
+            raw
+        };
+        let cp = EcProfile::parse(&f.profile)
+            .unwrap_or_else(|e| panic!("{name}: profile: {e}"))
+            .clay
+            .unwrap_or_else(|| panic!("{name}: not a clay profile"));
+        let mut cc = ClayCodec::new(&cp).unwrap_or_else(|| panic!("{name}: no clay codec"));
+        cc.set_chunk(chunk);
+        let (mut repaired, mut recovered) = (0usize, 0usize);
+        for lost in 0..n {
+            let avail: Vec<usize> = (0..n).filter(|r| *r != lost).collect();
+            match cc.minimum_to_repair(lost, &avail) {
+                Some(helpers) => {
+                    let bufs: Vec<Vec<u8>> = helpers
+                        .iter()
+                        .map(|&r| repair_helper(&cc, chunk, &shards[r], lost))
+                        .collect();
+                    let hv: Vec<(usize, &[u8])> = helpers
+                        .iter()
+                        .copied()
+                        .zip(bufs.iter().map(|b| &b[..]))
+                        .collect();
+                    let mut out = vec![0u8; shards[lost].len()];
+                    cc.repair(lost, &hv, &mut out)
+                        .unwrap_or_else(|e| panic!("{name}: repair chunk {lost}: {e:?}"));
+                    assert!(
+                        out == shards[lost],
+                        "{name}: repaired chunk {lost} (helpers {helpers:?}) differs from the oracle shard"
+                    );
+                    repaired += 1;
+                }
+                None => {
+                    // no 6.4 repair plan: whole-chunk recovery from the surviving shards
+                    let set = code
+                        .read_set(&[lost], &avail)
+                        .unwrap_or_else(|| panic!("{name}: no read plan for chunk {lost}"));
+                    let have: Vec<(usize, &[u8])> =
+                        set.iter().map(|&r| (r, &shards[r][..])).collect();
+                    let mut out = vec![0u8; shards[lost].len()];
+                    {
+                        let mut o: Vec<&mut [u8]> = vec![&mut out[..]];
+                        code.decode_into(&have, &[lost], &mut o)
+                            .unwrap_or_else(|e| panic!("{name}: decode chunk {lost}: {e:?}"));
+                    }
+                    assert!(
+                        out == shards[lost],
+                        "{name}: recovered chunk {lost} differs from the oracle shard"
+                    );
+                    recovered += 1;
+                }
+            }
+        }
+        let want = if plan { (n, 0) } else { (0, n) };
+        assert_eq!(
+            (repaired, recovered),
+            want,
+            "{name}: {repaired} repair plans, {recovered} whole-chunk recoveries"
+        );
     }
 }

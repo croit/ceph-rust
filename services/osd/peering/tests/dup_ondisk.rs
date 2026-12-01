@@ -45,6 +45,10 @@ impl ObjView for SimEnv<'_> {
 
 impl Env for SimEnv<'_> {
     env_noop!(
+        interval_since,
+        dedup_record_del,
+        dedup_master,
+        link_warn,
         admission_ready,
         blocklisted,
         cls_map,
@@ -53,6 +57,8 @@ impl Env for SimEnv<'_> {
         ec_pool,
         ec_caps,
         ec_wait,
+        ec_read_on,
+        ec_link_peers,
         eio_clear,
         gate_in,
         list_ran,
@@ -68,6 +74,7 @@ impl Env for SimEnv<'_> {
         op_stale,
         pg_blocked,
         pool_caps_info,
+        pool_caps_info_of,
         pool_eio,
         failsafe_full,
         pool_full,
@@ -78,11 +85,14 @@ impl Env for SimEnv<'_> {
         scrub_ls,
         send_first,
         settle,
+        start_object_recovery,
         snap_mapper_next,
+        trim_admit,
         trim_cfg,
         trim_counted,
         trim_note,
         trim_poll,
+        trim_seek,
         trim_snap_done,
         trim_stop,
         trim_unmap,
@@ -99,8 +109,8 @@ impl Env for SimEnv<'_> {
     fn epoch(&self) -> u32 {
         self.set.epoch()
     }
-    fn wall(&self) -> UTime {
-        UTime::new(1_700_000_000, 0)
+    fn wall(&self) -> Time {
+        Time::new(1_700_000_000, 0)
     }
     fn mono(&self) -> u64 {
         self.now
@@ -223,7 +233,7 @@ impl Drv {
         let reset = s.pg(osd, spg).unwrap().last_peering_reset();
         if reset != self.reset {
             self.reset = reset;
-            self.eng.reset();
+            self.eng.reset(|_| {}, |_| {}); // this env opens no residency leases
         }
         let done: Vec<u64> = s.acked_full[self.fed..]
             .iter()

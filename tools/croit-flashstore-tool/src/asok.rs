@@ -105,7 +105,7 @@ pub fn run(a: &[String], f: Format) -> i32 {
     }
     let mut s = match connect(&path, CONNECT_TIMEOUT) {
         Ok(s) => s,
-        Err(e) if is_timeout(&e) => {
+        Err(e) if ioerr::io_timed_out(&e) => {
             eprintln!(
                 "WARNING TIMEOUT asok connect exceeded {:.3}s ({path})",
                 CONNECT_TIMEOUT.as_secs_f64()
@@ -124,7 +124,7 @@ pub fn run(a: &[String], f: Format) -> i32 {
             let _ = std::io::stdout().write_all(&render(f, b));
             rc
         }
-        Err(e) if timeout.is_some() && is_timeout(&e) => {
+        Err(e) if timeout.is_some() && ioerr::io_timed_out(&e) => {
             eprintln!(
                 "WARNING TIMEOUT asok reply exceeded {:.3}s ({})",
                 timeout.map_or(0.0, |t| t.as_secs_f64()),
@@ -137,13 +137,6 @@ pub fn run(a: &[String], f: Format) -> i32 {
             1
         }
     }
-}
-
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
 }
 
 /// Connect with a bound: a unix connect blocks only on a full listen backlog (a wedged daemon), so it runs on a helper
@@ -181,7 +174,7 @@ mod tests {
         .unwrap_err();
         let _ = done.send(());
         server.join().unwrap();
-        assert!(is_timeout(&err));
+        assert!(ioerr::io_timed_out(&err));
     }
 
     /// Fake daemon on a socket path: reads the request, waits `delay`, answers `body`.

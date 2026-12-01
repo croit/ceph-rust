@@ -188,6 +188,32 @@ impl<T> Endpoint<T> {
         self.poll_ready(|_, _, _| true)
     }
 
+    /// The one head test of [`poll_ready`](Self::poll_ready) and [`inbox_idle`](Self::inbox_idle): the head `v` of ring
+    /// `s` may be delivered now, its ordered-control dependencies have passed and `ready` accepts it.
+    #[inline]
+    fn head_open(
+        &self,
+        s: usize,
+        v: &Stamped<T>,
+        ready: &mut impl FnMut(usize, usize, &T) -> bool,
+    ) -> bool {
+        let from = s / self.lanes;
+        let lane = s % self.lanes;
+        if self.lanes > 1 {
+            if let Some(before) = &v.predecessors {
+                if v.generation != self.applied[from] + 1
+                    || (0..self.lanes)
+                        .any(|l| l != 1 && self.delivered[from * self.lanes + l] < before[l])
+                {
+                    return false;
+                }
+            } else if lane != 1 && v.generation != self.applied[from] {
+                return false;
+            }
+        }
+        ready(from, lane, &v.value)
+    }
+
     /// Visit only lane heads whose destination is ready and whose ordered-control dependencies have passed.
     pub fn poll_ready(
         &mut self,
@@ -197,34 +223,22 @@ impl<T> Endpoint<T> {
         let mut cursor = self.next;
         for _ in 0..n {
             let s = self.active_rx[cursor];
+            // The cursor wraps with a branch rather than a division for every idle ring probe.
             cursor += 1;
             if cursor == n {
                 cursor = 0;
             }
-            let Some(c) = self.rx[s].as_mut() else {
+            let open = self.rx[s]
+                .as_ref()
+                .and_then(Consumer::peek)
+                .is_some_and(|v| self.head_open(s, v, &mut ready));
+            if !open {
+                continue;
+            }
+            let from = s / self.lanes;
+            let Some(v) = self.rx[s].as_mut().and_then(Consumer::pop) else {
                 continue;
             };
-            let Some(v) = c.peek() else { continue };
-            // Empty rings require no source/lane division. The cursor wraps with
-            // a branch rather than a division for every idle ring probe.
-            let from = s / self.lanes;
-            let lane = s % self.lanes;
-            if self.lanes > 1 {
-                if let Some(before) = &v.predecessors {
-                    if v.generation != self.applied[from] + 1
-                        || (0..self.lanes)
-                            .any(|l| l != 1 && self.delivered[from * self.lanes + l] < before[l])
-                    {
-                        continue;
-                    }
-                } else if lane != 1 && v.generation != self.applied[from] {
-                    continue;
-                }
-            }
-            if !ready(from, lane, &v.value) {
-                continue;
-            }
-            let v = c.pop().unwrap();
             if !self.popped_mark[s] {
                 self.popped_mark[s] = true;
                 self.popped.push(s);
@@ -242,6 +256,18 @@ impl<T> Endpoint<T> {
     /// No message from any core waits.
     pub fn inbox_empty(&self) -> bool {
         self.rx.iter().flatten().all(Consumer::is_empty)
+    }
+
+    /// No inbox head is deliverable now: `ready` refuses every head, or a head still waits for its ordered-control
+    /// dependencies. The sleeper's re-check, exactly the test of [`poll_ready`](Self::poll_ready) (one `head_open`),
+    /// without consuming anything.
+    pub fn inbox_idle(&self, mut ready: impl FnMut(usize, usize, &T) -> bool) -> bool {
+        !self.active_rx.iter().any(|&s| {
+            self.rx[s]
+                .as_ref()
+                .and_then(Consumer::peek)
+                .is_some_and(|v| self.head_open(s, v, &mut ready))
+        })
     }
 
     /// Drain up to `max` messages into `f`; returns how many.
@@ -285,6 +311,29 @@ mod tests {
         delivered.sort();
         assert_eq!(delivered, [10, 20]);
         assert!(!b.inbox_empty());
+        // the same test without consuming: only lane 2's heads wait, so the endpoint is idle for this gate
+        assert!(b.inbox_idle(|_, lane, _| lane != 2));
+        assert!(!b.inbox_idle(|_, _, _| true));
+    }
+
+    /// NET-9: a head the gate refuses (store admission closed on its PG) keeps the core idle and is not consumed; the
+    /// gate that accepts it makes the same endpoint non-idle and delivers it.
+    #[test]
+    fn a_refused_head_is_idle_and_is_not_consumed() {
+        let mut eps = mesh::<u32>(2, 4);
+        let mut b = eps.pop().unwrap();
+        let mut a = eps.pop().unwrap();
+        a.send(1, 7).unwrap();
+        let admitted = std::cell::Cell::new(false);
+        let gate = |_, _, _: &u32| admitted.get();
+        assert!(!b.inbox_empty());
+        assert!(b.inbox_idle(gate));
+        assert_eq!(b.poll_ready(gate), None);
+        assert!(!b.inbox_empty(), "the refused head stays in the inbox");
+        admitted.set(true);
+        assert!(!b.inbox_idle(gate));
+        assert_eq!(b.poll(), Some((0, 7)));
+        assert!(b.inbox_idle(gate));
     }
 
     /// A shard lane routed to a core that does not own the shard has no ring: loud, never a retried "full".
@@ -477,7 +526,7 @@ mod hint_probe {
     }
 
     #[test]
-    #[ignore = "data-only source-readiness PoC; local CPU samples, not production qualification"]
+    #[ignore = "T4: data-only source-readiness PoC; local CPU samples, not production qualification"]
     fn perf_sparse_source_hints() {
         let hints = Arc::new(AtomicU64::new(0));
         let mut receiver = Hinted::new(mesh_store::<u64>(32, 256, 32).remove(0), hints);

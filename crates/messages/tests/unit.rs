@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -192,7 +192,7 @@ fn message_debug_never_prints_payloads() {
             ..Default::default()
         }),
         dump(&MCommand {
-            data: bytes.clone(),
+            data: bytes.clone().into(),
             ..Default::default()
         }),
         dump(&MPing {

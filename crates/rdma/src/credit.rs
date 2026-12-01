@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -24,6 +24,10 @@
 //! At most one REVOKE is unanswered per direction. Control SENDs are credit-only SENDs that return no credits: a REVOKE
 //! and a SURRENDER are sent only with a spare credit, never with the reserved one (when both sides revoke at once and both
 //! answered with the last credit, each would owe the other credits it could not send).
+//!
+//! Nothing of ours leaves before the first SEND of the peer arrived ([`Credits::heard`]): the peer's end may not be
+//! attached yet (its QP in INIT drops our SENDs), and the credits a dropped SEND returned would be a grant the peer never
+//! sees, which starves it for good.
 
 /// Smallest window of a connection (the initial grant, advertised in the endpoint record).
 pub const MIN_WINDOW: u32 = 3;
@@ -80,6 +84,10 @@ pub struct Credits {
     out_revoke: u32,
     /// Peer asked for credits back: the credits we give (answer to send).
     answer: Option<u32>,
+    /// A SEND of the peer arrived. Before that nothing of ours may leave: the peer may not have attached its end yet
+    /// (its QP still in INIT: our SENDs are dropped, and with them the credits they return, a phantom grant that later
+    /// starves the peer for good). ADR 0469: the owed extras travel after the peer's first SEND.
+    heard: bool,
 }
 
 /// The peer violated the credit protocol (more credits than possible, a bad control message): session fault.
@@ -96,6 +104,7 @@ impl Credits {
             to_revoke: 0,
             out_revoke: 0,
             answer: None,
+            heard: false,
         }
     }
 
@@ -131,7 +140,7 @@ impl Credits {
 
     /// A credit-only SEND is due.
     pub fn want_credit_only(&self) -> bool {
-        self.avail >= 1 && self.owed >= self.due_at()
+        self.heard && self.avail >= 1 && self.owed >= self.due_at()
     }
 
     /// Consume the reserved credit for a credit-only SEND; returns the immediate.
@@ -145,7 +154,9 @@ impl Credits {
     /// credits, so it never spends the reserved one (two sides whose REVOKEs cross would both answer with their last
     /// credit, owe each other credits and could not send the return: deadlock).
     pub fn want_control(&self) -> bool {
-        self.avail >= 2 && (self.answer.is_some() || (self.out_revoke == 0 && self.to_revoke > 0))
+        self.heard
+            && self.avail >= 2
+            && (self.answer.is_some() || (self.out_revoke == 0 && self.to_revoke > 0))
     }
 
     /// Consume a credit for the control SEND [`Credits::want_control`] announced; returns the immediate. The answer to the
@@ -166,7 +177,10 @@ impl Credits {
     /// A SEND from the peer arrived carrying `imm`. Returns how many credits of our grant the message took back for good
     /// (a SURRENDER), for the pool's accounting.
     pub fn on_recv(&mut self, imm: u32) -> Result<u32, Overflow> {
-        match Imm::decode(imm).ok_or(Overflow)? {
+        let imm = Imm::decode(imm).ok_or(Overflow)?;
+        // the peer's end is attached and reaches us: from now on the credits we return can arrive
+        self.heard = true;
+        match imm {
             Imm::Credits(n) => match self.avail.checked_add(n) {
                 Some(a) if a <= MAX_PEER_WINDOW => {
                     self.avail = a;
@@ -261,6 +275,11 @@ impl Credits {
         self.avail
     }
 
+    /// A SEND of the peer arrived: our owed credits may leave ([`Credits::want_credit_only`]).
+    pub fn heard(&self) -> bool {
+        self.heard
+    }
+
     /// Credits given up in the answer to the peer's REVOKE that is not sent yet (they already left `avail`; the model
     /// tests balance the credits of both ends with it).
     pub fn answer_k(&self) -> u32 {
@@ -323,6 +342,8 @@ mod tests {
     fn invalidation_spends_data_credit_without_losing_owed_returns() {
         let mut a = Credits::new(4, 4);
         let mut b = Credits::new(4, 4);
+        // the peer's first SEND arrived: our owed credits may leave now
+        a.on_recv(Imm::Credits(0).encode()).unwrap();
         a.on_reposted();
         a.on_reposted();
         assert_eq!(a.owed(), 2);
@@ -355,6 +376,11 @@ mod tests {
         }
         assert!(!c.want_credit_only());
         c.on_reposted();
+        assert!(
+            !c.want_credit_only(),
+            "nothing leaves before the peer's first SEND"
+        );
+        assert_eq!(c.on_recv(Imm::Credits(0).encode()), Ok(0));
         assert!(c.want_credit_only());
         assert_eq!(Imm::decode(c.take_credit_only()), Some(Imm::Credits(4)));
         // the peer may return more than it consumed (a grown window) but never more than the sanity bound
@@ -391,6 +417,8 @@ mod tests {
         let mut r = Credits::new(16, 16);
         let mut p = Credits::new(16, 16);
         assert_eq!(r.effective(), 16);
+        // the peer's first SEND arrived
+        assert_eq!(r.on_recv(Imm::Credits(0).encode()), Ok(0));
         // no owed credits: everything is asked back
         assert_eq!(r.shrink(13), 0);
         assert_eq!(r.effective(), 3);
@@ -423,6 +451,9 @@ mod tests {
     fn crossing_revokes_leave_the_reserved_credit() {
         let mut a = Credits::new(5, 3);
         let mut b = Credits::new(5, 3);
+        // both peers sent at least once
+        a.on_recv(Imm::Credits(0).encode()).unwrap();
+        b.on_recv(Imm::Credits(0).encode()).unwrap();
         assert_eq!((a.shrink(2), b.shrink(2)), (0, 0));
         let (ra, rb) = (a.take_control(), b.take_control());
         assert_eq!((a.avail(), b.avail()), (2, 2));
@@ -455,6 +486,8 @@ mod tests {
     fn unsolicited_or_duplicate_control_is_a_fault() {
         let mut r = Credits::new(8, 8);
         assert_eq!(r.on_recv(Imm::Surrender(1).encode()), Err(Overflow));
+        // the peer's first SEND arrived (a data SEND with no owed credits): our REVOKE may leave
+        assert_eq!(r.on_recv(Imm::Credits(0).encode()), Ok(0));
         r.shrink(2);
         r.take_control();
         assert_eq!(

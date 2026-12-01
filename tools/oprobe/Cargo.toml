@@ -31,8 +31,9 @@ opwire = { path = "../../crates/opwire" }
 hashsum = { version = "0.0.0", path = "../../crates/hashsum" }
 rustyrados = { path = "../../crates/rustyrados", optional = true }
 outfmt = { version = "0.0.0", path = "../../crates/outfmt" }
+cephconf = { path = "../../crates/cephconf" }
 serde_json = "1.0.154"
-socket2 = "0.6.5"
+libc = "0.2.191"
 
 [[example]]
 name = "native-read"

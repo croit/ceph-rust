@@ -44,6 +44,7 @@
 //!   plus `client`, `keys`, `errors`, `wall_s`. The summary has `wall_ns` (timed wall of the
 //!   slowest client = cell wall time) and `kinds` ({kind: {ops, keys, lat_sum_ns, lat_mean_ns}}).
 
+use crate::Failure;
 use crate::client::{Done, Opts, Probe};
 use crate::omapbench::{Hist, splitmix, target, value, value_ok};
 use crate::omapload::entries;
@@ -93,7 +94,7 @@ options (global --conf --keyring --entity --mode crc|secure|auto --timeout S as 
   --expect-keys N           scan without manifest: keys per object (needs --prefix, --objects)\n\
   --scan-page N             scan page size (default 1024)\n\
   --per-client N            delete-objects: objects deleted per client (default all)\n\
-  --seed N  --idle-us N  --start-at UNIX_SECONDS  --max-seconds N\n\
+  --seed N  --start-at UNIX_SECONDS  --max-seconds N\n\
   --format plain|json|json-pretty|jsonl   records: one per op type + one summary\n\
 Record fields (op): record,test,kind,ops,keys,bytes,errors,wall_s,ops_per_s,keys_per_s,\n\
   lat_sum_ns,lat_mean_ns,lat_us{p50,p90,p99,p99.9,max,avg},hist_us[[upper_edge_us,count]...]. client_op\n\
@@ -247,7 +248,6 @@ struct Cfg {
     scan_page: u64,
     delete_per_client: Option<u64>,
     seed: u64,
-    idle_us: u64,
     start_at: Option<u64>,
     max_seconds: Option<u64>,
 }
@@ -318,7 +318,6 @@ impl Cfg {
             scan_page: num(&mut m, "--scan-page")?.unwrap_or(1024),
             delete_per_client: num(&mut m, "--per-client")?,
             seed: num(&mut m, "--seed")?.unwrap_or(1),
-            idle_us: num(&mut m, "--idle-us")?.unwrap_or(100),
             start_at: num(&mut m, "--start-at")?,
             max_seconds: num(&mut m, "--max-seconds")?,
         };
@@ -1646,7 +1645,6 @@ fn gather(o: &Opts, c: &Cfg, work: Vec<WorkItem>) -> (Vec<(u64, ClientOut)>, Vec
                 s.spawn(move || -> Result<ClientOut, String> {
                     let ready = (|| {
                         let mut p = Probe::connect(o)?;
-                        p.idle_sleep = Duration::from_micros(c.idle_us);
                         let pool = p
                             .osdmap()
                             .pool_id_by_name(&c.pool)
@@ -1696,7 +1694,7 @@ fn gather(o: &Opts, c: &Cfg, work: Vec<WorkItem>) -> (Vec<(u64, ClientOut)>, Vec
 }
 
 /// Parse and run one gate test; prints the records; exit code per `HELP`.
-pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, a) = outfmt::extract(&a, true)?;
     let test = Test::parse(
         a.first()
@@ -1705,7 +1703,7 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     let mut c = Cfg::parse(test, a[1..].to_vec())?;
     c.pool = pool.ok_or("omapgate: -p POOL required")?;
     let man = match (&c.manifest_in, test) {
-        (Some(p), _) => Some(Manifest::load(p)?),
+        (Some(p), _) => Some(Manifest::load(p).map_err(Failure::Runtime)?),
         (None, Test::Scan) => {
             let prefix = c.prefix.clone().expect("validated");
             Some(Manifest {
@@ -1730,7 +1728,10 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     };
     if let Some(m) = &man {
         if m.pool != c.pool {
-            return Err(format!("manifest pool '{}' != -p {}", m.pool, c.pool));
+            return Err(Failure::Usage(format!(
+                "manifest pool '{}' != -p {}",
+                m.pool, c.pool
+            )));
         }
         c.prefix = Some(m.prefix.clone());
         c.value_bytes = m.value_bytes;
@@ -1793,7 +1794,7 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
         };
         let text = serde_json::to_string_pretty(&m.to_json()).expect("json") + "\n";
         std::fs::write(&manifest_path, text)
-            .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+            .map_err(|e| Failure::Runtime(format!("{}: {e}", manifest_path.display())))?;
     }
     messages.truncate(MAX_ERROR_DETAILS);
     let used = |s: &Stats| s.ops != 0 || s.errors != 0;

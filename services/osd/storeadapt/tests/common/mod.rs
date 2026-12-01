@@ -9,10 +9,12 @@ use peering::store::{MemStore, PgStoreOps};
 use pgwire::{LogDup, LogEntry, LogOp, MissingItem, PastIntervals, PgInfo};
 use replwire::txn::*;
 use replwire::{ObjectInfo, ObjectRecoveryProgress};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use store::dev::{SimClock, SimConfig, SimDev, SimDisk, SimImage};
 use store::layout::{MkfsParams, mkfs};
-use store::obj::{Store, StoreCfg};
+use store::obj::{OTxn, ObjError, QueueBuilder, Store, StoreCfg};
 use store::rng::Rng;
 use storeadapt::StoreAdapter;
 
@@ -91,6 +93,30 @@ pub fn incompressible(len: usize, seed: u64) -> Vec<u8> {
     }
     v.truncate(len);
     v
+}
+
+/// `n` objects `o000000`.. of the PG's collection, written straight through the store (a deletion only lists them).
+pub fn put_objects(ad: &Ad, s: SpgT, n: u32) {
+    let c = CollT::Pg(s);
+    let mut i = 0;
+    while i < n {
+        let end = (i + 20).min(n);
+        ad.with_store(|st| {
+            let mut t = OTxn::new();
+            while i < end {
+                let h = Hobject::new(
+                    format!("o{i:06}").as_bytes(),
+                    SnapId::NOSNAP,
+                    i,
+                    s.pgid.pool as i64,
+                    b"",
+                );
+                t.write(c, &Ghobject::new(h, Ghobject::NO_GEN, s.shard), 0, b"value");
+                i += 1;
+            }
+            st.commit(&store::Mounting::for_tests(), &t).unwrap();
+        });
+    }
 }
 
 pub fn spg(pool: u64, seed: u32) -> SpgT {
@@ -303,6 +329,9 @@ impl PgGen {
                 }
                 67..=70 => {
                     let src = self.pick();
+                    // Ceph renames retain the object's hash, including when it has omap.
+                    let mut o = o;
+                    o.hash = src.hash;
                     if src != o {
                         if exist.remove(&src) {
                             exist.insert(o.clone());
@@ -633,4 +662,68 @@ pub fn assert_same_objects(mem: &MemStore, ad: &Ad, spg: SpgT, ctx: &str) {
             }
         }
     }
+}
+
+/// Poll until `n` acks arrived (the store idles between polls): the acks in completion order.
+pub fn acks(ad: &mut Ad, n: usize) -> Vec<(SpgT, u64)> {
+    let mut a = Vec::new();
+    let deadline = ad.with_store(|st| st.clk.t) + 60_000_000_000;
+    loop {
+        ad.poll_commits(&mut a);
+        assert!(ad.failed().is_none(), "{:?}", ad.failed());
+        if a.len() >= n {
+            return a;
+        }
+        assert!(
+            ad.with_store(|st| st.clk.t) < deadline,
+            "acks timed out: {a:?}"
+        );
+        ad.with_store(|st| st.idle());
+    }
+}
+
+/// Queue barriers taken and simulated time spent so far: queueing must change neither (no barrier, no wait).
+pub fn barriers_and_clock(ad: &Ad) -> (u64, u64) {
+    ad.with_store(|st| (st.barriers, st.clk.t))
+}
+
+/// A shard FIFO head that stays parked until `open` is set (a pool grant, window or WAL pressure under sustained
+/// writes), then finishes as a no-op.
+pub struct Gate(Rc<Cell<bool>>);
+impl QueueBuilder<SimDev, SimClock> for Gate {
+    fn build(&mut self, _: &mut Store<SimDev, SimClock>) -> store::obj::Result<Option<OTxn<'_>>> {
+        if self.0.get() {
+            Ok(None)
+        } else {
+            Err(ObjError::WouldBlock)
+        }
+    }
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// Park the collection's shard behind a closed [`Gate`]; set the returned flag to let it go on.
+pub fn park(ad: &Ad, c: CollT) -> Rc<Cell<bool>> {
+    let open = Rc::new(Cell::new(false));
+    ad.with_store(|st| {
+        st.queue_builder(&[c], u64::MAX, Box::new(Gate(open.clone())), false)
+            .unwrap();
+    });
+    open
+}
+
+/// `bluestore dedup stats` of this core's store driven to its end (the form R steps and the store's polls, adr 0756
+/// step 10): the pool's records and pointer bytes and the OSD-wide UNREF queue count.
+pub fn drive_dedup_stats(ad: &Ad, pool: i64) -> peering::store::DedupStats {
+    let mut s = peering::store::DedupStats::default();
+    for _ in 0..10_000 {
+        if ad.dedup_stats_step(pool, &mut s).expect("stats scan") {
+            ad.dedup_stats_end(&mut s);
+            return s;
+        }
+        ad.poll_store(&mut Vec::new());
+        ad.with_store(|st| st.idle());
+    }
+    panic!("the stats scan did not finish");
 }

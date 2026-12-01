@@ -55,11 +55,12 @@ fn lose(s: &mut Sim, osd: i32) {
     });
 }
 
-/// object_info version of `name` on `osd` (None = no such object).
+/// object_info version of `name` on `osd` (None = no such object), read in a lease scope as the daemon does (the Sim
+/// stores are strict: `MemStore::nb_strict`).
 fn oi_version(s: &Sim, osd: i32, name: &str) -> Option<denc::types::Eversion> {
-    s.nodes[&osd]
-        .store
-        .recovery_info(spg(POOL, 0), &hobj(POOL, name))
+    let store = &s.nodes[&osd].store;
+    store
+        .reads_later(0, || store.recovery_info(spg(POOL, 0), &hobj(POOL, name)))
         .map(|ri| ri.version)
 }
 
@@ -96,8 +97,22 @@ struct Unf {
 }
 
 fn unfound_setup(seed: u64, n: usize) -> Unf {
+    unfound_setup_opt(seed, n, false)
+}
+
+/// [`unfound_setup`] with `osd_auto_mark_unfound_lost` switched on at every OSD before the PGs exist (a start option).
+fn unfound_setup_opt(seed: u64, n: usize, auto_lost: bool) -> Unf {
     let osds: Vec<i32> = (0..n as i32).collect();
     let mut s = cluster(seed, &osds, POOL, n as u32, 1, 1);
+    if auto_lost {
+        for o in &osds {
+            let node = s.nodes.get_mut(o).unwrap();
+            // the running process and its restarts: a restart builds its PgSet from `cfg` again
+            node.cfg.auto_mark_unfound_lost = true;
+            node.set.set_auto_mark_unfound_lost(true);
+            node.set.push_cfg_to_pgs();
+        }
+    }
     let pg = spg(POOL, 0);
     let t1 = s.write_obj(POOL, 0, "a", b"a-v1").unwrap();
     let t2 = s.write_obj(POOL, 0, "c", b"c-v1").unwrap();
@@ -244,6 +259,65 @@ fn revert_goes_back_or_deletes_and_converges_with_the_old_primary() {
     u.s.wait_writes(&[t], spg(POOL, 0));
     u.s.run_for(500 * MS);
     u.s.assert_replicas_equal(POOL, 0, &expect(&[("a", "a-v3"), ("c", "c-v1")]));
+}
+
+/// `osd_auto_mark_unfound_lost` (spec unfound-lost.md 5): with the option on, the primary gives the unfound objects up
+/// as soon as every possible source is probed, purged or declared lost — through the command's own path, without a
+/// command, with one loud line. While a source is unprobed nothing is touched.
+#[test]
+fn auto_mark_marks_lost_once_every_source_is_probed_or_lost() {
+    let mut u = unfound_setup_opt(12, 3, true);
+    let primary = u.other;
+    u.s.run_for(5_000 * MS);
+    let p = u.s.pg(primary, spg(POOL, 0)).unwrap();
+    assert!(
+        p.state_string().contains("recovery_unfound"),
+        "{}",
+        p.state_string()
+    );
+    assert!(
+        ops_of(&u.s, primary).is_empty(),
+        "the old primary is unprobed: nothing may be given up"
+    );
+    // the operator declares the old OSD lost: the primary marks on its own, revert (a has an older version, b not)
+    lose(&mut u.s, u.old);
+    u.s.run_for(5_000 * MS);
+    assert_eq!(
+        ops_of(&u.s, primary),
+        [
+            ("a".to_string(), LogOp::LOST_REVERT),
+            ("b".to_string(), LogOp::LOST_DELETE)
+        ]
+    );
+    let notes =
+        u.s.nodes
+            .get_mut(&primary)
+            .unwrap()
+            .set
+            .take_notices()
+            .join("\n");
+    assert!(
+        notes.contains("osd_auto_mark_unfound_lost is marking 2 unfound objects lost"),
+        "{notes}"
+    );
+    let p = u.s.pg(primary, spg(POOL, 0)).unwrap();
+    assert!(p.unfound().is_empty());
+    assert!(
+        !p.state_string().contains("recovery_unfound"),
+        "{}",
+        p.state_string()
+    );
+    // the objects converge like a command marking, and the old OSD's copies are overwritten / removed on its return
+    u.s.restart(u.old);
+    u.s.run_for(20_000 * MS);
+    let p = u.s.pg(primary, spg(POOL, 0)).unwrap();
+    assert!(
+        p.missing().is_empty(),
+        "{:?}",
+        p.missing().iter().collect::<Vec<_>>()
+    );
+    u.s.assert_replicas_equal(POOL, 0, &expect(&[("a", "a-v1"), ("c", "c-v1")]));
+    u.s.assert_persisted_consistent();
 }
 
 #[test]

@@ -312,6 +312,80 @@ fn wire_rope_flattens_to_the_plain_blob_and_shares_owned_payloads() {
     assert_eq!(flat(&inline, &zc), t2.encode_v9().unwrap());
 }
 
+/// A 4 KiB write payload ([`replwire::shareable_write`]) stays out of line like a large one: the local skeleton carries
+/// no payload bytes, `encode_v9_rope` splices the owner's slice, and the flattened blob is the plain v9 blob.
+#[test]
+fn small_aligned_writes_share_the_payload() {
+    let pa = replwire::txn::PLACE_ALIGN;
+    let raw = Bytes::from(big(2 * pa + 256, 3));
+    let at = raw.as_ptr().align_offset(pa);
+    let payload = raw.slice(at..at + pa);
+    assert!(replwire::shareable_write(0, &payload));
+    let mut t = Transaction::new();
+    let c = t.coll(&CollT::Pg(SpgT {
+        pgid: PgT { pool: 1, seed: 2 },
+        shard: ShardId::NO_SHARD,
+    }));
+    let o = t.obj(&obj(4));
+    t.push(
+        c,
+        TxnOp::Write {
+            oid: o,
+            off: 0,
+            data: Data::new(&payload),
+        },
+    );
+    t.push(
+        c,
+        TxnOp::SetAttr {
+            oid: o,
+            name: b"_",
+            value: b"oi",
+        },
+    );
+    let full = t.encode_v9().unwrap();
+    let (skel, refs) = t.encode_v9_local(std::slice::from_ref(&payload)).unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(
+        refs[0].as_ptr(),
+        payload.as_ptr(),
+        "shared, not copied into the skeleton"
+    );
+    assert!(
+        skel.len() <= full.len() - pa,
+        "payload bytes stay out of the skeleton: {} of {}",
+        skel.len(),
+        full.len()
+    );
+    let d = Transaction::decode_split(&skel, &refs, replwire::DEFAULT_PAGE).unwrap();
+    assert_eq!(d.encode_v9().unwrap(), full);
+    // the peers' rope splices the same slice, byte-identical when flattened
+    let (inline, zc) = t.encode_v9_rope(std::slice::from_ref(&payload)).unwrap();
+    assert_eq!(zc.len(), 1);
+    assert_eq!(zc[0].1.as_ptr(), payload.as_ptr());
+    assert_eq!(flat(&inline, &zc), full);
+    // a payload at a partial block offset is not shared (the store would stage it): the plain blob
+    let clipped = raw.slice(at + 512..at + 512 + pa);
+    let mut t2 = Transaction::new();
+    let c2 = t2.coll(&CollT::Pg(SpgT {
+        pgid: PgT { pool: 1, seed: 2 },
+        shard: ShardId::NO_SHARD,
+    }));
+    let o2 = t2.obj(&obj(4));
+    t2.push(
+        c2,
+        TxnOp::Write {
+            oid: o2,
+            off: 512,
+            data: Data::new(&clipped),
+        },
+    );
+    assert!(!replwire::shareable_write(512, &clipped));
+    let (inline, zc) = t2.encode_v9_rope(std::slice::from_ref(&raw)).unwrap();
+    assert!(zc.is_empty(), "unaligned object offset");
+    assert_eq!(inline, t2.encode_v9().unwrap());
+}
+
 #[test]
 fn local_skeleton_of_the_rope_payloads_decodes_to_the_same_txn() {
     let (a, b) = (Bytes::from(big(300_000, 1)), Bytes::from(big(70_000, 9)));

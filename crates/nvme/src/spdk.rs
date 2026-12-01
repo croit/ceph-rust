@@ -13,7 +13,7 @@ use crate::dmapool::{self, Pool};
 use crate::svc::{Class, SvcTimes, Window};
 use crate::{
     BlockDev, Completion, DSM_MAX_RANGES, DSM_RANGE_BYTES, DeallocLimits, Geometry, IoBuf, Nanos,
-    Op, Rejected, Submit, SubmitError, dsm_ranges_into, nvme_status_err,
+    OldestIo, Op, Rejected, Submit, SubmitError, dsm_ranges_into, nvme_status_err,
 };
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::Arc;
@@ -33,6 +33,8 @@ struct RawInfo {
     dsm_range_lbas: u32,
     dsm_total_lbas: u64,
     dsm_gran_lbas: u32,
+    iu_bytes: u32,
+    nows_bytes: u32,
 }
 
 #[repr(C)]
@@ -54,13 +56,6 @@ struct RawNsScope {
     allocated: i32,
     ns_mgmt: u32,
     multi_ctrl: u32,
-}
-
-#[repr(C)]
-struct RawIdent {
-    model: [u8; 41],
-    serial: [u8; 21],
-    fw: [u8; 9],
 }
 
 #[repr(C)]
@@ -107,9 +102,10 @@ unsafe extern "C" {
     fn nvs_q_write_zeroes(q: *mut NvsQ, slot: u32, lba: u64, n: u32, io_flags: u32) -> c_int;
     fn nvs_q_poll(q: *mut NvsQ) -> c_int;
     fn nvs_q_pop(q: *mut NvsQ, slot: *mut u32, status: *mut i32) -> c_int;
-    fn nvs_ident(c: *mut NvsCtrlr, out: *mut RawIdent) -> c_int;
+    fn nvs_ident_pages(c: *mut NvsCtrlr, ctrl: *mut u8, ns: *mut u8) -> c_int;
     fn nvs_ns_scope(c: *mut NvsCtrlr, out: *mut RawNsScope) -> c_int;
     fn nvs_smart(c: *mut NvsCtrlr, out: *mut u8) -> c_int;
+    fn nvs_get_log(c: *mut NvsCtrlr, log_id: u32, rae: u32, out: *mut u8, len: u32) -> c_int;
     fn nvs_dma_alloc(len: usize, align: usize) -> *mut c_void;
     fn nvs_dma_free(p: *mut c_void);
     fn nvs_dma_ok(p: *const c_void, len: usize) -> c_int;
@@ -338,6 +334,7 @@ pub fn run_primary(
 /// `spdk_dma_malloc` and `spdk_dma_free` (`rte_free` memsets the whole block).
 struct ThreadPool {
     pool: Pool,
+    releases: u64,
     /// This thread's return inbox ([`dmapool::RETURNS`]); `None` = no inbox left (its buffers are pooled by their droppers).
     owner: Option<u16>,
 }
@@ -361,6 +358,16 @@ fn free_block(p: usize, bytes: usize) {
     dmapool::BUDGET.give(bytes);
 }
 
+fn io_release_epoch() -> u64 {
+    let heap = dmapool::BUDGET.release_epoch();
+    POOL.try_with(|p| {
+        let p = p.borrow();
+        let home = p.owner.map_or(0, |o| dmapool::RETURNS.release_epoch(o));
+        heap.wrapping_add(p.releases).wrapping_add(home)
+    })
+    .unwrap_or(heap)
+}
+
 /// What a fresh heap block is admitted within ([`dmapool::DmaBudget`], adr 0175 am. 4). Nothing waits: a refused
 /// store request is postponed by its caller and retried at its next progress step, which polls completions.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,7 +385,7 @@ enum Admit {
 /// request trades this thread's parked blocks (its return inbox included) for itself, only as many as it needs; a data
 /// request still refused becomes the budget's `want`, which every other core's store sweep gives parked blocks back
 /// for.
-fn admit(n: usize, class: Admit) -> bool {
+fn admit<const WATCH_RELEASES: bool>(n: usize, class: Admit) -> Result<(), Option<u64>> {
     let b = &dmapool::BUDGET;
     let fits = || match class {
         Admit::Data => b.try_take(n),
@@ -389,7 +396,7 @@ fn admit(n: usize, class: Admit) -> bool {
         }
     };
     if fits() {
-        return true;
+        return Ok(());
     }
     let _ = POOL.try_with(|t| {
         let t = &mut *t.borrow_mut();
@@ -398,15 +405,17 @@ fn admit(n: usize, class: Admit) -> bool {
         }
         t.pool.trim(n as u64, &mut free_block);
     });
+    // A release racing the final admission attempt must be visible when the caller polls.
+    let epoch = WATCH_RELEASES.then(io_release_epoch);
     if fits() {
-        return true;
+        return Ok(());
     }
     if class == Admit::Data {
         b.note_data_short(n);
     } else {
         b.note_io_short();
     }
-    false
+    Err(epoch)
 }
 
 /// A block of `n` bytes from the DPDK heap (counted by [`admit`]); null when the heap has none.
@@ -430,7 +439,7 @@ fn reclaim() {
 }
 
 thread_local! {
-    static POOL: std::cell::RefCell<ThreadPool> = std::cell::RefCell::new(ThreadPool { pool: Pool::new(), owner: crate::shelf::my_owner() });
+    static POOL: std::cell::RefCell<ThreadPool> = std::cell::RefCell::new(ThreadPool { pool: Pool::new(), owner: crate::shelf::my_owner(), releases: 0 });
 }
 
 /// DMA-able buffer (hugepage memory from `spdk_dma_malloc`, 4 KiB aligned).
@@ -475,13 +484,15 @@ impl Drop for SharedDma {
         let home = b.view.is_none()
             && b.owner
                 .zip(dmapool::shelf_key(b.len))
-                .is_some_and(|(owner, key)| dmapool::RETURNS.put(owner, b.ptr as usize, key));
+                .is_some_and(|(owner, key)| {
+                    dmapool::RETURNS.put::<true>(owner, b.ptr as usize, key)
+                });
         // on its way home (`home`): the allocating core adopts it at its next allocation or store sweep
         if !home {
             // SAFETY: dropped exactly once, here; not touched afterwards.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.0) };
         }
-        // after the block is home or freed: a waiter woken here finds it
+        // The block is in the owner's inbox or the drop path has reclaimed it.
         dmapool::BUDGET.unshare(bytes);
     }
 }
@@ -530,7 +541,7 @@ impl DmaBuf {
     /// [`DmaBuf::try_new_io_uninit`] only, so an empty heap here is a tool sized beyond its hugepages: a panic naming
     /// the numbers.
     pub fn new_uninit(len: usize) -> DmaBuf {
-        Self::alloc(len, Admit::Always).unwrap_or_else(|| Self::exhausted(len))
+        Self::alloc::<false>(len, Admit::Always).unwrap_or_else(|_| Self::exhausted(len))
     }
 
     /// Buffer with unspecified contents for deferrable store memory (asynchronous reads, staged write copies): `None` when
@@ -538,43 +549,55 @@ impl DmaBuf {
     /// every other pool gives back parked blocks at its next store sweep. The caller postpones and retries
     /// (backpressure); it never waits for memory.
     pub fn try_new_uninit(len: usize) -> Option<DmaBuf> {
-        Self::alloc(len, Admit::Data)
+        Self::alloc::<false>(len, Admit::Data).ok()
     }
 
     /// [`DmaBuf::try_new_uninit`] for in-flight IO memory (allocated right before a device submit, released by its
     /// completion: WAL records, tree pages, checkpoint, omap runs, synchronous reads, deferred write copies), admitted
     /// within the whole budget: the last quarter, which deferrable memory never takes, holds only IO in flight.
     pub fn try_new_io_uninit(len: usize) -> Option<DmaBuf> {
-        Self::alloc(len, Admit::Io)
+        Self::alloc::<false>(len, Admit::Io).ok()
     }
 
-    fn alloc(len: usize, class: Admit) -> Option<DmaBuf> {
+    fn alloc<const WATCH_RELEASES: bool>(len: usize, class: Admit) -> Result<DmaBuf, Option<u64>> {
         // read buffers of this core that went out as reply data and were dropped on another core come back first
-        let (owner, hit) = POOL
-            .try_with(|t| {
+        let take_pooled = || {
+            POOL.try_with(|t| {
                 let mut t = t.borrow_mut();
-                if let Some(o) = t.owner {
+                let owner = t.owner;
+                if let Some(o) = owner {
                     t.pool.adopt_returns(o, &mut free_block);
                 }
-                (t.owner, t.pool.take(len, &mut free_block))
+                let hit = t
+                    .pool
+                    .take(len, &mut free_block)
+                    .map(|(p, initialized)| DmaBuf {
+                        ptr: p as *mut u8,
+                        len,
+                        initialized: std::cell::Cell::new(initialized),
+                        view: None,
+                        io: class == Admit::Io,
+                        owner,
+                    });
+                (owner, hit)
             })
-            .unwrap_or((None, None));
-        if let Some((p, initialized)) = hit {
-            return Some(DmaBuf {
-                ptr: p as *mut u8,
-                len,
-                initialized: std::cell::Cell::new(initialized),
-                view: None,
-                io: class == Admit::Io,
-                owner,
-            });
+            .unwrap_or((None, None))
+        };
+        let (owner, hit) = take_pooled();
+        if let Some(buf) = hit {
+            return Ok(buf);
         }
         // Large buffers are allocated at their class size; only `len` bytes are ever exposed. The device read or the
         // CPU copy initializes them (`initialized`), so allocation does not zero (`spdk_dma_malloc`, not `zmalloc`).
         let n = dmapool::alloc_len(len).max(1);
         let b = &dmapool::BUDGET;
-        if !admit(n, class) {
-            return None;
+        if let Err(epoch) = admit::<WATCH_RELEASES>(n, class) {
+            // Admission can adopt a home return after the first pool lookup.
+            return if WATCH_RELEASES {
+                take_pooled().1.ok_or(epoch)
+            } else {
+                Err(epoch)
+            };
         }
         let mut p = heap_block(n);
         if p.is_null() {
@@ -583,11 +606,12 @@ impl DmaBuf {
             p = heap_block(n);
         }
         if p.is_null() {
-            b.untake(n);
-            return None;
+            b.give(n);
+            // Other DPDK heap users can make memory available without advancing the store budget's epoch.
+            return Err(None);
         }
         dmapool::count_unpooled(len);
-        Some(DmaBuf {
+        Ok(DmaBuf {
             ptr: p,
             len,
             initialized: std::cell::Cell::new(false),
@@ -647,11 +671,16 @@ impl Drop for DmaBuf {
         }
         let kept = POOL
             .try_with(|p| {
-                p.borrow_mut().pool.put(
+                let mut p = p.borrow_mut();
+                let kept = p.pool.put(
                     self.len,
                     (self.ptr as usize, self.initialized.get()),
                     &mut free_block,
-                )
+                );
+                if kept {
+                    p.releases = p.releases.wrapping_add(1);
+                }
+                kept
             })
             .unwrap_or(false);
         if kept {
@@ -664,6 +693,10 @@ impl Drop for DmaBuf {
 impl IoBuf for DmaBuf {
     fn len(&self) -> usize {
         self.len
+    }
+    /// A zero-copy write view aliases the caller's immutable payload.
+    fn is_shared(&self) -> bool {
+        self.is_view()
     }
     fn as_slice(&self) -> &[u8] {
         self.initialize();
@@ -770,9 +803,12 @@ impl SpdkCtrlr {
         let geo = Geometry {
             lba_size: info.lba_size,
             lba_count: info.lba_count,
+            iu_bytes: info.iu_bytes,
+            nows_bytes: info.nows_bytes,
             awupf_lbas: info.awupf_lbas.max(1),
             awun_lbas: info.awun_lbas.max(1),
             vwc: info.vwc != 0,
+            cache_attested: true,
             max_xfer_lbas: info.max_xfer_lbas.max(1),
             dealloc: info.dealloc != 0,
             write_zeroes: info.write_zeroes != 0,
@@ -868,15 +904,20 @@ impl SpdkCtrlr {
         }
     }
 
+    /// Identify Controller + Namespace pages of this namespace (SPDK's cached copies: no admin command), parsed by the
+    /// same code as the kernel passthrough pages.
+    pub fn identify(&self) -> Result<crate::health::Identify, String> {
+        let (mut c, mut n) = (vec![0u8; 4096], vec![0u8; 4096]);
+        match unsafe { nvs_ident_pages(self.inner.0, c.as_mut_ptr(), n.as_mut_ptr()) } {
+            0 => crate::health::Identify::parse(&c, &n, self.nsid)
+                .ok_or_else(|| "short identify page".to_owned()),
+            e => Err(format!("identify pages failed ({e})")),
+        }
+    }
+
     /// Identify Controller strings (model / serial / firmware).
     pub fn ident(&self) -> crate::health::Ident {
-        let mut r = RawIdent {
-            model: [0; 41],
-            serial: [0; 21],
-            fw: [0; 9],
-        };
-        unsafe { nvs_ident(self.inner.0, &mut r) };
-        crate::health::Ident::from_raw(&r.model, &r.serial, &r.fw)
+        self.identify().map(|i| i.ident).unwrap_or_default()
     }
 
     /// Get Log Page 0x02 (SMART / Health), admin command; safe while io queues run on other threads.
@@ -885,6 +926,25 @@ impl SpdkCtrlr {
         match unsafe { nvs_smart(self.inner.0, b.as_mut_ptr()) } {
             0 => Ok(b),
             e => Err(format!("get log page 0x02 failed ({e})")),
+        }
+    }
+
+    /// Get Log Page `log_id` (broadcast NSID) into `buf`: the device-health logs of the direct route (read-only admin
+    /// commands, safe while io queues run on other threads). `rae` keeps the read from clearing asynchronous events (the
+    /// Error Information log).
+    pub fn get_log(&self, log_id: u8, rae: bool, buf: &mut [u8]) -> Result<(), String> {
+        let len = u32::try_from(buf.len()).map_err(|_| "log page too large".to_owned())?;
+        match unsafe {
+            nvs_get_log(
+                self.inner.0,
+                u32::from(log_id),
+                u32::from(rae),
+                buf.as_mut_ptr(),
+                len,
+            )
+        } {
+            0 => Ok(()),
+            e => Err(format!("get log page {log_id:#04x} failed ({e})")),
         }
     }
 
@@ -919,7 +979,7 @@ struct Pending {
     op: Op,
     buf: Option<DmaBuf>,
     class: Class,
-    /// Doorbell time (ns since `SpdkDev::epoch`; set when the command is issued).
+    /// Upper bound on doorbell time (ns since `SpdkDev::epoch`; stamped after the batch submit returns).
     issued: u64,
     lba: u64,
     nlba: u32,
@@ -987,7 +1047,7 @@ impl SpdkDev {
         self.epoch.elapsed().as_nanos() as u64
     }
 
-    /// The doorbell for the unstamped commands is written at `now`.
+    /// Upper bound on doorbell time, read once after the batch submit call returns.
     fn stamp(&mut self, now: u64) {
         for i in 0..self.unstamped.len() {
             let s = self.unstamped[i] as usize;
@@ -1004,8 +1064,10 @@ impl SpdkDev {
     fn reap(&mut self, out: &mut Vec<Completion<DmaBuf>>) -> usize {
         let n0 = out.len();
         let now = self.clock();
-        self.stamp(now);
         let r = unsafe { nvs_q_poll(self.q) };
+        if !self.unstamped.is_empty() {
+            self.stamp(self.clock());
+        }
         let (mut early, early_prev, early_seen) = std::mem::take(&mut self.stashed);
         let prev = std::mem::replace(&mut self.last_poll, now);
         if r < 0 {
@@ -1061,11 +1123,16 @@ impl SpdkDev {
                 }
                 Err(nvme_status_err((st & 0xffff) as u16))
             };
+            let (device_latency_ns, latency_ns) = crate::completion_latencies(p.issued, pv, seen);
             out.push(Completion {
                 tag: p.tag,
                 op: p.op,
+                lba: p.lba,
                 result,
                 buf: p.buf,
+                // Same evidence rule as the kernel tier, on this qpair's clock. Stashed CQEs retain their first reap.
+                latency_ns,
+                device_latency_ns,
             });
         }
         out.len() - n0
@@ -1136,6 +1203,9 @@ impl BlockDev for SpdkDev {
     fn is_dead(&self) -> bool {
         self.dead.get()
     }
+    fn name(&self) -> &str {
+        "spdk"
+    }
     type Buf = DmaBuf;
 
     fn geometry(&self) -> Geometry {
@@ -1153,6 +1223,15 @@ impl BlockDev for SpdkDev {
     fn try_alloc_io_uninit(&mut self, len: usize) -> Option<DmaBuf> {
         DmaBuf::try_new_io_uninit(len)
     }
+    fn try_alloc_staging(&mut self, len: usize) -> Result<DmaBuf, Option<u64>> {
+        DmaBuf::alloc::<true>(len, Admit::Io)
+    }
+    fn recycles_io_bufs(&self) -> bool {
+        true
+    }
+    fn io_buf_release_epoch(&self) -> Option<u64> {
+        Some(io_release_epoch())
+    }
     fn release_pooled(&mut self) {
         DmaBuf::release_pooled()
     }
@@ -1167,6 +1246,21 @@ impl BlockDev for SpdkDev {
     }
     fn queue_depth(&self) -> usize {
         self.slots.len()
+    }
+    /// Oldest command whose doorbell went out ([`Pending::issued`]) and whose completion is still missing. A command
+    /// submitted in this pass is not issued yet (`issued == 0`) and is skipped: nothing was asked of the device.
+    /// Age ends at the latest CQ check, excluding any later reactor pause. One qpair per handle, so the queue
+    /// index the shim does not report is 0.
+    fn oldest_in_flight(&self) -> Option<OldestIo> {
+        // Some slots already completed in the shim ring: `poll` drains them before judging outstanding commands.
+        if self.stashed.0 > 0 {
+            return None;
+        }
+        crate::oldest_in_flight(
+            0,
+            self.last_poll,
+            self.slots.iter().flatten().map(|p| (p.issued, p.op, p.lba)),
+        )
     }
     fn submit_write(&mut self, lba: u64, buf: DmaBuf, tag: u64) -> Submit<DmaBuf> {
         self.rw(Op::Write, lba, buf, tag)
@@ -1218,13 +1312,13 @@ impl BlockDev for SpdkDev {
         true
     }
     fn issue(&mut self) {
-        if self.unstamped.is_empty() {
+        if self.unstamped.is_empty() || self.stashed.0 > 0 {
             return;
         }
         let now = self.clock();
-        self.stamp(now);
-        // writes the SQ doorbell; completions it finds wait in the shim ring for the next `poll`
+        // Writes the SQ doorbell; preserve first-reap evidence until `poll` drains the shim ring.
         let r = unsafe { nvs_q_poll(self.q) };
+        self.stamp(self.clock());
         if r < 0 {
             self.dead
                 .trip("spdk store", format_args!("qpair failed ({r})"));
@@ -1482,7 +1576,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "paired local fresh-DMA zeroing/copy benchmark; no device IO"]
+    #[ignore = "T4: paired local fresh-DMA zeroing/copy benchmark; no device IO"]
     fn perf_fresh_dma_full_init() {
         init();
         let size = (dmapool::MAX_SMALL_BLK + 1) * 4096;
@@ -1536,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "allocator microbenchmark; run explicitly, no device required"]
+    #[ignore = "T4: allocator microbenchmark; run explicitly, no device required"]
     fn dma_pool_miss_bench() {
         init();
         for len in [4096, 256 << 10] {

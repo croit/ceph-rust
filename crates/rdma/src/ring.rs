@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -334,6 +334,8 @@ mod tests {
             ready: BOUND,
             retire_qp: None,
             source: None,
+            data: None,
+            sink: None,
         });
         let mut free = Vec::new();
         q.complete_status(u32::MAX, |s| free.push(s), true);
@@ -352,6 +354,8 @@ mod tests {
             ready: BOUND,
             retire_qp: None,
             source: None,
+            data: None,
+            sink: None,
         });
         q.complete_status(seq, |_| {}, false);
         assert_eq!(second.load(Ordering::Acquire), FAILED);
@@ -374,6 +378,8 @@ mod tests {
             ready: BOUND,
             retire_qp: None,
             source: None,
+            data: None,
+            sink: None,
         });
         let later = q.push_signaled(3);
         let mut free = Vec::new();
@@ -393,6 +399,8 @@ mod tests {
             ready: BOUND,
             retire_qp: None,
             source: None,
+            data: None,
+            sink: None,
         });
         q.drain(|_| {}, drop);
         assert_eq!(state.load(Ordering::Acquire), FAILED);

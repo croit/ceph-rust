@@ -1,23 +1,87 @@
-/* SPDX-License-Identifier: MPL-2.0
+/* SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
  * SPDX-FileCopyrightText: 2026 croit GmbH
  * SPDX-FileContributor: Martin Verges, croit GmbH
  * SPDX-FileContributor: Igor Fedotov, croit GmbH
  * SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
  *
- * Thin shim over libibverbs (rdma-core, static, all providers): wraps static-inline verbs and struct-heavy setup so
- * Rust needs only opaque pointers and flat arguments. Data path: rv_post_send(_list), rv_post_srq_recv_list, rv_poll. Everything
- * else is a control call (blocking ioctl) and runs on the control thread only (0469-rdma-transport). */
+ * Thin shim over libibverbs (rdma-core, adr 0809): the host package's libibverbs.so.1 is loaded at run time, never
+ * linked. This object keeps compiling against rdma-core headers only; the trampolines at its end carry the exported entry
+ * points the shim (and the header inlines) reference, and rdma::library resolves them once per process at their version
+ * node. Wraps static-inline verbs and struct-heavy setup so Rust needs only opaque pointers and flat arguments. Data path:
+ * rv_post_send(_list), rv_post_srq_recv_list, rv_poll (header inlines through the provider ops tables, byte-identical to
+ * a static build). Everything else is a control call (blocking ioctl) and runs on the control thread only
+ * (0469-rdma-transport). */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <endian.h>
 #include <infiniband/verbs.h>
+
+/* Exported entry points of libibverbs this shim references, directly (rv_* bodies below) or through a header inline
+ * (ibv_query_gid_ex -> _ibv_query_gid_ex, ibv_reg_mr -> ibv_reg_mr_iova2, ibv_query_port -> ibv_query_port). One list
+ * holds the names, the version nodes and (through RV_SLOT) the pointer slots: the trampolines at the end of this file and
+ * rdma::library's resolver both use it. lab/rdma-dyn/symbol-gate.sh fails when nm -u of this object names an
+ * ibv_, _ibv_ or verbs_ symbol that is not a row here. */
+#define RV_VERBS(X)                            \
+    X(ibv_ack_async_event, "IBVERBS_1.1")      \
+    X(ibv_ack_cq_events, "IBVERBS_1.1")        \
+    X(ibv_alloc_pd, "IBVERBS_1.1")             \
+    X(ibv_close_device, "IBVERBS_1.1")         \
+    X(ibv_create_comp_channel, "IBVERBS_1.0")  \
+    X(ibv_create_cq, "IBVERBS_1.1")            \
+    X(ibv_create_qp, "IBVERBS_1.1")            \
+    X(ibv_create_srq, "IBVERBS_1.1")           \
+    X(ibv_dealloc_pd, "IBVERBS_1.1")           \
+    X(ibv_dereg_mr, "IBVERBS_1.1")             \
+    X(ibv_destroy_comp_channel, "IBVERBS_1.0") \
+    X(ibv_destroy_cq, "IBVERBS_1.1")           \
+    X(ibv_destroy_qp, "IBVERBS_1.1")           \
+    X(ibv_destroy_srq, "IBVERBS_1.1")          \
+    X(ibv_event_type_str, "IBVERBS_1.1")       \
+    X(ibv_free_device_list, "IBVERBS_1.1")     \
+    X(ibv_get_async_event, "IBVERBS_1.1")      \
+    X(ibv_get_cq_event, "IBVERBS_1.1")         \
+    X(ibv_get_device_list, "IBVERBS_1.1")      \
+    X(ibv_get_device_name, "IBVERBS_1.1")      \
+    X(ibv_modify_qp, "IBVERBS_1.1")            \
+    X(ibv_open_device, "IBVERBS_1.1")          \
+    X(ibv_query_device, "IBVERBS_1.1")         \
+    X(ibv_query_port, "IBVERBS_1.1")           \
+    X(ibv_query_qp, "IBVERBS_1.1")             \
+    X(ibv_reg_dmabuf_mr, "IBVERBS_1.12")       \
+    X(ibv_reg_mr, "IBVERBS_1.1")               \
+    X(ibv_reg_mr_iova2, "IBVERBS_1.8")         \
+    X(ibv_wc_status_str, "IBVERBS_1.1")        \
+    X(_ibv_query_gid_ex, "IBVERBS_1.11")
+
+/* Resolved function pointer per row: NULL until rdma::library resolved the whole table. */
+#define RV_SLOT(name, node) static __typeof__(&name) rv_fn_##name;
+RV_VERBS(RV_SLOT)
+#undef RV_SLOT
+
+/* One row: symbol name, version node, pointer slot. */
+struct rv_sym {
+    const char *name;
+    const char *node;
+    void **slot;
+};
+#define RV_ROW(name, node) { #name, node, (void **)&rv_fn_##name },
+static const struct rv_sym rv_syms[] = { RV_VERBS(RV_ROW) };
+#undef RV_ROW
+
+/* The table, for rdma::library's resolver. */
+size_t rv_sym_count(void) { return sizeof rv_syms / sizeof rv_syms[0]; }
+const char *rv_sym_name(size_t i) { return rv_syms[i].name; }
+const char *rv_sym_node(size_t i) { return rv_syms[i].node; }
+/* Publish one resolved entry point (void* to function pointer: POSIX guarantees the round trip, as for dlsym). */
+void rv_sym_set(size_t i, void *fn) { rv_syms[i].slot[0] = fn; }
 
 struct rv_dev {
     struct ibv_context *ctx;
@@ -42,6 +106,9 @@ struct rv_wc {
  * (the address is not configured now: environmental, the caller tries again later). */
 struct rv_dev *rv_open_gid(const uint8_t *gid) {
     int n = 0;
+    /* adr 0809: rdma::library resolved the host's entry points before the first device use. Without them (no
+     * libibverbs.so.1, or one below the floor of the table) this is the no-device path: ENODEV, RDMA stays off. */
+    if (!rv_fn_ibv_open_device) { errno = ENODEV; return NULL; }
     struct ibv_device **l = ibv_get_device_list(&n);
     if (!l) return NULL;
     struct rv_dev *d = NULL;
@@ -213,12 +280,6 @@ struct ibv_mr *rv_reg(struct rv_dev *d, void *addr, uint64_t len) {
 struct ibv_mr *rv_reg_destination(struct rv_dev *d, void *addr, uint64_t len) {
     return ibv_reg_mr(d->pd, addr, len, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_MW_BIND);
 }
-#ifdef FLASHSTORE_MEMORY_WINDOWS
-/* Immutable host source: no local writes or direct remote access; only a later READ-only MW. */
-struct ibv_mr *rv_reg_read_window_source(struct rv_dev *d, const void *addr, uint64_t len) {
-    return ibv_reg_mr(d->pd, (void *)addr, len, IBV_ACCESS_MW_BIND);
-}
-#endif
 int rv_dereg(struct ibv_mr *m) { return ibv_dereg_mr(m); }
 uint32_t rv_lkey(struct ibv_mr *m) { return m->lkey; }
 /* DMA-BUF memory (GPUDirect RDMA, adr 0665): register a device buffer as an MR. `iova` is the address a peer uses;
@@ -472,3 +533,102 @@ int rv_poll(struct ibv_cq *c, struct rv_wc *out, int n) {
 }
 
 const char *rv_wc_str(int status) { return ibv_wc_status_str((enum ibv_wc_status)status); }
+
+/* ---- Hidden trampolines (adr 0809): the exported libibverbs entry points this object references -------------------
+ *
+ * Same name and prototype as the library's export, hidden visibility so no artifact exports an ibv_* symbol, body = one
+ * indirect call through the table's pointer slot. rdma::library resolves every row once per process before the first
+ * device; the library is never dlclose'd. The data path (post_send, poll_cq, req_notify_cq, post_srq_recv) is not
+ * listed: those are header inlines that dispatch through the provider ops tables, exactly as in a static build. */
+#define RV_HIDDEN __attribute__((__visibility__("hidden")))
+/* The header maps ibv_query_port(...) to ___ibv_query_port(...) for the modern struct; the exported symbol keeps the
+ * ABI-compatible struct _compat_ibv_port_attr. It maps ibv_reg_mr(...) to __ibv_reg_mr(...), which calls either the
+ * exported ibv_reg_mr (constant, no optional access flag) or ibv_reg_mr_iova2: both are entry points of the table. */
+#undef ibv_query_port
+#undef ibv_reg_mr
+
+RV_HIDDEN void ibv_ack_async_event(struct ibv_async_event *event) {
+    rv_fn_ibv_ack_async_event(event);
+}
+RV_HIDDEN void ibv_ack_cq_events(struct ibv_cq *cq, unsigned int nevents) {
+    rv_fn_ibv_ack_cq_events(cq, nevents);
+}
+RV_HIDDEN struct ibv_pd *ibv_alloc_pd(struct ibv_context *context) {
+    return rv_fn_ibv_alloc_pd(context);
+}
+RV_HIDDEN int ibv_close_device(struct ibv_context *context) {
+    return rv_fn_ibv_close_device(context);
+}
+RV_HIDDEN struct ibv_comp_channel *ibv_create_comp_channel(struct ibv_context *context) {
+    return rv_fn_ibv_create_comp_channel(context);
+}
+RV_HIDDEN struct ibv_cq *ibv_create_cq(struct ibv_context *context, int cqe, void *cq_context,
+                                       struct ibv_comp_channel *channel, int comp_vector) {
+    return rv_fn_ibv_create_cq(context, cqe, cq_context, channel, comp_vector);
+}
+RV_HIDDEN struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *qp_init_attr) {
+    return rv_fn_ibv_create_qp(pd, qp_init_attr);
+}
+RV_HIDDEN struct ibv_srq *ibv_create_srq(struct ibv_pd *pd, struct ibv_srq_init_attr *srq_init_attr) {
+    return rv_fn_ibv_create_srq(pd, srq_init_attr);
+}
+RV_HIDDEN int ibv_dealloc_pd(struct ibv_pd *pd) { return rv_fn_ibv_dealloc_pd(pd); }
+RV_HIDDEN int ibv_dereg_mr(struct ibv_mr *mr) { return rv_fn_ibv_dereg_mr(mr); }
+RV_HIDDEN int ibv_destroy_comp_channel(struct ibv_comp_channel *channel) {
+    return rv_fn_ibv_destroy_comp_channel(channel);
+}
+RV_HIDDEN int ibv_destroy_cq(struct ibv_cq *cq) { return rv_fn_ibv_destroy_cq(cq); }
+RV_HIDDEN int ibv_destroy_qp(struct ibv_qp *qp) { return rv_fn_ibv_destroy_qp(qp); }
+RV_HIDDEN int ibv_destroy_srq(struct ibv_srq *srq) { return rv_fn_ibv_destroy_srq(srq); }
+RV_HIDDEN const char *ibv_event_type_str(enum ibv_event_type event) {
+    return rv_fn_ibv_event_type_str(event);
+}
+RV_HIDDEN void ibv_free_device_list(struct ibv_device **list) { rv_fn_ibv_free_device_list(list); }
+RV_HIDDEN int ibv_get_async_event(struct ibv_context *context, struct ibv_async_event *event) {
+    return rv_fn_ibv_get_async_event(context, event);
+}
+RV_HIDDEN int ibv_get_cq_event(struct ibv_comp_channel *channel, struct ibv_cq **cq, void **cq_context) {
+    return rv_fn_ibv_get_cq_event(channel, cq, cq_context);
+}
+RV_HIDDEN struct ibv_device **ibv_get_device_list(int *num_devices) {
+    return rv_fn_ibv_get_device_list(num_devices);
+}
+RV_HIDDEN const char *ibv_get_device_name(struct ibv_device *device) {
+    return rv_fn_ibv_get_device_name(device);
+}
+RV_HIDDEN int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int attr_mask) {
+    return rv_fn_ibv_modify_qp(qp, attr, attr_mask);
+}
+RV_HIDDEN struct ibv_context *ibv_open_device(struct ibv_device *device) {
+    return rv_fn_ibv_open_device(device);
+}
+RV_HIDDEN int ibv_query_device(struct ibv_context *context, struct ibv_device_attr *device_attr) {
+    return rv_fn_ibv_query_device(context, device_attr);
+}
+RV_HIDDEN int ibv_query_port(struct ibv_context *context, uint8_t port_num,
+                             struct _compat_ibv_port_attr *port_attr) {
+    return rv_fn_ibv_query_port(context, port_num, port_attr);
+}
+RV_HIDDEN int ibv_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int attr_mask,
+                           struct ibv_qp_init_attr *init_attr) {
+    return rv_fn_ibv_query_qp(qp, attr, attr_mask, init_attr);
+}
+RV_HIDDEN struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t offset, size_t length, uint64_t iova,
+                                          int fd, int access) {
+    return rv_fn_ibv_reg_dmabuf_mr(pd, offset, length, iova, fd, access);
+}
+RV_HIDDEN struct ibv_mr *ibv_reg_mr(struct ibv_pd *pd, void *addr, size_t length, int access) {
+    return rv_fn_ibv_reg_mr(pd, addr, length, access);
+}
+RV_HIDDEN struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t length, uint64_t iova,
+                                         unsigned int access) {
+    return rv_fn_ibv_reg_mr_iova2(pd, addr, length, iova, access);
+}
+RV_HIDDEN const char *ibv_wc_status_str(enum ibv_wc_status status) {
+    return rv_fn_ibv_wc_status_str(status);
+}
+RV_HIDDEN int _ibv_query_gid_ex(struct ibv_context *context, uint32_t port_num, uint32_t gid_index,
+                                struct ibv_gid_entry *entry, uint32_t flags, size_t entry_size) {
+    return rv_fn__ibv_query_gid_ex(context, port_num, gid_index, entry, flags, entry_size);
+}
+#undef RV_HIDDEN

@@ -43,7 +43,7 @@ pub struct PgHistory {
     pub rebuild_span_reported: UTime,
     /// v11: active-rebuild time of the already paused spans of the current episode (a duration in a utime).
     pub rebuild_active_accum: UTime,
-    /// Start of the deep scrub that set `last_deep_scrub_stamp` (croit fork `wip-ifed-dedup`, dedup-listing.md 5.1;
+    /// Start of the deep scrub that set `last_deep_scrub_stamp` (upstream reference `wip-ifed-dedup`, dedup-listing.md 5.1;
     /// adr 0593-dedup-deep-scrub-reformat, adr 0628-pg-history-v12): dedup records of that scrub are not older. Zero =
     /// unknown; encoded (v12, after the v11 fields) only when set, so a PG without it keeps the upstream v11 bytes.
     pub last_deep_scrub_start_stamp: UTime,

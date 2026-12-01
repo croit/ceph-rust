@@ -1,0 +1,128 @@
+# TMAP ops (spec doc/spec/osd-tmap.md s12): every case first establishes its start object, then issues the TMAP op
+# (0x320a tmapup = 12810, 0x220b tmapput = 8715, 0x120c tmapget = 4620) in one message and reads the resulting object in
+# the next: a read inside a mutating message carries no data without RETURNVEC and sees only the committed bytes.
+# V17 and the s8 crash cases stay out: they kill a classic OSD (unit-tested only).
+# --- V1: 's' on a missing object
+delete
+---
+raw 12810 hex:7304000000696d673100000000
+---
+read 0 0
+---
+# --- V2: 'r' then 's', fast path
+writefull hex:000000000100000001000000610100000031
+---
+raw 12810 hex:72010000006173010000006200000000
+---
+read 0 0
+---
+# --- V3: 'c' on an existing key
+writefull hex:0000000001000000010000006b00000000
+---
+raw 12810 hex:63010000006b00000000
+---
+read 0 0
+---
+# --- V4: 'r' on a missing key
+writefull hex:0000000001000000010000006b00000000
+---
+raw 12810 hex:72010000007a
+---
+read 0 0
+---
+# --- V5: unsorted stream -> slow path
+writefull hex:0100000048020000000100000061010000003101000000630100000033
+---
+raw 12810 hex:73010000006301000000397301000000620100000032
+---
+read 0 0
+---
+# --- V6: header only, existing object
+writefull hex:0200000048310100000001000000610100000031
+---
+raw 12810 hex:68020000004832
+---
+read 0 0
+---
+# --- V7: header only, missing object
+delete
+---
+raw 12810 hex:6800000000
+---
+read 0 0
+---
+# --- V8: 'c' on a missing key
+delete
+---
+raw 12810 hex:63010000006100000000
+---
+read 0 0
+---
+# --- V9: 'R' on a missing key (no change, still rewritten)
+writefull hex:0000000001000000010000006b00000000
+---
+raw 12810 hex:52010000007a
+---
+read 0 0
+---
+# --- V11: duplicate 's' of one key, fast path
+writefull hex:000000000100000001000000610100000031
+---
+raw 12810 hex:73010000006101000000787301000000610100000079
+---
+read 0 0
+---
+# --- V12: truncated key
+delete
+---
+raw 12810 hex:7304000000696d67
+---
+read 0 0
+---
+# --- V13: unknown command
+delete
+---
+raw 12810 hex:780100000061
+---
+read 0 0
+---
+# --- V14: 'h' not first on the fast path
+delete
+---
+raw 12810 hex:7301000000410000000068020000004832
+---
+read 0 0
+---
+# --- V15: TMAPPUT, sorted -> verbatim
+delete
+---
+raw 8715 hex:000000000100000004000000696d673100000000
+---
+read 0 0
+---
+# --- V16: TMAPPUT, unsorted -> normalised
+delete
+---
+raw 8715 hex:00000000020000000100000062010000003201000000610100000031
+---
+read 0 0
+---
+# --- V18: TMAPGET on a tmap
+writefull hex:000000000100000004000000696d673100000000
+---
+raw 4620
+---
+read 0 0
+---
+# --- V19: TMAPGET on a missing object
+delete
+---
+raw 4620
+---
+read 0 0
+---
+# --- V19b (probe for the open point of spec s5): TMAPGET and READ in ONE message on a missing object: does classic's
+# read-only ENOENT guard answer the whole message, or does TMAPGET run and answer empty data with rval 0?
+delete
+---
+raw 4620; read 0 0

@@ -168,7 +168,7 @@ fn missing_5000_plus_info_is_one_atomic_txn_and_clear_too() {
         data: g.object_txn(&mut exist).into(),
     });
     mem.submit(s, &t);
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     assert_same_objects(&mem, &ad, s, "objects");
 }
 
@@ -180,10 +180,13 @@ fn ops_after_remove_pg_are_refused_not_dropped() {
     ad.submit_create(s);
     let mut t = StoreTxn::default();
     t.push(StoreOp::PutEpoch(7));
-    t.push(StoreOp::RemovePg);
+    t.push(StoreOp::RemovePg { pool_gone: false });
     t.push(StoreOp::PutEpoch(9));
     assert!(
-        matches!(ad.try_submit(s, &t), Err(store::obj::ObjError::Invalid(_))),
+        matches!(
+            ad.try_submit(&store::Mounting::for_tests(), s, &t),
+            Err(store::obj::ObjError::Invalid(_))
+        ),
         "a txn with ops after RemovePg must be refused"
     );
     // nothing applied, the PG not deleted

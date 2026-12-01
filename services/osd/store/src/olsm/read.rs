@@ -9,11 +9,18 @@
 //! plus one seek per source, never a rescan of the object. A range tombstone of a newer source skips every older
 //! source past its end.
 
-use super::manifest::{Part, part_at};
+#[cfg(test)]
+thread_local! {
+    /// Actual merge-loop visits, scoped to a test thread so concurrent simulations do not interfere.
+    pub(crate) static TEST_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+use super::manifest::{KeySpan, Part, part_at};
 use super::mem::{MKey, ObjMem, Probe};
 use super::run::{Chunk, get_in_chunk, load_chunk_until, load_from};
 use super::{ChunkRead, Gk, Memtable, RangeWalk, RunMeta, bloom, cmp_gk};
 use crate::StoreError;
+use crate::obj::keys::OmapId;
 use bytes::Bytes;
 use std::collections::btree_map;
 use std::ops::Bound;
@@ -38,7 +45,7 @@ impl<'a> Sources<'a> {
     /// entries inside the range, stopping at the cap. Duplicate versions and range tombstones are deliberately not
     /// subtracted: they can inflate the bound, never make it too small. No data IO or allocation occurs; use this
     /// bound only to select a deletion strategy, not as an exact logical count.
-    pub fn range_entry_upper_bound(&self, id: u64, first: &[u8], end: &[u8], cap: u64) -> u64 {
+    pub fn range_entry_upper_bound(&self, id: OmapId, first: &[u8], end: &[u8], cap: u64) -> u64 {
         if first >= end || cap == 0 {
             return 0;
         }
@@ -88,7 +95,7 @@ impl<'a> Sources<'a> {
     }
 
     /// Runs that may hold `(id, key)`, newest first.
-    fn runs_at<'s>(&'s self, id: u64, key: &'s [u8]) -> impl Iterator<Item = &'a RunMeta> + 's {
+    fn runs_at<'s>(&'s self, id: OmapId, key: &'s [u8]) -> impl Iterator<Item = &'a RunMeta> + 's {
         self.top.iter().map(|r| &**r).chain(
             self.tiers
                 .iter()
@@ -99,7 +106,7 @@ impl<'a> Sources<'a> {
 
     /// Runs of the segment starting at `(id, from)` (newest first) and the segment's end inside object `id`
     /// (`None`: the segment reaches past the object's last key): the nearest partition bound after the start.
-    fn segment(&self, id: u64, from: &[u8]) -> (Vec<&'a RunMeta>, Option<Bytes>) {
+    fn segment(&self, id: OmapId, from: &[u8]) -> (Vec<&'a RunMeta>, Option<Bytes>) {
         let mut runs: Vec<&RunMeta> = self.top.iter().map(|r| &**r).collect();
         let mut end: Option<&Gk> = None;
         for parts in self.tiers {
@@ -116,7 +123,12 @@ impl<'a> Sources<'a> {
                 end = Some(b);
             }
         }
-        (runs, end.filter(|e| e.id == id).map(|e| e.key.clone()))
+        let end = end.filter(|e| e.id == id).map(|e| e.key.clone());
+        let scope = KeySpan::in_object(id, from, end.as_deref());
+        // Keep tombstone-only sources and preserve relative age. A sparse run's chunk fences
+        // can exclude this object even when it lies inside the run's overall bounding interval.
+        runs.retain(|r| scope.overlaps_run(r));
+        (runs, end)
     }
 }
 
@@ -124,12 +136,12 @@ impl<'a> Sources<'a> {
 pub fn probe_run(
     rd: &mut impl ChunkRead,
     r: &RunMeta,
-    id: u64,
+    id: OmapId,
     key: &[u8],
     h: u64,
 ) -> Result<Probe, StoreError> {
     if let Some(i) = r.find_chunk(id, key)
-        && bloom::maybe(r.chunk_bloom(i), h)
+        && r.bloom_maybe(rd, i, h)?
         && let Some(v) = get_in_chunk(rd, r, i, id, key)?
     {
         return Ok(Probe::Hit(v));
@@ -145,7 +157,7 @@ pub fn probe_run(
 pub fn get(
     src: &Sources,
     rd: &mut impl ChunkRead,
-    id: u64,
+    id: OmapId,
     key: &[u8],
 ) -> Result<Option<Bytes>, StoreError> {
     get_probed(src, rd, id, key).map(|(v, _)| v)
@@ -155,7 +167,7 @@ pub fn get(
 pub fn get_probed(
     src: &Sources,
     rd: &mut impl ChunkRead,
-    id: u64,
+    id: OmapId,
     key: &[u8],
 ) -> Result<(Option<Bytes>, usize), StoreError> {
     for m in src.mems() {
@@ -183,7 +195,7 @@ pub fn get_probed(
 pub fn by_keys(
     src: &Sources,
     rd: &mut impl ChunkRead,
-    id: u64,
+    id: OmapId,
     keys: &[Bytes],
 ) -> Result<Vec<(Bytes, Bytes)>, StoreError> {
     let mut out = Vec::with_capacity(keys.len());
@@ -210,13 +222,13 @@ pub fn by_keys(
 pub fn next_run_id(
     src: &Sources,
     rd: &mut impl ChunkRead,
-    from: u64,
-) -> Result<Option<u64>, StoreError> {
+    from: OmapId,
+) -> Result<Option<OmapId>, StoreError> {
     let runs = src
         .top
         .iter()
         .chain(src.tiers.iter().flatten().flat_map(|p| &p.runs));
-    let (mut best, mut miss) = (None::<u64>, false);
+    let (mut best, mut miss) = (None::<OmapId>, false);
     for r in runs {
         let i = r.seek_chunk(from, b"");
         let Some(f) = r.fences.get(i) else { continue };
@@ -225,7 +237,7 @@ pub fn next_run_id(
         } else if best == Some(from) {
             continue;
         } else {
-            match load_from(rd, r, i, r.start_for(i, from, b""), None) {
+            match load_from(rd, r, i, from, b"", None) {
                 Ok(c) => {
                     let pos = c.seek(from, b"", false);
                     if pos == c.len() {
@@ -261,6 +273,8 @@ enum Cur<'a> {
         ci: usize,
         chunk: Option<Chunk>,
         pos: usize,
+        /// First entry outside the object's requested range, computed once per load.
+        limit: usize,
         /// Chunk to (re)load lazily and the bound to seek to inside it.
         seek: Option<(Bytes, bool)>,
         hinted: bool,
@@ -277,18 +291,19 @@ impl<'a> Cur<'a> {
             it,
         }
     }
-    fn run(r: &'a RunMeta, id: u64, from: &Bytes, excl: bool) -> Cur<'a> {
+    fn run(r: &'a RunMeta, id: OmapId, from: &Bytes, excl: bool) -> Cur<'a> {
         Cur::Run {
             r,
             ci: r.seek_chunk(id, from),
             chunk: None,
             pos: 0,
+            limit: 0,
             seek: Some((from.clone(), excl)),
             hinted: false,
         }
     }
     /// Reposition to keys `>= from` (`excl`: `>`), never backwards.
-    fn seek(&mut self, id: u64, from: &Bytes, excl: bool) {
+    fn seek(&mut self, id: OmapId, from: &Bytes, excl: bool) {
         match self {
             Cur::Mem { o, .. } => {
                 let o = *o;
@@ -327,7 +342,7 @@ impl<'a> Cur<'a> {
     fn fill(
         &mut self,
         rd: &mut impl ChunkRead,
-        id: u64,
+        id: OmapId,
         end: Option<&[u8]>,
     ) -> Result<(), StoreError> {
         if let Cur::Run {
@@ -335,13 +350,14 @@ impl<'a> Cur<'a> {
             ci,
             chunk,
             pos,
+            limit,
             seek,
             hinted,
         } = self
         {
             loop {
-                if let Some(c) = chunk.as_ref().filter(|c| *pos < c.len()) {
-                    if c.id(*pos) != id || end.is_some_and(|e| c.key(*pos) >= e) {
+                if chunk.as_ref().is_some_and(|c| *pos < c.len()) {
+                    if *pos >= *limit {
                         *self = Cur::Done;
                         return Ok(());
                     }
@@ -366,7 +382,7 @@ impl<'a> Cur<'a> {
                 let f = &r.fences[*ci];
                 let stop = match end {
                     Some(e) => Some((id, e)),
-                    None => id.checked_add(1).map(|n| (n, &[][..])),
+                    None => id.successor().map(|n| (n, &[][..])),
                 }
                 .filter(|&(sid, skey)| {
                     cmp_gk(f.last_id, &f.last, sid, skey) != std::cmp::Ordering::Less
@@ -375,7 +391,7 @@ impl<'a> Cur<'a> {
                 // ([`Cur::bound`]).
                 let c = match seek.clone() {
                     Some((k, excl)) => {
-                        let c = load_from(rd, r, *ci, r.start_for(*ci, id, &k), stop)?;
+                        let c = load_from(rd, r, *ci, id, &k, stop)?;
                         *pos = c.seek(id, &k, excl);
                         *seek = None;
                         c
@@ -385,17 +401,22 @@ impl<'a> Cur<'a> {
                         load_chunk_until(rd, r, *ci, stop)?
                     }
                 };
+                // parse_until includes the first entry at the stop bound. Every other
+                // decoded entry is below it, so only the tail needs a range check.
+                *limit = c.len();
+                if let Some(last) = c.len().checked_sub(1)
+                    && (c.id(last) > id
+                        || (c.id(last) == id && end.is_some_and(|e| c.key(last) >= e)))
+                {
+                    *limit = last;
+                }
                 *chunk = Some(c);
-            }
-            let c = chunk.as_ref().expect("filled");
-            if c.id(*pos) != id {
-                *self = Cur::Done;
             }
         }
         Ok(())
     }
     /// Consider the configured next fences once per current chunk, inside the object's prefix and partition segment.
-    fn prefetch(&mut self, rd: &mut impl ChunkRead, id: u64, prefix: &[u8], end: Option<&[u8]>) {
+    fn prefetch(&mut self, rd: &mut impl ChunkRead, id: OmapId, prefix: &[u8], end: Option<&[u8]>) {
         if let Cur::Run {
             r,
             ci,
@@ -432,7 +453,7 @@ impl<'a> Cur<'a> {
     /// The smallest position `(key, excl)` at or after which this cursor can still deliver an entry of object `id`
     /// (`None`: it has none left): its head, else where the pending fill continues (the seek target, the next chunk's
     /// first key). Nothing a cursor holds lies before it; the merge consumed every smaller key already.
-    fn bound(&self, id: u64) -> Option<(Bytes, bool)> {
+    fn bound(&self, id: OmapId) -> Option<(Bytes, bool)> {
         match self {
             Cur::Mem { cur, .. } => cur.map(|(k, _)| (k.key.clone(), false)),
             Cur::Run {
@@ -525,7 +546,7 @@ pub enum ListEnd {
 pub fn list(
     src: &Sources,
     rd: &mut impl ChunkRead,
-    id: u64,
+    id: OmapId,
     after: Option<&[u8]>,
     prefix: &[u8],
     max: usize,
@@ -541,7 +562,7 @@ pub fn list(
 pub fn list_from(
     src: &Sources,
     rd: &mut impl ChunkRead,
-    id: u64,
+    id: OmapId,
     from: &[u8],
     excl: bool,
     prefix: &[u8],
@@ -587,7 +608,7 @@ pub fn list_page(
 pub fn list_range_keys(
     src: &Sources,
     rd: &mut impl ChunkRead,
-    id: u64,
+    id: OmapId,
     from: &[u8],
     excl: bool,
     end: &[u8],
@@ -662,6 +683,42 @@ fn list_bounded(
     last: Option<&[u8]>,
     out: &mut impl ListOut,
 ) -> Result<ListEnd, StoreError> {
+    // Segment advances and miss/budget continuations may pass the data examined by this call.
+    let mut counts = ListWork::default();
+    let result = list_bounded_counted(src, rd, q, pos, last, out, &mut counts);
+    if let Some(first) = &counts.first {
+        rd.list_read(q.id, first, counts.counts.keys);
+    }
+    rd.list_counts(counts.counts);
+    result
+}
+
+/// Work actually performed, including lookahead and calls ending in a read miss or budget yield.
+/// Position-preserving retries do not repeat decided keys. A new page starts after its last emitted key, so
+/// lookahead work (including tombstones before the next live key) may be counted again on that new page.
+/// Range seeks count only their examined head, not the entries bypassed without merging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListCounts {
+    pub keys: u64,
+    pub point_tombstones: u64,
+    pub shadowed_versions: u64,
+}
+
+#[derive(Default)]
+struct ListWork {
+    counts: ListCounts,
+    first: Option<Bytes>,
+}
+
+fn list_bounded_counted(
+    src: &Sources,
+    rd: &mut impl ChunkRead,
+    q: &ListQuery,
+    pos: &mut ListPos,
+    last: Option<&[u8]>,
+    out: &mut impl ListOut,
+    work: &mut ListWork,
+) -> Result<ListEnd, StoreError> {
     let id = q.id;
     if pos.from[..] < *q.prefix {
         *pos = ListPos::new(q.prefix, false);
@@ -669,6 +726,8 @@ fn list_bounded(
     let mut prog = Progress {
         pos,
         visits: q.visits,
+        counts: &mut work.counts,
+        first: &mut work.first,
     };
     loop {
         if last.is_some_and(|e| &prog.pos.from[..] >= e) {
@@ -702,7 +761,7 @@ fn list_bounded(
 /// A bounded listing request ([`list_page`]): object, key prefix and the limits of the page and of one call.
 #[derive(Debug)]
 pub struct ListQuery<'q> {
-    pub id: u64,
+    pub id: OmapId,
     pub prefix: &'q [u8],
     /// Entries of a page.
     pub max: usize,
@@ -723,6 +782,8 @@ struct Seg<'s> {
 struct Progress<'p> {
     pos: &'p mut ListPos,
     visits: usize,
+    counts: &'p mut ListCounts,
+    first: &'p mut Option<Bytes>,
 }
 
 /// How [`list_seg`] ended.
@@ -733,6 +794,19 @@ enum SegEnd {
     Next,
     /// The visit budget ran out; `pos` is where the listing continues.
     Budget,
+}
+
+/// Only tombstones intersecting this object's current scan segment. Keep the source slot even
+/// when this slice is empty: puts override ranges from their own source, but not newer sources.
+fn scoped_ranges<'a>(
+    rs: &'a [super::RangeT],
+    id: OmapId,
+    from: &[u8],
+    end: Option<&[u8]>,
+) -> &'a [super::RangeT] {
+    let lo = super::ranges_from(rs, id, from);
+    let n = rs[lo..].partition_point(|r| r.id == id && end.is_none_or(|e| r.first.as_ref() < e));
+    &rs[lo..lo + n]
 }
 
 /// Merge the sources of one segment into `out`. `prog.pos` is kept at the first undecided key whenever the call ends
@@ -765,6 +839,7 @@ fn list_seg(
         .mems()
         .map(|m| m.obj(id).map_or(&[][..], |o| &o.ranges[..]))
         .chain(runs.iter().map(|r| &r.ranges[..]))
+        .map(|rs| scoped_ranges(rs, id, from, end))
         .collect();
     // The merge emits ascending keys: each source holding range tombstones walks its list forward ([`RangeWalk`]).
     // Only those sources (newest first) are consulted; without any, coverage costs nothing per key.
@@ -800,12 +875,18 @@ fn list_seg(
         // With prefetch every source's demanded head is requested before the operation parks. No merge decision may
         // use a partial set of heads. Hints follow demand admission so they cannot take slots from this round's heads.
         // The retry continues where the merge stands: the smallest key any source still has to deliver. `out` holds
-        // everything before it, so `pos` is written on every refusal.
+        // everything before it, so `pos` is written on every refusal. It never passes the segment end: a newer range
+        // tombstone may have seeked older cursors past it while the cursors that reached the end hold no bound, and
+        // keys from the end on (also those newer than that range) are merged with the next segment's sources.
         if miss {
             let at = curs
                 .iter()
                 .filter_map(|c| c.bound(id))
                 .min_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let at = match (at, end) {
+                (Some((k, _)), Some(e)) if k[..] >= *e => Some((Bytes::copy_from_slice(e), false)),
+                (at, _) => at,
+            };
             if let Some((from, excl)) = at {
                 *prog.pos = ListPos { from, excl };
             }
@@ -863,6 +944,12 @@ fn list_seg(
             return Ok(SegEnd::Budget);
         }
         prog.visits -= 1;
+        #[cfg(test)]
+        TEST_VISITS.set(TEST_VISITS.get() + 1);
+        if prog.first.is_none() {
+            *prog.first = Some(Bytes::copy_from_slice(key));
+        }
+        prog.counts.keys += 1;
         // A newer source's range tombstone covering the key hides it and every older entry up to the range end.
         if let Some((j, rend)) = walks
             .iter_mut()
@@ -886,6 +973,7 @@ fn list_seg(
             curs[w].prefetch(rd, id, prefix, end);
         }
         let (k, v) = curs[w].take();
+        prog.counts.point_tombstones += u64::from(v.is_none());
         dirty[w] = true;
         // Older entries of the same key: only possible when the runner-up holds it (all other heads are not smaller).
         if runner.is_some_and(|r| curs[r].head() == Some(&k[..])) {
@@ -895,6 +983,7 @@ fn list_seg(
                         c.prefetch(rd, id, prefix, end);
                     }
                     c.skip();
+                    prog.counts.shadowed_versions += 1;
                     *d = true;
                 }
             }
@@ -917,19 +1006,142 @@ mod tests {
     use crate::olsm::tests::H;
 
     #[test]
+    fn list_heat_uses_examined_key_on_first_and_last_pages() {
+        struct HeatReader<'a> {
+            heat: Vec<(Bytes, u64)>,
+            dev: Option<&'a mut MemBlocks>,
+        }
+        impl ChunkRead for HeatReader<'_> {
+            fn read(&mut self, blk: u64, nblk: u32) -> Result<Bytes, StoreError> {
+                self.dev.as_mut().ok_or(StoreError::Miss)?.read(blk, nblk)
+            }
+            fn list_read(&mut self, _: OmapId, key: &Bytes, keys: u64) {
+                self.heat.push((key.clone(), keys));
+            }
+        }
+        let mut h = H::new(MemBlocks::new(), 1 << 30);
+        h.put(1, b"a", b"v");
+        h.put(1, b"z", b"v");
+        let mut rd = HeatReader {
+            heat: vec![],
+            dev: None,
+        };
+        let q = ListQuery {
+            id: OmapId::test(1),
+            prefix: b"",
+            max: 100,
+            max_bytes: usize::MAX,
+            visits: 1,
+        };
+        let mut pos = ListPos::new(b"", false);
+        let mut out = Vec::<Bytes>::new();
+        assert!(matches!(
+            list_bounded(&h.lsm.sources(), &mut rd, &q, &mut pos, None, &mut out),
+            Ok(ListEnd::Resume)
+        ));
+        assert_eq!(pos.from.as_ref(), b"z");
+        assert_eq!(rd.heat, vec![(Bytes::from_static(b"a"), 1)]);
+        h.flush();
+        let mut pos = ListPos::new(b"", false);
+        assert!(matches!(
+            list_bounded(&h.lsm.sources(), &mut rd, &q, &mut pos, None, &mut out),
+            Err(StoreError::Miss)
+        ));
+        assert_eq!(rd.heat.len(), 1); // A miss before examining data adds no heat.
+
+        // A partition ends after this object's last data key. Completion leaves pos at that
+        // boundary, where a consolidation source probe no longer describes the keys just read.
+        let inputs = h.lsm.man.top().to_vec();
+        let mut run = (*inputs[0]).clone();
+        run.place.tier = 1;
+        run.place.hi = Some(Gk::new(q.id, b"zz"));
+        h.lsm.man.install_merge(&inputs, vec![run]);
+        rd.dev = Some(&mut h.dev);
+        let q = ListQuery {
+            visits: usize::MAX,
+            ..q
+        };
+        let mut pos = ListPos::new(b"", false);
+        out.clear();
+        assert!(matches!(
+            list_bounded(&h.lsm.sources(), &mut rd, &q, &mut pos, None, &mut out),
+            Ok(ListEnd::Done { more: false })
+        ));
+        assert_eq!(pos.from.as_ref(), b"zz");
+        assert_eq!(rd.heat.last().unwrap(), &(Bytes::from_static(b"a"), 2));
+        assert_eq!(out.len(), 2);
+        let mut pos = ListPos::new(b"a", true);
+        out.clear();
+        assert!(matches!(
+            list_bounded(&h.lsm.sources(), &mut rd, &q, &mut pos, None, &mut out),
+            Ok(ListEnd::Done { more: false })
+        ));
+        assert_eq!(rd.heat.last().unwrap(), &(Bytes::from_static(b"z"), 1));
+    }
+
+    #[test]
+    fn object_scans_skip_foreign_point_and_range_delete_sources() {
+        let mut h = H::new(MemBlocks::new(), 1 << 30);
+        h.put(10, b"a", b"old");
+        h.put(10, b"b", b"old");
+        h.put(10, b"c", b"old");
+        h.flush();
+        // An own range-only run must remain visible even with no data cursor.
+        h.del_range(10, b"a", Some(b"c"));
+        h.flush();
+        for id in [1, 20, 30, 40] {
+            h.del(id, b"a");
+            h.del_range(id, b"b", None);
+            h.flush();
+        }
+        // Same-source puts win over their own ranges; newer puts win over older ranges.
+        h.del_range(10, b"a", Some(b"b"));
+        h.put(10, b"a", b"new");
+        h.del_range(20, b"", None);
+        h.flush();
+        let src = h.lsm.sources();
+        let id = OmapId::test(10);
+        let (runs, _) = src.segment(id, b"");
+        assert_eq!(
+            runs.len(),
+            3,
+            "foreign deletion runs must not become scan cursors"
+        );
+        let own_ranges = scoped_ranges(&runs[0].ranges, id, b"", None);
+        assert_eq!(own_ranges.len(), 1);
+        assert!(scoped_ranges(&runs[0].ranges, id, b"b", None).is_empty());
+        let (rows, more) = list(&src, &mut h.dev, id, None, b"", 10).unwrap();
+        assert!(!more);
+        assert_eq!(
+            rows,
+            vec![
+                (Bytes::from_static(b"a"), Bytes::from_static(b"new")),
+                (Bytes::from_static(b"c"), Bytes::from_static(b"old"))
+            ]
+        );
+        let (page, more) = list(&src, &mut h.dev, id, None, b"", 1).unwrap();
+        assert!(more);
+        assert_eq!(page[0].0.as_ref(), b"a");
+        let (page, more) = list(&src, &mut h.dev, id, Some(b"a"), b"", 1).unwrap();
+        assert!(!more);
+        assert_eq!(page[0].0.as_ref(), b"c");
+    }
+
+    #[test]
     fn bounded_key_listing_never_reads_or_prefetches_chunks_past_the_end() {
         struct Bounded<'a> {
             dev: &'a mut MemBlocks,
             allowed: Vec<(u64, u32)>,
+            metas: Vec<(u64, u32)>,
             reads: usize,
         }
         impl ChunkRead for Bounded<'_> {
             fn read(&mut self, blk: u64, nblk: u32) -> Result<Bytes, StoreError> {
-                assert!(
-                    self.allowed
-                        .iter()
+                let inside = |v: &[(u64, u32)]| {
+                    v.iter()
                         .any(|&(b, n)| blk >= b && blk + u64::from(nblk) <= b + u64::from(n))
-                );
+                };
+                assert!(inside(&self.allowed) || inside(&self.metas));
                 self.reads += 1;
                 self.dev.read(blk, nblk)
             }
@@ -954,28 +1166,57 @@ mod tests {
         }
         h.flush();
         let end = b"key/000001".as_slice();
+        let id = OmapId::test(1);
         let allowed = h
             .lsm
             .man
             .top()
             .iter()
             .flat_map(|r| r.fences.iter())
-            .filter(|f| f.first_id <= 1 && (f.first_id < 1 || &f.first[..] < end) && f.last_id >= 1)
+            .filter(|f| {
+                f.first_id <= id && (f.first_id < id || &f.first[..] < end) && f.last_id >= id
+            })
             .map(|f| (f.blk, f.nblk))
+            .collect();
+        // Demand metadata reads stay inside the metadata extents; scan hints cover only data.
+        let metas: Vec<(u64, u32)> = h
+            .lsm
+            .man
+            .top()
+            .iter()
+            .map(|r| (r.meta_blk, r.meta_nblk))
             .collect();
         let mut rd = Bounded {
             dev: &mut h.dev,
             allowed,
+            metas,
             reads: 0,
         };
-        let (keys, more) =
-            list_range_keys(&h.lsm.sources(), &mut rd, 1, b"key/000000", false, end, 256).unwrap();
+        let (keys, more) = list_range_keys(
+            &h.lsm.sources(),
+            &mut rd,
+            OmapId::test(1),
+            b"key/000000",
+            false,
+            end,
+            256,
+        )
+        .unwrap();
         assert_eq!(keys, vec![Bytes::from_static(b"key/000000")]);
         assert!(!more);
         assert!(rd.reads > 0);
         rd.allowed.clear();
         assert_eq!(
-            list_range_keys(&h.lsm.sources(), &mut rd, 1, end, false, end, 256).unwrap(),
+            list_range_keys(
+                &h.lsm.sources(),
+                &mut rd,
+                OmapId::test(1),
+                end,
+                false,
+                end,
+                256
+            )
+            .unwrap(),
             (vec![], false)
         );
     }
@@ -1021,9 +1262,9 @@ mod tests {
         for chunks in [1, 4] {
             rd.chunks = chunks;
             rd.hints.clear();
-            let mut c = Cur::run(r, 1, &from, false);
-            c.fill(&mut rd, 1, None).unwrap();
-            c.prefetch(&mut rd, 1, b"a/", None);
+            let mut c = Cur::run(r, OmapId::test(1), &from, false);
+            c.fill(&mut rd, OmapId::test(1), None).unwrap();
+            c.prefetch(&mut rd, OmapId::test(1), b"a/", None);
             let want: Vec<_> = r
                 .fences
                 .iter()
@@ -1034,15 +1275,15 @@ mod tests {
             assert_eq!(rd.hints, want, "logical hint order for window {chunks}");
             for _ in 0..16 {
                 c.take();
-                c.prefetch(&mut rd, 1, b"a/", None);
+                c.prefetch(&mut rd, OmapId::test(1), b"a/", None);
             }
             assert_eq!(rd.hints, want, "no per-entry reissue");
         }
         rd.chunks = 4;
         rd.hints.clear();
-        let mut c = Cur::run(r, 1, &from, false);
-        c.fill(&mut rd, 1, None).unwrap();
-        c.prefetch(&mut rd, 1, b"a/", Some(&r.fences[3].first));
+        let mut c = Cur::run(r, OmapId::test(1), &from, false);
+        c.fill(&mut rd, OmapId::test(1), None).unwrap();
+        c.prefetch(&mut rd, OmapId::test(1), b"a/", Some(&r.fences[3].first));
         assert_eq!(
             rd.hints,
             r.fences[1..3]
@@ -1057,20 +1298,23 @@ mod tests {
                 b"a/".as_slice(),
                 r.fences
                     .iter()
-                    .rposition(|f| f.first_id == 1 && f.first.starts_with(b"a/"))
+                    .rposition(|f| f.first_id == OmapId::test(1) && f.first.starts_with(b"a/"))
                     .unwrap(),
             ),
             (
                 1,
                 b"".as_slice(),
-                r.fences.iter().rposition(|f| f.first_id == 1).unwrap(),
+                r.fences
+                    .iter()
+                    .rposition(|f| f.first_id == OmapId::test(1))
+                    .unwrap(),
             ),
             (2, b"".as_slice(), r.fences.len() - 1),
         ] {
             rd.hints.clear();
-            let mut c = Cur::run(r, id, &r.fences[ci].first, false);
-            c.fill(&mut rd, id, None).unwrap();
-            c.prefetch(&mut rd, id, prefix, None);
+            let mut c = Cur::run(r, OmapId::test(id), &r.fences[ci].first, false);
+            c.fill(&mut rd, OmapId::test(id), None).unwrap();
+            c.prefetch(&mut rd, OmapId::test(id), prefix, None);
             assert!(
                 rd.hints.is_empty(),
                 "window stops at prefix/object/run bound, ci={ci}"
@@ -1078,7 +1322,7 @@ mod tests {
         }
         // A newer range tombstone suppresses all covered cursor hints, including a four-fence window.
         let mut over = Memtable::default();
-        over.del_range(1, 1, Bytes::new(), None);
+        over.del_range(1, OmapId::test(1), Bytes::new(), None);
         rd.hints.clear();
         let top = [r.clone()];
         let src = Sources {
@@ -1087,7 +1331,7 @@ mod tests {
             tiers: &[],
         };
         assert_eq!(
-            list(&src, &mut rd, 1, None, b"", 17).unwrap(),
+            list(&src, &mut rd, OmapId::test(1), None, b"", 17).unwrap(),
             (vec![], false)
         );
         assert!(rd.hints.is_empty(), "tombstone skips happen before hinting");
@@ -1119,7 +1363,8 @@ mod tests {
         h.del(1, &key(1001));
         let src = h.lsm.sources();
         let rd = &mut h.dev;
-        let (all, more) = list_from(&src, &mut *rd, 1, b"", false, b"", usize::MAX).unwrap();
+        let (all, more) =
+            list_from(&src, &mut *rd, OmapId::test(1), b"", false, b"", usize::MAX).unwrap();
         assert!(!more);
         let all: Vec<Bytes> = all.into_iter().map(|(k, _)| k).collect();
         for (a, b) in [
@@ -1143,7 +1388,8 @@ mod tests {
                 let (mut cur, mut excl) = (from.clone(), false);
                 loop {
                     let (page, more) =
-                        list_range_keys(&src, &mut *rd, 1, &cur, excl, &end, max).unwrap();
+                        list_range_keys(&src, &mut *rd, OmapId::test(1), &cur, excl, &end, max)
+                            .unwrap();
                     got.extend(page.iter().cloned());
                     if !more {
                         break;
@@ -1158,8 +1404,8 @@ mod tests {
         let r = &src.top[src.top.len() - 1];
         let from = Bytes::from(key(10));
         let end = key(12);
-        let mut c = Cur::run(r, 1, &from, false);
-        c.fill(&mut *rd, 1, Some(&end[..])).unwrap();
+        let mut c = Cur::run(r, OmapId::test(1), &from, false);
+        c.fill(&mut *rd, OmapId::test(1), Some(&end[..])).unwrap();
         let Cur::Run {
             chunk: Some(ch),
             ci,
@@ -1191,14 +1437,14 @@ mod tests {
             // ranges [10i, 10i + 4) for i < 300, then an open range on the last object
             for i in 0..300u32 {
                 list.push(RangeT {
-                    id,
+                    id: OmapId::test(id),
                     first: key(10 * i),
                     end: Some(key(10 * i + 4)),
                 });
             }
         }
         list.push(RangeT {
-            id: 4,
+            id: OmapId::test(4),
             first: key(500),
             end: None,
         });
@@ -1211,11 +1457,14 @@ mod tests {
         };
         for round in 0..200 {
             let (mut id, mut i) = (1 + u64::from(next(2)), next(50));
-            let mut walk = RangeWalk::new(&list, id, &key(i));
+            let mut walk = RangeWalk::new(&list, OmapId::test(id), &key(i));
             for _ in 0..400 {
                 let k = key(i);
-                let want = ranges_find(&list, id, &k).map(|x| (x.id, x.first.clone()));
-                let got = walk.find(&list, id, &k).map(|x| (x.id, x.first.clone()));
+                let want =
+                    ranges_find(&list, OmapId::test(id), &k).map(|x| (x.id, x.first.clone()));
+                let got = walk
+                    .find(&list, OmapId::test(id), &k)
+                    .map(|x| (x.id, x.first.clone()));
                 assert_eq!(got, want, "round {round} id {id} key {i}");
                 // mostly small steps, sometimes repeats, jumps over many ranges or to the next object
                 match next(20) {
@@ -1284,7 +1533,8 @@ mod tests {
                     let (mut from, mut excl) = (Vec::new(), false);
                     loop {
                         let (page, more) =
-                            list_from(&src, &mut *rd, id, &from, excl, b"", max).unwrap();
+                            list_from(&src, &mut *rd, OmapId::test(id), &from, excl, b"", max)
+                                .unwrap();
                         got.extend(page.iter().map(|(k, v)| (k.to_vec(), v.to_vec())));
                         if !more || page.is_empty() {
                             break;
@@ -1312,7 +1562,8 @@ mod tests {
         h.put(1, b"k0005", &[9; 100]);
         let src = h.lsm.sources();
         let rd = &mut h.dev;
-        let (all, more) = list_from(&src, &mut *rd, 1, b"", false, b"", usize::MAX).unwrap();
+        let (all, more) =
+            list_from(&src, &mut *rd, OmapId::test(1), b"", false, b"", usize::MAX).unwrap();
         assert!(!more);
         assert_eq!(all.len(), 60);
         let budget = 64 << 10;
@@ -1320,7 +1571,7 @@ mod tests {
         let (mut from, mut excl) = (Vec::new(), false);
         loop {
             let q = ListQuery {
-                id: 1,
+                id: OmapId::test(1),
                 prefix: b"",
                 max: 4096,
                 max_bytes: budget,

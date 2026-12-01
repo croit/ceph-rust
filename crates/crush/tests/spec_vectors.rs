@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -178,6 +178,46 @@ fn legacy_stage_truncations_roundtrip() {
         assert_eq!(d.encode(), b);
         assert!(b.len() <= full.len());
     }
+}
+
+/// A 57-byte blob whose `rule_name_map` carries the legacy 64-bit-key quirk with a zero real
+/// length (key 0, L = 0, real L = 0). The quirk assumes non-empty names (spec crush.md sec 3),
+/// so an empty name cannot be expressed in this form: decoding it used to yield a map whose
+/// re-encode writes a 32-bit key and shifts every later section (re-decode: truncated).
+const REPRO: [u8; 57] = [
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x00, 0x00,
+];
+
+#[test]
+fn empty_name_in_name_map_is_malformed() {
+    assert!(matches!(
+        CrushMap::decode(&REPRO),
+        Err(DecodeError::Malformed(_))
+    ));
+}
+
+#[test]
+fn legacy_64bit_key_name_map_roundtrip() {
+    let mut b = Vec::new();
+    b.extend_from_slice(&MAGIC.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes()); // max_buckets
+    b.extend_from_slice(&0u32.to_le_bytes()); // max_rules
+    b.extend_from_slice(&0u32.to_le_bytes()); // max_devices
+    b.extend_from_slice(&0u32.to_le_bytes()); // type_map count
+    b.extend_from_slice(&0u32.to_le_bytes()); // name_map count
+    b.extend_from_slice(&1u32.to_le_bytes()); // rule_name_map count
+    b.extend_from_slice(&0i32.to_le_bytes()); // key lo
+    b.extend_from_slice(&0u32.to_le_bytes()); // key hi (reads as len 0)
+    b.extend_from_slice(&3u32.to_le_bytes()); // real len
+    b.extend_from_slice(b"abc");
+    let first = CrushMap::decode(&b).unwrap();
+    assert_eq!(first.rule_name_map.get(&0).map(String::as_str), Some("abc"));
+    let enc = first.encode();
+    assert_eq!(codec::decode(&enc).unwrap(), first);
+    assert_eq!(codec::decode(&enc).unwrap().encode(), enc);
 }
 
 #[test]

@@ -5,14 +5,14 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Object class calls (cls.md): the executor implements `cls::ClsCtx` over its op context (every primitive is the
 //! same machinery as the plain ops, so the two-view visibility rule holds), classifies `call` ops with the
-//! registry, enforces the RD/WR flags (-EIO) and counts primitives. A tiny `hello` class (lab/test only classes of
+//! registry, enforces the RD/WR flags (-EIO) and counts primitives. A tiny `hello` class (internal/test only classes of
 //! the upstream test suite) lives here too.
 
 use crate::exec::{Exec, Src, kn};
 use crate::view::ObjView;
 use cls::errno as ce;
 use cls::{ClsCtx, Errno, Origin, Stat, Watcher};
-use denc::types::UTime;
+use denc::types::Time;
 use opwire::{ClsEntry, ClsFlags, errno};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -131,6 +131,8 @@ pub(crate) fn call<V: ObjView>(
         std::str::from_utf8(method).unwrap_or(""),
     );
     let (r0, w0) = (x.n_read, x.n_write);
+    // `subop_num` counts this call's own primitives: the counters so far are the outer ops of the message
+    x.call_ops_base = x.n_read.wrapping_add(x.n_write);
     if flags.wr {
         x.user_modify = true;
     }
@@ -191,7 +193,7 @@ impl<V: ObjView> ClsCtx for Exec<'_, V> {
             addr: self.m.caller.addr,
         }
     }
-    fn now(&self) -> UTime {
+    fn now(&self) -> Time {
         self.m.now
     }
     fn client_features(&self) -> u64 {
@@ -215,13 +217,20 @@ impl<V: ObjView> ClsCtx for Exec<'_, V> {
         }
     }
     fn subop_num(&self) -> u32 {
-        // outer ops before this one + nested primitives so far (classic processed_subop_count)
-        (self.cur as u32)
-            .wrapping_add(self.n_read)
-            .wrapping_add(self.n_write)
+        // outer ops before this one + nested primitives of this call so far (classic processed_subop_count); the
+        // counters also carry the outer ops, whose count is already `cur`
+        (self.cur as u32).wrapping_add(
+            self.n_read
+                .wrapping_add(self.n_write)
+                .wrapping_sub(self.call_ops_base),
+        )
     }
     fn random_bytes(&mut self, out: &mut [u8]) {
-        let mut s = self.m.now.as_nanos() ^ 0x9E37_79B9_7F4A_7C15 ^ (self.cur as u64) << 32;
+        let t = self.m.now;
+        let seed = (t.sec as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(u64::from(t.nsec));
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15 ^ (self.cur as u64) << 32;
         for b in out.iter_mut() {
             s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = s;
@@ -262,7 +271,7 @@ impl<V: ObjView> ClsCtx for Exec<'_, V> {
         }
         Ok(Stat {
             size: self.oi.size,
-            mtime: self.oi.mtime,
+            mtime: Time::from_wire(self.oi.mtime),
         })
     }
     fn read(&mut self, off: u64, len: u64) -> Result<Vec<u8>, Errno> {
@@ -286,13 +295,13 @@ impl<V: ObjView> ClsCtx for Exec<'_, V> {
     }
     fn write(&mut self, off: u64, data: &[u8]) -> Result<(), Errno> {
         self.n_write += 1;
-        neg(self.do_write(off, data.len() as u64, Src::Own(data.to_vec())))?;
+        neg(self.do_write(off, data.len() as u64, Src::Own(data.to_vec().into())))?;
         self.io.write(data.len() as u64);
         Ok(())
     }
     fn write_full(&mut self, data: &[u8]) -> Result<(), Errno> {
         self.n_write += 1;
-        neg(self.do_writefull(data.len() as u64, Src::Own(data.to_vec())))?;
+        neg(self.do_writefull(data.len() as u64, Src::Own(data.to_vec().into())))?;
         self.io.write(data.len() as u64);
         Ok(())
     }

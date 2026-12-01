@@ -16,7 +16,7 @@ use pgwire::{
     LogEntry, LogOp, MOSDPGInfo2, MOSDPGLog, MOSDPGQuery2, PastIntervals, PeeringMsg, PgHistory,
     PgInfo, PgLog, PgQuery, QueryType,
 };
-use replwire::txn::Transaction;
+use replwire::txn::{Data, Transaction, TxnOp};
 use replwire::{MBackfillReserve, MOSDPGUpdateLogMissing, ReplMsg};
 
 const ME: i32 = 3; // this OSD: shard 3 (a parity position of k2 m2)
@@ -37,15 +37,24 @@ fn ev(e: u32, v: u64) -> Eversion {
     Eversion::new(e, v)
 }
 
-/// k2 m2 pool; `supported` = what the support gate said (false = e.g. allow_ec_optimizations).
-fn map(epoch: u32, supported: bool) -> peering::MapHandle {
+/// Placement shared by the k2 m2 decline scenarios.
+fn synth_map(epoch: u32) -> SynthMap {
     let mut m = SynthMap::new(epoch);
     for o in [PRIM, 2, 4, ME] {
         m = m.with_osd(o, 1);
     }
     m = m.with_pool(POOL, 4, 3, 8);
+    m.pools.get_mut(&POOL).unwrap().is_erasure = true;
+    for seed in 0..8 {
+        m.up_override
+            .insert(PgT::new(POOL, seed), vec![PRIM, 2, 4, ME]);
+    }
+    m
+}
+
+fn map(epoch: u32, supported: bool) -> peering::MapHandle {
+    let mut m = synth_map(epoch);
     let p = m.pools.get_mut(&POOL).unwrap();
-    p.is_erasure = true;
     p.ec_optimizations = !supported;
     p.ec = Some(std::sync::Arc::new(pgwire::EcPoolInfo {
         supported,
@@ -60,10 +69,6 @@ fn map(epoch: u32, supported: bool) -> peering::MapHandle {
         chunk_size: 4096,
         ..Default::default()
     }));
-    for seed in 0..8 {
-        m.up_override
-            .insert(PgT::new(POOL, seed), vec![PRIM, 2, 4, ME]);
-    }
     m.into_handle()
 }
 
@@ -78,13 +83,19 @@ impl H {
     fn new(decline: bool, supported: bool) -> H {
         let mut cfg = Config::new(ME);
         cfg.ec_decline = decline;
+        Self::with_map(cfg, map(20, supported))
+    }
+
+    fn with_map(cfg: Config, map: peering::MapHandle) -> H {
         let mut h = H {
             set: PgSet::new(cfg),
             store: MemStore::new(),
             tid: 0,
             notices: vec![],
         };
-        let a = h.set.handle_map(1, map(20, supported), &h.store);
+        // an EC shard read outside a refusable run would wait for the device in the daemon (adr 0756 step 8)
+        h.store.nb_strict.set(true);
+        let a = h.set.handle_map(1, map, &h.store);
         assert!(sends(a).is_empty());
         h
     }
@@ -101,6 +112,10 @@ impl H {
                 body: Box::new(body.into()),
             },
             &self.store,
+        );
+        assert!(
+            a.iter().all(|a| !matches!(a, Action::Persist { .. })),
+            "passive pool queued a store transaction"
         );
         let n = self.set.take_notices();
         assert!(
@@ -167,6 +182,20 @@ impl H {
         entries: Vec<LogEntry>,
         backfill: bool,
     ) -> Vec<peering::Send> {
+        let logbl = denc::to_vec(&entries[..]).expect("entries");
+        let at = entries.last().map(|e| e.version).unwrap_or_default();
+        self.sub_write_raw(tid, txn, at, logbl.into(), backfill)
+    }
+
+    /// [`H::sub_write`] with the `logbl` bytes as sent (a log the shard cannot decode is a wire case of its own).
+    fn sub_write_raw(
+        &mut self,
+        tid: u64,
+        txn: Vec<u8>,
+        at_version: Eversion,
+        logbl: Bytes,
+        backfill: bool,
+    ) -> Vec<peering::Send> {
         let m = MOSDECSubOpWrite {
             pgid: spg(SHARD),
             map_epoch: 19, // older than our map: the reply must carry THIS epoch
@@ -179,8 +208,8 @@ impl H {
                 soid: obj(),
                 txn_middle: Bytes::new(),
                 txn_data: Bytes::from(txn),
-                at_version: entries.last().map(|e| e.version).unwrap_or_default(),
-                log_entries: entries,
+                at_version,
+                logbl,
                 backfill_or_async_recovery: backfill,
                 ..Default::default()
             },
@@ -212,7 +241,15 @@ fn data_txn() -> Vec<u8> {
     let mut t = Transaction::new();
     let c = t.coll(&denc::types::CollT::Pg(spg(SHARD)));
     let o = t.obj(&denc::types::Ghobject::head(obj(), ShardId(SHARD)));
-    t.push(c, replwire::txn::TxnOp::Touch { oid: o });
+    t.push(c, TxnOp::Touch { oid: o });
+    t.push(
+        c,
+        TxnOp::Write {
+            oid: o,
+            off: 0,
+            data: Data::new(&[7; 4096]),
+        },
+    );
     t.encode_v9().unwrap()
 }
 
@@ -360,6 +397,110 @@ fn a_sub_write_with_data_is_never_acknowledged() {
             .get("sub-write with data NOT acknowledged"),
         Some(&3)
     );
+    assert_nothing_stored(&h);
+}
+
+/// The real map adapter marks these profiles unsupported, so the normal decline path handles shard writes.
+#[test]
+fn data_rewriting_profiles_never_store_or_ack_shard_writes() {
+    let profiles: &[&[(&str, &str)]] = &[
+        &[
+            ("plugin", "isa"),
+            ("k", "2"),
+            ("m", "2"),
+            ("mapping", "_DD_"),
+        ],
+        &[
+            ("plugin", "clay"),
+            ("k", "2"),
+            ("m", "2"),
+            ("mapping", "_DD_"),
+        ],
+        &[
+            ("plugin", "lrc"),
+            ("mapping", "DD__"),
+            ("layers", r#"[["cDDc",""],["DcD_",""]]"#),
+        ],
+    ];
+    for profile in profiles {
+        let mut osdmap = osdmap::OsdMap::default();
+        let p = osdmap::pool::PgPool {
+            ptype: osdmap::pool::TYPE_ERASURE,
+            size: 4,
+            min_size: 3,
+            stripe_width: 8192,
+            erasure_code_profile: "test".into(),
+            ..Default::default()
+        };
+        osdmap.erasure_code_profiles.insert(
+            p.erasure_code_profile.clone(),
+            profile.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+        );
+        let info = peering::map::ec_pool_info(&osdmap, &p).unwrap();
+        let mut m = synth_map(20);
+        m.pools.get_mut(&POOL).unwrap().ec = Some(std::sync::Arc::new(info));
+        let mut cfg = Config::new(ME);
+        cfg.ec_enable = ec::EcEnable::All;
+        let mut h = H::with_map(cfg, m.into_handle());
+        assert!(
+            h.set.is_passive(POOL) && h.set.declines(POOL),
+            "{profile:?}"
+        );
+        assert_eq!(h.activate(ev(20, 7)).len(), 1);
+        for backfill in [true, false] {
+            let s = h.sub_write(600, data_txn(), vec![entry(ev(20, 8))], backfill);
+            assert!(s.is_empty(), "data sub-write acked for {profile:?}: {s:?}");
+        }
+        assert_eq!(
+            h.set
+                .decline_stats
+                .get("sub-write with data NOT acknowledged"),
+            Some(&2)
+        );
+        assert_nothing_stored(&h);
+    }
+}
+
+/// A well-formed denc envelope whose body the `LogEntry` decoder refuses (a `struct_compat` above ours): the log of a
+/// sub-write that cannot be read.
+fn undecodable_log() -> Bytes {
+    let mut e = 1u32.to_le_bytes().to_vec(); // one envelope
+    e.extend_from_slice(&[LogEntry::STRUCT_V, LogEntry::STRUCT_COMPAT + 1]);
+    e.extend_from_slice(&0u32.to_le_bytes());
+    e.into()
+}
+
+/// A declined shard never acknowledges a sub-write whose log it cannot decode: the reply would tell the primary that
+/// `last_complete` (our stale high-water mark) is on disk here, which it is not. Refused like a sub-write with data.
+#[test]
+fn declined_shard_does_not_ack_undecodable_log() {
+    let mut h = H::new(true, false);
+    h.activate(ev(20, 7));
+    // empty transaction (nothing to store) but an undecodable log
+    let s = h.sub_write_raw(
+        700,
+        empty_txn(),
+        Eversion::default(),
+        undecodable_log(),
+        true,
+    );
+    assert!(s.is_empty(), "undecodable log acknowledged: {s:?}");
+    let n = std::mem::take(&mut h.notices);
+    assert!(n.iter().any(|x| x.contains("undecodable log")), "{n:?}");
+    assert_eq!(
+        h.set
+            .decline_stats
+            .get("sub-write with an undecodable log NOT acknowledged"),
+        Some(&1)
+    );
+    // a decodable log whose entries are empty keeps the ack (the dummy roll-forward), and the high-water mark is the
+    // activation's, untouched by the refused message
+    let s = h.sub_write(701, empty_txn(), vec![], true);
+    assert_eq!(s.len(), 1, "{s:?}");
+    let Body::Ec(EcMsg::WriteReply(r)) = &s[0].body else {
+        panic!("{s:?}")
+    };
+    assert_eq!((r.op.tid, r.op.last_complete), (701, ev(20, 7)));
     assert_nothing_stored(&h);
 }
 

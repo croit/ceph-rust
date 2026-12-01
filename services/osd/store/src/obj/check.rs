@@ -11,7 +11,7 @@
 
 use super::keys::*;
 use super::onode::*;
-use super::shardio::ShardStore;
+use super::shardio::{CoreClock, ShardStore};
 use super::{Result, Store};
 use crate::BLK;
 use crate::StoreError;
@@ -35,6 +35,8 @@ pub struct CheckReport {
     pub shared_runs: u64,
     /// Omap / xattr / header values in data blocks (adr 0021 am. 46).
     pub ext_values: u64,
+    /// Dedup record values of the refused version 1 (not errors: listings delete them, the next deep scrub recollects).
+    pub dedup_legacy: u64,
     /// Inconsistencies found (empty = clean).
     pub errors: Vec<String>,
 }
@@ -45,7 +47,10 @@ struct Obj {
     named: u32,
     ext: Vec<(u64, Ext)>,
     attrs: u64,
+    /// The link attr exists.
+    linked: bool,
     omap: u64,
+    omap_id: Option<OmapId>,
     hdr: bool,
     /// Length of the inline data value (`d` key), if any.
     inl: Option<usize>,
@@ -55,7 +60,7 @@ struct Obj {
     vext: Vec<(u32, u64, Vec<u32>)>,
 }
 
-fn scan_all<D: BlockDev, C: Clock>(
+fn scan_all<D: BlockDev, C: CoreClock>(
     s: &mut ShardStore<D>,
     clk: &mut C,
     f: &mut dyn FnMut(&[u8], &[u8]),
@@ -76,11 +81,11 @@ fn scan_all<D: BlockDev, C: Clock>(
 /// list (enumerating it listed thousands of empty ids per object and made the check of a few hundred txns take
 /// minutes). An id whose entries are all tombstones yields nothing. Each candidate is listed through the engine. Merge
 /// and flush keep the entry content, so a job between two walk steps or listings is harmless.
-fn engine_omap<D: BlockDev, C: Clock>(
+fn engine_omap<D: BlockDev, C: CoreClock>(
     s: &mut ShardStore<D>,
     clk: &mut C,
-) -> Result<Vec<(u64, u64)>> {
-    let mut ids: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+) -> Result<Vec<(OmapId, u64)>> {
+    let mut ids: std::collections::BTreeSet<OmapId> = std::collections::BTreeSet::new();
     {
         let Some(o) = s.sh.state().olsm.as_ref() else {
             return Ok(Vec::new());
@@ -91,11 +96,14 @@ fn engine_omap<D: BlockDev, C: Clock>(
         #[cfg(feature = "rocksdb")]
         if let Some(mem) = &s.sh.state().rocks_mem {
             for m in std::iter::once(&mem.active).chain(mem.frozen.as_deref()) {
-                ids.extend(m.sorted_ids());
+                ids.extend(m.sorted_ids().into_iter().map(|onode| OmapId {
+                    onode,
+                    ..OmapId::MIN
+                }));
             }
         }
     }
-    let mut from = 0;
+    let mut from = OmapId::MIN;
     loop {
         let next = loop {
             match s.sh.olsm_next_run_id(from) {
@@ -105,7 +113,7 @@ fn engine_omap<D: BlockDev, C: Clock>(
         };
         let Some(id) = next else { break };
         ids.insert(id);
-        let Some(n) = id.checked_add(1) else { break };
+        let Some(n) = id.successor() else { break };
         from = n;
     }
     #[cfg(feature = "splinterdb")]
@@ -122,7 +130,10 @@ fn engine_omap<D: BlockDev, C: Clock>(
                 break;
             };
             after = batch.last().copied();
-            ids.extend(batch);
+            ids.extend(batch.into_iter().map(|onode| OmapId {
+                onode,
+                ..OmapId::MIN
+            }));
             if !more {
                 break;
             }
@@ -143,7 +154,10 @@ fn engine_omap<D: BlockDev, C: Clock>(
                 break;
             };
             after = external.last().copied();
-            ids.extend(external);
+            ids.extend(external.into_iter().map(|onode| OmapId {
+                onode,
+                ..OmapId::MIN
+            }));
             if !more {
                 break;
             }
@@ -157,7 +171,7 @@ fn engine_omap<D: BlockDev, C: Clock>(
             let (page, more) = loop {
                 #[cfg(feature = "rocksdb")]
                 let page = if s.sh.rocks_selected() {
-                    s.sh.rocks_list(None, id, &from, excl, b"", OMAP_SCAN_PAGE)
+                    s.sh.rocks_list(None, id.onode, &from, excl, b"", OMAP_SCAN_PAGE)
                 } else {
                     s.sh.olsm_list(None, id, &from, excl, b"", OMAP_SCAN_PAGE)
                 };
@@ -193,12 +207,13 @@ fn id_key_len_ok(tag: u8, n: usize) -> bool {
     match tag {
         T_ONODE | T_HDR => n == 10,
         T_EXT => n == 14,
-        T_ATTR | T_OMAP => n >= 10,
+        T_ATTR => n >= 10,
+        T_OMAP => n >= OMAP_PREFIX_LEN,
         _ => true,
     }
 }
 
-pub fn check_shard<D: BlockDev, C: Clock>(
+pub fn check_shard<D: BlockDev, C: CoreClock>(
     s: &mut ShardStore<D>,
     clk: &mut C,
     deep: bool,
@@ -209,20 +224,33 @@ pub fn check_shard<D: BlockDev, C: Clock>(
 /// A counter record rewritten from the recount: (finding text, key, recounted value).
 pub(super) type Correction = (String, Vec<u8>, Vec<u8>);
 
-pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
+pub(super) fn check_shard_plan<D: BlockDev, C: CoreClock>(
     s: &mut ShardStore<D>,
     clk: &mut C,
     deep: bool,
     mut corrections: Option<&mut Vec<Correction>>,
 ) -> Result<CheckReport> {
     let mut rep = CheckReport::default();
-    let mut colls: BTreeMap<u64, (CollInfo, u64, i64, i64, i64, i64)> = BTreeMap::new();
+    // collection -> (record, _, recount: objects, bytes, compressed physical / logical bytes, punched linked bytes,
+    // linked objects)
+    type Recount = (CollInfo, u64, i64, i64, i64, i64, i64, i64);
+    let mut colls: BTreeMap<u64, Recount> = BTreeMap::new();
     let mut coll_keys = BTreeMap::new();
     let mut names: Vec<(u64, Option<Ghobject>, u64, bool)> = Vec::new();
     let mut objs: BTreeMap<u64, Obj> = BTreeMap::new();
     let mut errs: Vec<String> = Vec::new();
     let mut recs: Vec<(u64, u32, u32)> = Vec::new();
     let mut shared: Vec<(u64, u32)> = Vec::new();
+    // dedup and UNREF queue records exist only on a shard with `FEAT_DEDUP` (an older build must never see them)
+    let dedup_ok = s.dedup;
+    // omap pile records exist only on a shard with the pile tier (`FEAT_OMAP_PILE`, adr 0815)
+    let pile_ok = s.sh.pile_on();
+    let mut records = Vec::new();
+    let mut pointers = BTreeMap::new();
+    // value-compression dictionaries (adr 0021 am. 58, 59): the class each compressed value names (first onode seen) and
+    // the `Z` records of the tree; every named class needs its record
+    let mut dict_used: BTreeMap<u8, u64> = BTreeMap::new();
+    let mut dict_tree: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     scan_all(s, clk, &mut |k, v| {
         // a malformed key is reported, never indexed past its end
         let Some(&tag) = k.first() else {
@@ -241,7 +269,7 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
             T_COLL => match CollInfo::decode(v) {
                 Some(i) => {
                     coll_keys.insert(i.id, k.to_vec());
-                    colls.insert(i.id, (i, 0, 0, 0, 0, 0));
+                    colls.insert(i.id, (i, 0, 0, 0, 0, 0, 0, 0));
                 }
                 None => errs.push(format!("bad collection record {k:?}")),
             },
@@ -267,9 +295,24 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
                 None => errs.push(format!("bad onode record {}", id_of(k))),
             },
             T_ATTR | T_OMAP => {
-                let o = objs.entry(id_of(k)).or_default();
+                let (id, user_key, omap_id) = if tag == T_OMAP {
+                    let Some((id, key)) = parse_omap_key(k) else {
+                        errs.push(format!("bad omap key {k:?}"));
+                        return;
+                    };
+                    (id.onode, key, Some(id))
+                } else {
+                    (id_of(k), &k[10..], None)
+                };
+                let o = objs.entry(id).or_default();
+                if let Some(id) = omap_id
+                    && o.omap_id.replace(id).is_some_and(|previous| previous != id)
+                {
+                    errs.push(format!("onode {}: inconsistent omap identities", id.onode));
+                }
                 if k[0] == T_ATTR {
                     o.attrs += 1;
+                    o.linked |= user_key == LINK_ATTR;
                 } else {
                     o.omap += 1;
                 }
@@ -280,21 +323,27 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
                             e.pba(),
                             (0..e.len()).map(|i| e.crc(i)).collect(),
                         )),
-                        None => errs.push(format!("onode {}: bad value extent", id_of(k))),
+                        None => errs.push(format!("onode {}: bad value extent", id)),
                     }
                 } else if v.first() == Some(&1) && v.len() == 9 {
                     let ty = if k[0] == T_ATTR { FT_ATTR } else { FT_OMAP };
                     o.frag_main.push((
                         ty,
-                        k[10..].to_vec(),
+                        user_key.to_vec(),
                         u32::from_le_bytes(v[5..9].try_into().unwrap()),
                     ));
                 } else if v.first() == Some(&V_CINL) {
                     if vcomp_len(v).is_none() {
-                        errs.push(format!("onode {}: bad compressed value", id_of(k)));
+                        errs.push(format!("onode {}: bad compressed value", id));
+                    } else if let Some(c) = vcomp_dict(v) {
+                        if c as usize >= DICT_CLASSES {
+                            errs.push(format!("onode {id}: compressed value of bad class {c}"));
+                        } else {
+                            dict_used.entry(c).or_insert(id);
+                        }
                     }
                 } else if v.first() != Some(&0) {
-                    errs.push(format!("onode {}: bad value marker", id_of(k)));
+                    errs.push(format!("onode {}: bad value marker", id));
                 }
             }
             T_HDR => {
@@ -314,6 +363,15 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
                 } else if v.first() == Some(&V_CINL) {
                     if vcomp_len(v).is_none() {
                         errs.push(format!("onode {}: bad compressed header", id_of(k)));
+                    } else if let Some(c) = vcomp_dict(v) {
+                        if c as usize >= DICT_CLASSES {
+                            errs.push(format!(
+                                "onode {}: compressed header of bad class {c}",
+                                id_of(k)
+                            ));
+                        } else {
+                            dict_used.entry(c).or_insert(id_of(k));
+                        }
                     }
                 } else if v.first() != Some(&0) {
                     errs.push(format!("onode {}: bad header value marker", id_of(k)));
@@ -355,15 +413,54 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
                 _ => errs.push(format!("bad refcount record {k:?}")),
             },
             T_DICT => {
-                if k.len() != 2 || v.len() > DICT_MAX {
+                if k.len() != 2 || v.len() > DICT_MAX || k[1] as usize >= DICT_CLASSES {
                     errs.push(format!("bad dictionary record {k:?} of {} bytes", v.len()));
+                } else {
+                    dict_tree.insert(k[1], v.to_vec());
+                }
+            }
+            super::dedup::T_DEDUP if dedup_ok && super::dedup::RecordValue::is_legacy(v) => {
+                if super::dedup::parse_key(k).is_some() {
+                    rep.dedup_legacy += 1;
+                } else {
+                    errs.push(format!("bad dedup record {k:?}"));
                 }
             }
             super::dedup::T_DEDUP => {
-                if super::dedup::parse_key(k).is_none()
-                    || super::dedup::RecordValue::decode(v).is_none()
-                {
-                    errs.push(format!("bad dedup record {k:?}"));
+                match (
+                    super::dedup::parse_key(k),
+                    super::dedup::RecordValue::decode(v),
+                ) {
+                    (Some(p), Some(v)) if dedup_ok => {
+                        if p.pool != v.oid.hobj.pool || p.hash_key != v.oid.hobj.hash.reverse_bits()
+                        {
+                            errs.push(format!("bad dedup identity {k:?}"));
+                        }
+                        records.push((k.to_vec(), p.pool, p.id, v));
+                    }
+                    _ => errs.push(format!("bad dedup record {k:?}")),
+                }
+            }
+            super::dedup::T_RECORD_PTR => {
+                match (super::dedup::parse_pointer(k), super::dedup::parse_key(v)) {
+                    (Some((pool, id)), Some(p)) if dedup_ok && pool == p.pool && id == p.id => {
+                        pointers.insert((pool, id), v.to_vec());
+                    }
+                    _ => errs.push(format!("bad dedup pointer {k:?}")),
+                }
+            }
+            super::dedup::T_UNREF => {
+                let valid = super::dedup::parse_unref_key(k)
+                    .zip(super::dedup::UnrefValue::decode(v))
+                    .is_some_and(|((_, alg, digest, _, _), u)| alg == u.alg && digest == u.digest);
+                if !dedup_ok || !valid {
+                    errs.push(format!("bad unref record {k:?}"));
+                }
+            }
+            // pending index records may name objects that are gone (deleted lazily by the resolver)
+            super::dedup::T_PEND => {
+                if !dedup_ok || super::dedup::parse_pend_key(k).is_none() || v != [1] {
+                    errs.push(format!("bad pending index record {k:?}"));
                 }
             }
             // the mount removes what an earlier build left (`FEAT_OMAP_UNCOUNTED`)
@@ -373,15 +470,74 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
             )),
             // omap LSM manifest records (adr 0610): checked with their run extents by the shard fsck
             crate::shard::T_LSM => {}
+            // omap pile manifest records (adr 0815): checked with their run extents by the shard fsck
+            crate::pile::T_PILE if pile_ok => {}
+            crate::pile::T_PILE => errs.push(format!(
+                "omap pile record {k:02x?} on a store without the omap pile tier"
+            )),
             t => errs.push(format!("unknown key tag {t:#x}")),
         }
     })?;
+    for (&c, &id) in &dict_used {
+        if !dict_tree.contains_key(&c) {
+            errs.push(format!(
+                "onode {id}: compressed value of dictionary {c}, which the tree does not hold"
+            ));
+        }
+    }
+    // the shard's dictionary table holds applied dictionaries only (a staged one of an unfinished txn would let later txns
+    // compress without its record)
+    let tab = s.sh.state().dicts.clone();
+    for (c, slot) in tab.slots.iter().enumerate() {
+        let Some(d) = slot.get() else { continue };
+        match dict_tree.get(&(c as u8)) {
+            None => errs.push(format!(
+                "dictionary {c}: in the shard table, not in the tree"
+            )),
+            Some(t) if t.as_slice() != d.bytes() => errs.push(format!(
+                "dictionary {c}: the shard table differs from the tree"
+            )),
+            Some(_) => {}
+        }
+    }
+    let identities: BTreeMap<_, _> = names
+        .iter()
+        .filter_map(|(cid, oid, id, _)| oid.as_ref().map(|oid| (*id, (*cid, oid))))
+        .collect();
+    for (key, pool, id, v) in records {
+        if pointers.get(&(pool, id)) != Some(&key) {
+            errs.push(format!("dedup record {key:?}: no matching pointer"));
+        }
+        if !objs
+            .get(&id)
+            .and_then(|o| o.on.as_ref())
+            .is_some_and(|on| on.flags & F_DREC != 0 && on.dv == v.dv)
+            || !identities.get(&id).is_some_and(|(_, oid)| **oid == v.oid)
+        {
+            errs.push(format!("dedup record {key:?}: no matching flagged onode"));
+        }
+    }
+
     rep.colls = colls.len() as u64;
     // Omap on an LSM store lives in the engine, not in the tree: add the live engine entries per object, so the same
     // flag / counter / dead-onode checks below report both formats identically.
     if s.omap_lsm {
+        let native = true;
+        #[cfg(feature = "rocksdb")]
+        let native = native && !s.sh.rocks_selected();
+        #[cfg(feature = "splinterdb")]
+        let native = native && !s.sh.splinter_selected();
         for (id, nk) in engine_omap(s, clk)? {
-            objs.entry(id).or_default().omap += nk;
+            let obj = objs.entry(id.onode).or_default();
+            obj.omap += nk;
+            if native
+                && obj
+                    .omap_id
+                    .replace(id)
+                    .is_some_and(|previous| previous != id)
+            {
+                errs.push(format!("onode {}: inconsistent omap identities", id.onode));
+            }
         }
     }
     let mk = s.sh.max_key();
@@ -390,7 +546,19 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
             errs.push(format!("name in unknown collection {cn}"));
         }
         match objs.get_mut(id) {
-            Some(o) if o.on.is_some() => o.named += 1,
+            Some(o) if o.on.is_some() => {
+                o.named += 1;
+                if let (Some(omap), Some(object), Some(coll)) = (
+                    o.omap_id,
+                    g,
+                    coll_keys.get(cn).and_then(|key| decode_coll_key(key)),
+                ) && omap != OmapId::new(&coll, object, *id)
+                {
+                    errs.push(format!(
+                        "onode {id}: omap identity differs from object name"
+                    ));
+                }
+            }
             _ => errs.push(format!("name points to missing onode {id}")),
         }
         match g {
@@ -472,8 +640,8 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
             }
             if deep {
                 // Media read (no cache), like the data extents below.
-                let data = s.read_runs(clk, &[(*pba, crcs.len() as u32)])?;
-                for (i, (b, &want)) in data[0].as_chunks::<BLK>().0.iter().zip(crcs).enumerate() {
+                let data = s.read_run(clk, *pba, crcs.len() as u32)?;
+                for (i, (b, &want)) in data.as_chunks::<BLK>().0.iter().zip(crcs).enumerate() {
                     let p = pba + i as u64;
                     if blk_crc(p, b) != want {
                         errs.push(format!(
@@ -518,6 +686,17 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
         if o.omap > 0 && on.flags & F_OMAP == 0 {
             errs.push(format!("onode {id}: omap keys without F_OMAP"));
         }
+        if o.linked != (on.flags & F_LINK != 0) {
+            errs.push(format!("onode {id}: F_LINK does not match the link attr"));
+        }
+        if on.flags & F_LINKP != 0 {
+            if on.flags & F_LINK == 0 {
+                errs.push(format!("onode {id}: F_LINKP without F_LINK"));
+            }
+            if !o.ext.is_empty() || o.inl.is_some() {
+                errs.push(format!("onode {id}: punched link holds data"));
+            }
+        }
         if o.hdr && on.flags & F_HDR == 0 {
             errs.push(format!("onode {id}: header without F_HDR"));
         }
@@ -556,13 +735,19 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
             c.3 += on.size as i64;
             c.4 += cphys as i64;
             c.5 += corig as i64;
+            if on.flags & F_LINK != 0 {
+                c.7 += 1;
+                if on.flags & F_LINKP != 0 {
+                    c.6 += on.size as i64;
+                }
+            }
         }
         if deep {
             for (l, e) in &o.ext {
-                let data = s.read_runs(clk, &[(e.pba, e.len())])?;
+                let data = s.read_run(clk, e.pba, e.len())?;
                 let mut crc_bad = false;
                 for i in 0..e.len() as usize {
-                    if blk_crc(e.pba + i as u64, &data[0][i * BLK..(i + 1) * BLK]) != e.crcs[i] {
+                    if blk_crc(e.pba + i as u64, &data[i * BLK..(i + 1) * BLK]) != e.crcs[i] {
                         errs.push(format!(
                             "onode {id}: checksum mismatch at block {}",
                             l + i as u64
@@ -571,7 +756,7 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
                     }
                 }
                 if let Some(m) = e.comp.filter(|_| !crc_bad) {
-                    let b = &data[0];
+                    let b = &data;
                     let clen = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
                     let ok = clen > 0
                         && clen <= b.len() - 4
@@ -604,16 +789,31 @@ pub(super) fn check_shard_plan<D: BlockDev, C: Clock>(
         errs.push(m);
     }
     rep.shared_runs = recs.len() as u64;
-    for (id, (info, _, n, b, cp, co)) in &colls {
-        if (info.nobj, info.nbytes, info.comp, info.comp_orig) != (*n, *b, *cp, *co) {
+    for (id, (info, _, n, b, cp, co, lb, lo)) in &colls {
+        if (
+            info.nobj,
+            info.nbytes,
+            info.comp,
+            info.comp_orig,
+            info.link_bytes,
+            info.link_objs,
+        ) != (*n, *b, *cp, *co, *lb, *lo)
+        {
             let m = format!(
-                "collection {id}: counters ({}, {}, {}, {}) != recount ({n}, {b}, {cp}, {co})",
-                info.nobj, info.nbytes, info.comp, info.comp_orig
+                "collection {id}: counters ({}, {}, {}, {}, {}, {}) != recount ({n}, {b}, {cp}, {co}, {lb}, {lo})",
+                info.nobj, info.nbytes, info.comp, info.comp_orig, info.link_bytes, info.link_objs
             );
             match corrections.as_deref_mut() {
                 Some(fixes) => {
                     let mut fixed = info.clone();
-                    (fixed.nobj, fixed.nbytes, fixed.comp, fixed.comp_orig) = (*n, *b, *cp, *co);
+                    (
+                        fixed.nobj,
+                        fixed.nbytes,
+                        fixed.comp,
+                        fixed.comp_orig,
+                        fixed.link_bytes,
+                        fixed.link_objs,
+                    ) = (*n, *b, *cp, *co, *lb, *lo);
                     fixes.push((m, coll_keys[id].clone(), fixed.encode()));
                 }
                 None => errs.push(m),
@@ -630,8 +830,14 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// Check the object layer of every shard (`deep`: also verify every data block checksum).
     pub fn check(&mut self, deep: bool) -> Result<CheckReport> {
         let mut total = CheckReport::default();
-        for s in &mut self.shards {
-            let r = check_shard(s, &mut self.clk, deep)?;
+        for i in 0..self.shards.len() {
+            let (s, mut clk) = super::shardio::CoreClk::split(
+                &mut self.shards,
+                &mut self.clk,
+                &mut self.next_sweep,
+                i,
+            );
+            let r = check_shard(s, &mut clk, deep)?;
             total.colls += r.colls;
             total.onodes += r.onodes;
             total.extents += r.extents;
@@ -641,6 +847,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             total.fragments += r.fragments;
             total.inline_objects += r.inline_objects;
             total.shared_runs += r.shared_runs;
+            total.dedup_legacy += r.dedup_legacy;
             total.errors.extend(
                 r.errors
                     .into_iter()

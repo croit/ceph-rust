@@ -80,6 +80,7 @@ fn split_and_plain_blobs_store_the_same_bytes() {
     let empty = Bytes::new();
     assert_eq!(ad.check_write_split(pg, &skel, &refs), Ok(()));
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxnSplit {
@@ -92,6 +93,7 @@ fn split_and_plain_blobs_store_the_same_bytes() {
     .unwrap();
     let (_, _, plain2) = parts(pg, "viaplain", &a, &b);
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -122,6 +124,7 @@ fn malformed_skeletons_apply_nothing() {
     // a ref of the wrong length
     let wrong = vec![refs[0].slice(..10), refs[1].clone()];
     let r = ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxnSplit {
@@ -134,6 +137,7 @@ fn malformed_skeletons_apply_nothing() {
     assert!(r.is_err(), "wrong ref length must be refused");
     // a missing ref
     let r = ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxnSplit {
@@ -174,6 +178,7 @@ fn hinted_payloads_are_written_by_reference_with_reused_block_crcs() {
     )];
     let c0 = ad.with_store(|st| st.comp_counters());
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxnSplit { skel, refs, hints }],
@@ -193,6 +198,7 @@ fn hinted_payloads_are_written_by_reference_with_reused_block_crcs() {
     // replica form: the blob is the owner
     let (_, _, plain) = parts(pg, "blob", &a, &b);
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -236,6 +242,7 @@ fn replica_blob_with_a_payload_grid_reuses_the_block_crcs() {
         // the very same bytes the hint was made for
         let blob = if blob == plain { plain.clone() } else { blob };
         ad.try_submit(
+            &store::Mounting::for_tests(),
             pg,
             &StoreTxn {
                 ops: vec![

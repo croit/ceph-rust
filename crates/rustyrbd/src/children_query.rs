@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Wire forms for the RBD child and trash class calls and their replies.
@@ -157,30 +157,6 @@ pub fn decode_children_set_reply(reply: &[u8]) -> Result<Vec<Vec<u8>>, ChildrenR
     Ok(ids)
 }
 
-/// The class input for `rbd.trash_list`: an empty start key and no return cap.
-pub fn trash_list_input() -> Vec<u8> {
-    let mut input = Vec::new();
-    input.extend_from_slice(&0u32.to_le_bytes());
-    input.extend_from_slice(&u64::MAX.to_le_bytes());
-    input
-}
-
-/// One trash entry, reduced to the fields child naming consumes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrashEntry {
-    /// Image ID as recorded in the trash.
-    pub image_id: Vec<u8>,
-    /// Original image name.
-    pub name: Vec<u8>,
-    /// Trash source as an integer (user, mirroring, migration, removing,
-    /// user-parent).
-    pub source: i32,
-    /// Deletion time in seconds since the epoch.
-    pub deletion_time: i64,
-    /// Deferment end time in seconds since the epoch.
-    pub deferment_end_time: i64,
-}
-
 /// Decode one `TrashImageSpec` (versioned) after its leading image ID.
 /// Returns the name, source, and the two timestamps in seconds.
 ///
@@ -219,30 +195,6 @@ pub fn decode_trash_get_reply(
         return Err(ChildrenReplyError::Truncated);
     }
     Ok(result)
-}
-
-/// Decode a `rbd.trash_list` reply: a little-endian u32 count of
-/// (image ID, TrashImageSpec) pairs.
-pub fn decode_trash_list_reply(reply: &[u8]) -> Result<Vec<TrashEntry>, ChildrenReplyError> {
-    let mut decoder = Decoder::new(reply);
-    // Empty ID + v1 envelope + source + empty name + two utime_t values.
-    let count = collection_count(&mut decoder, 4 + 6 + 1 + 4 + 8 + 8)?;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let image_id = decoder.bytes().map_err(eof)?.to_vec();
-        let (name, source, deletion_time, deferment_end_time) = decode_trash_spec(&mut decoder)?;
-        entries.push(TrashEntry {
-            image_id,
-            name,
-            source,
-            deletion_time,
-            deferment_end_time,
-        });
-    }
-    if !decoder.is_empty() {
-        return Err(ChildrenReplyError::Truncated);
-    }
-    Ok(entries)
 }
 
 #[cfg(test)]
@@ -457,14 +409,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn trash_list_input_is_empty_start_and_unbounded() {
-        assert_eq!(
-            trash_list_input(),
-            vec![0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255]
-        );
-    }
-
     /// A pinned `TrashImageSpec` with the given struct version.
     fn trash_spec(source: u8, name: &[u8], struct_version: u8) -> Vec<u8> {
         let state = (struct_version >= 2).then_some(0u8);
@@ -494,38 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_trash_list_keeps_id_name_and_source() {
-        let mut reply = Vec::new();
-        reply.extend_from_slice(&2u32.to_le_bytes());
-        reply.extend_from_slice(&string(b"id-1"));
-        reply.extend_from_slice(&trash_spec(0, b"orig-1", 1));
-        reply.extend_from_slice(&string(b"id-2"));
-        reply.extend_from_slice(&trash_spec(3, b"orig-2", 2));
-        let entries = decode_trash_list_reply(&reply).unwrap();
-        assert_eq!(
-            entries,
-            vec![
-                TrashEntry {
-                    image_id: b"id-1".to_vec(),
-                    name: b"orig-1".to_vec(),
-                    source: 0,
-                    deletion_time: 100,
-                    deferment_end_time: 200
-                },
-                TrashEntry {
-                    image_id: b"id-2".to_vec(),
-                    name: b"orig-2".to_vec(),
-                    source: 3,
-                    deletion_time: 100,
-                    deferment_end_time: 200
-                }
-            ]
-        );
-        let empty = 0u32.to_le_bytes().to_vec();
-        assert!(decode_trash_list_reply(&empty).unwrap().is_empty());
-    }
-
-    #[test]
     fn decode_trash_get_reads_one_spec() {
         let reply = trash_spec(4, b"gone", 2);
         assert_eq!(
@@ -534,33 +446,6 @@ mod tests {
         );
         assert_eq!(
             decode_trash_get_reply(&reply[..reply.len() - 2]).unwrap_err(),
-            ChildrenReplyError::Truncated
-        );
-    }
-
-    #[test]
-    fn decode_trash_list_rejects_unknown_versions_and_truncation() {
-        let count = 1u32.to_le_bytes().to_vec();
-        let key = string(b"id");
-        let spec = trash_spec(0, b"n", 1);
-        let mut reply = Vec::new();
-        reply.extend_from_slice(&count);
-        reply.extend_from_slice(&key);
-        reply.extend_from_slice(&spec);
-        // The compat field starts right after the count and the key.
-        let compat_byte = count.len() + key.len() + 1;
-        reply[compat_byte] = 3;
-        assert_eq!(
-            decode_trash_list_reply(&reply).unwrap_err(),
-            ChildrenReplyError::UnsupportedVersion
-        );
-        let mut truncated = Vec::new();
-        truncated.extend_from_slice(&count);
-        truncated.extend_from_slice(&key);
-        truncated.extend_from_slice(&spec);
-        truncated.truncate(truncated.len() - 4);
-        assert_eq!(
-            decode_trash_list_reply(&truncated).unwrap_err(),
             ChildrenReplyError::Truncated
         );
     }

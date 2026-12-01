@@ -10,7 +10,7 @@ use cls::mem::MemStore;
 use cls::queue::{self, ListOp, ListRet};
 use cls::tpc_queue::*;
 use common::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 
 const Q: &str = "q";
 
@@ -172,7 +172,10 @@ fn reserve_commit_lifecycle() {
     assert_eq!(u.reserved_size, 100 + 2 * 10);
     assert_eq!(u.last_id, 1);
     let r = &resv(&mut s)[&1];
-    assert_eq!((r.size, r.entries, r.timestamp), (100, 2, s.env.now));
+    assert_eq!(
+        (r.size, r.entries, r.timestamp),
+        (100, 2, s.env.now.to_wire())
+    );
     assert_eq!(rid(&reserve(&mut s, 10, 1)), 2);
 
     assert_eq!(commit(&mut s, 1, &[&[b'a'; 60], &[b'b'; 30]]), 0);
@@ -259,7 +262,7 @@ fn reserve_id_clash_is_eagain() {
         5,
         Reservation {
             size: 1,
-            timestamp: s.env.now,
+            timestamp: s.env.now.to_wire(),
             entries: 1,
         },
     );
@@ -307,7 +310,7 @@ fn spill_to_xattr_and_back() {
     assert_eq!(list(&mut s).entries.len(), 2);
 
     // expire everything (head and spilled)
-    let future = UTime::new(s.env.now.sec + 10, 0);
+    let future = Time::new(s.env.now.sec + 10, 0).to_wire();
     assert_eq!(expire(&mut s, future), 0);
     let (_, u) = state(&mut s);
     assert_eq!(u.reserved_size, 0);
@@ -362,9 +365,13 @@ fn expire_only_stale() {
     s.advance(100);
     rid(&reserve(&mut s, 20, 1));
     let before = s.objects.clone();
-    assert_eq!(expire(&mut s, t0), 0, "timestamp < stale_time is strict");
+    assert_eq!(
+        expire(&mut s, t0.to_wire()),
+        0,
+        "timestamp < stale_time is strict"
+    );
     assert_eq!(s.objects, before, "nothing stale: nothing written");
-    assert_eq!(expire(&mut s, UTime::new(t0.sec + 50, 0)), 0);
+    assert_eq!(expire(&mut s, Time::new(t0.sec + 50, 0).to_wire()), 0);
     let all = resv(&mut s);
     assert_eq!(all.keys().copied().collect::<Vec<_>>(), vec![2]);
     assert_eq!(state(&mut s).1.reserved_size, 30);

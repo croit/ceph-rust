@@ -38,10 +38,12 @@ pub(crate) fn overwrite<E: Env>(
     let [w] = op.ops.as_slice() else {
         return None;
     };
+    // a write to a dedup master is refused by the general executor (master.rs)
     if w.op != code::WRITE
         || op.flags & GENERAL_FLAGS != 0
         || !op.snaps.is_empty()
         || op.source_pull_error.is_some()
+        || opwire::dedup_link::is_master_name(&op.oid)
     {
         return None;
     }
@@ -66,6 +68,8 @@ pub(crate) fn overwrite<E: Env>(
         || !st.ss_stored
         || !st.ss.clones.is_empty()
         || op.snap_seq > st.ss.seq
+        // a linked head is promoted first (engine/linkserve.rs)
+        || st.link.is_some()
     {
         return None;
     }
@@ -90,11 +94,12 @@ pub(crate) fn overwrite<E: Env>(
     oi.last_reqid = *reqid;
     if mtime != UTime::default() {
         oi.mtime = mtime;
-        oi.local_mtime = env.wall();
+        oi.local_mtime = env.wall().to_wire();
     }
     oi.flags |= oif::DIRTY;
     oi.flags &= !oif::DATA_DIGEST;
     oi.data_digest = ObjectInfo::NO_DIGEST;
+    let old_size = oi.size;
     oi.size = oi.size.max(off + len);
     // a stored user_version may already sit at u64::MAX: it must never wrap to 0
     let uv = env
@@ -146,6 +151,17 @@ pub(crate) fn overwrite<E: Env>(
             txn,
             txn_refs: refs,
             txn_ref_crcs: crcs,
+            // the fast path has no clones (empty SnapSet, no snaps): only the head's growth counts, as in `Exec::finish`
+            stat: replwire::snap::stat_delta(
+                replwire::snap::ObjStat {
+                    bytes: oi.size,
+                    clones: 0,
+                },
+                replwire::snap::ObjStat {
+                    bytes: old_size,
+                    clones: 0,
+                },
+            ),
             ..Default::default()
         },
         effects: Vec::new(),
@@ -153,6 +169,7 @@ pub(crate) fn overwrite<E: Env>(
             oi: Some(oi),
             ss,
             ss_stored: true,
+            link: None,
         },
         user_version: uv,
         replay_version: v,

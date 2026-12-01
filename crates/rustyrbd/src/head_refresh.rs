@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! One batched, version-matched image-head refresh observation.
@@ -23,29 +23,6 @@ pub struct HeadRefreshReceipt {
     header: Versioned<ImageHeader>,
     stripe: bool,
     op_features: bool,
-    bounded_limits: Option<(u32, u32)>,
-}
-
-impl HeadRefreshReceipt {
-    /// Per-class output caps in the same order as the refresh compound.
-    /// Their sum equals the request's maximum output allowance.
-    pub fn reply_capacities(&self) -> Option<Vec<usize>> {
-        let (max_snapcontext_bytes, max_group_bytes) = self.bounded_limits?;
-        let mut capacities = vec![
-            8,
-            max_snapcontext_bytes as usize,
-            MAX_PARENT_REPLY_BYTES as usize,
-            9,
-            max_group_bytes as usize,
-        ];
-        if self.stripe {
-            capacities.push(16);
-        }
-        if self.op_features {
-            capacities.push(8);
-        }
-        Some(capacities)
-    }
 }
 
 /// A reply may fail as a RADOS query or contradict the prior header version.
@@ -139,7 +116,6 @@ pub fn head_refresh_query(
             header,
             stripe,
             op_features,
-            bounded_limits: Some((max_snapcontext_bytes, max_group_bytes)),
         },
     ))
 }
@@ -152,7 +128,7 @@ pub fn head_refresh_query_allocated(
     namespace: Vec<u8>,
     image_id: &[u8],
 ) -> Result<(CompoundRequest, HeadRefreshReceipt), QueryError> {
-    let (mut request, mut receipt) = head_refresh_query(
+    let (mut request, receipt) = head_refresh_query(
         header,
         pool,
         namespace,
@@ -161,7 +137,6 @@ pub fn head_refresh_query_allocated(
         MIN_GROUP_REPLY_BYTES,
     )?;
     request.max_output_bytes = u32::MAX;
-    receipt.bounded_limits = None;
     Ok((request, receipt))
 }
 
@@ -324,9 +299,11 @@ mod tests {
         assert_eq!(request.target.object, b"rbd_header.image1");
         assert_eq!(request.target.namespace, b"ns");
         assert_eq!(request.access, Access::Read);
+        // The allowance covers every class in the batch, the two conditional
+        // ones included.
         assert_eq!(
-            receipt.reply_capacities().unwrap().iter().sum::<usize>(),
-            request.max_output_bytes as usize
+            request.max_output_bytes as usize,
+            8 + 4096 + MAX_PARENT_REPLY_BYTES as usize + 9 + 1024 + 16 + 8
         );
         let methods: Vec<_> = request
             .operations

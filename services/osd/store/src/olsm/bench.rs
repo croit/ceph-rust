@@ -8,7 +8,7 @@
 //! Gates: insert <= 0.3 us/key at `mt_soft` 256 MiB, flush <= 0.3 us/key, merge <= 0.2 us/key, cold point get one
 //! 4 KiB page per key, WA <= 3.15 up to 8 x n0 and <= 4 at 64 x n0 (WAL counted as 1 x user bytes).
 
-use super::labdev::MemBlocks;
+use super::labdev::{MemBlocks, WarmMeta};
 use super::*;
 use crate::BLK;
 use crate::rng::Rng;
@@ -64,13 +64,13 @@ fn fill_mem(
         }
         *lsn += 1;
         n += b.len();
-        m.put_batch(*lsn, 1, b);
+        m.put_batch(*lsn, OmapId::test(1), b);
     }
     (m, n, t.elapsed().as_secs_f64())
 }
 
 #[test]
-#[ignore = "release microbench"]
+#[ignore = "T4: release microbench"]
 fn olsm_bench_insert_flush_merge_get() {
     let mut rng = Rng::new(42);
     let mt_soft = 256usize << 20;
@@ -96,7 +96,7 @@ fn olsm_bench_insert_flush_merge_get() {
     let t = Instant::now();
     for i in 0..n {
         let (k, v) = kv(&pool, i);
-        single.put(i as u64 + 1, 1, k, v);
+        single.put(i as u64 + 1, OmapId::test(1), k, v);
     }
     println!(
         "info  single random puts: {:.3} us/key",
@@ -185,7 +185,10 @@ fn olsm_bench_insert_flush_merge_get() {
         for _ in 0..probes {
             let i = n + rng.below((first - n) as u64) as usize;
             let (k, v) = kv(&pool, i);
-            assert_eq!(read::get(&s, &mut dev, 1, &k).unwrap(), Some(v));
+            assert_eq!(
+                read::get(&s, &mut dev, OmapId::test(1), &k).unwrap(),
+                Some(v)
+            );
         }
         let us = t.elapsed().as_secs_f64() * 1e6 / probes as f64;
         let bpk = (dev.read - b0) as f64 / probes as f64;
@@ -204,7 +207,7 @@ fn olsm_bench_insert_flush_merge_get() {
         for _ in 0..probes {
             let mut k = [0u8; KEY];
             rng.fill(&mut k);
-            assert_eq!(read::get(&s, &mut dev, 1, &k).unwrap(), None);
+            assert_eq!(read::get(&s, &mut dev, OmapId::test(1), &k).unwrap(), None);
         }
         println!(
             "info  cold get absent ({name}): {:.0} B/key, {:.4} reads/key (bloom false positives)",
@@ -234,7 +237,7 @@ fn wa_sim(n: usize, n0: usize, objs: u64) -> (f64, f64, Option<f64>) {
         lsn += 1;
         lsm.active.put(
             lsn,
-            rng.below(objs),
+            OmapId::test(rng.below(objs)),
             Bytes::copy_from_slice(&kb),
             Bytes::copy_from_slice(&vb),
         );
@@ -277,7 +280,7 @@ fn wa_sim(n: usize, n0: usize, objs: u64) -> (f64, f64, Option<f64>) {
 }
 
 #[test]
-#[ignore = "release sim"]
+#[ignore = "T4: release sim"]
 fn olsm_bench_write_amplification() {
     for (n, n0, objs) in [
         (1usize << 20, 16usize << 20, 1u64),
@@ -317,8 +320,226 @@ fn merge_all(lsm: &mut Olsm, dev: &mut MemBlocks) {
     }
 }
 
+/// Cold-object rewrite reproducer using the native identity format in all four cases.
+/// Counters cover only new-object ingestion, including its final flush and policy drain.
+/// `rewrite/input` counts encoded input chunk bytes selected for rewriting (not WAL or metadata).
+#[test]
+#[ignore = "release cold-object interleave microbench"]
+fn olsm_bench_cold_interleave() {
+    const COLD: usize = 256;
+    const NEW: usize = 64;
+    let cold_keys: usize = std::env::var("OLSM_COLD_KEYS")
+        .map_or(8192, |s| s.parse().expect("OLSM_COLD_KEYS integer"));
+    let new_keys = cold_keys * COLD / NEW;
+    const BATCH: usize = 32;
+    let n0: usize = std::env::var("OLSM_COLD_N0").map_or(256 << 10, |s| {
+        s.parse().expect("OLSM_COLD_N0 integer bytes")
+    });
+    assert!(cold_keys > 0 && cold_keys.is_multiple_of(BATCH));
+
+    #[derive(Default)]
+    struct Counts {
+        flushes: usize,
+        merges: usize,
+        rewritten: u64,
+        cold_rewritten: u64,
+        moved: usize,
+        chunks: usize,
+        reasons: job::MergeCounts,
+    }
+    fn flush(lsm: &mut Olsm, dev: &mut MemBlocks, c: &mut Counts) {
+        if lsm.active.is_empty() {
+            return;
+        }
+        let frozen = lsm.freeze().unwrap();
+        let id = lsm.man.alloc_run_id();
+        let (run, _) = job::flush(&frozen, id, dev).unwrap().unwrap();
+        lsm.flush_done(run);
+        c.flushes += 1;
+        while let Some(pick) = lsm.man.pick_merge(false) {
+            // This is an insert-only workload: no garbage/density prefix merges.
+            assert!(!pick.gc);
+            let bounds: Vec<_> = pick.regions.iter().skip(1).map(|r| r.lo.clone()).collect();
+            let plans = job::plan(&pick.inputs, pick.bottom, &bounds);
+            let inputs = pick.inputs.clone();
+            let out = job::merge(pick, dev).unwrap();
+            let mut chunks = 0;
+            for (run, plan) in inputs.iter().zip(plans) {
+                for (f, action) in run.fences.iter().zip(plan) {
+                    if action == job::Plan::Rewrite && out.freed.contains(&(f.blk, f.nblk)) {
+                        chunks += 1;
+                        c.rewritten += u64::from(f.len);
+                        // A lower bound: chunks containing both old and new identities are excluded.
+                        if f.first_id == f.last_id && f.first_id.onode <= COLD as u64 {
+                            c.cold_rewritten += u64::from(f.len);
+                        }
+                    }
+                }
+            }
+            assert_eq!(chunks, out.rewritten);
+            c.reasons.add(&out.counts);
+            c.chunks += chunks;
+            c.moved += out.moved;
+            c.merges += 1;
+            lsm.man.install_gc_prefix(&inputs, out.runs, out.residuals);
+            for (b, n) in out.freed {
+                dev.free(b, n);
+            }
+        }
+    }
+    fn identity(object: usize, new: bool, interleave: bool) -> OmapId {
+        // Rank is the stored, reversed hash: cold at 4*i, new at 16*i+2 or after all cold.
+        let rank = if !new {
+            4 * object
+        } else if interleave {
+            16 * object + 2
+        } else {
+            4 * COLD + 4 * object
+        };
+        let reversed_hash = (rank as u32) << 20;
+        OmapId::from_parts(
+            1,
+            reversed_hash.reverse_bits(),
+            (if new { COLD + object } else { object }) as u64 + 1,
+        )
+    }
+    let start = Instant::now();
+    println!(
+        "cold-interleave: cold={COLD}x{cold_keys}, new={NEW}x{new_keys}, key={KEY}, value={VAL}, batch={BATCH}, n0={n0}, chunk={CHUNK_TARGET}"
+    );
+    for batch_major in [false, true] {
+        for interleave in [false, true] {
+            let mut lsm = Olsm::new(Manifest::new(n0 as u64));
+            let mut dev = MemBlocks::new();
+            let mut lsn = 0;
+            let value = Bytes::from(vec![0x5a; VAL]);
+            for new in [false, true] {
+                let objects = if new { NEW } else { COLD };
+                let keys = if new { new_keys } else { cold_keys };
+                let rounds = keys / BATCH;
+                let (w0, r0) = (dev.written, dev.read);
+                let mut c = Counts::default();
+                for step in 0..objects * rounds {
+                    // Keep the cold preload identical in all cases, spread over the whole range.
+                    let (object, batch) = if !new || batch_major {
+                        (step % objects, step / objects)
+                    } else {
+                        (step / rounds, step % rounds)
+                    };
+                    let entries: Vec<_> = (batch * BATCH..(batch + 1) * BATCH)
+                        .map(|k| {
+                            let mut key = [0u8; KEY];
+                            key[..8].copy_from_slice(&(k as u64).to_be_bytes());
+                            (Bytes::copy_from_slice(&key), value.clone())
+                        })
+                        .collect();
+                    lsn += 1;
+                    lsm.active
+                        .put_batch(lsn, identity(object, new, interleave), entries);
+                    if lsm.active.bytes() >= n0 {
+                        flush(&mut lsm, &mut dev, &mut c);
+                    }
+                }
+                flush(&mut lsm, &mut dev, &mut c);
+                let tiers: Vec<_> = lsm.man.tiers.iter().map(|p| p.len()).collect();
+                let runs = lsm.man.runs().count();
+                let fences: usize = lsm.man.runs().map(|r| r.fences.len()).sum();
+                let pages: u64 = lsm
+                    .man
+                    .runs()
+                    .flat_map(|r| &r.fences)
+                    .map(|f| u64::from(f.nblk))
+                    .sum();
+                let meta_bytes: u64 = lsm
+                    .man
+                    .runs()
+                    .map(|r| u64::from(r.meta_nblk) * BLK as u64)
+                    .sum();
+                // Serialized run descriptor values; excludes tree record keys and tree page overhead.
+                let manifest_bytes: usize = lsm
+                    .man
+                    .runs()
+                    .map(|r| manifest::RunDesc::of(r).encode().len())
+                    .sum();
+                println!(
+                    "META {} {} {} runs={runs} fences={fences} data_pages={pages} fences/run={:.2} pages/run={:.2} meta_bytes={meta_bytes} manifest_value_bytes={manifest_bytes}",
+                    if new { "ingested" } else { "preload" },
+                    if interleave { "interleave" } else { "append" },
+                    if batch_major {
+                        "batch-major"
+                    } else {
+                        "object-major"
+                    },
+                    fences as f64 / runs as f64,
+                    pages as f64 / runs as f64,
+                );
+                for (name, _, value) in c.reasons.perf_counters() {
+                    println!(
+                        "COUNTER {} {} {} {name}={value}",
+                        if new { "ingested" } else { "preload" },
+                        if interleave { "interleave" } else { "append" },
+                        if batch_major {
+                            "batch-major"
+                        } else {
+                            "object-major"
+                        }
+                    );
+                }
+                if !new {
+                    assert!(tiers.len() >= 2, "preload must reach multiple tiers");
+                    println!(
+                        "preload: flushes={} merges={} top={} partitions={tiers:?}",
+                        c.flushes,
+                        c.merges,
+                        lsm.man.top().len()
+                    );
+                } else {
+                    let bytes = (NEW * new_keys * (KEY + VAL)) as f64;
+                    println!(
+                        "RESULT {} {} flushes={} merges={} written_blocks={} read_blocks={} rewrite/input={:.3} writes/input={:.3} cold_rewrite_MiB>={:.3} moved={} rewritten_chunks={} late_moves={} partitions={tiers:?}",
+                        if interleave { "interleave" } else { "append" },
+                        if batch_major {
+                            "batch-major"
+                        } else {
+                            "object-major"
+                        },
+                        c.flushes,
+                        c.merges,
+                        (dev.written - w0) / BLK as u64,
+                        (dev.read - r0) / BLK as u64,
+                        c.rewritten as f64 / bytes,
+                        (dev.written - w0) as f64 / bytes,
+                        c.cold_rewritten as f64 / (1u64 << 20) as f64,
+                        c.moved,
+                        c.chunks,
+                        c.reasons.overlap_late_moves_chunks
+                    );
+                }
+            }
+            // Check cold and new values after the drain, outside measured IO.
+            for new in [false, true] {
+                for object in 0..if new { NEW } else { COLD } {
+                    for k in [0, if new { new_keys } else { cold_keys } - 1] {
+                        let mut key = [0u8; KEY];
+                        key[..8].copy_from_slice(&(k as u64).to_be_bytes());
+                        assert_eq!(
+                            lsm.get(&mut dev, identity(object, new, interleave), &key)
+                                .unwrap(),
+                            Some(value.clone())
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "cold-interleave elapsed: {:.2}s",
+        start.elapsed().as_secs_f64()
+    );
+}
+
 /// Runs a point get of `(id, key)` consults (filter + fence) until a source decides.
-fn probes(lsm: &Olsm, dev: &mut MemBlocks, id: u64, key: &[u8]) -> usize {
+fn probes(lsm: &Olsm, dev: &mut impl ChunkRead, id: OmapId, key: &[u8]) -> usize {
     read::get_probed(&lsm.sources(), dev, id, key).unwrap().1
 }
 
@@ -345,10 +566,24 @@ impl ChunkRead for Cached<'_> {
     fn checked(&mut self, blk: u64, nblk: u32) {
         self.cache.checked(blk, nblk);
     }
+    fn with_checked<R>(
+        &mut self,
+        blk: u64,
+        nblk: u32,
+        f: impl FnOnce(&[u8], bool) -> R,
+    ) -> Result<R, crate::StoreError> {
+        let mut f = Some(f);
+        let mut lend = |b: &[u8], ok| f.take().expect("called once")(b, ok);
+        if let Some(r) = self.cache.with_checked(blk, nblk, &mut lend) {
+            return Ok(r);
+        }
+        self.read_checked(blk, nblk).map(|(b, ok)| lend(&b, ok))
+    }
 }
 
-/// Point gets on the current state: present keys (`< inserted` of the pool) cold (every read from the device) and
-/// warm (through a run cache holding every page), absent keys, `by_keys` of 16 random present keys.
+/// Point gets on the current state: present keys (`< inserted` of the pool) cold (every data read from the device, the
+/// run meta pages warm as the run cache holds a hot set's bloom and index pages) and warm (through a run cache holding
+/// every page), absent keys, `by_keys` of 16 random present keys; one line with the meta pages cold too.
 fn measure_gets(
     lsm: &Olsm,
     dev: &mut MemBlocks,
@@ -361,20 +596,38 @@ fn measure_gets(
     let keys: Vec<usize> = (0..probes_n)
         .map(|_| rng.below(inserted as u64) as usize)
         .collect();
-    let (b0, r0) = (dev.read, dev.reads);
+    // Everything cold (meta pages too): a sample.
+    let (b9, r9, t) = (dev.read, dev.reads, Instant::now());
+    for &i in &keys[..2000] {
+        let (k, v) = kv(pool, i);
+        assert_eq!(lsm.get(dev, OmapId::test(1), &k).unwrap(), Some(v));
+    }
+    println!(
+        "info  {tag}: all cold present {:.2} us/get {:.3} reads {:.0} B",
+        t.elapsed().as_secs_f64() * 1e6 / 2000.0,
+        (dev.reads - r9) as f64 / 2000.0,
+        (dev.read - b9) as f64 / 2000.0
+    );
+    let metas: Vec<(u64, u32)> = lsm.man.runs().map(|r| (r.meta_blk, r.meta_nblk)).collect();
+    let mut wm = WarmMeta::new(dev, metas);
+    for &i in &keys {
+        lsm.get(&mut wm, OmapId::test(1), &kv(pool, i).0).unwrap();
+    }
+    let dev = &mut wm;
+    let (b0, r0) = (dev.data_read, dev.data_reads);
     let t = Instant::now();
     for &i in &keys {
         let (k, v) = kv(pool, i);
-        assert_eq!(lsm.get(dev, 1, &k).unwrap(), Some(v));
+        assert_eq!(lsm.get(dev, OmapId::test(1), &k).unwrap(), Some(v));
     }
     let us = t.elapsed().as_secs_f64() * 1e6 / probes_n as f64;
     let (bpk, rpk) = (
-        (dev.read - b0) as f64 / probes_n as f64,
-        (dev.reads - r0) as f64 / probes_n as f64,
+        (dev.data_read - b0) as f64 / probes_n as f64,
+        (dev.data_reads - r0) as f64 / probes_n as f64,
     );
     let pp = keys
         .iter()
-        .map(|&i| probes(lsm, dev, 1, &kv(pool, i).0))
+        .map(|&i| probes(lsm, dev, OmapId::test(1), &kv(pool, i).0))
         .sum::<usize>() as f64
         / probes_n as f64;
     let absent: Vec<[u8; KEY]> = (0..probes_n)
@@ -384,15 +637,22 @@ fn measure_gets(
             k
         })
         .collect();
-    let (b1, r1) = (dev.read, dev.reads);
+    for k in &absent {
+        assert_eq!(lsm.get(dev, OmapId::test(1), k).unwrap(), None);
+    }
+    let (b1, r1) = (dev.data_read, dev.data_reads);
     let t = Instant::now();
     for k in &absent {
-        assert_eq!(lsm.get(dev, 1, k).unwrap(), None);
+        assert_eq!(lsm.get(dev, OmapId::test(1), k).unwrap(), None);
     }
     let us_a = t.elapsed().as_secs_f64() * 1e6 / probes_n as f64;
-    let ba = (dev.read - b1) as f64 / probes_n as f64;
-    let ra = (dev.reads - r1) as f64 / probes_n as f64;
-    let pa = absent.iter().map(|k| probes(lsm, dev, 1, k)).sum::<usize>() as f64 / probes_n as f64;
+    let ba = (dev.data_read - b1) as f64 / probes_n as f64;
+    let ra = (dev.data_reads - r1) as f64 / probes_n as f64;
+    let pa = absent
+        .iter()
+        .map(|k| probes(lsm, dev, OmapId::test(1), k))
+        .sum::<usize>() as f64
+        / probes_n as f64;
     println!(
         "info  {tag}: runs {} tiers {} partitions {}, present {us:.2} us/get {rpk:.3} reads {bpk:.0} B {pp:.1} probes; absent {us_a:.2} us/get {ra:.4} reads {ba:.0} B {pa:.1} probes",
         lsm.man.runs().count(),
@@ -401,19 +661,53 @@ fn measure_gets(
     );
     // Warm: the same keys again through a run cache that holds every page they need.
     let mut c = Cached {
-        dev,
+        dev: &mut *dev.dev,
         cache: cache::RunCache::new(usize::MAX),
     };
     for &i in &keys {
-        lsm.get(&mut c, 1, &kv(pool, i).0).unwrap();
+        lsm.get(&mut c, OmapId::test(1), &kv(pool, i).0).unwrap();
     }
     let t = Instant::now();
     for &i in &keys {
         let (k, v) = kv(pool, i);
-        assert_eq!(lsm.get(&mut c, 1, &k).unwrap(), Some(v));
+        assert_eq!(lsm.get(&mut c, OmapId::test(1), &k).unwrap(), Some(v));
     }
     let us_w = t.elapsed().as_secs_f64() * 1e6 / probes_n as f64;
-    let dev = c.dev;
+    let t = Instant::now();
+    for k in &absent {
+        assert_eq!(lsm.get(&mut c, OmapId::test(1), k).unwrap(), None);
+    }
+    let us_wa = t.elapsed().as_secs_f64() * 1e6 / probes_n as f64;
+    // Warm listing: the same seeked pages twice, the second pass timed (every page cached).
+    let starts: Vec<Bytes> = (0..200)
+        .map(|_| kv(pool, rng.below(inserted as u64) as usize).0)
+        .collect();
+    for k in &starts {
+        lsm.list(&mut c, OmapId::test(1), Some(k), b"", 1024)
+            .unwrap();
+    }
+    let (t, mut nw) = (Instant::now(), 0usize);
+    for k in &starts {
+        nw += lsm
+            .list(&mut c, OmapId::test(1), Some(k), b"", 1024)
+            .unwrap()
+            .0
+            .len();
+    }
+    let ws = t.elapsed().as_secs_f64();
+    // Fresh present keys through the warm cache: data pages mostly cold, run metadata warm.
+    let (r4, t) = (c.dev.reads, Instant::now());
+    for _ in 0..probes_n {
+        let (k, v) = kv(pool, rng.below(inserted as u64) as usize);
+        assert_eq!(lsm.get(&mut c, OmapId::test(1), &k).unwrap(), Some(v));
+    }
+    let us_f = t.elapsed().as_secs_f64() * 1e6 / probes_n as f64;
+    println!(
+        "info  {tag}: warm absent {us_wa:.2} us/get; warm list {:.0} keys/s ({:.3} us/key); fresh keys warm cache {us_f:.2} us/get {:.3} reads/get",
+        nw as f64 / ws,
+        ws * 1e6 / nw as f64,
+        (c.dev.reads - r4) as f64 / probes_n as f64
+    );
     // by_keys: 16 random present keys per call, cold.
     let sets: Vec<Vec<Bytes>> = (0..probes_n / 16)
         .map(|_| {
@@ -422,24 +716,32 @@ fn measure_gets(
                 .collect()
         })
         .collect();
-    let (b3, r3) = (dev.read, dev.reads);
+    for ks in &sets {
+        read::by_keys(&lsm.sources(), dev, OmapId::test(1), ks).unwrap();
+    }
+    let (b3, r3) = (dev.data_read, dev.data_reads);
     let t = Instant::now();
     for ks in &sets {
-        assert_eq!(read::by_keys(&lsm.sources(), dev, 1, ks).unwrap().len(), 16);
+        assert_eq!(
+            read::by_keys(&lsm.sources(), dev, OmapId::test(1), ks)
+                .unwrap()
+                .len(),
+            16
+        );
     }
     let us_b = t.elapsed().as_secs_f64() * 1e6 / (sets.len() * 16) as f64;
     println!(
         "info  {tag}: warm present {us_w:.2} us/get; by_keys 16 cold {us_b:.2} us/key {:.3} reads/key {:.0} B/key",
-        (dev.reads - r3) as f64 / (sets.len() * 16) as f64,
-        (dev.read - b3) as f64 / (sets.len() * 16) as f64
+        (dev.data_reads - r3) as f64 / (sets.len() * 16) as f64,
+        (dev.data_read - b3) as f64 / (sets.len() * 16) as f64
     );
     // Listing pages of 1024 keys from random start keys (cold, seeked).
     let pages = 200;
-    let (b2, t) = (dev.read, Instant::now());
+    let (b2, t) = (dev.data_read, Instant::now());
     let mut nk = 0;
     for _ in 0..pages {
         let (k, _) = kv(pool, rng.below(inserted as u64) as usize);
-        let (page, _) = lsm.list(dev, 1, Some(&k), b"", 1024).unwrap();
+        let (page, _) = lsm.list(dev, OmapId::test(1), Some(&k), b"", 1024).unwrap();
         nk += page.len();
     }
     let s = t.elapsed().as_secs_f64();
@@ -447,7 +749,7 @@ fn measure_gets(
         "info  {tag}: list {:.0} keys/s ({} keys/page, {:.0} B read/key)",
         nk as f64 / s,
         nk / pages,
-        (dev.read - b2) as f64 / nk as f64
+        (dev.data_read - b2) as f64 / nk as f64
     );
     gate(
         &format!("cold get present reads ({tag})"),
@@ -466,7 +768,7 @@ fn measure_gets(
 /// Point reads by LSM depth: random 32 B keys into one object (256-key batches), freeze at `n0`, flush, merges by
 /// policy; cold gets measured at 8 x and 64 x n0 user bytes (owner CPU per get must not grow with the run count).
 #[test]
-#[ignore = "release microbench"]
+#[ignore = "T4: release microbench"]
 fn olsm_bench_point_reads_by_depth() {
     let n0 = 8usize << 20;
     let marks = [8usize, 64];
@@ -481,7 +783,7 @@ fn olsm_bench_point_reads_by_depth() {
         b.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         i += 256;
         lsn += 1;
-        lsm.active.put_batch(lsn, 1, b);
+        lsm.active.put_batch(lsn, OmapId::test(1), b);
         if lsm.active.bytes() < n0 && i + 256 < total {
             continue;
         }
@@ -501,7 +803,7 @@ fn olsm_bench_point_reads_by_depth() {
 /// Owner work of one task stepped in rounds (adr 0610 am. 3): the owner collects the written blocks into its device
 /// queue, leases chunk-sized extents, supplies input chunks (the merge's miss plus `ahead` per input); the helper steps
 /// the round. Device writes happen outside both clocks (device time). Returns the finished task and (owner s, helper s,
-/// rounds).
+/// rounds). Both clocks use thread CPU time, excluding descheduling.
 fn run_rounds(
     mut task: remote::Task,
     dev: &mut MemBlocks,
@@ -509,11 +811,13 @@ fn run_rounds(
     ahead: usize,
 ) -> (remote::Task, f64, f64, u64) {
     let mut cx = remote::Ctx::default();
+    let mut want = Vec::new();
+    let mut keep = ExtSet::default();
     let (mut owner, mut helper, mut rounds) = (0f64, 0f64, 0u64);
     let mut queue: Vec<(u64, Bytes, Vec<u32>)> = Vec::new();
     let piece = (CHUNK_TARGET / BLK) as u32;
     loop {
-        let t = Instant::now();
+        let t = cpu_now();
         cx.drain_out(32, |b, data, crcs| queue.push((b, data, crcs.to_vec())));
         let done = task.done();
         if !done {
@@ -527,15 +831,20 @@ fn run_rounds(
                 }
                 cx.need = 0;
             }
-            let mut want: Vec<(u64, u32)> = cx.missed.take().into_iter().collect();
+            want.clear();
+            want.append(&mut cx.missed);
             task.next_reads(ahead, &mut want);
-            for e in want {
+            keep.clear();
+            keep.extend(want.iter().copied());
+            cx.chunks.retain(|e, _| keep.contains(e));
+            for &e in &want {
                 if let std::collections::hash_map::Entry::Vacant(v) = cx.chunks.entry(e) {
-                    v.insert(dev.read(e.0, e.1).unwrap());
+                    v.insert((dev.read(e.0, e.1).unwrap(), false));
                 }
             }
         }
-        owner += t.elapsed().as_secs_f64();
+        std::hint::black_box(task.meta_bytes());
+        owner += cpu_now() - t;
         for (b, data, crcs) in queue.drain(..) {
             dev.write(b, data.to_vec(), &crcs).unwrap();
         }
@@ -543,9 +852,9 @@ fn run_rounds(
             return (task, owner, helper, rounds);
         }
         rounds += 1;
-        let t = Instant::now();
+        let t = cpu_now();
         while task.round(&mut cx, 1).unwrap() == remote::Stop::Budget {}
-        helper += t.elapsed().as_secs_f64();
+        helper += cpu_now() - t;
     }
 }
 
@@ -554,7 +863,7 @@ fn run_rounds(
 /// insert + round boundaries (queueing written blocks, leases, chunk supply). Lease = 64 chunks per round, read-ahead 8
 /// chunks per input (a queue of ~128 slots above the WAL floor).
 #[test]
-#[ignore = "release microbench"]
+#[ignore = "T4: release microbench"]
 fn olsm_bench_owner_work() {
     let mut rng = Rng::new(43);
     let n0 = 64usize << 20;
@@ -626,6 +935,7 @@ fn olsm_bench_owner_work() {
         64,
         8,
     );
+    println!("info  merge owner CPU: {:.3} ms/merge; {r} rounds", o * 1e3);
     own += o;
     rounds += r;
     let after = ins + own * 1e6 / keys as f64;
@@ -646,6 +956,98 @@ fn olsm_bench_owner_work() {
     );
 }
 
+/// Dirfrag-shaped merge: 2048 small objects, 32 cold / 64 new dentries each, and a sparse newer
+/// set/remove run. Only the identity ordering differs between the two arms.
+#[test]
+#[ignore = "T4: release microbench"]
+fn olsm_bench_dirfrag_rounds() {
+    const OBJECTS: usize = 2048;
+    const KEYS: usize = 64;
+    for interleave in [false, true] {
+        let mut dev = MemBlocks::new();
+        let mut man = Manifest::new(1 << 20);
+        let value = Bytes::from(vec![0x5a; VAL]);
+        let identity = |object: usize| {
+            let rank = if interleave {
+                if object < OBJECTS / 2 {
+                    2 * object
+                } else {
+                    2 * (object - OBJECTS / 2) + 1
+                }
+            } else {
+                object
+            };
+            OmapId::from_parts(1, ((rank as u32) << 20).reverse_bits(), object as u64 + 1)
+        };
+        let key = |k: usize| {
+            let mut key = [0u8; KEY];
+            key[..8].copy_from_slice(&(k as u64).to_be_bytes());
+            Bytes::copy_from_slice(&key)
+        };
+        for batch in 0..=FAN + 1 {
+            let mut mem = Memtable::new();
+            for object in 0..OBJECTS {
+                let group = if object < OBJECTS / 2 {
+                    0
+                } else {
+                    1 + (object - OBJECTS / 2) / (OBJECTS / 2 / FAN)
+                };
+                if batch <= FAN && group != batch {
+                    continue;
+                }
+                if batch == FAN + 1 && (object >= OBJECTS / 2 || object % 32 != 0) {
+                    continue;
+                }
+                for k in 0..if object < OBJECTS / 2 { KEYS / 2 } else { KEYS } {
+                    if batch == FAN + 1 && k % 4 != 0 {
+                        continue;
+                    }
+                    if batch == FAN + 1 && k % 8 == 0 {
+                        mem.del(batch as u64 + 1, identity(object), key(k));
+                    } else {
+                        mem.put(batch as u64 + 1, identity(object), key(k), value.clone());
+                    }
+                }
+            }
+            let (run, _) = job::flush(&mem, batch as u64 + 1, &mut dev)
+                .unwrap()
+                .unwrap();
+            man.install_flush(Arc::new(run), batch as u64 + 1);
+        }
+        let pick = super::tests::pick_top(&mut man, true);
+        let inputs = pick.inputs.clone();
+        let bytes: u64 = pick.inputs.iter().map(|r| r.data_bytes()).sum();
+        let (task, owner, helper, rounds) = run_rounds(
+            remote::Task::merge(job::MergeJob::new(pick)),
+            &mut dev,
+            64,
+            8,
+        );
+        let remote::Task::Merge { out: Some(out), .. } = task else {
+            panic!("merge finished");
+        };
+        println!(
+            "DIRFRAG {} merges=1 rounds={rounds} owner_ms/merge={:.3} owner_ns/byte={:.4} helper_ns/byte={:.4} bytes={bytes} moved={} late={} rewritten={}",
+            if interleave { "interleave" } else { "append" },
+            owner * 1e3,
+            owner * 1e9 / bytes as f64,
+            helper * 1e9 / bytes as f64,
+            out.moved,
+            out.counts.overlap_late_moves_chunks,
+            out.rewritten
+        );
+        man.install_gc_prefix(&inputs, out.runs, out.residuals);
+        let lsm = Olsm::new(man);
+        for object in 0..OBJECTS {
+            for k in [0, 1, 4, if object < OBJECTS / 2 { 31 } else { 63 }] {
+                let expected = !(object < OBJECTS / 2 && object % 32 == 0 && k % 8 == 0);
+                let found = lsm.get(&mut dev, identity(object), &key(k)).unwrap();
+                assert_eq!(found, expected.then(|| value.clone()));
+            }
+        }
+    }
+}
+
 /// Largest run group of the manifest (tier 0 or one partition) and the runs a point get may consult at most (every
 /// tier-0 run plus, per tier, the largest partition's runs).
 fn groups(man: &Manifest) -> (usize, usize) {
@@ -659,7 +1061,7 @@ fn groups(man: &Manifest) -> (usize, usize) {
     (big, reads)
 }
 
-/// Merge-lag sim (adr 0662 am. 1?: merge inputs bounded by the manifest txn limit). Ingest `n` puts over a key space
+/// Merge-lag sim (adr 0662 am. 1: merge inputs bounded by the manifest txn limit). Ingest `n` puts over a key space
 /// of `n / 2` keys (overwrites leave garbage for the GC arms) with flushes at `n0`; after each flush the merge slot
 /// gets `rate x n0` bytes of merge input (a merge slot slower than foreground ingest: runs pile up, as admission no
 /// longer waits for merges, adr 0662), then the backlog drains. Arms:
@@ -699,7 +1101,7 @@ fn lag_sim(n: usize, n0: usize, rate: u64, max_inputs: usize, admit: bool) {
         lsn += 1;
         lsm.active.put(
             lsn,
-            1,
+            OmapId::test(1),
             Bytes::copy_from_slice(&kb),
             Bytes::copy_from_slice(&vb),
         );
@@ -762,7 +1164,7 @@ fn lag_sim(n: usize, n0: usize, rate: u64, max_inputs: usize, admit: bool) {
 /// group outgrows one merge), at the hot-object test's limit (24 pages, height 3: 20 inputs), a 64-page budget (60)
 /// and the default one (4096 pages, height 4: 4091), merge slot at 1x and 2x the flush rate.
 #[test]
-#[ignore = "release sim"]
+#[ignore = "T4: release sim"]
 fn olsm_bench_merge_lag() {
     let (n, n0) = (4usize << 20, 4usize << 20);
     for rate in [1u64, 2] {
@@ -795,7 +1197,7 @@ fn cpu_now() -> f64 {
 /// time, installed and its inputs dropped; every phase is timed separately. A core iteration runs one such unit, so
 /// the max of each phase is the stall it adds to the PGs of that core.
 #[test]
-#[ignore = "release microbench"]
+#[ignore = "T4: release microbench"]
 fn olsm_bench_merge_unit_max() {
     let keys: usize = std::env::var("OLSM_BENCH_KEYS")
         .ok()
@@ -842,7 +1244,7 @@ fn olsm_bench_merge_unit_max() {
         for _ in 0..keys / 200 {
             lsn += 1;
             let i = rng.below(first as u64) as usize;
-            lsm.active.del(lsn, 1, kv(&pool, i).0);
+            lsm.active.del(lsn, OmapId::test(1), kv(&pool, i).0);
         }
         // pg-log churn: 20 k entries per round on object 2, trim to the newest 3 k
         for _ in 0..20_000 {
@@ -850,7 +1252,7 @@ fn olsm_bench_merge_unit_max() {
             lsn += 1;
             lsm.active.put(
                 lsn,
-                2,
+                OmapId::test(2),
                 Bytes::from(format!("pglog.{seq:020}").into_bytes()),
                 Bytes::from(vec![7u8; 180]),
             );
@@ -858,7 +1260,7 @@ fn olsm_bench_merge_unit_max() {
         lsn += 1;
         lsm.active.del_range(
             lsn,
-            2,
+            OmapId::test(2),
             Bytes::from_static(b"pglog."),
             Some(Bytes::from(
                 format!("pglog.{:020}", seq - 3000).into_bytes(),
@@ -930,7 +1332,7 @@ fn olsm_bench_merge_unit_max() {
 /// chunk. Helper rounds end when a chunk is missing (`Stop::Owner`): fewer rounds = the read-ahead covered the next
 /// rewrites. Prints rounds, owner and helper seconds, moved and rewritten chunks (doc/perf/latency-stall-20261107.md).
 #[test]
-#[ignore = "release microbench"]
+#[ignore = "T4: release microbench"]
 fn olsm_bench_readahead_moves() {
     let n = 400_000usize;
     let per = 400;
@@ -939,7 +1341,7 @@ fn olsm_bench_readahead_moves() {
     let mut dev = MemBlocks::new();
     let mut a = Memtable::new();
     for i in 0..n {
-        a.put(1, 1, k(i), val.clone());
+        a.put(1, OmapId::test(1), k(i), val.clone());
     }
     let mut ra = job::flush(&a, 1, &mut dev).unwrap().unwrap().0;
     ra.place.tier = 1;
@@ -947,7 +1349,7 @@ fn olsm_bench_readahead_moves() {
     for (j, r) in (0..n).step_by(16 * per).enumerate() {
         let mut b = Memtable::new();
         for i in r..(r + per).min(n) {
-            b.put(2, 1, k(i), val.clone());
+            b.put(2, OmapId::test(1), k(i), val.clone());
         }
         inputs.insert(
             0,

@@ -24,15 +24,51 @@ fn b(x: &[u8]) -> TxnBytes<'_> {
     TxnBytes::Borrowed(x)
 }
 
-fn write_bytes(data: replwire::Data<'_>) -> TxnBytes<'_> {
-    let mut parts = data.parts().into_iter().filter(|p| !p.is_empty());
-    let first = parts.next().unwrap_or(data.head);
-    if parts.next().is_none() {
-        // Fully aligned v10 writes use only `mid`; v9 writes use only `head`.
-        // Keep either wire slice borrowed so the store can retain its payload owner.
-        TxnBytes::Borrowed(first)
-    } else {
-        TxnBytes::Owned(data.to_vec())
+/// Push the write `data` as its wire parts, in order: the decoder splits a write at 4096-byte page boundaries
+/// (`replwire::DEFAULT_PAGE`, the store's block size), so the parts cover pairwise disjoint blocks, head and tail one
+/// partial block each and the middle whole blocks only. Writing them one after the other therefore leaves exactly the
+/// overlay the concatenation would (the store reads and merges the same boundary blocks and borrows the same aligned
+/// middle), while every part keeps its wire slice borrowed: the aligned middle is written by reference and only the
+/// boundary blocks are materialized, instead of flattening the whole payload into a new buffer (and hashing it again).
+/// Fully aligned v10 writes use only `mid`, v9 writes only `head`: one op, unchanged.
+fn push_write<'a>(
+    out: &mut Vec<TOp<'a>>,
+    cid: CollT,
+    oid: Ghobject,
+    off: u64,
+    data: replwire::Data<'a>,
+) {
+    let parts = data.parts();
+    let used = parts.iter().filter(|p| !p.is_empty()).count();
+    if used <= 1 {
+        // the op as it came (an empty write keeps its op: it still drops the dedup record and bumps the data version)
+        let part = parts.into_iter().find(|p| !p.is_empty()).unwrap_or(&[]);
+        out.push(TOp::Write {
+            cid,
+            oid,
+            off,
+            data: TxnBytes::Borrowed(part),
+        });
+        return;
+    }
+    let mut at = off;
+    let mut rest = Some(oid);
+    let mut parts = parts.into_iter().filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        // the last part takes the object, the earlier ones a name copy (the payload stays borrowed)
+        let last = parts.peek().is_none();
+        let oid = if last {
+            rest.take().expect("the write's object")
+        } else {
+            rest.clone().expect("the write's object")
+        };
+        out.push(TOp::Write {
+            cid,
+            oid,
+            off: at,
+            data: TxnBytes::Borrowed(part),
+        });
+        at += part.len() as u64;
     }
 }
 
@@ -224,12 +260,10 @@ fn emit<'a>(
             Create { oid } | Touch { oid } | TouchTemp { oid, .. } => {
                 TOp::Touch { cid, oid: o(oid)? }
             }
-            Write { oid, off, data } => TOp::Write {
-                cid,
-                oid: o(oid)?,
-                off,
-                data: write_bytes(data),
-            },
+            Write { oid, off, data } => {
+                push_write(out, cid, o(oid)?, off, data);
+                continue;
+            }
             Zero { oid, off, len } => TOp::Zero {
                 cid,
                 oid: o(oid)?,

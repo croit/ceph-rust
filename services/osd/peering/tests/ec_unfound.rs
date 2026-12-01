@@ -49,7 +49,7 @@ fn read_ec(s: &mut Sim, name: &str, len: u64) -> Result<Vec<u8>, i32> {
         s.call(osd, |set, now, store| {
             let (r, acts) = set
                 .with_pg(now, lead, store, |pg| {
-                    pg.ec_wait(&h, 0, len, store).is_none()
+                    pg.ec_wait(&h, 0, len, store) == Ok(None)
                 })
                 .expect("pg");
             ready = r;
@@ -61,7 +61,9 @@ fn read_ec(s: &mut Sim, name: &str, len: u64) -> Result<Vec<u8>, i32> {
         s.run_for(2 * MS);
     }
     let pg = s.pg(osd, lead).unwrap();
-    let size = pg.ec_obj_size(&h, &s.nodes[&osd].store).unwrap().ok_or(2)?;
+    let size = shard_obj_size(pg, &h, &s.nodes[&osd].store)
+        .unwrap()
+        .ok_or(2)?;
     let r = pg.ec_cache_read(&h, 0, len, size);
     s.ec_ops_ran(osd);
     r
@@ -326,4 +328,177 @@ fn ec_unfound_with_a_classic_shard() {
 #[test]
 fn ec_marking_queues_behind_an_earlier_write() {
     ec_unfound_case(903, false, true);
+}
+
+/// A k2m1 EC pool (with `allow_ec_overwrites`: the test writes one object twice) pinned to `[a, b, c]` (acting position
+/// i = shard i, a = primary), clean, no objects yet.
+fn ec_setup_three(seed: u64) -> (Sim, PgT, [i32; 3]) {
+    let mut s = ec_sim(seed, 4);
+    s.create_pool_ec(POOL, 2, 1, 4096, true, 1);
+    s.run_until(60_000 * MS, "ec pool clean", |s| s.pool_clean(POOL));
+    let pg = PgT::new(POOL, 0);
+    let mut osds = [0i32; 3];
+    osds.copy_from_slice(&s.acting_of(pg));
+    s.set_up_override(pg, osds.to_vec());
+    s.run_until(30_000 * MS, "pinned acting set clean", |s| {
+        s.pool_clean(POOL)
+    });
+    (s, pg, osds)
+}
+
+/// Run in 1 ms steps until `pred` holds (or the timeout passes); never panics itself, so the caller can assert what it
+/// waited for ([`Sim::dump`] reads objects outside a form R run, which the strict sim stores refuse while a PG has a
+/// missing item).
+fn settle(s: &mut Sim, timeout: Mono, pred: impl Fn(&Sim) -> bool) -> bool {
+    let end = s.now + timeout;
+    while !pred(s) {
+        if s.now >= end {
+            return false;
+        }
+        s.run_for(MS);
+    }
+    true
+}
+
+/// PG states, missing sets and error counters of `pg`, without reading objects (see [`settle`]).
+fn diag(s: &Sim, pg: PgT) -> String {
+    let mut out = format!("map epoch {}, now {}ms\n", s.epoch(), s.now / MS);
+    for (o, n) in &s.nodes {
+        for (k, p) in n.set.pgs().filter(|(k, _)| k.pgid == pg) {
+            out += &format!(
+                "osd.{o} pg {k} {:?} {} missing {:?} errors {:?}\n",
+                p.machine_state(),
+                p.state_string(),
+                p.missing()
+                    .iter()
+                    .map(|(h, i)| (String::from_utf8_lossy(&h.oid).into_owned(), i.need))
+                    .collect::<Vec<_>>(),
+                p.counters().errors
+            );
+        }
+    }
+    out
+}
+
+/// The version `osd` stores as object_info of `name`.
+fn stored_version(s: &Sim, osd: i32, name: &str) -> Eversion {
+    let spg = s.spg_on(osd, POOL, 0);
+    let ob = s.nodes[&osd]
+        .store
+        .pgs
+        .get(&spg)
+        .and_then(|p| p.objects.get(&hobj(POOL, name)))
+        .expect("the shard holds the object");
+    let oi: replwire::ObjectInfo =
+        denc::from_slice(ob.xattrs.get(b"_".as_slice()).expect("object_info")).expect("decodes");
+    oi.version
+}
+
+/// Move `osd`'s stored object_info of `name` back to `v` behind the PG's back: the shard answers recovery at an older
+/// version while its own missing set (and so the primary's view of it) still says it holds the object.
+fn set_stored_version(s: &mut Sim, osd: i32, name: &str, v: Eversion) {
+    let spg = s.spg_on(osd, POOL, 0);
+    let obj = s
+        .nodes
+        .get_mut(&osd)
+        .expect("osd is up")
+        .store
+        .pgs
+        .get_mut(&spg)
+        .and_then(|p| p.objects.get_mut(&hobj(POOL, name)))
+        .expect("the shard holds the object");
+    let mut oi: replwire::ObjectInfo =
+        denc::from_slice(obj.xattrs.get(b"_".as_slice()).expect("object_info")).expect("decodes");
+    oi.version = v;
+    obj.xattrs
+        .insert(b"_".to_vec(), denc::to_vec(&oi).expect("encode"));
+}
+
+/// No shard holds the version a returning shard needs: the primary's own copy and the only other readable shard are
+/// behind it. The object is unfound (RECOVERY_UNFOUND, the recovery reservation released, `list_unfound` lists it) and
+/// `mark_unfound_lost delete` converges, instead of the primary retrying the same unservable version every 3 s forever.
+#[test]
+fn an_unservable_object_version_becomes_unfound_and_is_markable() {
+    let (mut s, pg, [a, b, c]) = ec_setup_three(917);
+    put(&mut s, "o", b"first version");
+    let v1 = stored_version(&s, a, "o");
+    // b is down for the second write: its log entry leaves the object missing at the new version
+    s.kill(b);
+    s.run_for(300 * MS);
+    put(&mut s, "o", b"second version, a different one");
+    let v2 = stored_version(&s, a, "o");
+    assert!(v2 > v1, "the second write is a newer version");
+    // a and c fall back to v1 behind the PG's back; nobody holds v2 any more
+    set_stored_version(&mut s, a, "o", v1);
+    set_stored_version(&mut s, c, "o", v1);
+    s.restart(b);
+    assert_eq!(s.primary_of(pg), a, "{}", s.dump());
+    let lead = s.lead_spg(POOL, 0);
+    let unfound = |s: &Sim| {
+        s.pg(a, lead)
+            .is_some_and(|p| p.state_bits() & pgwire::state::RECOVERY_UNFOUND != 0)
+    };
+    assert!(
+        settle(&mut s, 60 * SEC, unfound),
+        "the unservable object never became unfound\n{}",
+        diag(&s, pg)
+    );
+    let p = s.pg(a, lead).unwrap();
+    let uf = p.unfound();
+    assert_eq!(uf.len(), 1, "{}", p.state_string());
+    assert_eq!(uf[0].oid, hobj(POOL, "o"));
+    assert_eq!(uf[0].need, v2, "the version no shard can serve");
+    // the earlier probe left only the third shard as a possible holder; k = 2 cannot decode from one
+    // (spec ec-unfound-lost.md 1.5: an EC unfound object may have a non-empty location list)
+    assert!(
+        uf[0].locations.len() < 2,
+        "not enough shards to decode: {:?}",
+        uf[0].locations
+    );
+    assert!(
+        p.counters()
+            .errors
+            .get("ec recovery failed")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "the failed attempts are counted: {:?}",
+        p.counters().errors
+    );
+    assert_eq!(
+        p.list_unfound(None, 256).num_unfound,
+        1,
+        "{}",
+        p.state_string()
+    );
+    assert_eq!(
+        s.nodes[&a].set.rec_held(),
+        0,
+        "the recovery reservation is released while the object is unfound"
+    );
+    // giving the object up converges: the delete entries commit on every shard, recovery removes the pieces
+    let LostReply::Later(tid) = mark_submit(&mut s, a, LostMode::Delete) else {
+        panic!("marking submitted");
+    };
+    assert_eq!(
+        mark_answer(&mut s, a, tid),
+        Ok("pg has 1 objects unfound and apparently lost marking".into())
+    );
+    let lead = s.lead_spg(POOL, 0);
+    assert!(
+        settle(&mut s, 20 * SEC, |s| s.pg(a, lead).is_some_and(|p| {
+            p.missing().is_empty() && p.state_bits() & pgwire::state::RECOVERY_UNFOUND == 0
+        })),
+        "the lost deletes were never recovered\n{}",
+        diag(&s, pg)
+    );
+    for osd in [a, b, c] {
+        assert!(!has_piece(&s, osd, "o"), "osd.{osd}: piece removed");
+    }
+    assert_eq!(read_ec(&mut s, "o", 6), Err(2), "reads answer ENOENT");
+    assert!(
+        settle(&mut s, 60 * SEC, |s| s.pool_clean(POOL)),
+        "not clean after the marking\n{}",
+        diag(&s, pg)
+    );
 }

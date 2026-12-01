@@ -9,7 +9,7 @@
 //! hop of the mesh disappears). adr 0053.
 use osd::Listener;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// The four OSD listeners in `Binds` order.
@@ -111,6 +111,44 @@ fn bind(fd: RawFd, a: &SocketAddr) -> io::Result<()> {
     }
 }
 
+/// The address `fd` is bound to (`getsockname`): for a listener bound to port 0, the port the kernel assigned.
+pub fn local_addr(fd: &OwnedFd) -> io::Result<SocketAddr> {
+    // SAFETY: all-zero sockaddr_storage is valid; the kernel fills it below.
+    let mut s: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: s and len are valid for getsockname(2) and fd is open.
+    if unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut s).cast(), &raw mut len) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match s.ss_family as libc::c_int {
+        libc::AF_INET => {
+            // SAFETY: family AF_INET, so the storage holds a sockaddr_in.
+            let p = (&raw const s).cast::<libc::sockaddr_in>();
+            let (addr, port) = unsafe { ((*p).sin_addr.s_addr, (*p).sin_port) };
+            Ok(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(addr.to_ne_bytes())),
+                u16::from_be(port),
+            ))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: family AF_INET6, so the storage holds a sockaddr_in6.
+            let p = (&raw const s).cast::<libc::sockaddr_in6>();
+            let (addr, port, scope) =
+                unsafe { ((*p).sin6_addr.s6_addr, (*p).sin6_port, (*p).sin6_scope_id) };
+            Ok(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(addr),
+                u16::from_be(port),
+                0,
+                scope,
+            )))
+        }
+        f => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("getsockname: sockaddr family {f}"),
+        )),
+    }
+}
+
 /// Fail early (and clearly) if somebody else listens on `a`: `SO_REUSEPORT` would let a second daemon of the same user
 /// silently join our port group (classic `ceph-osd` after a failed stop, a duplicate unit, ...).
 fn probe_free(a: &SocketAddr) -> io::Result<()> {
@@ -194,7 +232,8 @@ pub struct ListenOpts {
     /// Cluster listener: the core = TCP source port % cores (peers of this tier dial from a port that selects their
     /// owner core here, see [`pick_src_port`]); replaces [`Steer::Cpu`] on that listener. No effect with one core.
     pub port_steer: bool,
-    /// `SO_SNDBUF`/`SO_RCVBUF` bytes on the listeners (inherited by accepted sockets; 0 = kernel autotuning).
+    /// `SO_SNDBUF`/`SO_RCVBUF` bytes on the listeners (inherited by accepted sockets; 0 = kernel autotuning; the OSD
+    /// takes it from `ms_tcp_rcvbuf`).
     pub sockbuf: u32,
 }
 
@@ -209,10 +248,19 @@ pub fn bind_all_with(
     bind_listeners(&binds.0, cores, steer, backlog, opts, Some(1))
 }
 
+/// Port claims of this process's listeners, held until exit.
+static CLAIMS: std::sync::Mutex<Vec<osd::portsel::PortClaim>> = std::sync::Mutex::new(Vec::new());
+
 /// Bind any service's fixed listener set: `result[core][listener]` = the fds of that listener's entries (one per
 /// address family). `port_steered` identifies its peer listener when `opts.port_steer` is enabled; `None` leaves peer
 /// steering off. Index zero is the public listener for accept placement. Socket order and all tuning are identical to
 /// [`bind_all_with`] for the four OSD listeners.
+///
+/// Every non-zero address and port is claimed first (`osd::portsel::claim`, abstract Unix socket, held until process
+/// exit) and probed: `SO_REUSEPORT` would let a second process that picked the same ports at the same moment join our
+/// groups. A taken claim or port fails with `AddrInUse` before any listener is created. A port-0 entry is never claimed
+/// or probed: the first core's socket takes the kernel's port and the other cores join its group, so the set listens on
+/// one port ([`local_addr`] reports it) without a picked-and-released port to lose in between.
 pub fn bind_listeners<const N: usize>(
     addresses: &[Vec<SocketAddr>; N],
     cores: usize,
@@ -221,15 +269,25 @@ pub fn bind_listeners<const N: usize>(
     opts: &ListenOpts,
     port_steered: Option<usize>,
 ) -> io::Result<Vec<[Vec<OwnedFd>; N]>> {
+    // Claim every fixed port first (osd::portsel::claim): the probe alone cannot stop a second daemon started at the
+    // same moment from joining our reuse-port groups. A failed bind drops the claims again.
+    let mut claims = Vec::new();
     for a in addresses.iter().flatten() {
+        if a.port() == 0 {
+            continue;
+        }
+        claims.push(osd::portsel::claim(*a)?);
         probe_free(a)?;
     }
+    // The address each entry is bound to: a port-0 entry keeps the port of the first core's socket.
+    let mut bound: [Vec<SocketAddr>; N] = (*addresses).clone();
     let mut per_core: Vec<[Vec<OwnedFd>; N]> = (0..cores)
         .map(|_| std::array::from_fn(|_| Vec::new()))
         .collect();
-    for (ai, addrs) in addresses.iter().enumerate() {
+    for (ai, entries) in bound.iter_mut().enumerate() {
         for (c, slots) in per_core.iter_mut().enumerate() {
-            for a in addrs {
+            for slot in entries.iter_mut() {
+                let a = *slot;
                 let s = socket(a.ip())?;
                 let fd = s.as_raw_fd();
                 setopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
@@ -244,7 +302,7 @@ pub fn bind_listeners<const N: usize>(
                     // an operator setting the kernel refuses fails the bind: never silently unset
                     set_sockbuf(fd, opts.sockbuf)?;
                 }
-                bind(fd, a)?;
+                bind(fd, &a)?;
                 // SAFETY: listen(2) on our own socket.
                 if unsafe { libc::listen(fd, backlog) } < 0 {
                     return Err(io::Error::last_os_error());
@@ -258,10 +316,19 @@ pub fn bind_listeners<const N: usize>(
                         attach_cpu_filter(fd, cpus)?;
                     }
                 }
+                if a.port() == 0 {
+                    // the kernel's port of this first socket: every later core binds it (the same group)
+                    *slot = local_addr(&s)?;
+                }
                 slots[ai].push(s);
             }
         }
     }
+    // the claims live as long as the process (listeners are never rebound on a port of a running daemon)
+    CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .append(&mut claims);
     Ok(per_core)
 }
 

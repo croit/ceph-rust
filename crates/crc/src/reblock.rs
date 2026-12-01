@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Seed-0 block checksums on a shifted grid, retaining verified source blocks.
@@ -83,23 +83,28 @@ fn unshift(mut value: u32, mut bytes: usize) -> u32 {
     }
     value
 }
+
+/// Images of the 32 input bits under a `bytes`-byte shift (forward) or its inverse.
+fn shift_basis(bytes: usize, inverse: bool) -> [u32; 32] {
+    // Polynomial shifts commute with the inverse bit step. Evaluate one
+    // column, then derive the remaining basis columns with one step each.
+    let mut column = if inverse {
+        unshift(1, bytes)
+    } else {
+        crc32c_shift(1, bytes as u64)
+    };
+    std::array::from_fn(|_| {
+        let value = column;
+        column = inverse_bit(column);
+        value
+    })
+}
+
 // Prepare the linear operation once per READ. Applying inverse powers for
 // every block is expensive for dense shift lengths (e.g. 2047 bytes).
 struct ShiftMap([[u32; 256]; 4]);
 impl ShiftMap {
-    fn new(bytes: usize, inverse: bool) -> Self {
-        // Polynomial shifts commute with the inverse bit step. Evaluate one
-        // column, then derive the remaining basis columns with one step each.
-        let mut column = if inverse {
-            unshift(1, bytes)
-        } else {
-            crc32c_shift(1, bytes as u64)
-        };
-        let basis: [u32; 32] = std::array::from_fn(|_| {
-            let value = column;
-            column = inverse_bit(column);
-            value
-        });
+    fn from_basis(basis: [u32; 32]) -> Self {
         let tables = std::array::from_fn(|byte| {
             let mut table = [0; 256];
             for value in 1usize..256 {
@@ -116,6 +121,31 @@ impl ShiftMap {
             ^ self.0[1][bytes[1] as usize]
             ^ self.0[2][bytes[2] as usize]
             ^ self.0[3][bytes[3] as usize]
+    }
+}
+
+/// Direct 32-column basis for fewer than this many transformed values per call, a byte table above.
+///
+/// Measured on an x86 test runner (`direct_vs_table_shift_measurement`, 2047-byte shift, setup included):
+/// 0.25us vs 1.53us at n=1, 1.19us vs 1.55us at n=64, 2.12us vs 1.65us at n=128; crossover ~96.
+const DIRECT_SHIFT_MAX_VALUES: usize = 96;
+
+/// A prepared shift: 32 basis columns, plus a byte table once a call transforms enough values.
+struct Shift {
+    basis: [u32; 32],
+    table: Option<ShiftMap>,
+}
+impl Shift {
+    fn new(bytes: usize, inverse: bool, values: usize) -> Self {
+        let basis = shift_basis(bytes, inverse);
+        let table = (values >= DIRECT_SHIFT_MAX_VALUES).then(|| ShiftMap::from_basis(basis));
+        Self { basis, table }
+    }
+    fn apply(&self, value: u32) -> u32 {
+        match &self.table {
+            Some(table) => table.apply(value),
+            None => apply(&self.basis, value),
+        }
     }
 }
 
@@ -196,13 +226,13 @@ pub fn crc32c_reblock<'a>(
             &mut result.hashed_bytes,
         )
     };
-    let mut prepared: Option<ShiftMap> = None;
+    let mut prepared: Option<Shift> = None;
     let mut transform = |value| {
         if value == 0 {
             return 0;
         } // A linear map preserves zero, including sparse blocks.
         prepared
-            .get_or_insert_with(|| ShiftMap::new(if prefix { offset } else { q }, !prefix))
+            .get_or_insert_with(|| Shift::new(if prefix { offset } else { q }, !prefix, full))
             .apply(value)
     };
     for _ in 0..full {
@@ -267,13 +297,134 @@ mod tests {
     #[test]
     fn prepared_maps_match_every_short_shift_and_basis() {
         for bytes in 0..=BLK / 2 {
-            let forward = ShiftMap::new(bytes, false);
-            let inverse = ShiftMap::new(bytes, true);
+            let forward = ShiftMap::from_basis(shift_basis(bytes, false));
+            let inverse = ShiftMap::from_basis(shift_basis(bytes, true));
             for bit in 0..32 {
                 let seed = 1u32 << bit;
                 assert_eq!(forward.apply(seed), crc32c_shift(seed, bytes as u64));
                 assert_eq!(inverse.apply(seed), unshift(seed, bytes));
             }
+        }
+    }
+
+    /// Deterministic xorshift64 for test seeds and lengths.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn direct_and_table_shifts_match_every_short_shift_and_basis() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for bytes in 0..=BLK / 2 {
+            for inverse in [false, true] {
+                let basis = shift_basis(bytes, inverse);
+                let direct = Shift { basis, table: None };
+                let table = Shift {
+                    basis,
+                    table: Some(ShiftMap::from_basis(basis)),
+                };
+                let mut seeds: Vec<u32> = (0..32).map(|bit| 1u32 << bit).collect();
+                seeds.extend((0..4).map(|_| xorshift(&mut state) as u32));
+                for seed in seeds {
+                    let want = if inverse {
+                        unshift(seed, bytes)
+                    } else {
+                        crc32c_shift(seed, bytes as u64)
+                    };
+                    assert_eq!(direct.apply(seed), want, "basis {bytes} {inverse} {seed:x}");
+                    assert_eq!(table.apply(seed), want, "table {bytes} {inverse} {seed:x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reblock_matches_reference_across_the_direct_table_crossover() {
+        let counts = [
+            1,
+            DIRECT_SHIFT_MAX_VALUES - 1,
+            DIRECT_SHIFT_MAX_VALUES,
+            DIRECT_SHIFT_MAX_VALUES + 1,
+        ];
+        let longest = *counts.iter().max().unwrap() * BLK + BLK;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let data: Vec<u8> = (0..(4095 + longest).div_ceil(BLK) * BLK)
+            .map(|_| xorshift(&mut state) as u8)
+            .collect();
+        for offset in [100, 2048, 2049, 4095] {
+            for &full in &counts {
+                for tail in [0, 300] {
+                    let length = full * BLK + tail;
+                    let end = offset + length;
+                    let blocks = data[..end.div_ceil(BLK) * BLK]
+                        .as_chunks::<BLK>()
+                        .0
+                        .iter()
+                        .map(|block| VerifiedBlock::Data(block.as_slice(), crc32c(0, block)));
+                    let result = crc32c_reblock(blocks, offset, length).unwrap();
+                    let expected: Vec<_> = data[offset..end]
+                        .chunks(BLK)
+                        .map(|block| crc32c(0, block))
+                        .collect();
+                    assert_eq!(
+                        result.crcs, expected,
+                        "offset {offset} full {full} tail {tail}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Cost of one call (setup plus applying the shift to `n` values) per path, at n across the crossover.
+    #[test]
+    #[ignore = "T4: timing harness; run with --release --nocapture"]
+    fn direct_vs_table_shift_measurement() {
+        use std::{hint::black_box, time::Instant};
+        const BYTES: usize = 2047;
+        const REPS: usize = 9;
+        const ITERS: u64 = 1000;
+
+        #[inline(never)]
+        fn direct(values: &[u32]) -> u32 {
+            let basis = shift_basis(BYTES, false);
+            values.iter().fold(0, |acc, &v| acc ^ apply(&basis, v))
+        }
+        #[inline(never)]
+        fn table(values: &[u32]) -> u32 {
+            let map = ShiftMap::from_basis(shift_basis(BYTES, false));
+            values.iter().fold(0, |acc, &v| acc ^ map.apply(v))
+        }
+
+        let values: Vec<u32> = (0..2049u32)
+            .map(|i| (i.wrapping_mul(0x9E37_79B9) | 0x0101_0101) ^ 0x5A5A_0000)
+            .collect();
+        println!("shift {BYTES} bytes, median of {REPS} reps of {ITERS} calls");
+        for n in [
+            1usize, 2, 4, 8, 16, 32, 64, 80, 96, 112, 128, 256, 512, 1024, 2048,
+        ] {
+            let mut line = format!("n={n:3}");
+            for (path, f) in [
+                ("direct", direct as fn(&[u32]) -> u32),
+                ("table", table as fn(&[u32]) -> u32),
+            ] {
+                let mut samples = Vec::with_capacity(REPS);
+                for _ in 0..REPS {
+                    let mut at = 0;
+                    let begin = Instant::now();
+                    for _ in 0..ITERS {
+                        // Alternate the slice start so no call sees the same argument twice.
+                        at ^= 1;
+                        black_box(f(black_box(&values[at..at + n])));
+                    }
+                    samples.push(begin.elapsed().as_nanos() as f64 / ITERS as f64);
+                }
+                samples.sort_by(f64::total_cmp);
+                line += &format!(" {path:>6} {:8.1} ns/call", samples[REPS / 2]);
+            }
+            println!("{line}");
         }
     }
 
@@ -344,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "targeted optimized CRC-grid measurement; run with --release --nocapture"]
+    #[ignore = "T4: targeted optimized CRC-grid measurement; run with --release --nocapture"]
     fn shifted_grid_cpu_measurement() {
         use std::{hint::black_box, time::Instant};
         let source = std::env::var("FLASHSTORE_GIT").expect("committed measurement source");

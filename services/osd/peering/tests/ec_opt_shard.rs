@@ -119,6 +119,8 @@ impl H {
             tid: 100,
             shard: me_shard as i8,
         };
+        // an EC shard read outside a refusable run would wait for the device in the daemon (adr 0756 step 8)
+        h.store.nb_strict.set(true);
         let a = h.set.handle_map(h.now, opt_map(5, me_shard), &h.store);
         h.run(a);
         h
@@ -248,12 +250,12 @@ impl H {
                 tid,
                 reqid: Default::default(),
                 soid: entries.first().map(|e| e.soid.clone()).unwrap_or_default(),
-                stats: Default::default(),
+                stats: default_stats(),
                 txn_middle: Bytes::new(),
                 txn_data: Bytes::from(txn),
                 at_version: at,
                 trim_to,
-                log_entries: entries,
+                logbl: denc::to_vec(&entries[..]).expect("entries").into(),
                 temp_added: Default::default(),
                 temp_removed: Default::default(),
                 updated_hit_set_history: None,
@@ -459,6 +461,102 @@ fn np_sparse_log_and_clamps() {
     assert_eq!(h.pg().log().log.can_rollback_to, ev(4));
     let p = h.store.load_pg(h.spg()).unwrap();
     assert_eq!((p.log.head, p.log.can_rollback_to), (ev(4), ev(4)));
+}
+
+/// A skipped NP generation can be 0'0. It is an actual shard copy, not a blank pull response: accept every
+/// chunk and ACK it, retaining its zero generation in object_info. PC shards still reject zero-version pushes.
+#[test]
+fn np_backfill_accepts_zero_shard_version_with_nonzero_authoritative_version() {
+    use replwire::{MOSDPGPush, ObjectRecoveryInfo, ObjectRecoveryProgress, PushOp, ReplMsg};
+    for shard in [1, 2] {
+        let mut h = H::new(shard, true);
+        h.activate_log(h.prim_info(Eversion::default()), PgLog::default());
+        h.take();
+        let o = obj("zero-shard-version");
+        let ri = ObjectRecoveryInfo {
+            soid: o.clone(),
+            version: ev(9),
+            size: 20480,
+            ..Default::default()
+        };
+        let halfway = ObjectRecoveryProgress {
+            first: false,
+            data_recovered_to: 8192,
+            omap_complete: true,
+            ..Default::default()
+        };
+        for part in 0..2 {
+            let op = PushOp {
+                soid: o.clone(),
+                version: Eversion::default(),
+                data: vec![0x5a; 4096].into(),
+                data_included: [(part * 4096, 4096)].into_iter().collect(),
+                attrset: if part == 0 {
+                    [(b"_".to_vec(), oi(&o, Eversion::default(), ri.size))]
+                        .into_iter()
+                        .collect()
+                } else {
+                    Default::default()
+                },
+                recovery_info: ri.clone(),
+                before_progress: if part == 0 {
+                    ObjectRecoveryProgress::default()
+                } else {
+                    halfway.clone()
+                },
+                after_progress: if part == 0 {
+                    halfway.clone()
+                } else {
+                    ObjectRecoveryProgress {
+                        first: false,
+                        data_complete: true,
+                        data_recovered_to: ri.size,
+                        omap_complete: true,
+                        ..Default::default()
+                    }
+                },
+                ..Default::default()
+            };
+            h.msg(Body::Repl(ReplMsg::Push(MOSDPGPush {
+                pgid: h.spg(),
+                map_epoch: 5,
+                min_epoch: 5,
+                from: PgShard {
+                    osd: PRIM,
+                    shard: ShardId(0),
+                },
+                pushes: vec![op],
+                ..Default::default()
+            })));
+            let replies: Vec<_> = h
+                .take()
+                .into_iter()
+                .filter_map(|s| match s.body {
+                    Body::Repl(ReplMsg::PushReply(m)) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            if shard == 1 {
+                assert_eq!(replies.len(), 1, "every installed NP chunk is acknowledged");
+                assert_eq!(replies[0].replies[0].soid, o);
+            } else {
+                assert!(
+                    replies.is_empty(),
+                    "a PC zero generation remains a blank push"
+                );
+            }
+        }
+        let objs = h.store.objects(h.spg());
+        if shard == 1 {
+            assert_eq!(objs[&o].data, vec![0x5a; 8192]);
+            assert_eq!(
+                h.store.object_version(h.spg(), &o).unwrap(),
+                Eversion::default()
+            );
+        } else {
+            assert!(!objs.contains_key(&o));
+        }
+    }
 }
 
 /// S1a, primary-capable parity shard: partial writes that skipped shard 1 roll forward here and maintain pwlc for
@@ -1374,12 +1472,12 @@ fn map_waiting_sub_read_sees_the_sub_write_released_with_it() {
             tid: 500,
             reqid: Default::default(),
             soid: o.clone(),
-            stats: Default::default(),
+            stats: default_stats(),
             txn_middle: Bytes::new(),
             txn_data: Bytes::from(t),
             at_version: Eversion::new(6, 2),
             trim_to: Eversion::default(),
-            log_entries: vec![e2],
+            logbl: denc::to_vec(&vec![e2]).expect("entries").into(),
             temp_added: Default::default(),
             temp_removed: Default::default(),
             updated_hit_set_history: None,
@@ -1484,4 +1582,134 @@ fn np_elected_by_stale_pg_temp_requests_the_up_set() {
     );
     assert_eq!(temps, vec![up], "{acts:?}");
     assert!(set.pg(spg).unwrap().refusal().is_some());
+}
+
+/// Sub-read of shard block 0 of `o` from the primary.
+fn sub_read(h: &H, o: &Hobject, tid: u64) -> Body {
+    let mut op = ECSubRead {
+        from: PgShard {
+            osd: PRIM,
+            shard: ShardId(0),
+        },
+        tid,
+        ..Default::default()
+    };
+    op.to_read.insert(o.clone(), vec![(0, 4096, 0)]);
+    op.subchunks.insert(o.clone(), vec![(0, 1)]);
+    Body::Ec(
+        MOSDECSubOpRead {
+            pgid: h.spg(),
+            map_epoch: 5,
+            op,
+            min_epoch: 5,
+            trace: [0; 3],
+            cost: 4096,
+        }
+        .into(),
+    )
+}
+
+/// `o` written with `A` at v1, then a cold sub-read of it (its shard read is refused inside its run: adr 0756 step 8,
+/// form R) and an overwrite with `B` at v2 behind it: both held, the read heads the queue with one residency lease.
+fn cold_read_then_write(h: &mut H, o: &Hobject) {
+    h.activate_log(h.prim_info(Eversion::default()), PgLog::default());
+    h.take();
+    let e1 = entry(
+        o,
+        ev(1),
+        Eversion::default(),
+        &ALL,
+        md(|b| {
+            b.create();
+        }),
+    );
+    let t = h.write_txn(o, ev(1), 0, &A, None);
+    h.write(vec![e1], t, Eversion::default(), Eversion::default(), false);
+    h.take();
+    h.store.ec_waits.set(1);
+    let read = sub_read(h, o, 77);
+    h.msg(read);
+    assert!(h.take().is_empty(), "the cold read is held, not answered");
+    let e2 = entry(
+        o,
+        ev(2),
+        ev(1),
+        &ALL,
+        md(|b| {
+            b.rollback_extents_v3(2, &[(0, 4096)], 4096, &[[0, 0]]);
+        }),
+    );
+    let t = h.write_txn(o, ev(2), 0, &B, Some(2));
+    h.write(vec![e2], t, ev(1), Eversion::default(), false);
+    assert!(h.take().is_empty(), "the write queues behind the held read");
+    assert_eq!(h.pg().repops_held(), 2);
+    assert_eq!(h.store.leases.borrow().len(), 1, "the head's lease");
+    assert_eq!(
+        h.store.ec_waits.get(),
+        0,
+        "the read ran once and was refused"
+    );
+}
+
+/// Plan row 8 of adr 0756: a cold EC sub-read is held, never served by a blocking shard read in the PG handler; the
+/// store wake replays the queue in order: the read answers the bytes from before the write queued behind it, then the
+/// write applies and the lease is gone.
+#[test]
+fn cold_sub_read_is_held_then_answered_before_the_write_behind_it() {
+    let mut h = H::new(1, true);
+    let o = obj("cold");
+    cold_read_then_write(&mut h, &o);
+    let a = h.set.retry_repops(h.now, &h.store);
+    h.run(a);
+    let order: Vec<_> = h
+        .take()
+        .into_iter()
+        .filter_map(|s| match s.body {
+            Body::Ec(EcMsg::ReadReply(rr)) => Some(("read", rr.op.buffers_read[&o][0].1.to_vec())),
+            Body::Ec(EcMsg::WriteReply(_)) => Some(("write", vec![])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order.len(), 2, "both answered by the replay: {order:?}");
+    assert_eq!(
+        order[0],
+        ("read", A.to_vec()),
+        "the read first, before the write behind it"
+    );
+    assert_eq!(order[1].0, "write");
+    assert_eq!(h.pg().repops_held(), 0);
+    assert_eq!(h.pg().info().last_update, ev(2));
+    assert!(h.store.leases.borrow().is_empty(), "lease released");
+}
+
+/// A new interval ends the wait of a held cold sub-read: the queue and its lease go, nothing of the old interval is
+/// answered or applied once the store wakes.
+#[test]
+fn interval_change_ends_a_held_cold_sub_read() {
+    let mut h = H::new(1, true);
+    let o = obj("cold-iv");
+    cold_read_then_write(&mut h, &o);
+    let a = h.set.handle_map(h.now, opt_map(6, 1), &h.store);
+    h.run(a);
+    assert_eq!(
+        h.pg().repops_held(),
+        0,
+        "the new interval dropped the queue"
+    );
+    assert!(h.store.leases.borrow().is_empty(), "lease released");
+    for _ in 0..3 {
+        h.now += 1000;
+        let a = h.set.retry_repops(h.now, &h.store);
+        h.run(a);
+        let a = h.set.tick(h.now, &h.store);
+        h.run(a);
+    }
+    assert!(
+        !h.take().iter().any(|s| matches!(
+            s.body,
+            Body::Ec(EcMsg::WriteReply(_)) | Body::Ec(EcMsg::ReadReply(_))
+        )),
+        "nothing of the old interval is answered"
+    );
+    assert_eq!(h.pg().info().last_update, ev(1), "nothing of it applied");
 }

@@ -70,6 +70,27 @@ fn marked(sb: &Superblock) -> Result<Option<&'static Step>, StoreError> {
     })
 }
 
+/// Name of the omap engine of a store with the format bits `features`; `lsm` = the native LSM runs ([`engine_on`]).
+fn engine_name(features: u64, lsm: bool) -> &'static str {
+    use crate::layout::{FEAT_OMAP_ROCKSDB, FEAT_OMAP_SPLINTERDB};
+    if features & FEAT_OMAP_ROCKSDB != 0 {
+        "rocksdb"
+    } else if features & FEAT_OMAP_SPLINTERDB != 0 {
+        "splinterdb"
+    } else if lsm {
+        "lsm"
+    } else {
+        "btree"
+    }
+}
+
+/// Name of the omap engine `sb` mounts with, from its persistent format bits (the engine is mkfs-time identity, adr
+/// 0610): `"btree"` (tree omap), `"lsm"` (native LSM, S7 conversion in progress counts as LSM), `"rocksdb"` or
+/// `"splinterdb"`.
+pub fn omap_engine(sb: &Superblock) -> &'static str {
+    engine_name(sb.features, engine_on(sb))
+}
+
 /// The omap LSM engine runs on this store: it has the format bit, or S7 is converting it.
 pub fn engine_on(sb: &Superblock) -> bool {
     sb.features & FEAT_OMAP_LSM != 0
@@ -222,7 +243,8 @@ fn s7_need(bytes: u64) -> u64 {
 
 /// Run the steps that bring the store to the bits of this build ([`FEATURES_REQUIRED`], plus the opt-ins of `opts`),
 /// resuming an interrupted one. The OSD must be stopped; `open` gives one queue handle per call. Idempotent: an
-/// up-to-date store gets no write.
+/// up-to-date store gets no write. An offline form: `run` holds the [`Mounting`](crate::Mounting) token and passes it to
+/// the steps that block (adr 0756 Decision 8).
 pub fn run<D: BlockDev, C: Clock>(
     mut open: impl FnMut() -> Result<D, String>,
     mut clk: C,
@@ -230,9 +252,19 @@ pub fn run<D: BlockDev, C: Clock>(
     opts: Opts,
     ev: &mut dyn FnMut(&Event),
 ) -> Result<Report, UpgradeError> {
+    let mount = crate::Mounting::new();
     let want = FEATURES_REQUIRED | if opts.omap_lsm { FEAT_OMAP_LSM } else { 0 };
     let (sb, _) = read_super(&mut open().map_err(UpgradeError::Open)?, &mut clk)?;
     let steps = plan(&sb, want)?;
+    // the tree omap conversion (S7) reads tree omap only: the spilled entries of a pile store (adr 0815) would be lost
+    if sb.features & crate::layout::FEAT_OMAP_PILE != 0
+        && steps.iter().any(|s| s.adds & FEAT_OMAP_LSM != 0)
+    {
+        return Err(StoreError::Invalid(
+            "omap pile store (adr 0815): the omap LSM conversion does not read pile runs; re-mkfs instead",
+        )
+        .into());
+    }
     // A partial registry must not report an unservable store as up to date, or
     // make an optional conversion irreversible while mandatory migrations are
     // unavailable. Check the planned result before any mount or write, also
@@ -256,7 +288,7 @@ pub fn run<D: BlockDev, C: Clock>(
     if !opts.dry_run {
         for s in &steps {
             clk = match s.id {
-                7 => s7(&mut open, clk, &cfg, ev)?,
+                7 => s7(&mount, &mut open, clk, &cfg, ev)?,
                 _ => unreachable!("registry step without a driver"),
             };
         }
@@ -302,6 +334,7 @@ fn mount<D: BlockDev, C: Clock>(
 /// S7 (adr 0611): replay + checkpoint under the tree format and the space check, the mark, the per-shard conversion
 /// (resumable, [`crate::obj::ShardStore`] `upgrade_omap_convert`), then the bit.
 fn s7<D: BlockDev, C: Clock>(
+    mnt: &crate::Mounting,
     open: &mut impl FnMut() -> Result<D, String>,
     mut clk: C,
     cfg: &StoreCfg,
@@ -312,8 +345,14 @@ fn s7<D: BlockDev, C: Clock>(
     if sb.features & FEAT_UPGRADING == 0 {
         let mut store = mount(open, clk, cfg)?;
         let mut short = None;
-        for s in &mut store.shards {
-            let (entries, bytes) = s.upgrade_omap_survey(&mut store.clk)?;
+        for i in 0..store.shards.len() {
+            let (s, mut clk) = crate::obj::CoreClk::split(
+                &mut store.shards,
+                &mut store.clk,
+                &mut store.next_sweep,
+                i,
+            );
+            let (entries, bytes) = s.upgrade_omap_survey(&mut clk)?;
             let avail = crate::obj::upgrade_avail_blocks(s) * BLK as u64;
             ev(&Event::Survey {
                 shard: s.idx,
@@ -330,23 +369,26 @@ fn s7<D: BlockDev, C: Clock>(
                 });
             }
         }
-        store.checkpoint()?;
+        store.checkpoint(mnt)?;
         clk = store.into_clock();
         if let Some(e) = short {
             return Err(e);
         }
+        // the conversion flushes write format 4 runs (adr 0782): the bit is durable with the mark, before the first one
         set_super(open, &mut clk, |sb| {
-            sb.features |= FEAT_UPGRADING;
+            sb.features |= FEAT_UPGRADING | crate::layout::FEAT_OLSM_SKETCH;
             sb.upgrading = S7_OMAP_LSM.id;
         })?;
         ev(&Event::Mark { step: st });
     }
     let mut store = mount(open, clk, cfg)?;
-    for s in &mut store.shards {
+    for i in 0..store.shards.len() {
+        let (s, mut clk) =
+            crate::obj::CoreClk::split(&mut store.shards, &mut store.clk, &mut store.next_sweep, i);
         let shard = s.idx;
-        let (entries_total, bytes_total) = s.upgrade_omap_survey(&mut store.clk)?;
+        let (entries_total, bytes_total) = s.upgrade_omap_survey(&mut clk)?;
         let (mut entries, mut bytes) = (0, 0);
-        s.upgrade_omap_convert(&mut store.clk, |n, b| {
+        s.upgrade_omap_convert(&mut clk, |n, b| {
             entries += n;
             bytes += b;
             ev(&Event::Progress {
@@ -360,12 +402,33 @@ fn s7<D: BlockDev, C: Clock>(
         })?;
         ev(&Event::ShardDone { step: st, shard });
     }
-    store.checkpoint()?;
+    store.checkpoint(mnt)?;
     clk = store.into_clock();
     set_super(open, &mut clk, |sb| {
-        sb.features = (sb.features | FEAT_OMAP_LSM) & !FEAT_UPGRADING;
+        // the converted runs carry the format 4 meta extent (adr 0782)
+        sb.features =
+            (sb.features | FEAT_OMAP_LSM | crate::layout::FEAT_OLSM_SKETCH) & !FEAT_UPGRADING;
         sb.upgrading = 0;
     })?;
     ev(&Event::Done { step: st });
     Ok(clk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine name of a mounted store comes from its format bits, not from any configuration text.
+    #[test]
+    fn omap_engine_names_the_mounted_engine() {
+        use crate::layout::{FEAT_OMAP_ROCKSDB, FEAT_OMAP_SPLINTERDB};
+        assert_eq!(engine_name(0, false), "btree");
+        assert_eq!(engine_name(FEAT_OMAP_LSM, true), "lsm");
+        // the native LSM bit next to RocksDB's stays RocksDB's identity
+        assert_eq!(
+            engine_name(FEAT_OMAP_LSM | FEAT_OMAP_ROCKSDB, true),
+            "rocksdb"
+        );
+        assert_eq!(engine_name(FEAT_OMAP_SPLINTERDB, false), "splinterdb");
+    }
 }

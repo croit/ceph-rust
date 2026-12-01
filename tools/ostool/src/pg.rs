@@ -6,7 +6,7 @@
 //! PG level commands: list-pgs, info, log, export, remove, mark-complete, reset-last-complete, trim-pg-log(-dups).
 use crate::fmt::{self, SectionWriter};
 use crate::json::{log_json, missing_json};
-use crate::{Ctx, EXIT_DEGRADED, R, fail, fail_code, pg_colls, walk};
+use crate::{Ctx, EXIT_DEGRADED, R, fail, fail_code, pg_colls, pg_colls_in, walk};
 use denc::types::{CollT, Eversion, Ghobject, Hobject, SpgT};
 use osd::meta::{MapKind, MetaStore};
 use peering::{PersistedPg, StoreOp, StoreTxn};
@@ -50,7 +50,11 @@ pub(crate) fn pg_one<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>) -> R<SpgT> {
         return fail("Must provide pgid");
     };
     let want = crate::json::spg_of(p)?;
-    let all = pg_colls(c)?;
+    // `--store-shard` names the copy: enumerate that shard only, so an EC instance two shards hold is not "ambiguous"
+    let all = match c.o.store_shard {
+        Some(sh) => pg_colls_in(c, sh)?,
+        None => pg_colls(c)?,
+    };
     if all.contains(&want) {
         return Ok(want);
     }
@@ -398,7 +402,8 @@ fn remove_pg<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, spg: SpgT) -> R {
     if c.o.dry_run {
         return Ok(());
     }
-    c.ad.remove_pg(spg)?;
+    c.ad.remove_pg_async(spg, false)?;
+    c.ad.finish_removals()?;
     crate::checkpoint(c)?;
     writeln!(c.out, "Remove successful")?;
     Ok(())
@@ -409,7 +414,28 @@ pub fn op_remove<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> R {
         return fail("Please use export-remove or you must use --force option");
     }
     let spg = pg_one(c)?;
+    if c.o.store_shard.is_some() {
+        only_copy_guard(c, spg)?;
+    }
     remove_pg(c, spg)
+}
+
+/// Refuse to delete the only copy of an instance among the store's shards: with `--store-shard` the operator names one
+/// copy, and the last one of an instance is never a duplicate (adr 0780). `--force-only-copy` overrides it.
+fn only_copy_guard<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>, spg: SpgT) -> R {
+    if !c.o.force_only_copy {
+        let n = c.ad.with_store(|s| s.nshards()) as u32;
+        for sh in (0..n).filter(|sh| Some(*sh) != c.o.store_shard) {
+            if pg_colls_in(c, sh)?.contains(&spg) {
+                return Ok(());
+            }
+        }
+        return fail(format!(
+            "refused: {spg} is the only copy of this instance in the store (no other store shard holds it); \
+             export it or pass --force-only-copy"
+        ));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ info edits
@@ -418,7 +444,7 @@ fn submit<D: BlockDev, C: Clock>(c: &Ctx<'_, D, C>, spg: SpgT, ops: Vec<StoreOp>
     if c.o.dry_run {
         return Ok(());
     }
-    c.ad.try_submit(spg, &StoreTxn { ops })?;
+    c.ad.try_submit(&store::Mounting::new(), spg, &StoreTxn { ops })?;
     Ok(())
 }
 
@@ -526,6 +552,7 @@ pub fn op_trim_log<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> R {
                 vec![StoreOp::LogTrim {
                     to: last,
                     dups_from,
+                    skipped: None,
                     tail_up: false,
                 }],
             )?;

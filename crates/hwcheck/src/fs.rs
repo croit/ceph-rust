@@ -63,6 +63,27 @@ impl Fs {
             .map(|s| s.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default()
     }
+
+    /// Real path of `rel` below the root with every symlink resolved: an absolute link target is re-rooted at the
+    /// root, so a fake-sysfs tree resolves like the live host. `None` when the path does not exist below the root or
+    /// a link chain leaves it.
+    pub fn realpath(&self, rel: &str) -> Option<String> {
+        let mut cur = normalize(rel)?;
+        for _ in 0..SYMLINK_LIMIT {
+            let Ok(t) = std::fs::read_link(self.p(&cur)) else {
+                return self.p(&cur).exists().then_some(cur);
+            };
+            let t = t.to_string_lossy();
+            cur = if t.starts_with('/') {
+                normalize(t.trim_start_matches('/'))?
+            } else {
+                let dir = cur.rsplit_once('/').map_or("", |(d, _)| d);
+                normalize(&format!("{dir}/{t}"))?
+            };
+        }
+        None
+    }
+
     /// Value of `key=` (or bare `key` -> "") on the kernel command line.
     pub fn cmdline_arg(&self, key: &str) -> Option<String> {
         self.cmdline().iter().find_map(|w| {
@@ -77,6 +98,24 @@ impl Fs {
 
 /// Largest CPU id a Linux kernel can have (`CONFIG_NR_CPUS` maximum): a wider value in a cpulist is malformed input.
 pub const MAX_CPUS: u32 = 8192;
+
+/// Symlink hops a path may take before it is treated as unresolvable (the kernel's `ELOOP` limit).
+const SYMLINK_LIMIT: usize = 40;
+
+/// Collapse `.`, `..` and empty components of a root-relative path; `None` when `..` climbs above the root.
+fn normalize(path: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out.join("/"))
+}
 
 /// `0-3,8,10-11` -> sorted CPU list. Err on a part that is not a list or names a cpu `>= MAX_CPUS` (a conf typo must
 /// not allocate a huge list). Kernel-provided lists (sysfs/procfs) are bounded by the kernel; callers there treat Err
@@ -154,5 +193,35 @@ mod tests {
             parse_cpulist(&format!("0-{}", MAX_CPUS - 1)).unwrap().len(),
             MAX_CPUS as usize
         );
+    }
+
+    /// `/dev/disk/by-id/x -> ../../nvme0n1` and an absolute target must resolve below the fake root, never outside it.
+    #[cfg(unix)]
+    #[test]
+    fn realpath_resolves_links_below_the_root() {
+        use std::os::unix::fs::symlink;
+        let r = std::env::temp_dir().join(format!("hwcheck-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("dev/disk/by-id")).unwrap();
+        std::fs::create_dir_all(r.join("dev/disk/by-path")).unwrap();
+        std::fs::write(r.join("dev/nvme0n1"), "").unwrap();
+        symlink("../../nvme0n1", r.join("dev/disk/by-id/nvme-uuid-x")).unwrap();
+        symlink("/dev/nvme0n1", r.join("dev/disk/by-path/nvme-0")).unwrap();
+        let fs = Fs::new(&r);
+        for p in [
+            "dev/disk/by-id/nvme-uuid-x",
+            "dev/disk/by-path/nvme-0",
+            "dev/nvme0n1",
+        ] {
+            assert_eq!(fs.realpath(p).as_deref(), Some("dev/nvme0n1"), "{p}");
+        }
+        assert_eq!(fs.realpath("dev/missing"), None);
+        symlink("../../../../etc/passwd", r.join("dev/disk/by-id/escape")).unwrap();
+        assert_eq!(
+            fs.realpath("dev/disk/by-id/escape"),
+            None,
+            "a link must never resolve above the root"
+        );
+        let _ = std::fs::remove_dir_all(r);
     }
 }

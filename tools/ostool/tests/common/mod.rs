@@ -99,7 +99,9 @@ pub fn seed_maps(r: &mut Rig, epoch: u32, pools: &[i64]) {
     sb.osd_fsid = Uuid([9; 16]);
     sb.compat_features = messages::types::CompatSet::osd_initial();
     sb.mapc.insert(1, epoch);
-    r.meta.commit_maps(&blobs, &sb).unwrap();
+    r.meta
+        .commit_maps(&store::Mounting::for_tests(), &blobs, &sb)
+        .unwrap();
 }
 
 pub fn spg(pool: u64, seed: u32) -> SpgT {
@@ -156,6 +158,7 @@ pub struct Obj {
 pub fn make_pg(r: &Rig, s: SpgT, nlog: u64) -> Vec<Obj> {
     let ad = &r.ad;
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::CreatePg],
@@ -231,7 +234,8 @@ pub fn make_pg(r: &Rig, s: SpgT, nlog: u64) -> Vec<Obj> {
                 header: o.hdr.clone().into(),
             });
         }
-        ad.with_store(|st| st.commit(&t)).unwrap();
+        ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+            .unwrap();
         entries.push(LogEntry::new(
             LogOp::MODIFY,
             h,
@@ -254,8 +258,10 @@ pub fn make_pg(r: &Rig, s: SpgT, nlog: u64) -> Vec<Obj> {
     let hoi = oi_bytes(&head, Eversion::new(3, 9), 0);
     t.setattr(cid, &hg, b"_", &hoi);
     t.setattr(cid, &hg, b"snapset", &ssb);
-    ad.with_store(|st| st.commit(&t)).unwrap();
+    ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::SnapMap(vec![peering::snaps::MapOp::Set {
@@ -288,6 +294,7 @@ pub fn make_pg(r: &Rig, s: SpgT, nlog: u64) -> Vec<Obj> {
     info.last_epoch_started = 3;
     info.last_user_version = ver;
     ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::PutInfo(Box::new(info)), StoreOp::PutEpoch(5)],
@@ -297,6 +304,7 @@ pub fn make_pg(r: &Rig, s: SpgT, nlog: u64) -> Vec<Obj> {
     // log in chunks (a single big append would not fit a WAL unit for large nlog)
     for ch in entries.chunks(100) {
         ad.try_submit(
+            &store::Mounting::for_tests(),
             s,
             &StoreTxn {
                 ops: vec![StoreOp::LogAppend(ch.to_vec())],

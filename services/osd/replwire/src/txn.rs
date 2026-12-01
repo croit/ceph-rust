@@ -23,7 +23,8 @@ pub const DEFAULT_PAGE: usize = 4096;
 pub use denc::features::{SERVER_TENTACLE, TENTACLE_BIT};
 
 /// Write payloads and omap set-keys runs (their entry bytes) of at least this many bytes are kept out of line in the local
-/// txn skeleton (`encode_v9_split`).
+/// txn skeleton (`encode_v9_split`). Smaller write payloads join it when the store can still write them by reference
+/// ([`shareable_write`]).
 pub const SPLIT_MIN: usize = 64 * 1024;
 
 /// Offset of the first write payload in a v9 blob made by [`Transaction::encode_v9`] / `encode_v9_rope`: the 6-byte
@@ -41,6 +42,20 @@ pub const PLACE_ALIGN: usize = crc::blocks::BLK;
 
 /// Inline-stream length marker of an out-of-line write payload (impossible as a real length).
 const REF_MARK: u32 = u32::MAX;
+
+/// Can write payload `data` (an op writing at object offset `off`) stay out of line in the local skeleton even below
+/// [`SPLIT_MIN`]? Yes when it is whole [`PLACE_ALIGN`] blocks at a [`PLACE_ALIGN`] offset in a [`PLACE_ALIGN`]-aligned
+/// buffer: the store then writes the client's bytes to the device by reference (`PgStoreOps`' `ApplyTxnSplit` ->
+/// `crc::Payload` -> `BlockDev::view_buf`, `nvme::kdev::VIEW_ALIGN`) and every peer message splices them by reference, so
+/// sharing saves the copy into the transaction blob (adr 0061 am. 13). Anything else would be staged by the store anyway
+/// (a partial block, an unaligned buffer) or leave the descriptor pass dearer than the small copy.
+pub fn shareable_write(off: u64, data: &[u8]) -> bool {
+    data.len() >= SPLIT_MIN
+        || (!data.is_empty()
+            && data.len().is_multiple_of(PLACE_ALIGN)
+            && off.is_multiple_of(PLACE_ALIGN as u64)
+            && (data.as_ptr() as usize).is_multiple_of(PLACE_ALIGN))
+}
 
 /// Op record size in `op_bl`.
 pub const OP_SIZE: usize = 72;
@@ -1039,8 +1054,8 @@ impl<'a> Transaction<'a> {
     }
 
     /// Wire v9 as a rope (msgr2 zero-copy): `(inline, runs)` = the [`encode_v9`](Self::encode_v9) blob with every plain
-    /// write payload of at least [`SPLIT_MIN`] bytes that lies inside one of `owners` left out of `inline` and listed as
-    /// `(offset in inline, shared slice of its owner)` (ascending), see `denc::Encoder::into_rope`. Flattened it is
+    /// write payload that [`shareable_write`] admits and that lies inside one of `owners` left out of `inline`, listed
+    /// as `(offset in inline, shared slice of its owner)` (ascending), see `denc::Encoder::into_rope`. Flattened it is
     /// byte-identical to `encode_v9`.
     #[expect(clippy::type_complexity)]
     pub fn encode_v9_rope(
@@ -1071,8 +1086,8 @@ impl<'a> Transaction<'a> {
         Ok((self.encode_v9_split(&ool)?.into(), refs))
     }
 
-    /// Op `oi` as a shared slice of one of `owners`: a plain write payload or an omap set-keys run (its entries) of at
-    /// least [`SPLIT_MIN`] bytes inside one.
+    /// Op `oi` as a shared slice of one of `owners`: a plain write payload that [`shareable_write`] admits, or an omap
+    /// set-keys run (its entries) of at least [`SPLIT_MIN`] bytes, when it lies inside one.
     fn owned_run(&self, oi: usize, owners: &[bytes::Bytes]) -> Option<bytes::Bytes> {
         match &self.ops.get(oi)?.op {
             TxnOp::OmapSetKeys {
@@ -1082,8 +1097,10 @@ impl<'a> Transaction<'a> {
                 let o = owners.iter().find(|o| contains(o, r.entries()))?;
                 Some(o.slice_ref(r.entries()))
             }
-            TxnOp::Write { data, .. }
-                if data.mid.is_empty() && data.tail.is_empty() && data.len() >= SPLIT_MIN =>
+            TxnOp::Write { off, data, .. }
+                if data.mid.is_empty()
+                    && data.tail.is_empty()
+                    && shareable_write(*off, data.head) =>
             {
                 let o = owners.iter().find(|o| contains(o, data.head))?;
                 Some(o.slice_ref(data.head))

@@ -11,6 +11,18 @@ pub use daemon_io::IoCmd;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+/// Accept-time placement of one accepted socket ([`crate::place`]), reported to the driver for its per-core counters
+/// (`dump_net_cores` of croit-flashstore-osd).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// Accepted on this core and kept here.
+    Kept,
+    /// Accepted on this core and handed to another, less loaded core.
+    Away,
+    /// Accepted on another core and adopted here.
+    Adopted,
+}
+
 /// Per-core byte-stream callbacks, statically dispatched by the kernel transport.
 pub trait Driver {
     /// Whether a terminated multishot accept should be rearmed. The default
@@ -124,8 +136,10 @@ pub trait Driver {
     fn source_pull_done(&mut self, _conn: u64, _tid: u64, _result: Result<Bytes, i32>) {}
     /// Pending output of `conn` as ordered shared runs.
     fn poll_output_chunks(&mut self, conn: u64) -> Vec<Bytes>;
-    /// Transfer output into retained transport descriptors. Default preserves
-    /// the existing OSD Vec path; socket facades may drain reusable descriptors.
+    /// Transfer the pending output of `conn` into the transport's send queue `out`. Default: takes the `Vec` of
+    /// [`poll_output_chunks`](Self::poll_output_chunks) and moves it in. A driver on the send hot path overrides it
+    /// with a pull that pushes straight into `out` and allocates nothing per send batch (the OSD does: msgr2 hands its
+    /// runs over without a `Vec`).
     #[inline(always)]
     fn poll_output_into(&mut self, conn: u64, out: &mut std::collections::VecDeque<Bytes>) {
         out.extend(self.poll_output_chunks(conn));
@@ -171,4 +185,11 @@ pub trait Driver {
     fn dial_owner(&self, _conn: u64) -> Option<u32> {
         None
     }
+    /// Accept-time placement ([`crate::place`]) of an accepted socket: kept on the accepting core, handed to another
+    /// core, or adopted from another core. Diagnostics only (`dump_net_cores`); default: not counted.
+    fn net_placed(&mut self, _how: Placed) {}
+    /// A dial that asked for a steered source port (`dial_owner` named an owner): `steered` = the transport's
+    /// `pick_src_port` bound a port of the target core's class, false = the dial falls back to an automatic port.
+    /// Diagnostics only (`dump_net_cores`); default: not counted.
+    fn net_dial_steered(&mut self, _steered: bool) {}
 }

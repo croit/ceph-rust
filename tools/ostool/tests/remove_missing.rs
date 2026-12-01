@@ -51,7 +51,8 @@ fn add_second_clone(r: &Rig) {
     t.touch(cid, &g7);
     t.write(cid, &g7, 0, &data);
     t.setattr(cid, &g7, b"_", &oi);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     // complete SnapSet for both clones (clone_overlap + clone_size, so remove-clone-metadata needs no --force)
     let head = hobj(s, "snapped", SnapId::NOSNAP);
     let mut ss = SnapSet {
@@ -69,8 +70,10 @@ fn add_second_clone(r: &Rig) {
     t.touch(cid, &gh(s, &head));
     let ssb = denc::to_vec(&ss).unwrap();
     t.setattr(cid, &gh(s, &head), b"snapset", &ssb);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     r.ad.try_submit(
+        &store::Mounting::for_tests(),
         s,
         &StoreTxn {
             ops: vec![StoreOp::SnapMap(vec![MapOp::Set {
@@ -106,7 +109,8 @@ fn remove_missing_clone_force_drops_only_its_snapmapper_entry() {
     let mut t = OTxn::new();
     t.sys = true;
     t.remove(cid, &g7);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
     assert!(
         map_all(&r, s).iter().any(|(h, _)| h.snap == SnapId(7)),
         "mapper entry for clone 7 should still be present"
@@ -149,7 +153,8 @@ fn remove_missing_clone_force_drops_only_its_snapmapper_entry() {
         "forward mapper entry for clone 7 survived"
     );
     assert_eq!(
-        r.ad.map_snaps(s, &hobj(s, "snapped", SnapId(4))),
+        r.ad.map_snaps_checked(s, &hobj(s, "snapped", SnapId(4)))
+            .unwrap(),
         Some(vec![4])
     );
     assert_eq!(ss_of(&r).clones, vec![SnapId(4)]);
@@ -168,7 +173,8 @@ fn remove_missing_non_clone_force_still_fails_and_changes_nothing() {
     let mut t = OTxn::new();
     t.sys = true;
     t.remove(cid, &g);
-    r.ad.with_store(|st| st.commit(&t)).unwrap();
+    r.ad.with_store(|st| st.commit(&store::Mounting::for_tests(), &t))
+        .unwrap();
 
     let before = snapshot(&r, s);
     let o = run(&mut r, &["--pgid", "1.0", &small, "remove", "--force"], b"");

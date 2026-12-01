@@ -65,7 +65,7 @@ fn reset_requeues_in_flight_writes_before_the_waiting_read() {
     eng.on_write_done(&mut pg, d[0].0, d[0].1, 0);
     let mut seen = reply_tids(&eng.take_out());
     pg.active = false;
-    eng.reset();
+    eng.reset(released(&pg), |_| {});
     for (t, v) in &d[1..] {
         eng.on_write_done(&mut pg, *t, *v, -11);
     }
@@ -195,7 +195,7 @@ fn replies_per_object_stay_in_order_under_random_events() {
                     pending.clear();
                     pg.active = false;
                     pg.epoch += 1;
-                    eng.reset();
+                    eng.reset(released(&pg), |_| {});
                 }
                 5 => {
                     trace.push("activate".into());

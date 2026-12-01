@@ -32,6 +32,7 @@ fn data_fixture(size: usize) -> (store::dev::SimDisk, Ad, SpgT, Hobject, Vec<u8>
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -45,12 +46,14 @@ fn data_fixture(size: usize) -> (store::dev::SimDisk, Ad, SpgT, Hobject, Vec<u8>
 }
 
 #[test]
-#[ignore = "local scrub scheduling benchmark"]
+#[ignore = "T4: local scrub scheduling benchmark"]
 fn perf_scrub_first_slice() {
     let (disk, ad, pg, _, _) = data_fixture(8 << 20);
     let before = disk.stats();
     let t = std::time::Instant::now();
-    let p = ad.scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20);
+    let p = ad
+        .scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20)
+        .expect("scrub slice");
     println!(
         "first_slice_ns={} submitted_bytes={} completed_objects={} continuation={}",
         t.elapsed().as_nanos(),
@@ -64,7 +67,9 @@ fn perf_scrub_first_slice() {
 fn deep_data_scrub_yields_inside_a_large_object() {
     let (_, ad, pg, h, data) = data_fixture(8 << 20);
     let clock = ad.with_store(|s| s.clk.t);
-    let first = ad.scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20);
+    let first = ad
+        .scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20)
+        .expect("scrub slice");
     assert_eq!(
         ad.with_store(|s| s.clk.t),
         clock,
@@ -79,7 +84,9 @@ fn deep_data_scrub_yields_inside_a_large_object() {
     for _ in 0..10_000 {
         ad.poll_store(&mut done);
         ad.with_store(|s| s.idle());
-        let p = ad.scrub_slice(pg, &h, &Hobject::MAX(), true, 10, 1 << 20);
+        let p = ad
+            .scrub_slice(pg, &h, &Hobject::MAX(), true, 10, 1 << 20)
+            .expect("scrub slice");
         if let Some(o) = p.objects.get(&h) {
             assert_eq!(o.digest, crc::crc32c(0xFFFF_FFFF, &data));
             assert!(!o.read_error);
@@ -103,7 +110,9 @@ fn deep_scrub_stride_sets_the_read_size() {
         let mut done = Vec::new();
         let mut start = Hobject::MIN();
         let digest = (1..10_000).find_map(|n| {
-            let p = ad.scrub_slice(pg, &start, &Hobject::MAX(), true, 10, 64 << 20);
+            let p = ad
+                .scrub_slice(pg, &start, &Hobject::MAX(), true, 10, 64 << 20)
+                .expect("scrub slice");
             start = h.clone();
             ad.poll_store(&mut done);
             ad.with_store(|s| s.idle());
@@ -122,7 +131,9 @@ fn deep_scrub_stride_sets_the_read_size() {
 #[test]
 fn deep_scrub_restarts_a_changed_object_and_ignores_prefetch() {
     let (disk, ad, pg, h, _) = data_fixture(2 << 20);
-    let first = ad.scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20);
+    let first = ad
+        .scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20)
+        .expect("scrub slice");
     assert_eq!(first.next, Some(h.clone()));
     let data = vec![0xa5; 2 << 20];
     let mut t = replwire::txn::Transaction::new();
@@ -145,6 +156,7 @@ fn deep_scrub_restarts_a_changed_object_and_ignores_prefetch() {
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -191,7 +203,9 @@ fn a_new_scrub_chunk_discards_an_abandoned_media_digest() {
     let mut parked_after_prefix = false;
     for _ in 0..10_000 {
         ad.drive();
-        let p = ad.scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20);
+        let p = ad
+            .scrub_slice(pg, &Hobject::MIN(), &Hobject::MAX(), true, 10, 1 << 20)
+            .expect("scrub slice");
         if disk.stats().read_lbas - reads >= (2 << 20) / 4096 && p.objects.is_empty() {
             parked_after_prefix = true;
             break;
@@ -236,7 +250,12 @@ fn full<S: PgStoreOps + ScrubDrive>(
             objects,
             next,
             error,
-        } = s.build_scrub_map(pg, &cur, b, deep, n, bytes);
+            notes,
+            ..
+        } = s
+            .build_scrub_map(pg, &cur, b, deep, n, bytes)
+            .expect("scrub store read");
+        assert!(notes.is_empty(), "scrub notes: {notes:?}");
         assert!(error.is_none(), "scrub error: {error:?}");
         map.objects.extend(objects);
         slices += 1;
@@ -276,7 +295,8 @@ fn adapter_matches_memstore() {
             mem.submit(pg, &t);
             let mut ad_t = t.clone();
             ad_t.ops.retain(|_| true);
-            ad.try_submit(pg, &ad_t).unwrap();
+            ad.try_submit(&store::Mounting::for_tests(), pg, &ad_t)
+                .unwrap();
         }
         let (lo, hi) = (Hobject::MIN(), Hobject::MAX());
         for deep in [false, true] {
@@ -375,6 +395,7 @@ fn digests_large_object_and_omap() {
     );
     t.push(c, replwire::txn::TxnOp::Touch { oid: ge });
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -472,6 +493,7 @@ fn paged_omap_scan_counts_binary_keys_and_empty_values_only_when_complete() {
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {
@@ -484,7 +506,9 @@ fn paged_omap_scan_counts_binary_keys_and_empty_values_only_when_complete() {
     let mut slices = 0;
     loop {
         ad.drive();
-        let part = ad.scrub_slice(pg, &h, &Hobject::MAX(), true, 10, 1);
+        let part = ad
+            .scrub_slice(pg, &h, &Hobject::MAX(), true, 10, 1)
+            .expect("scrub slice");
         assert!(part.error.is_none());
         slices += 1;
         assert!(slices < 10_000, "OMAP continuation timed out");
@@ -547,6 +571,7 @@ fn corrupt_data_is_a_read_error() {
         },
     );
     ad.try_submit(
+        &store::Mounting::for_tests(),
         pg,
         &StoreTxn {
             ops: vec![StoreOp::ApplyTxn {

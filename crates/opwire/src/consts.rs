@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -75,6 +75,58 @@ pub mod op {
     pub const TIER_EVICT: u16 = 0x822c;
     pub const OMAP_RM_KEY_RANGE: u16 = 0x222c;
     pub const COPY_FROM2: u16 = 0x222d;
+    /// croit-flashstore-osd dedup linking (doc/spec/dedup-linking.md 1): link sources to a master object.
+    pub const DEDUP: u16 = 0x22f0;
+    /// Drop one link of a master object.
+    pub const UNREF: u16 = 0x22f1;
+    /// On a user object, only from `osd.N` requesters: does the object hold the link named in indata (0, else -ESTALE;
+    /// -ENOENT no object). The UNREF drain asks it before it releases a link (doc/spec/dedup-linking.md 8).
+    pub const LINK_HELD: u16 = 0x12f9;
+    /// Engine-internal ops of the dedup linking source side (doc/spec/dedup-linking.md 1, 6): the OSD runs them on its
+    /// own PG engines for the calls MOSDDedupProbe / Convert / Resolve and never sends them; a client that sends one gets
+    /// -EOPNOTSUPP. `LINK_RECORD` (PG op): the dedup record of the key in indata (outdata = record value, -ENOENT).
+    pub const LINK_RECORD: u16 = 0x15f2;
+    /// PG op: does an object of the PG with the given hash hold the given link (0, else -ESTALE).
+    pub const LINK_FIND: u16 = 0x15f3;
+    /// Object op: PROBE checks (outdata = the object data when asked for).
+    pub const LINK_PROBE: u16 = 0x12f4;
+    /// Object op: CONVERT (set the link attr, free the data).
+    pub const LINK_CONVERT: u16 = 0x22f5;
+    /// Object op: RESOLVE of an object whose record still exists (0 linked, else the record is deleted: -ESTALE).
+    pub const LINK_RESOLVE: u16 = 0x12f6;
+    /// Engine-internal ops of the dedup linking master side (doc/spec/dedup-linking.md 7): `DEDUP_READ` = the master
+    /// state (attrs + pending keys) of the object.
+    pub const DEDUP_READ: u16 = 0x12f7;
+    /// Engine-internal: one master transaction of a DEDUP (attrs, link keys, creation / removal).
+    pub const DEDUP_APPLY: u16 = 0x22f8;
+    /// Engine-internal (doc/spec/dedup-linking.md 8): promote a linked user object (indata = the master's data; the
+    /// object gets it back and drops its link attr, user version unchanged).
+    pub const LINK_PROMOTE: u16 = 0x22fa;
+    /// Engine-internal (doc/spec/dedup-linking.md 12.4): one page of the master check of a deep scrub (attrs and a
+    /// page of link keys; the OSD adds the pages up).
+    pub const DEDUP_VERIFY: u16 = 0x12fb;
+    /// Engine-internal, incarnation-fenced quarantine of a dedup master.
+    pub const DEDUP_QUARANTINE: u16 = 0x22fc;
+    /// Metadata-only master view for pending resolution; never permits adding references.
+    pub const DEDUP_PENDING: u16 = 0x12fd;
+
+    /// One of the engine-internal dedup linking ops (`LINK_*`, `DEDUP_READ`, `DEDUP_APPLY`, `DEDUP_VERIFY`).
+    pub const fn is_link_internal(op: u16) -> bool {
+        matches!(
+            op,
+            LINK_RECORD
+                | LINK_FIND
+                | LINK_PROBE
+                | LINK_CONVERT
+                | LINK_RESOLVE
+                | DEDUP_READ
+                | DEDUP_APPLY
+                | LINK_PROMOTE
+                | DEDUP_VERIFY
+                | DEDUP_QUARANTINE
+                | DEDUP_PENDING
+        )
+    }
 
     pub const CACHE_FLUSH: u16 = 0x821f;
     pub const CACHE_EVICT: u16 = 0x8220;
@@ -160,6 +212,20 @@ pub mod op {
             TIER_EVICT => "tier-evict",
             OMAP_RM_KEY_RANGE => "omap-rm-key-range",
             COPY_FROM2 => "copy-from2",
+            DEDUP => "dedup",
+            UNREF => "unref",
+            LINK_HELD => "link-held",
+            LINK_RECORD => "link-record",
+            LINK_FIND => "link-find",
+            LINK_PROBE => "link-probe",
+            LINK_CONVERT => "link-convert",
+            LINK_RESOLVE => "link-resolve",
+            DEDUP_READ => "dedup-read",
+            DEDUP_APPLY => "dedup-apply",
+            LINK_PROMOTE => "link-promote",
+            DEDUP_VERIFY => "dedup-verify",
+            DEDUP_QUARANTINE => "dedup-quarantine",
+            DEDUP_PENDING => "dedup-pending",
             CACHE_FLUSH => "cache-flush",
             CACHE_EVICT => "cache-evict",
             CACHE_TRY_FLUSH => "cache-try-flush",

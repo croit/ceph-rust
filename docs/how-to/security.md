@@ -33,7 +33,7 @@ The daemon reads `auth_service_ticket_ttl` at run time. If its rotating keys exp
 
 ## Admin socket
 
-The admin socket is `/var/run/ceph/<cluster>-osd.<id>.asok`, or the path set by `admin_socket`. The daemon sets its mode to `0660`. If that call fails, the daemon continues and does not log an error, so check the mode after start:
+The admin socket is `/var/run/ceph/<cluster>-osd.<id>.asok`, or the path set by `admin_socket`. Its mode is `0660`, or the octal mode of `admin_socket_mode`, for example `0600` or `0660`. A value that is no octal mode is a startup error and the daemon runs without an admin socket:
 
 ```
 stat -c '%a %U:%G' /var/run/ceph/ceph-osd.0.asok
@@ -49,7 +49,7 @@ The check does not separate read and write commands: any entity with `allow *` c
 
 ## Connection encryption
 
-Encryption (msgr2 secure mode) is negotiated per connection. The mode options are `ms_cluster_mode`, `ms_service_mode`, `ms_mon_cluster_mode` and `ms_mon_client_mode`. Invalid values are ignored and the default is kept.
+Encryption (msgr2 secure mode) is negotiated per connection. A daemon follows `ms_cluster_mode`, `ms_service_mode` and `ms_mon_cluster_mode`; a CephFS client follows `ms_client_mode` (MDS and OSD sessions) and `ms_mon_client_mode` (monitor session). The stock lists are `crc secure` for everything but the monitor links, which default to `secure crc`; the first entry is preferred. An invalid value is a configuration error for a CephFS mount (`-EINVAL`) and for the MDS (startup error); the OSD keeps its default.
 
 Encryption costs CPU and throughput. This page does not give measured figures.
 
@@ -76,6 +76,15 @@ Security trade-off:
 
 The better fix is a client kernel with `aes256k` support. Then the client can use a default key.
 
+## Encryption at rest
+
+croit-flashstore-osd supports two independent at-rest layers, both keyed by the mon:
+
+- the store's own AES-256-XTS encryption of every block except the superblock (`prepare --encrypt`), plus
+- the drive's TCG Opal 2 self-encryption (`prepare --sed-opal`).
+
+The first covers any NVMe device and a copied or removed image; the second locks the drive itself. They share one root secret (the mon config-key `dm-crypt/osd/<uuid>/luks`) and use distinct key derivations, and an OSD may carry both. dm-crypt, LUKS and device-mapper are not used. Losing the key loses the data: escrow it. See [how to enable store encryption](store-encryption.md) and [how to enable at-rest encryption (TCG Opal)](sed-opal-encryption.md).
+
 ## Network layout
 
 Set the networks in the cluster configuration:
@@ -84,6 +93,8 @@ Set the networks in the cluster configuration:
 - `cluster_network`: replication and heartbeat traffic between OSDs.
 
 Both are empty by default. With `public_network` empty, the OSD takes the address inside `cluster_network` if set, otherwise the `--ip` value, otherwise the address the kernel routes towards the peer. Restrict both networks at the switch or host firewall, not only in the configuration.
+
+An explicit `public_addr` / `cluster_addr` (or `--public-addr` / `--cluster-addr`) must belong to a family that `ms_bind_ipv4` / `ms_bind_ipv6` enables: an IPv6 address with `ms_bind_ipv6=false` (the default) refuses the start with `public_addr '<addr>' is IPv6 but ms_bind_ipv6=false`, because the listener would otherwise bind a family the configuration turned off. A blank address is not affected (the networks or the fallback decide).
 
 ## Related
 

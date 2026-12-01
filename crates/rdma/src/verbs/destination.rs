@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Exclusive host storage and type-2 window ownership for destinations and
@@ -30,12 +30,6 @@ pub use shared::{
 };
 #[cfg(feature = "memory-windows")]
 pub use source::{AdvertisedReadSource, LocalReadSource, ReadSourceDescriptor};
-#[cfg(feature = "memory-windows")]
-pub use source::{
-    AdvertisedSharedReadSource, LocalSharedReadSource, PreparedReadSource, ReadSourcePool,
-    ReadSourcePoolReturnError, ReadSourcePoolTicket, ReadSourceRegistrationError,
-    SharedReadSourceBindError,
-};
 
 /// Failed registration returns the exact original allocation without advertising any address to a peer.
 #[derive(Debug)]
@@ -56,12 +50,6 @@ enum HostBacking {
     Foreign(Box<ForeignHostAllocation>),
     #[cfg(feature = "memory-windows")]
     Leased(crate::host_memory::ForeignHostLease),
-    // Constructed and retained only inside the typed immutable source wrappers.
-    // Never exposed through a public HostDestination or UnboundWindow value.
-    #[cfg(feature = "memory-windows")]
-    ReadOnly(bytes::Bytes),
-    #[cfg(feature = "memory-windows")]
-    ReadOnlyArena(Box<(bytes::Bytes, Arc<super::ZcMem>)>),
     /// A parent MR registered elsewhere (a GPU region), only borrowed here. The
     /// registration travels with this destination through the window/attempt
     /// owner chain so the MR outlives every provider reference; retirement
@@ -77,10 +65,6 @@ impl HostBacking {
             Self::Foreign(b) => b.buffer(),
             #[cfg(feature = "memory-windows")]
             Self::Leased(b) => b.buffer(),
-            #[cfg(feature = "memory-windows")]
-            Self::ReadOnly(b) => b,
-            #[cfg(feature = "memory-windows")]
-            Self::ReadOnlyArena(owner) => &owner.0,
             #[cfg(feature = "gpu")]
             Self::Borrowed(..) => unreachable!("borrowed GPU region exposes no host buffer"),
         }
@@ -91,10 +75,6 @@ impl HostBacking {
             Self::Foreign(b) => b.buffer_mut(),
             #[cfg(feature = "memory-windows")]
             Self::Leased(b) => b.buffer_mut(),
-            #[cfg(feature = "memory-windows")]
-            Self::ReadOnly(_) | Self::ReadOnlyArena(_) => {
-                unreachable!("immutable source never exposes a destination")
-            }
             #[cfg(feature = "gpu")]
             Self::Borrowed(..) => unreachable!("borrowed GPU region exposes no host buffer"),
         }
@@ -458,10 +438,6 @@ impl HostDestination {
             HostBacking::Foreign(_) => unreachable!("foreign backing rejected before retirement"),
             #[cfg(feature = "memory-windows")]
             HostBacking::Leased(_) => unreachable!("shared backing rejected before retirement"),
-            #[cfg(feature = "memory-windows")]
-            HostBacking::ReadOnly(_) | HostBacking::ReadOnlyArena(_) => {
-                unreachable!("immutable source never exposes a destination")
-            }
             #[cfg(feature = "gpu")]
             HostBacking::Borrowed(..) => unreachable!("borrowed GPU region has no host buffer"),
         }
@@ -484,10 +460,6 @@ impl HostDestination {
             HostBacking::Owned(_) => unreachable!("owned backing rejected before retirement"),
             #[cfg(feature = "memory-windows")]
             HostBacking::Leased(_) => unreachable!("shared backing rejected before retirement"),
-            #[cfg(feature = "memory-windows")]
-            HostBacking::ReadOnly(_) | HostBacking::ReadOnlyArena(_) => {
-                unreachable!("immutable source never exposes a destination")
-            }
             #[cfg(feature = "gpu")]
             HostBacking::Borrowed(..) => unreachable!("borrowed GPU region has no host buffer"),
         }
@@ -521,7 +493,7 @@ impl HostDestination {
             return Ok(());
         }
         #[cfg(feature = "memory-windows")]
-        if self.shared.is_some() || matches!(self.backing, Some(HostBacking::ReadOnlyArena(_))) {
+        if self.shared.is_some() {
             // This range no longer has a MW. Its shared parent owns the MR;
             // field destruction retires only this memory claim and parent Arc.
             self.mr = ptr::null_mut();
@@ -714,7 +686,7 @@ mod tests {
     /// additionally requires the runtime's ordered peer-retirement proof.
     #[test]
     #[cfg(feature = "memory-windows")]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_prepared_window_reuses_provider_and_marker_without_allocating() {
         use super::super::{Core, Event, WindowState};
         let dev = device();
@@ -764,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_foreign_destination_returns_exact_retained_host_allocation() {
         let dev = device();
         let mut bytes = vec![0x5au8; 4096];
@@ -791,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_foreign_destination_retains_owner_on_uncertain_provider_release() {
         let dev = device();
         for fail_mw in [false, true] {
@@ -823,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_prepared_window_failed_release_retains_parent_and_device() {
         let dev = device();
         let references = Arc::strong_count(&dev);
@@ -839,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_destination_registration_preserves_original_buffer_and_bounds() {
         let dev = device();
         let references = Arc::strong_count(&dev);
@@ -876,7 +848,7 @@ mod tests {
 
     /// Real deregistration runs first; the hook then exercises uncertain ownership without leaving a live test MR.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_destination_uncertain_deregistration_never_returns_the_buffer() {
         let dev = device();
         for explicit in [false, true] {
@@ -902,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_destination_unbound_window_preserves_parent_and_releases_in_order() {
         let dev = device();
         let references = Arc::strong_count(&dev);
@@ -936,7 +908,7 @@ mod tests {
 
     /// Provider cleanup runs first; injected errno verifies ownership policy, not a physical MW failure.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_destination_uncertain_window_deallocation_retains_parent() {
         let dev = device();
         for explicit in [false, true] {
@@ -966,7 +938,7 @@ mod tests {
 
     /// /dev/full deterministically rejects writes; only the child test's stderr changes, never the parent's.
     #[test]
-    #[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+    #[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
     fn rxe_destination_retention_survives_failed_stderr() {
         let stderr = std::fs::OpenOptions::new()
             .write(true)

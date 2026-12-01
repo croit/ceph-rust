@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 # SPDX-FileCopyrightText: 2026 croit GmbH
 # SPDX-FileContributor: Martin Verges, croit GmbH
 # SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -7,7 +7,7 @@
 name = "monc"
 version.workspace = true
 edition.workspace = true
-license = "MPL-2.0"
+license = "MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only"
 publish.workspace = true
 
 [lints]
@@ -17,6 +17,8 @@ workspace = true
 default = []
 # Failed-map capture for private lab diagnosis; absent from production.
 lab = []
+# In-process harness hooks (`MonClient::harness_mon_by_hand`); test builds of the services only, never production.
+test-hooks = []
 
 [dependencies]
 deadline = { path = "../../crates/deadline" }

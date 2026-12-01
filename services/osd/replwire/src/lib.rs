@@ -24,12 +24,13 @@ pub use msgs::*;
 pub use oi::{ChunkInfo, ObjectInfo, ObjectManifest, WatchInfo, flag};
 pub use recovery::{ObjectRecoveryInfo, ObjectRecoveryProgress, PullOp, PushOp, PushReplyOp};
 pub use scrubmsgs::{
-    MOSDRepScrub, MOSDRepScrubMap, MOSDScrub2, MOSDScrubReserve, ScrubMap, ScrubObject,
+    EcFpEntry, MOSDDedupEcFp, MOSDDedupMismatch, MOSDRepScrub, MOSDRepScrubMap, MOSDScrub2,
+    MOSDScrubReserve, ScrubMap, ScrubObject,
 };
 pub use snap::{SnapContext, SnapSet};
 pub use txn::{
     Cx, DEFAULT_PAGE, Data, LazyOp, OmapKv, OmapKvIter, Op, OpStream, Ox, SPLIT_MIN, Transaction,
-    TxnOp, TxnOpG,
+    TxnOp, TxnOpG, shareable_write,
 };
 
 pub use denc::{Error, Result};
@@ -61,6 +62,8 @@ messages::message_enum! {
     RepScrubMap => MOSDRepScrubMap,
     Scrub2 => MOSDScrub2,
     ForceRecovery => MOSDForceRecovery,
+    DedupEcFp => MOSDDedupEcFp,
+    DedupMismatch => MOSDDedupMismatch,
     }
 }
 

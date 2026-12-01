@@ -5,8 +5,10 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Heartbeats (spec 5) and failure reporting (spec 7.1-7.2).
 use crate::backend::Backend;
+use crate::loglevel::{Subsys, dout};
 use crate::osd::{MsgrId, Osd, Purpose, State};
-use denc::types::{EntityAddrVec, EntityName, UTime};
+use crate::xcore::XMsg;
+use denc::types::{EntityAddrVec, EntityName, Time, UTime};
 use messages::{MOSDFailure, MOSDPing, span_from_nanos};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -103,8 +105,8 @@ pub(crate) const PING_RING: usize = 16;
 /// most recent round.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PingStats {
-    /// Unix seconds the open window started (0 = no sample yet).
-    win_start: u32,
+    /// Wall clock the open window started (epoch = no sample yet).
+    win_start: Time,
     sum_us: u64,
     n: u64,
     win_min: u32,
@@ -116,19 +118,19 @@ pub(crate) struct PingStats {
     filled: usize,
     /// RTT of the most recent completed round.
     last: u32,
-    /// Unix seconds of the last window close (0 = none).
-    last_update: u32,
+    /// Wall clock of the last window close (epoch = none).
+    last_update: Time,
 }
 
 impl PingStats {
     /// Add one round RTT; closes the open window first when `span` seconds have passed.
-    pub(crate) fn add(&mut self, now_s: u32, rtt_us: u32, span: u32) {
+    pub(crate) fn add(&mut self, now: Time, rtt_us: u32, span: u32) {
         let span = span.max(1);
-        if self.win_start == 0 {
-            self.win_start = now_s;
-        } else if self.n > 0 && now_s >= self.win_start.saturating_add(span) {
-            self.close(now_s);
-            self.win_start = now_s;
+        if self.win_start == Time::default() {
+            self.win_start = now;
+        } else if self.n > 0 && now.sec >= self.win_start.sec.saturating_add(i64::from(span)) {
+            self.close(now);
+            self.win_start = now;
         }
         self.sum_us += u64::from(rtt_us);
         self.n += 1;
@@ -141,7 +143,7 @@ impl PingStats {
         self.last = rtt_us;
     }
 
-    fn close(&mut self, now_s: u32) {
+    fn close(&mut self, now: Time) {
         let slot = PingSlot {
             mean: (self.sum_us / self.n) as u32,
             min: self.win_min,
@@ -160,7 +162,7 @@ impl PingStats {
         self.n = 0;
         self.win_min = 0;
         self.win_max = 0;
-        self.last_update = now_s;
+        self.last_update = now;
     }
 
     /// `(average, min, max)` over the last 1, 5 and 15 closed windows.
@@ -188,7 +190,7 @@ impl PingStats {
         (avg, mn, mx)
     }
 
-    pub(crate) fn last_update(&self) -> u32 {
+    pub(crate) fn last_update(&self) -> Time {
         self.last_update
     }
 
@@ -263,12 +265,12 @@ impl HbPeer {
 
     /// One PING_REPLY of the `front` (else back) connection: its own direction's RTT sample (spec 6.4), closing the
     /// round when both replies arrived.
-    fn note_reply(&mut self, front: bool, stamp: UTime, wall: UTime, span: u32) {
+    fn note_reply(&mut self, front: bool, stamp: UTime, wall: Time, span: u32) {
         let key = stamp.as_nanos();
         let Some(e) = self.history.get_mut(&key) else {
             return;
         };
-        self.rtt[usize::from(front)].add(wall.sec, rtt_us(wall, stamp), span);
+        self.rtt[usize::from(front)].add(wall, rtt_us(wall, stamp), span);
         e.remaining = e.remaining.saturating_sub(1);
         if e.remaining == 0 {
             // the round is closed: nothing older than it is waited for any more
@@ -277,7 +279,7 @@ impl HbPeer {
     }
 
     /// Which directions stopped answering: a direction is silent when it never replied or its last reply is older than
-    /// the grace window. Returns `(back, front)` (CS-5247 / CS-5002: a one-NIC flap is reported per direction).
+    /// the grace window. Returns `(back, front)` (CS-XXXX / CS-XXXX: a one-NIC flap is reported per direction).
     fn silent_paths(&self, now: Duration, grace: Duration) -> (bool, bool) {
         let stale = |rx: Option<Duration>| rx.is_none_or(|t| now.saturating_sub(t) > grace);
         (stale(self.last_rx_back), stale(self.last_rx_front))
@@ -310,9 +312,14 @@ pub(crate) struct Hb {
 }
 
 /// RTT of a round in µs: receiver wall clock at the last reply minus the sender's ping stamp (spec 6.4).
-fn rtt_us(now: UTime, stamp: UTime) -> u32 {
-    let ns = |t: UTime| u64::from(t.sec) * 1_000_000_000 + u64::from(t.nsec);
-    (ns(now).saturating_sub(ns(stamp)) / 1000).min(u64::from(u32::MAX)) as u32
+fn rtt_us(now: Time, stamp: UTime) -> u32 {
+    let ns = (now.sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(now.nsec));
+    let sent = u64::from(stamp.sec)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(stamp.nsec));
+    u32::try_from(ns.saturating_sub(sent) / 1000).unwrap_or(u32::MAX)
 }
 
 impl<B: Backend> Osd<B> {
@@ -377,9 +384,9 @@ impl<B: Backend> Osd<B> {
             self.hb_remove_peer(o);
         }
         if !self.hb.peers.keys().copied().eq(want.iter().copied()) {
-            self.log(format!("heartbeat peers: {want:?}"));
+            dout!(self, Subsys::Heartbeatmap, 1, "heartbeat peers: {want:?}");
         }
-        let direct = self.conf.bool("ec_optimized_direct", false);
+        let direct = self.pg.ec_direct;
         for o in want {
             let info = map.osd_info.get(o as usize).copied().unwrap_or_default();
             let b = map
@@ -420,10 +427,10 @@ impl<B: Backend> Osd<B> {
     fn ping_rows(&self) -> Vec<(i32, bool, &PingStats)> {
         let mut v = Vec::new();
         for (o, p) in &self.hb.peers {
-            if p.rtt[0].last_update() != 0 {
+            if p.rtt[0].last_update() != Time::default() {
                 v.push((*o, true, &p.rtt[0]));
             }
-            if p.front.is_some() && p.rtt[1].last_update() != 0 {
+            if p.front.is_some() && p.rtt[1].last_update() != Time::default() {
                 v.push((*o, false, &p.rtt[1]));
             }
         }
@@ -432,10 +439,10 @@ impl<B: Backend> Osd<B> {
 
     /// `osd_stat.hb_pingtime`: one entry per peer, both directions, entries older than
     /// `osd_mon_heartbeat_stat_stale` dropped (spec 6.4).
-    pub(crate) fn hb_pingtime(&self, now_s: u32, stale: u32) -> Vec<messages::HbPingtime> {
+    pub(crate) fn hb_pingtime(&self, now: Time, stale: u32) -> Vec<messages::HbPingtime> {
         let mut m: BTreeMap<i32, messages::HbPingtime> = BTreeMap::new();
         for (o, back, st) in self.ping_rows() {
-            if now_s.saturating_sub(st.last_update()) > stale {
+            if now.sec.saturating_sub(st.last_update().sec) > i64::from(stale) {
                 continue;
             }
             let (avg, mn, mx) = st.aggregates();
@@ -443,7 +450,7 @@ impl<B: Backend> Osd<B> {
                 osd: o,
                 ..Default::default()
             });
-            e.last_update = e.last_update.max(st.last_update());
+            e.last_update = e.last_update.max(st.last_update().to_wire().sec);
             if back {
                 e.back_pingtime = avg;
                 e.back_min = mn;
@@ -472,7 +479,7 @@ impl<B: Backend> Osd<B> {
                     avg,
                     min,
                     max,
-                    last_update: st.last_update(),
+                    last_update: st.last_update().to_wire().sec,
                     last: st.last(),
                 }
             })
@@ -553,7 +560,7 @@ impl<B: Backend> Osd<B> {
         }
         let grace = Duration::from_secs(self.conf.u64("osd_heartbeat_grace", 20));
         let stale = Duration::from_secs(self.conf.u64("osd_heartbeat_stale", 600));
-        let stamp = self.wall();
+        let stamp = self.wall().to_wire();
         let mono = self.mnow();
         let ids: Vec<i32> = self.hb.peers.keys().copied().collect();
         for o in ids {
@@ -696,6 +703,33 @@ impl<B: Backend> Osd<B> {
         }
     }
 
+    /// An up OSD that pinged us with a map epoch behind ours gets the maps it lacks (spec osd-lifecycle 5.4 -> 3.9). The
+    /// share goes over the cluster link, which lives on `peer_core(osd)`.
+    fn hb_share_map(&mut self, peer: Option<EntityName>, peer_epoch: u32) {
+        let Some(n) = peer.filter(|n| n.ty == EntityName::OSD && n.num >= 0) else {
+            return;
+        };
+        let o = n.num as i32;
+        if self.state != State::Active
+            || peer_epoch >= self.epoch()
+            || !self.map.as_ref().is_some_and(|m| m.is_up(o))
+        {
+            return;
+        }
+        let pc = self.cl.spec.peer_core(o);
+        if pc == self.cl.spec.id {
+            self.pg_share_peer_map(o, peer_epoch);
+        } else {
+            self.xsend(
+                pc,
+                XMsg::SharePeerMap {
+                    osd: o,
+                    epoch: peer_epoch,
+                },
+            );
+        }
+    }
+
     pub(crate) fn on_ping(&mut self, link: u64, p: MOSDPing) {
         if p.fsid != self.id.cluster_fsid || self.state == State::Stopping {
             return;
@@ -733,6 +767,7 @@ impl<B: Backend> Osd<B> {
                         self.send_link(link, y);
                     }
                 }
+                self.hb_share_map(peer_name, p.map_epoch);
             }
             MOSDPing::PING_REPLY => {
                 let Purpose::Hb(o) = purpose else { return };
@@ -756,6 +791,11 @@ impl<B: Backend> Osd<B> {
                 }
                 if healthy {
                     self.hb_cancel_failure(o);
+                    // the gate opens mid-round: boot right here instead of on the next 1 s tick, the mon already
+                    // marked us down and waits for the MOSDBoot
+                    if self.state == State::WaitingForHealthy && self.is_healthy() {
+                        self.start_boot();
+                    }
                 }
             }
             MOSDPing::YOU_DIED => {
@@ -802,8 +842,15 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    pub(crate) fn flush_failures(&mut self) {
-        self.flush_failure_cancellations();
+    /// Send FAILED for every queued failure that is not pending yet (spec osd-lifecycle 7.2). The tick runs this on
+    /// every tick while ACTIVE, so a failure `heartbeat_check` detected on this tick leaves on this tick instead of up
+    /// to `osd_mon_report_interval` later. A pending report is never repeated here: only a new mon session requeues it
+    /// ([`Self::hb_requeue_failures`]). The "reporting osd.N failed" line is logged only when the report really left
+    /// (`send_mon` found a session): without one the failure stays queued, silently, for a later tick.
+    pub(crate) fn flush_new_failures(&mut self) {
+        if self.hb.failure_queue.is_empty() {
+            return;
+        }
         let Some(map) = self.map.clone() else { return };
         let q: Vec<(i32, Failure)> = self
             .hb
@@ -820,17 +867,25 @@ impl<B: Backend> Osd<B> {
                 .get(o as usize)
                 .cloned()
                 .unwrap_or_default();
-            let secs = self.now.saturating_sub(f.since).as_secs() as i32;
+            let secs =
+                i32::try_from(self.now.saturating_sub(f.since).as_secs()).unwrap_or(i32::MAX);
             let m = self.failure_msg(o, MOSDFailure::FLAG_FAILED, secs, addrs.clone());
-            let paths = self.failure_paths(o, f);
-            self.log(format!(
-                "reporting osd.{o} failed (no heartbeat for {secs}s){paths}"
-            ));
             if self.send_mon(m).is_some() {
+                let paths = self.failure_paths(o, f);
+                self.log(format!(
+                    "reporting osd.{o} failed (no heartbeat for {secs}s){paths}"
+                ));
                 self.hb.failure_cancelling.remove(&o);
                 self.hb.failure_pending.insert(o, (f, addrs));
             }
         }
+    }
+
+    /// Periodic flush on the report interval (`osd_mon_report_interval`): withdrawals the mon has not accepted yet,
+    /// then the queue (a failure the tick did not send, and one a new mon session put back).
+    pub(crate) fn flush_failures(&mut self) {
+        self.flush_failure_cancellations();
+        self.flush_new_failures();
     }
 
     /// The silent path(s) of a failure report as a log suffix: `: back path (peer …, local …), front path (…)`.
@@ -848,15 +903,9 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    /// The operator-facing endpoints of one heartbeat path: `peer <addrvec>, local <ip[,ip]> on <iface>` (the interface
-    /// is omitted when unknown). `back` = the cluster/back path (CS-5247 / CS-5002).
-    pub(crate) fn hb_path_desc(&self, o: i32, back: bool) -> String {
-        let peer = self
-            .hb
-            .peers
-            .get(&o)
-            .map(|p| crate::osd::addrs_str(if back { &p.back_addrs } else { &p.front_addrs }))
-            .unwrap_or_default();
+    /// The local side of one heartbeat path: `local <ip[,ip]>` plus ` on <iface>` when the interface is known. `back` =
+    /// the cluster/back path (CS-XXXX / CS-XXXX).
+    pub(crate) fn hb_local_desc(&self, back: bool) -> String {
         let ips = if back {
             &self.cfg.cluster_ips
         } else {
@@ -875,10 +924,22 @@ impl<B: Backend> Osd<B> {
             .map(String::as_str)
             .unwrap_or("");
         if iface.is_empty() {
-            format!("peer {peer}, local {local}")
+            format!("local {local}")
         } else {
-            format!("peer {peer}, local {local} on {iface}")
+            format!("local {local} on {iface}")
         }
+    }
+
+    /// The operator-facing endpoints of one heartbeat path: `peer <addrvec>, local <ip[,ip]> on <iface>` (the interface
+    /// is omitted when unknown).
+    pub(crate) fn hb_path_desc(&self, o: i32, back: bool) -> String {
+        let peer = self
+            .hb
+            .peers
+            .get(&o)
+            .map(|p| crate::osd::addrs_str(if back { &p.back_addrs } else { &p.front_addrs }))
+            .unwrap_or_default();
+        format!("peer {peer}, {}", self.hb_local_desc(back))
     }
 
     pub(crate) fn hb_cancel_failure(&mut self, o: i32) {
@@ -988,22 +1049,22 @@ mod ping_tests {
         let mut s = PingStats::default();
         assert_eq!(s.aggregates(), ([0; 3], [0; 3], [0; 3]));
         // window at t=100: samples 100, 200, 300 us (mean 200, min 100, max 300)
-        s.add(100, 100, 60);
-        s.add(110, 200, 60);
-        s.add(120, 300, 60);
-        assert_eq!(s.last_update(), 0, "window still open");
+        s.add(Time::new(100, 0), 100, 60);
+        s.add(Time::new(110, 0), 200, 60);
+        s.add(Time::new(120, 0), 300, 60);
+        assert_eq!(s.last_update(), Time::default(), "window still open");
         assert_eq!(s.last(), 300);
         // the next sample after the span closes the window and pre-fills all 16 slots
-        s.add(161, 500, 60);
-        assert_eq!(s.last_update(), 161);
+        s.add(Time::new(161, 0), 500, 60);
+        assert_eq!(s.last_update(), Time::new(161, 0));
         let (avg, mn, mx) = s.aggregates();
         assert_eq!(avg, [200, 200, 200]);
         assert_eq!(mn, [100, 100, 100]);
         assert_eq!(mx, [300, 300, 300]);
         // second window: 500 then 100 -> mean 300
-        s.add(162, 100, 60);
-        s.add(222, 400, 60);
-        assert_eq!(s.last_update(), 222);
+        s.add(Time::new(162, 0), 100, 60);
+        s.add(Time::new(222, 0), 400, 60);
+        assert_eq!(s.last_update(), Time::new(222, 0));
         let (avg, mn, mx) = s.aggregates();
         assert_eq!(avg[0], 300, "last window mean");
         assert_eq!(mn[0], 100);
@@ -1015,13 +1076,39 @@ mod ping_tests {
         assert_eq!(avg[2], (14 * 200 + 300) / 15);
     }
 
+    /// Past 2106 the window arithmetic stays in 64-bit seconds: a window closes exactly on its span, never earlier.
+    #[test]
+    fn ping_window_past_2106_closes_on_the_span() {
+        let base = i64::from(u32::MAX) + 100;
+        let mut s = PingStats::default();
+        s.add(Time::new(base, 0), 100, 60);
+        s.add(Time::new(base + 59, 999_999_999), 200, 60);
+        assert_eq!(s.last_update(), Time::default(), "window still open");
+        s.add(Time::new(base + 60, 0), 300, 60);
+        assert_eq!(
+            s.last_update(),
+            Time::new(base + 60, 0),
+            "closes on the span"
+        );
+        assert_eq!(
+            s.aggregates().0[0],
+            150,
+            "one closed window: 100 and 200 us"
+        );
+        assert_eq!(
+            s.last(),
+            300,
+            "the sample that closed the window opened the next"
+        );
+    }
+
     #[test]
     fn rtt_is_receiver_wall_minus_stamp() {
         let stamp = UTime::new(1_000, 250_000_000);
-        assert_eq!(rtt_us(UTime::new(1_000, 250_500_000), stamp), 500);
-        assert_eq!(rtt_us(UTime::new(1_001, 250_000_000), stamp), 1_000_000);
+        assert_eq!(rtt_us(Time::new(1_000, 250_500_000), stamp), 500);
+        assert_eq!(rtt_us(Time::new(1_001, 250_000_000), stamp), 1_000_000);
         // a reply older than the stamp cannot go negative
-        assert_eq!(rtt_us(UTime::new(999, 0), stamp), 0);
+        assert_eq!(rtt_us(Time::new(999, 0), stamp), 0);
     }
 
     /// Back and front replies feed their own direction's sample (spec 6.4): a slow path shows up in its direction only,
@@ -1038,11 +1125,11 @@ mod ping_tests {
                 mono_ping: Duration::ZERO,
             },
         );
-        p.note_reply(false, stamp, UTime::new(1_000, 500_000), 60);
+        p.note_reply(false, stamp, Time::new(1_000, 500_000), 60);
         assert_eq!(p.rtt[0].last(), 500, "back sample from the back reply");
         assert_eq!(p.rtt[1].last(), 0, "front has no sample yet");
         assert!(p.history.contains_key(&stamp.as_nanos()), "round is open");
-        p.note_reply(true, stamp, UTime::new(1_001, 0), 60);
+        p.note_reply(true, stamp, Time::new(1_001, 0), 60);
         assert_eq!(p.rtt[0].last(), 500, "back sample unchanged");
         assert_eq!(
             p.rtt[1].last(),

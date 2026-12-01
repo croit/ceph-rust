@@ -446,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "local debug codec allocation/CPU measurement"]
+    #[ignore = "T4: local debug codec allocation/CPU measurement"]
     fn codec_scratch_bench() {
         codec_measurement(false);
     }

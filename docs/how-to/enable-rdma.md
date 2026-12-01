@@ -11,10 +11,11 @@ This page turns on the RDMA transport on OSDs and, optionally, on native clients
 |---|---|
 | Network tier | Kernel TCP. |
 | Build | The production binary includes RDMA (off until enabled). A custom build without the `rdma` feature exits at start with `flashstore_rdma=true: this binary was built without feature rdma`. |
+| Library | `libibverbs1` + `ibverbs-providers` (Debian/Ubuntu) or `libibverbs` (AlmaLinux/Rocky/RHEL) from the host: loaded at run time, never linked (adr 0809). The packages recommend them. Without the library RDMA stays off with one startup line; the daemon runs on TCP. |
 | NIC | A RoCEv2-capable Ethernet NIC with its kernel RDMA driver loaded. The OSD's public or cluster IP must be configured on that NIC's network interface. See [hardware requirements](../reference/hardware-requirements.md#rdma-optional). |
 | Addresses | IPv4. RoCEv1 is not supported. |
 | MTU | Best: interface MTU 9000 (jumbo) on every host interface and switch port of the path, RoCE path MTU 4096. Standard 1500 works with lower throughput; see [Fabric](#fabric). Below that, RDMA stays off for the device and connections stay on TCP. |
-| Pinned memory | `RLIMIT_MEMLOCK` of at least `flashstore_rdma_memory` plus the registered payload heap (once per device), or `CAP_IPC_LOCK`. |
+| Pinned memory | `RLIMIT_MEMLOCK` of at least `flashstore_rdma_memory` plus the registered payload heap (once per device) and the queue-pair and completion-queue buffers of the upgraded sessions, or `CAP_IPC_LOCK`. |
 | Peers | Both ends of a connection must have RDMA enabled. Classic OSDs and clients stay on TCP. |
 
 Check the host first. The check is read-only:
@@ -76,6 +77,8 @@ croit-flashstore-osd: rdma: memlock limit <n> MiB is below the <m> MiB of RDMA m
 
 Zero-copy sends use the OSD's payload hugepage heap, which the OSD allocates anyway (see [prepare the host](prepare-host.md)). RDMA registers it once per device. Without such a heap every byte is copied into a send slot and the daemon prints `croit-flashstore-osd: rdma: no payload hugepage heap in this process: every byte is copied into the send arena`.
 
+The queue-pair and completion-queue buffers of upgraded sessions are pinned memory too, outside both the budget and the heap registration. Per session one send queue (64 work requests, 256 bytes of inline data: 32 KiB) and 64 completion entries in the core's completion queue (4 KiB): count `sessions x 36 KiB` plus the completion queues and round the limit up. The receive buffers of a session come from the core's registered budget. On a client the same applies, with its own completion queue and its send queues on top of the formula below.
+
 ## Enable on OSDs
 
 In the OSD section of the configuration file:
@@ -116,15 +119,17 @@ Start refusals, each with a message that names the cause:
 
 The native Rust client library (`rados-rt`, used by `rustyrados`) and the librados-compatible library (next subsection) can offer the upgrade, and only an application that sets the option. The native library takes it as a library setting; there is no `ceph.conf` key for it.
 
-- Build `rados-rt` with the `rdma` feature on a Linux host with rdma-core.
+- Build `rados-rt` with the `rdma` feature on a Linux build host with rdma-core headers. The host that runs the client needs `libibverbs1` + `ibverbs-providers` (deb) or `libibverbs` (rpm): the code loads `libibverbs.so.1` at run time (adr 0809).
 - Set `SessionLimits::rdma = true` when creating the client. The default is off. `SessionLimits::rdma_max_sessions` caps the client's RDMA sessions (0 = unlimited); a session beyond the cap stays on TCP.
+- The RDMA bound is `SessionLimits::osds` (default 512, `rdma_max_sessions` only lowers it): the carrier upgrades up to 512 OSD sessions, and one beyond it stays on TCP, counted `capped`. A QP request that finds the carrier's control queue full waits in a short backlog and is created as the queue drains, so a client that opens many sessions at once still upgrades all of them.
+- Memory of one carrier (per driver and RDMA device): pinned `~66.3 MiB + S x 32 KiB` — 2048 receive slots of 16 KiB (32 MiB), 512 send slots of 64 KiB (32 MiB), a completion queue of `2048 + 512 x 64` entries (2.2 MiB), the shared receive queue (64 KiB) and the send queue of every session at 36 KiB — and heap about `S x 11 KiB`, where `S` is the number of OSD sessions on RDMA (`S <= 512`). The registered payload pool (`rustyrados_rdma_memory`) is separate and independent of `S`.
 - Optional zero copy of write payloads: set `KernelTcpLimits::rdma_zero_copy = true` and build the payloads in the client's registered `PayloadPool`. Default off.
 - The RDMA carrier runs on the epoll transport backend of the client.
 - `rdma-bench` (in `tools/`) takes `--rdma true|false` and `--rdma-zero-copy true|false` for A/B runs. `--osds N` (default 16) bounds the RDMA sessions: it must be at least the number of OSDs the objects map to, else the excess sessions stay TCP and the run fails, because such a cell would measure a transport mix.
 
 ### Applications that use the librados C/C++ API
 
-The librados-compatible library of this project (`librados.so.2` built from `rados-ffi`) offers the upgrade to unchanged applications. The production client package contains the RDMA code; it is off until you set the option. The code is linked statically, so the library has no extra shared-library dependency whether the option is on or off.
+The librados-compatible library of this project (`librados.so.2` built from `rados-ffi`) offers the upgrade to unchanged applications. The production client package contains the RDMA code; it is off until you set the option. The code loads `libibverbs.so.1` from the host package at run time (adr 0809), so the library has no load-time dependency whether the option is on or off; install `libibverbs1` + `ibverbs-providers` (deb) or `libibverbs` (rpm) to give it the library.
 
 Set the option before `rados_connect`, in any of the usual places:
 
@@ -141,9 +146,9 @@ or `rados_conf_set(cluster, "rustyrados_rdma", "true")`, or `CEPH_ARGS="--rustyr
 - A write of 64 KiB or more is copied once into the registered memory and sent from there; smaller writes and writes while that memory is full are copied into the transport as before. Reads are copied once into the caller's buffer, as before.
 - The key is unknown to the stock librados. In a `ceph.conf` it is ignored there; `rados_conf_set` of a stock librados returns `-ENOENT`, which an application that sets the option itself should treat as "not available".
 - `rados_connect` fails with a message on stderr when the option is on and the library was built without the `rdma` feature (`-ENOTSUP`), when `rustyrados_transport_backend` is not `epoll` (`-EINVAL`, the RDMA carrier runs on the epoll backend) or when the memory cannot be allocated (`-ENOMEM`).
-- The client host needs a RoCEv2 interface that carries the client's source IP, interface MTU 9000 (1500 works with lower throughput) and a memlock limit (`ulimit -l`) of at least `rustyrados_rdma_memory` plus the carrier's receive memory. If the device cannot be used the sessions stay on TCP and the counters show it.
+- The client host needs a RoCEv2 interface that carries the client's source IP, interface MTU 9000 (1500 works with lower throughput) and a memlock limit (`ulimit -l`) of at least `rustyrados_rdma_memory` plus the carrier's arenas, its completion queue and the queue-pair buffers of its sessions (formula above). If the device cannot be used the sessions stay on TCP and the counters show it.
 
-Check what the application got with `rados_conf_get(cluster, "rustyrados_rdma_status", buf, len)`. It returns one JSON object (the buffer needs about 8 KiB; a shorter buffer truncates the JSON); `rdma-app` in `lab/rados-client/` prints it. Fields:
+Check what the application got with `rados_conf_get(cluster, "rustyrados_rdma_status", buf, len)`. It returns one JSON object (the buffer needs about 8 KiB; a shorter buffer truncates the JSON); `rdma-app` in `internal/rados-client/` prints it. Fields:
 
 | Field | Meaning |
 |---|---|
@@ -158,7 +163,7 @@ Check what the application got with `rados_conf_get(cluster, "rustyrados_rdma_st
 
 Healthy: `upgraded` equals the number of OSD sessions of RDMA-enabled OSDs, `faulted` 0, `pool_exhausted` 0 (raise `rustyrados_rdma_memory` otherwise).
 
-The client host needs the same as an OSD host: a RoCEv2 interface that carries the client's source IP, interface MTU 9000 (1500 works with lower throughput) and a memlock limit that covers the client's registered memory.
+The client host needs the same as an OSD host: a RoCEv2 interface that carries the client's source IP, interface MTU 9000 (1500 works with lower throughput) and a memlock limit that covers the client's registered memory, the carrier's arenas and completion queue and the queue-pair buffers of its sessions.
 
 ### Applications that use the librbd C API (QEMU/KVM)
 
@@ -184,7 +189,7 @@ The QEMU process, not the OSD, pins `rustyrados_rdma_memory`. Raise its memlock 
 QEMU has no call that prints `rustyrados_rdma_status`. Confirm the upgrade from both sides:
 
 - OSD: `ceph tell osd.N rdma status --format json` shows `upgraded > 0`, `declined` unchanged and `faulted` 0 while the guest runs; `rdma_tx_bytes` grows with the guest I/O.
-- Client: run the same configuration through a librados consumer that prints the status, for example `lab/rados-client/rdma-app smoke <pool> --rdma true --expect upgraded --conf <file>`; it must report `upgraded > 0`, `tcp_peer 0`, `declined 0`, `faulted 0`.
+- Client: run the same configuration through a librados consumer that prints the status, for example `internal/rados-client/rdma-app smoke <pool> --rdma true --expect upgraded --conf <file>`; it must report `upgraded > 0`, `tcp_peer 0`, `declined 0`, `faulted 0`.
 
 Data path of a KVM disk over RDMA: a write of 64 KiB or more is copied once into the QEMU process's registered memory and posted by reference (zero-copy SEND); a read is copied once from the receive slots into the guest buffer. Registered read placement and client source-pull are not enabled for the librbd path.
 
@@ -251,9 +256,11 @@ These are cluster-log entries only. croit-flashstore-osd adds no health check co
 ## Size the memory and the session limit
 
 - `flashstore_rdma_memory` is for the whole OSD process, split over cores times RDMA devices. Each part needs at least 6 MiB. Raise it when the log says `receive pool full` or `capped` grows without a configured limit.
+- Sizing per (core, device) part: with `S` = upgraded sessions per core (clients plus peer OSDs, divided by the cores) and `L = 256` slots kept lendable, `part >= (3S + L) x 16/15 x 64 KiB x 3/2 = S x 307 KiB + 25.6 MiB`; the process needs `cores x devices x part`. Example: 1000 clients and 100 peer sessions on 8 cores and one device give `S = 138`, a 67 MiB part and about 536 MiB in total. The default 256 MiB holds about 113 sessions per core (about 900 sessions on 8 cores); the rest stays on TCP and is counted.
 - Sessions per core = receive slots per core / 3. With the default 256 MiB on 8 cores and one device: 341 receive slots, 113 sessions per core. The pinned memory is fixed and does not grow with peers.
+- The session count has a second, unbudgeted pinned cost: the queue-pair buffers of every session, about 36 KiB (send queue and completion-queue share). On the default layout that is about 39 MiB for 1,100 sessions; add it to `RLIMIT_MEMLOCK` and to the host memory plan.
 - Larger parts also allow larger per-session windows (ceiling 64 slots at 32 MiB per part, 42 at 16 MiB). If `rdma_credit_stalls` or `rdma_credit_stall_ns` stay high on large transfers, raise the budget.
-- `RLIMIT_MEMLOCK` must cover the budget plus the registered payload heap once per device.
+- `RLIMIT_MEMLOCK` must cover the budget, the registered payload heap once per device and the queue-pair buffers of the sessions.
 - `flashstore_rdma_max_sessions` is an optional hard cap for the process. The default 0 is unlimited; the receive pool is then the only limit.
 
 ## Disable or roll back

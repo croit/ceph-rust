@@ -1,10 +1,9 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 use cephx::monclient::{MonAuthClient, MonAuthConfig};
 use cephx::none::{
-    ByteEntityName, EntityName, NoneAuthorizer, NoneMonClient, mon_auth_payload, none_authorizer,
-    verify_none,
+    ByteEntityName, EntityName, NoneAuthorizer, mon_auth_payload, none_authorizer, verify_none,
 };
 use cephx::{CryptoKey, KeyType};
 use denc::{Decode, Decoder};
@@ -78,7 +77,6 @@ fn byte_clients_and_authorizers_own_identity_after_input_and_config_drop() {
     let name = ByteEntityName::parse_bytes(&input).unwrap();
     input.fill(b'x');
     let wanted = expected(10, 16, b"\xff name.more", 77);
-    let mut none = NoneMonClient::new_bytes(name.clone(), 77);
     let config = MonAuthConfig {
         name: name.clone(),
         key: CryptoKey::new(KeyType::Aes, Default::default(), &[7; 16]),
@@ -87,16 +85,18 @@ fn byte_clients_and_authorizers_own_identity_after_input_and_config_drop() {
         service_ticket_ttl: 3600,
     };
     let mut cephx = MonAuthClient::with_global_id_bytes(config, 77);
+    let mon = mon_auth_payload(&name, 77);
+    let mon_assigned = mon_auth_payload(&name, 99);
     let authorizer = NoneAuthorizer::new(&name, 77);
     drop(name);
-    assert_eq!(none.start(), wanted);
+    assert_eq!(mon, expected(10, 16, b"\xff name.more", 77));
     assert_eq!(cephx.start(), wanted);
     let mut cloned = cephx.clone();
     drop(cephx);
     assert_eq!(cloned.start(), wanted);
     assert_eq!(authorizer.payload(), expected(1, 16, b"\xff name.more", 77));
-    none.on_done(99, &[]);
-    assert_eq!(none.start(), expected(10, 16, b"\xff name.more", 99));
+    // the mon payload carries whatever global id the caller claims (AUTH_DONE's assignment is the caller's)
+    assert_eq!(mon_assigned, expected(10, 16, b"\xff name.more", 99));
 }
 
 #[test]

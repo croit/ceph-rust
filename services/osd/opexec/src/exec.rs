@@ -11,8 +11,9 @@
 
 use crate::types::*;
 use crate::view::{ObjView, VerifiedRead};
-use denc::types::{CollT, Eversion, Ghobject, Hobject, ShardId, SnapId, UTime};
+use denc::types::{CollT, Eversion, Ghobject, Hobject, ShardId, SnapId, Time, UTime};
 use opwire::consts::{cmp, csum, op as code, opflag, watch_op};
+use opwire::dedup_link::{LINK_ATTR, LinkAttr};
 use opwire::{
     ChecksumOut, CloneInfo, ObjListSnapResponse, ObjListWatchResponse, OmapKeysOut, OmapValsOut,
     OsdOp, SparseReadOut, StatOut, WatchItem, errno, flag as mflag,
@@ -72,18 +73,21 @@ pub(crate) enum MOp {
     },
 }
 
-/// Data source of a write: the whole indata of op `i`, its clipped prefix, or owned bytes.
+/// Data source of a write: the whole indata of op `i`, its clipped prefix, owned bytes (shared, so a large one goes
+/// out of line into the transaction refs without a copy), or a shared buffer (by reference, with its crc32c (seed
+/// `!0`) when known).
 #[derive(Debug, Clone)]
 pub(crate) enum Src {
     Op(usize),
     Prefix(usize, usize),
-    Own(Vec<u8>),
+    Own(bytes::Bytes),
+    Buf(bytes::Bytes, Option<u32>),
 }
 
 /// Result of executing one compound message (before `finish`).
 pub struct Exec<'a, V: ObjView> {
     pub(crate) v: &'a V,
-    pub(crate) m: &'a Msg,
+    pub(crate) m: &'a Msg<'a>,
     /// Store object content reads are served from (head, or the resolved clone for snap reads).
     pub(crate) tgt: Hobject,
     /// State the execution started from; the snapset is only read here, a write copies it in `finish`.
@@ -99,6 +103,9 @@ pub struct Exec<'a, V: ObjView> {
     pub(crate) n_read: u32,
     pub(crate) n_write: u32,
     pub(crate) cur: usize,
+    /// `n_read + n_write` when the running `call` op started: the counters also hold the outer ops of this message,
+    /// so `subop_num` subtracts this base to count only the primitives the class method itself ran.
+    pub(crate) call_ops_base: u32,
     /// Head was whiteouted by `delete` in this message (log REPLACE).
     pub(crate) whiteouted: bool,
     /// The message replaces a live head with a different object (copy-from over an existing destination): the commit
@@ -117,6 +124,23 @@ pub struct Exec<'a, V: ObjView> {
     pub(crate) io: IoCount,
     /// COPY_FROM subop whose source resolves to the destination, including its placement hash.
     pub(crate) copy_self: Option<usize>,
+    /// Outdata kept as the single op return of the write's log entry (a dedup master txn's DEDUP result).
+    pub(crate) log_returns: Option<Vec<u8>>,
+    /// The head's dedup link attr as the message goes (`ObjState::link`; convert sets it, promote / unlink / remove drop it).
+    pub(crate) link: Option<LinkAttr>,
+}
+
+/// The link invariant (doc/spec/dedup-linking.md 8): `kept` = the head was linked and the message leaves its link attr
+/// in place; `allowed` = the message is the unlink fold or the engine's promote. A data write (write / zero / truncate)
+/// of a kept link is lost data: reads serve the master, a later promote overwrites it.
+fn linked_data_write(kept: bool, allowed: bool, txn: &[(Hobject, MOp)]) -> bool {
+    kept && !allowed
+        && txn.iter().any(|(_, o)| {
+            matches!(
+                o,
+                MOp::Write { .. } | MOp::Zero { .. } | MOp::Truncate { .. }
+            )
+        })
 }
 
 pub(crate) fn kn(name: &[u8]) -> Vec<u8> {
@@ -136,6 +160,27 @@ fn encb_with<T: denc::Encode>(x: &T, features: u64) -> bytes::Bytes {
 
 fn encb<T: denc::Encode>(x: &T) -> bytes::Bytes {
     enc(x).into()
+}
+
+/// A rope ([`denc::Encoder::into_rope`]: inline bytes with shared runs at their offsets) as reply pieces in order, no copy.
+fn rope_pieces(
+    inline: Vec<u8>,
+    runs: Vec<(usize, bytes::Bytes)>,
+) -> Vec<(bytes::Bytes, Option<u32>)> {
+    let all = bytes::Bytes::from(inline);
+    let mut parts = Vec::with_capacity(2 * runs.len() + 1);
+    let mut pos = 0;
+    for (at, run) in runs {
+        if at > pos {
+            parts.push((all.slice_ref(&all[pos..at]), None));
+        }
+        parts.push((run, None));
+        pos = at;
+    }
+    if pos < all.len() {
+        parts.push((all.slice_ref(&all[pos..]), None));
+    }
+    parts
 }
 
 /// A page of omap key/value pairs and whether more follow.
@@ -203,11 +248,11 @@ pub fn load_state<V: ObjView>(
     spg: denc::types::SpgT,
     head: &Hobject,
 ) -> Result<ObjState, i32> {
-    let (raw, ssraw) = match v.ov_getattr_pair(spg, head, b"_", b"snapset") {
+    let (raw, ssraw, link) = match v.ov_state_attrs(spg, head) {
         Err(e) if e == errno::ENOENT => return Ok(ObjState::default()),
         Err(e) => return Err(e),
-        Ok((None, _)) => return Ok(ObjState::default()),
-        Ok((Some(a), b)) => (a, b),
+        Ok((None, _, _)) => return Ok(ObjState::default()),
+        Ok((Some(a), b, l)) => (a, b, l),
     };
     let mut oi: ObjectInfo = denc::from_slice(&raw).map_err(|_| errno::EIO)?;
     normalize_oi(&mut oi);
@@ -228,10 +273,15 @@ pub fn load_state<V: ObjView>(
     {
         return Err(errno::EIO);
     }
+    let link = match link {
+        Some(l) => Some(denc::from_slice(&l).map_err(|_| errno::EIO)?),
+        None => None,
+    };
     Ok(ObjState {
         oi: Some(oi),
         ss,
         ss_stored,
+        link,
     })
 }
 
@@ -256,7 +306,7 @@ pub fn load_oi<V: ObjView>(
 impl<'a, V: ObjView> Exec<'a, V> {
     /// `tgt` = object whose store content content reads see; `pre` = state to start from (head state, or the clone's oi
     /// with the head's snapset for snap reads).
-    pub fn new(v: &'a V, m: &'a Msg, tgt: Hobject, pre: &'a ObjState) -> Self {
+    pub fn new(v: &'a V, m: &'a Msg<'a>, tgt: Hobject, pre: &'a ObjState) -> Self {
         let exists = pre.oi.is_some();
         let oi = pre.oi.as_ref().map_or_else(
             || Cow::Owned(ObjectInfo::new(m.head.clone())),
@@ -277,6 +327,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
             n_read: 0,
             n_write: 0,
             cur: 0,
+            call_ops_base: 0,
             whiteouted: false,
             use_replace: false,
             grew: false,
@@ -286,6 +337,8 @@ impl<'a, V: ObjView> Exec<'a, V> {
             damaged: None,
             io: IoCount::default(),
             copy_self: None,
+            log_returns: None,
+            link: pre.link.clone(),
         }
     }
 
@@ -313,7 +366,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
         }
     }
 
-    fn push(&mut self, op: MOp) {
+    pub(crate) fn push(&mut self, op: MOp) {
         self.txn.push((self.m.head.clone(), op));
     }
 
@@ -335,7 +388,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
         self.modify = true;
     }
 
-    fn dirty_data(&mut self) {
+    pub(crate) fn dirty_data(&mut self) {
         let oi = self.oi.to_mut();
         oi.flags &= !oif::DATA_DIGEST;
         oi.data_digest = ObjectInfo::NO_DIGEST;
@@ -354,6 +407,12 @@ impl<'a, V: ObjView> Exec<'a, V> {
 
     /// Run the op vector. Returns the message result.
     pub fn run(&mut self, ops: &mut [OsdOp]) -> i32 {
+        if let Err(e) = self.master_guard(ops) {
+            if let Some(o) = ops.first_mut() {
+                o.rval = e;
+            }
+            return e;
+        }
         let mut result = 0i32;
         for (i, op) in ops.iter_mut().enumerate() {
             self.cur = i;
@@ -630,36 +689,113 @@ impl<'a, V: ObjView> Exec<'a, V> {
                 self.n_write += 1;
                 self.op_copy_from(op)
             }
+            // TMAP (spec osd-tmap.md): the format-1 RBD directory path. TMAPUP is a read-modify-write op.
+            TMAPUP => {
+                self.n_read += 1;
+                self.n_write += 1;
+                self.op_tmapup(op)
+            }
+            TMAPPUT => {
+                self.n_write += 1;
+                self.op_tmapput(i, op)
+            }
+            TMAPGET => {
+                self.n_read += 1;
+                self.op_tmapget(op)
+            }
             CALL => self.op_call(op),
+            // dedup linking calls of the OSD (link.rs); the engine refuses them from clients
+            LINK_PROBE | LINK_RESOLVE => {
+                self.n_read += 1;
+                if c == LINK_PROBE {
+                    self.op_link_probe(op)
+                } else {
+                    self.op_link_resolve(op)
+                }
+            }
+            LINK_CONVERT => {
+                self.n_write += 1;
+                self.op_link_convert(op)
+            }
+            // the UNREF drain of an OSD (link.rs; the engine refuses it from non-OSD requesters)
+            LINK_HELD => {
+                self.n_read += 1;
+                self.op_link_held(op)
+            }
+            // dedup linking master side (master.rs): internal ops of the engine's DEDUP, UNREF from anyone
+            DEDUP_READ => {
+                self.n_read += 1;
+                self.op_dedup_read(op)
+            }
+            DEDUP_PENDING => {
+                self.n_read += 1;
+                self.op_dedup_pending(op)
+            }
+            DEDUP_VERIFY => {
+                self.n_read += 1;
+                self.op_dedup_verify(op)
+            }
+            DEDUP_QUARANTINE => {
+                self.n_write += 1;
+                self.op_dedup_quarantine(op)
+            }
+            DEDUP_APPLY => {
+                self.n_write += 1;
+                self.op_dedup_apply(op)
+            }
+            // the engine's promote of a linked head (engine/linkserve.rs)
+            LINK_PROMOTE => {
+                self.n_write += 1;
+                self.op_link_promote()
+            }
+            UNREF => {
+                self.n_write += 1;
+                self.op_unref(op)
+            }
             _ => -errno::EOPNOTSUPP,
         }
     }
 
     // ------------------------------------------------------------------ reads
 
-    /// Effective size for a read (s7.1 read): truncate_seq/size client hint.
-    fn read_size(&self, e: &opwire::Extent, off: u64, len: u64) -> u64 {
-        let mut s = self.oi.size;
-        if (self.oi.truncate_seq as u32) < e.truncate_seq
-            && off.saturating_add(len) > e.truncate_size
-            && s > e.truncate_size
-        {
-            s = e.truncate_size;
-        }
-        s
-    }
-
     /// `(off, len)` a read extent covers within the working size (length 0 = to the end); `None` = nothing.
     fn read_range(&self, e: &opwire::Extent) -> Option<(u64, u64)> {
-        let (off, mut len) = (e.offset, e.length);
-        let s = self.read_size(e, off, len);
-        if len == 0 {
-            len = s.saturating_sub(off);
-        }
-        if off >= s {
+        read_range(&self.oi, e)
+    }
+
+    /// Reads of the target are served from the fetched master data ([`Self::link_read`]): the head of a linked object.
+    fn linked_target(&self) -> bool {
+        self.tgt == self.m.head && self.pre.link.is_some()
+    }
+
+    /// Dedup linking (doc/spec/dedup-linking.md 8): a data read of the linked head is served from the master's bytes
+    /// fetched for this message ([`Msg::link`]), -EIO (positive) when they do not cover it; `None` = not a linked
+    /// head, read the store.
+    fn link_read(&self, off: u64, len: u64) -> Option<Result<Parts, i32>> {
+        if !self.linked_target() {
             return None;
         }
-        Some((off, len.min(s - off)))
+        Some(
+            self.m
+                .link
+                .as_deref()
+                .and_then(|d| d.read(off, len))
+                .ok_or(errno::EIO),
+        )
+    }
+
+    /// `[off, off + len)` of the target (`len` within its size) as one buffer.
+    fn read_vec(&self, off: u64, len: u64) -> Result<Vec<u8>, i32> {
+        match self.link_read(off, len) {
+            Some(r) => r.map(|parts| {
+                let mut v = Vec::with_capacity(parts.iter().map(|(b, _)| b.len()).sum());
+                for (b, _) in &parts {
+                    v.extend_from_slice(b);
+                }
+                v
+            }),
+            None => self.v.ov_read(self.m.spg, &self.tgt, off, len),
+        }
     }
 
     /// Bytes a store read of `[off, off + len)` must return: the committed content covers the object's size at message
@@ -675,6 +811,9 @@ impl<'a, V: ObjView> Exec<'a, V> {
         let Some((off, len)) = self.read_range(e) else {
             return Ok(Vec::new());
         };
+        if self.linked_target() {
+            return self.read_vec(off, len);
+        }
         let (mut d, _) = self.v.ov_read_bytes(self.m.spg, &self.tgt, off, len)?;
         if (d.len() as u64) < self.committed_len(off, len) {
             return Err(errno::EIO);
@@ -691,7 +830,12 @@ impl<'a, V: ObjView> Exec<'a, V> {
                 block_crcs: self.m.placement_read.then(Vec::new),
             });
         };
-        let mut read = if self.m.placement_read {
+        let mut read = if let Some(r) = self.link_read(off, len) {
+            VerifiedRead {
+                parts: r?,
+                block_crcs: None,
+            }
+        } else if self.m.placement_read {
             self.v
                 .ov_read_shared_verified(self.m.spg, &self.tgt, off, len)?
         } else {
@@ -737,7 +881,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
     fn op_sparse_read(&mut self, op: &mut OsdOp) -> i32 {
         let e = op.extent();
         let (off, mut len) = (e.offset, e.length);
-        let s = self.read_size(&e, off, len);
+        let s = read_size(&self.oi, &e, off, len);
         if off > s {
             len = 0;
         } else if len > s - off {
@@ -751,7 +895,10 @@ impl<'a, V: ObjView> Exec<'a, V> {
         // the reply header is a piece of its own in front of the data pieces (by reference: no pass over the payload)
         let mut parts = Vec::new();
         if len > 0 {
-            parts = match self.v.ov_read_shared(self.m.spg, &self.tgt, off, len) {
+            let r = self
+                .link_read(off, len)
+                .unwrap_or_else(|| self.v.ov_read_shared(self.m.spg, &self.tgt, off, len));
+            parts = match r {
                 Ok(p) => p,
                 Err(x) => return -x,
             };
@@ -804,15 +951,6 @@ impl<'a, V: ObjView> Exec<'a, V> {
 
     fn op_checksum(&mut self, op: &mut OsdOp) -> i32 {
         let c = op.checksum();
-        let Some(w) = csum::width(c.ty) else {
-            return -errno::EINVAL;
-        };
-        if op.indata.len() < w {
-            return -errno::EINVAL;
-        }
-        let mut ib = [0u8; 8];
-        ib[..w].copy_from_slice(&op.indata[..w]);
-        let init = u64::from_le_bytes(ib);
         let s = self.oi.size;
         let (off, length, chunk) = (c.offset, c.length, c.chunk_size as u64);
         // the chunk rules come before the object-end shortcut (s7.1 black-box: `0 0 8` is EINVAL, also past the end)
@@ -833,6 +971,16 @@ impl<'a, V: ObjView> Exec<'a, V> {
                 return -errno::EINVAL;
             }
         }
+        // type and init value are checked only now: a request past the object end succeeded above whatever they hold
+        let Some(w) = csum::width(c.ty) else {
+            return -errno::EINVAL;
+        };
+        if op.indata.len() < w {
+            return -errno::EINVAL;
+        }
+        let mut ib = [0u8; 8];
+        ib[..w].copy_from_slice(&op.indata[..w]);
+        let init = u64::from_le_bytes(ib);
         // a zero-length window reads nothing: count 0, not a 0-byte reply (a client decodes u32 count first)
         if len == 0 {
             self.io.read(0);
@@ -849,7 +997,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
             };
         }
         let chunk = if chunk == 0 { len } else { chunk };
-        let data = match self.v.ov_read(self.m.spg, &self.tgt, off, len) {
+        let data = match self.read_vec(off, len) {
             Ok(d) if d.len() as u64 >= self.committed_len(off, len) => d,
             Ok(_) => return -errno::EIO,
             Err(x) => return -x,
@@ -879,7 +1027,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
         let e = op.extent();
         // no payload/extent length equality (client-ops 16.2): indata shorter than the extent compares its prefix,
         // longer indata needs the bytes past the read window to be zero
-        let s = self.read_size(&e, e.offset, e.length);
+        let s = read_size(&self.oi, &e, e.offset, e.length);
         let mut want = e.length;
         if e.offset >= s {
             want = 0;
@@ -889,7 +1037,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
         let stored = if want == 0 {
             Vec::new()
         } else {
-            match self.v.ov_read(self.m.spg, &self.tgt, e.offset, want) {
+            match self.read_vec(e.offset, want) {
                 Ok(d) => d,
                 Err(x) if x == errno::ENOENT => Vec::new(),
                 Err(x) => return -x,
@@ -1147,7 +1295,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
             return -errno::EOPNOTSUPP;
         }
         let data = op.indata.repeat((w.length / w.data_length) as usize);
-        self.do_write(w.offset, w.length, Src::Own(data))
+        self.do_write(w.offset, w.length, Src::Own(data.into()))
     }
 
     pub(crate) fn op_zero(&mut self, off: u64, len: u64) -> i32 {
@@ -1216,6 +1364,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
         let size = self.oi.size;
         self.io.write(0);
         self.push(MOp::Remove);
+        self.link = None;
         if size > 0 {
             self.mark_modified(0, size);
         }
@@ -1244,11 +1393,13 @@ impl<'a, V: ObjView> Exec<'a, V> {
     }
 
     pub(crate) fn op_create(&mut self, excl: bool, legacy: &[u8]) -> i32 {
-        if !legacy.is_empty() && decode_prefix::<Vec<u8>>(legacy).is_none() {
-            return -errno::EINVAL;
-        }
+        // The existence check comes first: classic answers EEXIST to an exclusive create of a present object whatever
+        // its indata says (the legacy category only gates the create itself).
         if self.present() && excl {
             return -errno::EEXIST;
+        }
+        if !legacy.is_empty() && decode_prefix::<Vec<u8>>(legacy).is_none() {
+            return -errno::EINVAL;
         }
         self.touch();
         self.user_modify = true;
@@ -1264,6 +1415,131 @@ impl<'a, V: ObjView> Exec<'a, V> {
         oi.alloc_hint_flags = flags;
         self.push(MOp::SetAllocHint { oso, wso, flags });
         0
+    }
+
+    // ------------------------------------------------------------------ tmap (spec osd-tmap.md)
+
+    /// Whole object bytes committed before this message (TMAPUP's internal read, s3.2 step 2; TMAPGET, s5). A missing
+    /// object reads as 0 bytes, never `-ENOENT`.
+    fn read_whole_committed(&mut self) -> Result<bytes::Bytes, i32> {
+        let len = self.pre.oi.as_ref().map_or(0, |o| o.size);
+        if len == 0 {
+            return Ok(bytes::Bytes::new());
+        }
+        // a linked head is read from the master's fetched bytes (`link_read`), never from the store (zeros there)
+        let linked = self.link_read(0, len).map(|r| {
+            r.map(|mut parts| {
+                let d = match parts.len() {
+                    // one fetched part: hand its shared buffer out, no copy
+                    1 => parts.pop().expect("one part").0,
+                    _ => {
+                        let mut v = Vec::with_capacity(len as usize);
+                        for (b, _) in &parts {
+                            v.extend_from_slice(b);
+                        }
+                        bytes::Bytes::from(v)
+                    }
+                };
+                (d, None::<u32>)
+            })
+        });
+        let read = match linked {
+            Some(r) => r,
+            None => self.v.ov_read_bytes(self.m.spg, &self.tgt, 0, len),
+        };
+        let (d, _) = match read {
+            Ok(d) => d,
+            // the state says the object exists: a short store read is a local fault, not a missing object
+            Err(e) if e == errno::ENOENT => return Err(errno::EIO),
+            Err(e) => return Err(e),
+        };
+        if (d.len() as u64) < self.committed_len(0, len) {
+            return Err(errno::EIO);
+        }
+        Ok(d)
+    }
+
+    /// TMAPUP (s3): read the whole object, apply the command stream, write the result with writefull semantics.
+    fn op_tmapup(&mut self, op: &OsdOp) -> i32 {
+        if self.m.ec_pool {
+            return -errno::EOPNOTSUPP;
+        }
+        let cmds = &op.indata;
+        if cmds.is_empty() {
+            // s3.2 step 1: no read, no write, the object is not created, no user_version bump (log-only write)
+            return 0;
+        }
+        let stored = match self.read_whole_committed() {
+            Ok(d) => d,
+            Err(e) => return -e,
+        };
+        let mut out = Vec::with_capacity(stored.len() + cmds.len());
+        let r = match crate::tmap::up_fast(stored.as_ref(), cmds, &mut out) {
+            Ok(crate::tmap::Up::Applied) => 0,
+            Ok(crate::tmap::Up::Slow) => {
+                match crate::tmap::up_slow(stored.as_ref(), cmds, &mut out) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+        if r < 0 {
+            return r;
+        }
+        let len = out.len() as u64;
+        // the internal write's -EFBIG is propagated, classic reports success while nothing changed (s8)
+        let r = self.do_writefull(len, Src::Own(out.into()));
+        if r < 0 {
+            return r;
+        }
+        self.io.read(stored.len() as u64);
+        self.io.write(len);
+        0
+    }
+
+    /// TMAPPUT (s4): the data segment is the complete object. A sorted stream is stored verbatim, an unsorted one is
+    /// normalised to a sorted map first.
+    fn op_tmapput(&mut self, i: usize, op: &OsdOp) -> i32 {
+        if self.m.ec_pool {
+            return -errno::EOPNOTSUPP;
+        }
+        let data = &op.indata;
+        let mut out = Vec::new();
+        let (len, src) = match crate::tmap::put(data, &mut out) {
+            Ok(crate::tmap::Put::Verbatim) => (data.len() as u64, Src::Op(i)),
+            Ok(crate::tmap::Put::Normalised) => (out.len() as u64, Src::Own(out.into())),
+            Err(e) => return e,
+        };
+        let r = self.do_writefull(len, src);
+        if r < 0 {
+            return r;
+        }
+        self.io.write(len);
+        0
+    }
+
+    /// TMAPGET (s5): the whole object as the reply data; a missing object answers empty data with rval 0. The reply
+    /// op's extent fields stay as the request sent them.
+    fn op_tmapget(&mut self, op: &mut OsdOp) -> i32 {
+        if self.m.ec_pool {
+            return -errno::EOPNOTSUPP;
+        }
+        // a reply payload carries a u32 length: a larger object cannot be represented on the wire
+        if self.oi.size > u64::from(u32::MAX) {
+            return -errno::EFBIG;
+        }
+        // served by reference from the store's buffers, like READ (no whole-object copy)
+        match self.read_core_parts(&opwire::Extent::default()) {
+            Ok(VerifiedRead { parts, block_crcs }) => {
+                let n: u64 = parts.iter().map(|(b, _)| b.len() as u64).sum();
+                op.set_outdata_vec(parts);
+                op.outdata_block_crcs = block_crcs;
+                self.io.read(n);
+                0
+            }
+            Err(e) => -e,
+        }
     }
 
     // ------------------------------------------------------------------ copy (copy.md)
@@ -1317,14 +1593,23 @@ impl<'a, V: ObjView> Exec<'a, V> {
             cur.attr_complete = true;
         }
         let mut left = inp.max as i64;
+        // the chunk's payload stays in the store's read buffers: the encoder splices it into the reply
+        let mut parts: Vec<bytes::Bytes> = Vec::new();
         if left > 0 && !cur.data_complete {
             if cur.data_offset < self.oi.size {
                 let n = (self.oi.size - cur.data_offset).min(left as u64);
-                match self.v.ov_read(self.m.spg, &self.tgt, cur.data_offset, n) {
-                    Ok(d) if d.len() as u64 == n => out.data = d,
-                    // a short read of a stored object is a local failure, never a silently truncated copy
-                    Ok(_) => return -errno::EIO,
+                // a linked target reads from its master (`link_read`), any other from the store
+                let got = match self.link_read(cur.data_offset, n).unwrap_or_else(|| {
+                    self.v
+                        .ov_read_shared(self.m.spg, &self.tgt, cur.data_offset, n)
+                }) {
+                    Ok(p) => p,
                     Err(e) => return -e,
+                };
+                parts = got.into_iter().map(|(b, _)| b).collect();
+                // a short read of a stored object is a local failure, never a silently truncated copy
+                if parts.iter().map(bytes::Bytes::len).sum::<usize>() as u64 != n {
+                    return -errno::EIO;
                 }
                 left -= n as i64;
                 cur.data_offset += n;
@@ -1356,14 +1641,19 @@ impl<'a, V: ObjView> Exec<'a, V> {
                     } else {
                         cur.omap_complete = true;
                     }
-                    out.omap_data = opwire::omap_section(&kv);
+                    out.omap_data = opwire::omap_section(&kv).into();
                 }
                 Err(e) if e == errno::ENOENT => cur.omap_complete = true,
                 Err(e) => return -e,
             }
         }
         out.cursor = cur;
-        op.outdata = encb_with(&out, self.m.caller.features);
+        let Ok((inline, runs)) =
+            denc::encode_exact_rope(self.m.caller.features, |e| out.encode_parts(e, &parts))
+        else {
+            return -errno::EIO;
+        };
+        op.set_outdata_parts(rope_pieces(inline, runs));
         0
     }
 
@@ -1392,6 +1682,8 @@ impl<'a, V: ObjView> Exec<'a, V> {
         if self.exists {
             let old = self.oi.size;
             self.push(MOp::Remove);
+            // the removal unlinks (its log-driven txn queues the UNREF, doc/spec/dedup-linking.md 8)
+            self.link = None;
             place(self);
             if old > 0 {
                 self.mark_modified(0, old);
@@ -1464,7 +1756,27 @@ impl<'a, V: ObjView> Exec<'a, V> {
             Ok(x) => x,
             Err(_) => return -errno::EINVAL,
         };
-        match self.v.ov_getattr(self.m.spg, &self.tgt, &kn(name)) {
+        // dedup linking (doc/spec/dedup-linking.md 8): an OSD that serves a link reads the master's incarnation (a
+        // system attr) along with its data; nobody else sees it
+        let key = if self.m.caller.name.ty == denc::types::EntityName::OSD
+            && name == opwire::dedup_link::ATTR_INC
+        {
+            match self.master_broken() {
+                Ok(true) => {
+                    eprintln!(
+                        "ERROR dedup quarantined master {:?}: linked fetch refused",
+                        self.m.head
+                    );
+                    return -errno::EIO;
+                }
+                Ok(false) => {}
+                Err(e) => return e,
+            }
+            name.to_vec()
+        } else {
+            kn(name)
+        };
+        match self.v.ov_getattr(self.m.spg, &self.tgt, &key) {
             Ok(Some(val)) => {
                 let mut x = op.xattr();
                 x.value_len = val.len() as u32;
@@ -1796,7 +2108,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
 
     pub(crate) fn do_omap_set(&mut self, pairs: opwire::KvRun) -> i32 {
         // a key the store can never hold would fail the whole txn after it was logged (rule 9a): refuse it here
-        let maxk = self.v.ov_max_item_key();
+        let maxk = self.v.ov_max_omap_key();
         if pairs.iter().any(|(k, _)| k.len() > maxk) {
             return -errno::ENAMETOOLONG;
         }
@@ -2169,7 +2481,8 @@ impl<'a, V: ObjView> Exec<'a, V> {
             },
         };
         if result < 0 {
-            if may_write {
+            // Refused internal link operations get a plain answer without a log entry.
+            if may_write && m.link_since.is_none() && !m.promote {
                 out.disp = Disposition::LogOnly;
                 let mut e = error_entry(&m.head, pre_uv, result);
                 // classic logs the per-op results of a failed write unconditionally (a resend gets the same rvals);
@@ -2232,6 +2545,29 @@ impl<'a, V: ObjView> Exec<'a, V> {
         let pre_present = self.pre.present();
         let snapc = &m.snapc;
         let need_clone = pre_present && snapc.snaps.first().is_some_and(|s| *s > self.pre.ss.seq);
+        // a clone of a linked head would hold its link key a second time: the engine promotes such a head before the
+        // message runs (engine/linkserve.rs); never build the clone
+        if need_clone && self.pre.link.is_some() {
+            debug_assert!(false, "clone of a linked head {:?}", m.head);
+            out.result = -errno::EIO;
+            return out;
+        }
+        // last line of the link invariant: data written on a head whose link attr stays would be lost (reads serve the
+        // master, a later promote overwrites it). Only the unlink fold and the engine's promote may write data while
+        // the link is kept; an op the planner (engine/linkserve.rs `plan`) did not classify fails loudly instead
+        if linked_data_write(
+            self.pre.link.is_some() && self.link.is_some(),
+            m.unlink || m.promote,
+            &self.txn,
+        ) {
+            debug_assert!(
+                false,
+                "data write on a linked head {:?} that keeps its link",
+                m.head
+            );
+            out.result = -errno::EIO;
+            return out;
+        }
         let mut v = m.at_version;
         // the head entry, plus the clone's
         let mut entries: Vec<WriteEntry> = Vec::with_capacity(1 + usize::from(need_clone));
@@ -2307,6 +2643,16 @@ impl<'a, V: ObjView> Exec<'a, V> {
             ss_changed = true;
         }
         // ---- head
+        if m.unlink && self.pre.link.is_some() {
+            // the message replaces the linked content: its own txn drops the link (queues the UNREF, spec 8)
+            txn.push((
+                m.head.clone(),
+                MOp::RmAttr {
+                    name: LINK_ATTR.to_vec(),
+                },
+            ));
+            self.link = None;
+        }
         if txn.is_empty() {
             txn = std::mem::take(&mut self.txn);
         } else {
@@ -2330,9 +2676,9 @@ impl<'a, V: ObjView> Exec<'a, V> {
             oi.last_reqid = m.reqid;
             if let Some(t) = self.copy_mtime {
                 oi.mtime = t;
-            } else if m.mtime != UTime::default() {
-                oi.mtime = m.mtime;
-                oi.local_mtime = m.now;
+            } else if m.mtime != Time::default() {
+                oi.mtime = m.mtime.to_wire();
+                oi.local_mtime = m.now.to_wire();
             }
             if self.undirty {
                 oi.flags &= !oif::DIRTY;
@@ -2403,6 +2749,9 @@ impl<'a, V: ObjView> Exec<'a, V> {
                     })
                     .collect(),
             )
+        } else if let Some(outdata) = self.log_returns.take() {
+            // the DEDUP's own message has one op: its result replays from this entry (dup_op_returns)
+            (0, vec![LogOpReturnItem { rval: 0, outdata }])
         } else {
             (0, Vec::new())
         };
@@ -2412,8 +2761,8 @@ impl<'a, V: ObjView> Exec<'a, V> {
             user_version: uv,
             mtime: if let Some(t) = self.copy_mtime {
                 t
-            } else if m.mtime != UTime::default() {
-                m.mtime
+            } else if m.mtime != Time::default() {
+                m.mtime.to_wire()
             } else {
                 self.pre.oi.as_ref().map_or(UTime::default(), |o| o.mtime)
             },
@@ -2437,6 +2786,7 @@ impl<'a, V: ObjView> Exec<'a, V> {
                     .iter()
                     .filter(|o| refs.iter().any(|r| o.indata_crc.of(r).is_some()))
                     .map(|o| o.indata_crc.clone())
+                    .chain(buf_crcs(&txn))
                     .collect();
                 out.plan.txn_refs = refs;
                 b
@@ -2446,22 +2796,98 @@ impl<'a, V: ObjView> Exec<'a, V> {
                 return out;
             }
         };
+        // The PG's `num_bytes` / `num_object_clones` share of this object before and after the message (spec
+        // replication.md 5.4 "Stats of clones"): the head counts `oi.size`, a clone only the bytes it no longer shares
+        // with the next newer object, and each listed clone counts once.
+        out.plan.stat = replwire::snap::stat_delta(
+            replwire::snap::obj_stat(head_exists.then_some(&oi), &ss),
+            replwire::snap::obj_stat(self.pre.oi.as_ref(), &self.pre.ss),
+        );
+        if head_exists
+            && !m.ec_pool
+            && m.link_since.is_none()
+            && !m.promote
+            && !m.dedup_internal
+            && ss.clones.is_empty()
+            && self.link.is_none()
+            && !oi.is_whiteout()
+            && let Some(cfg) = self.v.ov_dedup_write_cfg(m.spg)
+        {
+            out.plan.cand = self.write_cand(&cfg, &txn, ops, oi.size, v);
+        }
         out.plan.entries = entries;
         out.disp = Disposition::Write;
         out.user_version = uv;
         out.replay_version = v;
-        out.keep_outdata = returnvec;
+        // the engine's dedup master txns read their outdata (the incarnation) from the reply
+        out.keep_outdata = returnvec || m.dedup_internal;
         out.effects = std::mem::take(&mut self.effects);
         out.new_state = ObjState {
             oi: if head_exists { Some(oi) } else { None },
             ss,
             ss_stored: head_exists,
+            link: if head_exists { self.link.take() } else { None },
         };
         if !returnvec {
             result = 0;
         }
         out.result = result;
         out
+    }
+
+    /// The deferred dedup record candidate of this message (doc/spec/dedup-collection.md 13): `Some` when its ops write
+    /// the head's data exactly once, from offset 0 to the new size (WRITEFULL, or create + one write of `[0, size)`; a
+    /// truncate before the write is fine), nothing else touches the data, the size is collectable and the
+    /// size fits admission. The ticket reserves unhashed bytes; submit copies the device runs once.
+    /// Nothing is hashed or scanned for zeros here.
+    fn write_cand(
+        &self,
+        cfg: &crate::view::DedupWriteCfg,
+        txn: &[(Hobject, MOp)],
+        ops: &[OsdOp],
+        size: u64,
+        ev: Eversion,
+    ) -> Option<peering::DedupCand> {
+        let head = &self.m.head;
+        if size == 0
+            || size < cfg.min
+            || size > cfg.max
+            || opwire::dedup_link::is_master_name(&head.oid)
+        {
+            return None;
+        }
+        let mut src: Option<&Src> = None;
+        for (h, op) in txn {
+            match op {
+                MOp::Write { off: 0, src: s } if h == head && src.is_none() => src = Some(s),
+                // a truncate only before the write (the write then decides every byte)
+                MOp::Truncate { .. } if h == head && src.is_none() => {}
+                MOp::Create
+                | MOp::SetAttr { .. }
+                | MOp::RmAttr { .. }
+                | MOp::SetAllocHint { .. }
+                | MOp::OmapClear
+                | MOp::OmapSetKeys(_)
+                | MOp::OmapRmKeys(_)
+                | MOp::OmapRmRange { .. }
+                | MOp::OmapSetHeader(_) => {}
+                // any other data effect (second write, zero, clone, rename, remove, truncate after the write)
+                _ => return None,
+            }
+        }
+        let piece: &[u8] = match src? {
+            Src::Op(i) => &ops.get(*i)?.indata,
+            Src::Prefix(i, n) => ops.get(*i)?.indata.get(..*n)?,
+            Src::Own(b) | Src::Buf(b, _) => b,
+        };
+        if piece.len() as u64 != size {
+            return None;
+        }
+        Some(peering::DedupCand {
+            soid: head.clone(),
+            ev,
+            data: self.v.ov_dedup_admit(piece)?,
+        })
     }
 
     fn fail_overflow(self, ops: &mut [OsdOp], mut out: Outcome) -> Outcome {
@@ -2492,6 +2918,78 @@ fn logged_returns(ops: &[OsdOp]) -> Vec<LogOpReturnItem> {
             },
         })
         .collect()
+}
+
+/// Effective object size for a read of `[off, off + len)` (s7.1 read): the client's truncate_seq / size hint.
+pub(crate) fn read_size(oi: &ObjectInfo, e: &opwire::Extent, off: u64, len: u64) -> u64 {
+    let mut s = oi.size;
+    if (oi.truncate_seq as u32) < e.truncate_seq
+        && off.saturating_add(len) > e.truncate_size
+        && s > e.truncate_size
+    {
+        s = e.truncate_size;
+    }
+    s
+}
+
+/// `(off, len)` a READ extent covers (length 0 = to the end); `None` = nothing.
+pub(crate) fn read_range(oi: &ObjectInfo, e: &opwire::Extent) -> Option<(u64, u64)> {
+    let (off, mut len) = (e.offset, e.length);
+    let s = read_size(oi, e, off, len);
+    if len == 0 {
+        len = s.saturating_sub(off);
+    }
+    if off >= s {
+        return None;
+    }
+    Some((off, len.min(s - off)))
+}
+
+/// `(off, len)` a SPARSE_READ extent reads (`len` 0 = nothing).
+pub(crate) fn sparse_range(oi: &ObjectInfo, e: &opwire::Extent) -> (u64, u64) {
+    let (off, mut len) = (e.offset, e.length);
+    let s = read_size(oi, e, off, len);
+    if off > s {
+        len = 0;
+    } else if len > s - off {
+        len = s - off;
+    }
+    (off, len)
+}
+
+/// Bytes a CMPEXT compares with stored data (from its offset).
+pub(crate) fn cmpext_len(oi: &ObjectInfo, e: &opwire::Extent) -> u64 {
+    let s = read_size(oi, e, e.offset, e.length);
+    if e.offset >= s {
+        0
+    } else {
+        e.length.min(s - e.offset)
+    }
+}
+
+/// `(off, len, chunk)` a CHECKSUM reads of an object of `size` bytes; `Ok(None)` = nothing to read (result 0), `Err` =
+/// the op's error.
+pub(crate) fn checksum_range(
+    c: &opwire::Checksum,
+    size: u64,
+) -> Result<Option<(u64, u64, u64)>, i32> {
+    let (off, length, chunk) = (c.offset, c.length, c.chunk_size as u64);
+    if chunk > 0 && (length == 0 || length % chunk != 0) {
+        return Err(-errno::EINVAL);
+    }
+    let whole = off == 0 && length == 0;
+    if !whole && off >= size {
+        return Ok(None);
+    }
+    let mut len = if whole { size } else { length };
+    if len > size - off {
+        len = size - off;
+        if chunk > 0 && len % chunk != 0 {
+            return Err(-errno::EINVAL);
+        }
+    }
+    let chunk = if chunk == 0 { len } else { chunk };
+    Ok(Some((off, len, chunk)))
 }
 
 fn error_entry(head: &Hobject, uv: u64, rc: i32) -> WriteEntry {
@@ -2579,7 +3077,7 @@ pub(crate) fn encode_txn(
     cost: bool,
 ) -> denc::Result<EncodedTxn> {
     let _s = wprof::span(wprof::S::TxnEnc);
-    encode_txn_min(spg, txn, ops, replwire::SPLIT_MIN, cost)
+    encode_txn_with(spg, txn, ops, true, cost)
 }
 
 /// [`encode_txn`] of the plain overwrite `[Write { off, indata }, SetAttr { "_", oi }]` on `head`, without the owned
@@ -2610,18 +3108,32 @@ pub(crate) fn encode_overwrite(
             attrs: vec![(b"_".as_slice(), oi)],
         },
     );
-    if data.len() < replwire::SPLIT_MIN {
+    if !replwire::shareable_write(off, data) {
         return Ok((t.encode_v9_placed()?, Vec::new()));
     }
     Ok((t.encode_v9_split(&|i| i == 0)?.into(), vec![data.clone()]))
 }
 
-/// [`encode_txn`] with the out-of-line threshold as a parameter (`usize::MAX` = always the plain v9 blob).
-fn encode_txn_min(
+/// Crc hints of the shared buffers ([`Src::Buf`]) of `txn` that go out of line with a known crc (no second pass over
+/// them for the repop / store crc).
+pub(crate) fn buf_crcs(txn: &[(Hobject, MOp)]) -> impl Iterator<Item = crc::CrcHint> + '_ {
+    txn.iter().filter_map(|(_, op)| match op {
+        MOp::Write {
+            off,
+            src: Src::Buf(b, Some(c)),
+            ..
+        } if replwire::shareable_write(*off, b) => Some(crc::CrcHint::new(b, *c)),
+        _ => None,
+    })
+}
+
+/// [`encode_txn`] with the out-of-line sharing switched off (`false` = always the plain v9 blob, the golden test's
+/// oracle for the byte identity of the two forms).
+fn encode_txn_with(
     spg: denc::types::SpgT,
     txn: &[(Hobject, MOp)],
     ops: &[OsdOp],
-    split_min: usize,
+    may_share: bool,
     cost: bool,
 ) -> denc::Result<EncodedTxn> {
     let mut t = Transaction::new();
@@ -2640,29 +3152,24 @@ fn encode_txn_min(
                 x
             }
         };
-        let mut out_of_line = false;
+        let mut shared = false;
         let top = match op {
             MOp::Create => TxnOp::Create { oid: ox },
             MOp::Write { off, src } => {
-                let d: &[u8] = match src {
-                    Src::Op(i) | Src::Prefix(i, _) => {
-                        let b = &ops[*i].indata;
-                        let len = match src {
-                            Src::Prefix(_, len) => *len,
-                            _ => b.len(),
-                        };
-                        if len >= split_min {
-                            out_of_line = true;
-                            refs.push(b.slice(..len));
-                        }
-                        &b[..len]
-                    }
-                    Src::Own(v) => v,
+                let (buf, len): (&bytes::Bytes, usize) = match src {
+                    Src::Op(i) => (&ops[*i].indata, ops[*i].indata.len()),
+                    Src::Prefix(i, len) => (&ops[*i].indata, *len),
+                    Src::Own(v) => (v, v.len()),
+                    Src::Buf(b, _) => (b, b.len()),
                 };
+                if may_share && replwire::shareable_write(*off, &buf[..len]) {
+                    shared = true;
+                    refs.push(buf.slice(..len));
+                }
                 TxnOp::Write {
                     oid: ox,
                     off: *off,
-                    data: replwire::Data::new(d),
+                    data: replwire::Data::new(&buf[..len]),
                 }
             }
             MOp::Zero { off, len } => TxnOp::Zero {
@@ -2690,9 +3197,9 @@ fn encode_txn_min(
             MOp::OmapClear => TxnOp::OmapClear { oid: ox },
             MOp::OmapSetKeys(p) => {
                 let run = p.view();
-                if run.entries().len() >= split_min {
+                if may_share && run.entries().len() >= replwire::SPLIT_MIN {
                     // the client's run stays shared: no copy into the skeleton, none into the peers' message
-                    out_of_line = true;
+                    shared = true;
                     refs.push(p.encoded().slice(4..));
                 }
                 TxnOp::OmapSetKeys {
@@ -2724,7 +3231,7 @@ fn encode_txn_min(
                 }
             }
         };
-        ool.push(out_of_line);
+        ool.push(shared);
         t.push(cx, top);
     }
     let room = if cost { t.room_cost() } else { (0, 0) };
@@ -2757,6 +3264,41 @@ fn snapset_attr_untouched(txn: &[(Hobject, MOp)], head: &Hobject) -> bool {
 }
 
 #[cfg(test)]
+mod link_guard {
+    use super::*;
+
+    fn txn(ops: Vec<MOp>) -> Vec<(Hobject, MOp)> {
+        ops.into_iter().map(|o| (Hobject::MIN(), o)).collect()
+    }
+
+    #[test]
+    fn a_data_write_on_a_kept_link_is_caught_unless_fold_or_promote() {
+        let w = || MOp::Write {
+            off: 0,
+            src: Src::Own(bytes::Bytes::from_static(b"x")),
+        };
+        for data in [w(), MOp::Zero { off: 0, len: 1 }, MOp::Truncate { size: 0 }] {
+            let t = txn(vec![data]);
+            assert!(linked_data_write(true, false, &t), "{t:?}");
+            // the unlink fold / the promote may write while the link is kept in the working state
+            assert!(!linked_data_write(true, true, &t));
+            // a head without a link (or one the message unlinked / removed) is free
+            assert!(!linked_data_write(false, false, &t));
+        }
+        // attr / omap / remove changes are no data writes
+        let t = txn(vec![
+            MOp::SetAttr {
+                name: b"a".to_vec(),
+                value: vec![1],
+            },
+            MOp::OmapClear,
+            MOp::Remove,
+        ]);
+        assert!(!linked_data_write(true, false, &t));
+    }
+}
+
+#[cfg(test)]
 mod split_golden {
     //! The repop / EC sub-write blob of a client write must be byte-identical whether the primary keeps large payloads
     //! out of line (local skeleton + `WriteReq::wire`) or encodes the plain v9 blob directly (the pre-split behavior),
@@ -2778,19 +3320,25 @@ mod split_golden {
     }
 
     fn check(spg: SpgT, txn: &[(Hobject, MOp)], ops: &[OsdOp], want_refs: usize) {
-        let (plain, none, _) = encode_txn_min(spg, txn, ops, usize::MAX, false).unwrap();
+        let (plain, none, _) = encode_txn_with(spg, txn, ops, false, false).unwrap();
         assert!(none.is_empty());
         let (skel, refs, _) = encode_txn(spg, txn, ops, false).unwrap();
         assert_eq!(refs.len(), want_refs, "out-of-line payloads");
         if want_refs == 0 {
             assert_eq!(skel, plain, "no large write: the plain blob itself");
         }
-        // payloads are shared with the request (write data) or the op's omap run (its entries), never copied
+        // payloads are shared with the request (write data), an owned write buffer or the op's omap run (its entries),
+        // never copied
         for r in &refs {
             assert!(
                 ops.iter().any(|o| o.indata.as_ptr() == r.as_ptr())
-                    || txn.iter().any(|(_, m)| matches!(m,
-                        MOp::OmapSetKeys(p) if p.encoded()[4..].as_ptr() == r.as_ptr())),
+                    || txn.iter().any(|(_, m)| match m {
+                        MOp::OmapSetKeys(p) => p.encoded()[4..].as_ptr() == r.as_ptr(),
+                        MOp::Write {
+                            src: Src::Own(v), ..
+                        } => v.as_ptr() == r.as_ptr() && v.len() == r.len(),
+                        _ => false,
+                    }),
                 "out-of-line payload not shared"
             );
         }
@@ -2846,7 +3394,7 @@ mod split_golden {
                 a.clone(),
                 MOp::Write {
                     off: 7,
-                    src: Src::Own(pat(100_000, 2)),
+                    src: Src::Own(pat(100_000, 2).into()),
                 },
             ),
             (
@@ -2938,6 +3486,45 @@ mod split_golden {
         }
     }
 
+    /// A whole-block write in a [`PLACE_ALIGN`]-aligned buffer at a block offset stays out of line: no payload copy into
+    /// the blob, the peers get the client's bytes by reference, the flattened blob is byte-identical. A partial block or
+    /// an unaligned offset keeps the copy into the placed blob (the store stages such a payload anyway).
+    #[test]
+    fn aligned_block_writes_share_the_payload() {
+        let spg = SpgT {
+            pgid: PgT { pool: 1, seed: 7 },
+            shard: ShardId::NO_SHARD,
+        };
+        let pa = replwire::txn::PLACE_ALIGN;
+        let raw: bytes::Bytes = pat(2 * pa + 512, 5).into();
+        let at = raw.as_ptr().align_offset(pa);
+        let aligned = raw.slice(at..at + pa);
+        assert_eq!(aligned.as_ptr() as usize % pa, 0);
+        assert!(replwire::shareable_write(0, &aligned));
+        assert!(replwire::shareable_write(pa as u64, &aligned));
+        assert!(
+            !replwire::shareable_write(512, &aligned),
+            "a partial block at the object start"
+        );
+        assert!(
+            !replwire::shareable_write(0, &aligned[..pa - 1]),
+            "a partial block payload"
+        );
+        let ops = [OsdOp::write_bytes(0, aligned.clone())];
+        let w = |off| {
+            [(
+                ho(b"r"),
+                MOp::Write {
+                    off,
+                    src: Src::Op(0),
+                },
+            )]
+        };
+        check(spg, &w(0), &ops, 1);
+        check(spg, &w(pa as u64), &ops, 1);
+        check(spg, &w(512), &ops, 0);
+    }
+
     #[test]
     fn wire_blob_is_byte_identical_for_every_txn_shape() {
         let rep = SpgT {
@@ -2957,8 +3544,8 @@ mod split_golden {
             OsdOp::write(0, vec![]),
         ];
         for spg in [rep, ec] {
-            // ops 0 (twice) and 1, and the 70 KB omap run, out of line, in op order
-            check(spg, &every_shape(&ops), &ops, 4);
+            // ops 0 (twice) and 1, the 100 KB owned write and the 70 KB omap run, out of line, in op order
+            check(spg, &every_shape(&ops), &ops, 5);
             // single big write (the 4M RBD case)
             check(
                 spg,
@@ -2996,7 +3583,7 @@ mod split_golden {
 type Parts = Vec<(bytes::Bytes, Option<u32>)>;
 
 /// Cut `parts` to at most `len` bytes (a cut piece's crc is not known any more).
-fn clip_parts(parts: &mut Parts, len: usize) {
+pub(crate) fn clip_parts(parts: &mut Parts, len: usize) {
     let mut left = len;
     parts.retain_mut(|(b, c)| {
         if left == 0 {

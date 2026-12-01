@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -529,6 +529,40 @@ impl OsdMap {
         })
     }
 
+    /// Estimated heap footprint in bytes: the fixed part plus the collections that grow with the cluster (OSDs, pools,
+    /// addresses, the CRUSH blob, temp/upmap overrides, snap queues, blocklists) at their element sizes. An estimate for
+    /// memory budgeting (what a map kept in memory costs), never a measurement or an accounting value.
+    pub fn mem_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let n = size_of::<Self>() + self.crush.len();
+        n + self.pools.len() * size_of::<PgPool>()
+            + self.pool_name.len() * size_of::<PoolName>()
+            + (self.osd_state.len() + self.osd_weight.len() + self.osd_primary_affinity.len())
+                * size_of::<u32>()
+            + self.osd_uuid.len() * size_of::<Fsid>()
+            + self.osd_info.len() * size_of::<OsdInfo>()
+            + self.osd_xinfo.len() * size_of::<OsdXInfo>()
+            + (self.client_addrs.len()
+                + self.cluster_addrs.len()
+                + self.hb_back_addrs.len()
+                + self.hb_front_addrs.len())
+                * size_of::<EntityAddrVec>()
+            + (self.pg_temp.len()
+                + self.primary_temp.len()
+                + self.pg_upmap.len()
+                + self.pg_upmap_items.len()
+                + self.pg_upmap_primaries.len())
+                * (size_of::<PgT>() + size_of::<i32>())
+            + (self.new_removed_snaps.len()
+                + self.new_purged_snaps.len()
+                + self.removed_snaps_queue.len())
+                * size_of::<(i64, IntervalSet)>()
+            + self.blocklist.len() * size_of::<(EntityAddr, UTime)>()
+            + self.erasure_code_profiles.len() * size_of::<(String, BTreeMap<String, String>)>()
+            + (self.crush_node_flags.len() + self.device_class_flags.len())
+                * size_of::<(i32, u32)>()
+    }
+
     /// Encode the full map (top versions) incl. crc. Always uses all features.
     pub fn encode_full(&self) -> Result<Vec<u8>> {
         self.encode_with_features(0)
@@ -575,6 +609,28 @@ impl OsdMap {
             return 0;
         }
         self.osd_state.get(o as usize).copied().unwrap_or(0)
+    }
+    /// Features OSD `o` advertised at boot (`osd_xinfo[o].features`; 0 for an unknown OSD).
+    pub fn osd_features(&self, o: i32) -> u64 {
+        if o < 0 {
+            return 0;
+        }
+        self.osd_xinfo.get(o as usize).map_or(0, |x| x.features)
+    }
+    /// Devices the CRUSH rule of pool `pool` can select (every device under its `take` steps,
+    /// [`crush::CrushMap::rule_devices`]) whose `osd_xinfo` features lack a bit of `mask`; a device that does not exist
+    /// or never booted lacks them all. `None`: no such pool, no CRUSH map, or a rule that cannot be resolved.
+    pub fn rule_devices_lacking(&self, pool: i64, mask: u64) -> Option<Vec<i32>> {
+        let p = self.pool(pool)?;
+        let devs = self
+            .crush_state()?
+            .map
+            .rule_devices(p.crush_rule as usize)?;
+        Some(
+            devs.into_iter()
+                .filter(|o| !self.exists(*o) || self.osd_features(*o) & mask != mask)
+                .collect(),
+        )
     }
     pub fn exists(&self, o: i32) -> bool {
         self.raw_state(o) & osd_state::EXISTS != 0
@@ -641,6 +697,14 @@ impl OsdMap {
     pub fn num_osd(&self) -> usize {
         (0..self.max_osd).filter(|&o| self.exists(o)).count()
     }
+    /// Client address vector of `o` (where clients dial that OSD); `None` for an id outside `0..max_osd` and for an
+    /// entry the map does not carry, so a hand-built or partly decoded map answers instead of panicking.
+    pub fn client_addr(&self, o: i32) -> Option<&EntityAddrVec> {
+        if o < 0 || o >= self.max_osd {
+            return None;
+        }
+        self.client_addrs.get(o as usize)
+    }
     pub fn num_up_osd(&self) -> usize {
         (0..self.max_osd).filter(|&o| self.is_up(o)).count()
     }
@@ -656,6 +720,11 @@ impl OsdMap {
             .iter()
             .find(|(_, n)| n.as_bytes() == name)
             .map(|(id, _)| *id)
+    }
+    /// Name of pool `id` from the name table; `None` when the table has no entry for it (a pool definition and its
+    /// name are checked separately, as for [`Self::pool_id_by_name_bytes`]).
+    pub fn pool_name_by_id(&self, id: i64) -> Option<&PoolName> {
+        self.pool_name.get(&id)
     }
 
     /// Resize all per-osd arrays (spec 1.7): grow appends defaults, shrink truncates.
@@ -688,8 +757,10 @@ impl OsdMap {
 
     /// Add a CIDR range to the blocklist.
     pub fn insert_range_blocklist(&mut self, a: EntityAddr, t: UTime) {
-        // a re-added range only renews its expiry: indexed once per list entry
-        if self.range_blocklist.insert(a, t).is_none() {
+        // a re-added range keeps its existing entry and expiry (as the exact-address list; full_crc parity): indexed
+        // once per list entry
+        if let std::collections::btree_map::Entry::Vacant(e) = self.range_blocklist.entry(a) {
+            e.insert(t);
             self.range_index.insert(&a);
         }
     }
@@ -966,6 +1037,16 @@ mod tests {
         assert!(!m.is_blocklisted(&client([10, 1, 2, 4])));
     }
 
+    /// rev5 WIRE-2: re-adding a range keeps the first expiry (the full map must encode what the mon's does).
+    #[test]
+    fn a_re_added_range_keeps_its_expiry() {
+        let mut m = OsdMap::default();
+        let r = range(16, [10, 1, 0, 0]);
+        m.insert_range_blocklist(r, UTime::new(100, 0));
+        m.insert_range_blocklist(r, UTime::new(200, 0));
+        assert_eq!(m.range_blocklist().get(&r), Some(&UTime::new(100, 0)));
+    }
+
     /// Two list entries with one masked prefix (different host bits): removing one keeps the other blocking, and a
     /// re-added entry is counted once.
     #[test]
@@ -982,5 +1063,38 @@ mod tests {
         );
         m.remove_range_blocklist(&b);
         assert!(!m.is_blocklisted(&client([10, 1, 2, 4])));
+    }
+
+    /// `pool_name_by_id` and `client_addr`: both are plain table reads, and neither invents an entry for an id the
+    /// map does not carry.
+    #[test]
+    fn pool_name_and_client_addr_read_the_osd_tables() {
+        let mut m = OsdMap::default();
+        m.pools.insert(1, PgPool::default());
+        m.pool_name.insert(1, "cephfs.data".into());
+        m.set_max_osd(2);
+        assert_eq!(
+            m.pool_name_by_id(1).map(PoolName::as_bytes),
+            Some(&b"cephfs.data"[..])
+        );
+        assert!(m.pool_name_by_id(2).is_none(), "no pool, no name");
+        let a = EntityAddrVec::single(EntityAddr::v4(
+            EntityAddr::TYPE_MSGR2,
+            7,
+            [192, 0, 2, 9],
+            6800,
+        ));
+        m.client_addrs[1] = a.clone();
+        assert_eq!(m.client_addr(1), Some(&a));
+        assert_eq!(
+            m.client_addr(1)
+                .and_then(EntityAddrVec::v2)
+                .map(|a| a.port()),
+            Some(6800)
+        );
+        assert!(m.client_addr(2).is_none(), "id past max_osd");
+        assert!(m.client_addr(-1).is_none());
+        // an address slot the map does not fill in answers empty, not with a neighbour's address
+        assert_eq!(m.client_addr(0).map(EntityAddrVec::v2), Some(None));
     }
 }

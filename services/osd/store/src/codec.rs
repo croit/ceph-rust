@@ -11,6 +11,12 @@ pub fn crc(data: &[u8]) -> u32 {
     crc::crc32c(!0, data)
 }
 
+/// [`crc`] of `prev ++ data`: the crc of a WAL unit's payload, chained over each record as it is appended
+/// (`crc_chain(crc(&[]), ...) == crc(...)`).
+pub fn crc_chain(prev: u32, data: &[u8]) -> u32 {
+    crc::crc32c(prev, data)
+}
+
 /// Seed for per-data-block crcs: salted with the block address (design R7: misdirected/stale blocks fail).
 pub fn blk_seed(blk: u64) -> u32 {
     !((blk as u32) ^ ((blk >> 32) as u32).wrapping_mul(0x9E37_79B1))

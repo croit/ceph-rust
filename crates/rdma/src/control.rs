@@ -1,13 +1,15 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Control thread (0469-rdma-transport): verbs control calls (QP create, modify, destroy; 0.6-1.2 ms blocking ioctls
 //! each) never run on a data-path core. One thread per process serves every core through a pair of bounded lock-free
 //! SPSC queues per core. It keeps a pool of pre-created INIT QPs per core, refilled in the background; a core asks for
 //! one ([`CoreLink::prepare`]), connects it ([`CoreLink::connect`]) and hands it back for teardown
-//! ([`CoreLink::quiesce`], then [`CoreLink::destroy`]). Every request gets exactly one [`Reply`], so a core bounds its in-flight requests to the
-//! queue capacity and neither queue can overflow. Replies are signalled with the caller's wake function (an eventfd
-//! write, a knet `Wake` poke). An empty pool never blocks a core: the request waits and is answered when a QP exists.
+//! ([`CoreLink::quiesce`], then [`CoreLink::destroy`]). Every request gets exactly one [`Reply`], so a core bounds its
+//! in-flight requests to the queue capacity and neither queue can overflow (the reclaim of a QP given up after the drain
+//! limit is a further, unsolicited [`Reply::Destroyed`]). A reply the queue has no room for is kept and delivered once the
+//! core polled; it is never dropped and never displaces another. Replies are signalled with the caller's wake function (an
+//! eventfd write, a knet `Wake` poke). An empty pool never blocks a core: the request waits and is answered when a QP exists.
 //!
 //! Teardown of a QP on a core's SRQ (provider independent; mlx5 drops the completions of a destroyed QP still in the CQ,
 //! so the receive slots they consumed would never be posted again): [`CoreLink::quiesce`] moves it to ERR and answers
@@ -18,8 +20,10 @@
 //! to ERR and raises none). An event nobody waits for yet is kept per QP number until that QP's quiesce (answered at
 //! once) or its destroy (forgotten: the async thread acknowledges an event only after reporting it and a destroy waits for
 //! the acknowledgements, so a later QP with the same number never inherits it). An event that does not come within
-//! [`QP_DRAIN_LIMIT`] is loud (`WARNING TIMEOUT`, [`qp_drain_timeouts`]): the QP is never destroyed and what it held
-//! never released (a leak).
+//! [`QP_DRAIN_LIMIT`] is loud (`WARNING TIMEOUT`, [`qp_drain_timeouts`]): the QP is given up (its request failed, the QP
+//! kept). It is reclaimed all the same should its event come late: destroyed then, what it held answered with an
+//! unsolicited [`Reply::Destroyed`], so credits, send slots and session slot come back instead of staying reserved. Only
+//! an event that never comes leaves them reserved for the process lifetime.
 //!
 //! A prepare is refused ([`Reply::Failed`], the connection stays TCP) while [`Backend::ready`] reports the device unable
 //! to connect (the local RoCEv2 GID is not on the port: address removed); the GID index is looked up again at every
@@ -32,7 +36,7 @@ use spsc::{Consumer, Producer, channel};
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
@@ -40,10 +44,15 @@ use std::time::{Duration, Instant};
 /// peer round trip): milliseconds on a working device; beyond this the device or provider does not deliver the event.
 pub const QP_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
+/// Tag of the [`Reply::Destroyed`] that reclaims a QP given up after [`QP_DRAIN_LIMIT`]: its request was answered with
+/// [`Reply::Failed`] at the limit, so that reply owns no request slot of the core ([`CoreLink::poll`]) and waits for room
+/// instead of taking a request reply's place.
+const RECLAIM: u64 = u64::MAX;
+
 static QP_DRAIN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
-/// QPs whose last-WQE event did not come within [`QP_DRAIN_LIMIT`] in this process: never destroyed, what they held
-/// (send slots, receive credits) never released. Must stay 0.
+/// QPs whose last-WQE event did not come within [`QP_DRAIN_LIMIT`] in this process: given up then, destroyed if the event
+/// comes late. Must stay 0.
 pub fn qp_drain_timeouts() -> u64 {
     QP_DRAIN_TIMEOUTS.load(Ordering::Relaxed)
 }
@@ -166,7 +175,8 @@ impl<Q> CoreLink<Q> {
 
     /// Start the teardown of `qp` (detached, `Core::detach`, or never attached); `held` is what it holds of the core.
     /// Answered with [`Reply::Quiesced`] or [`Reply::Failed`] (move to ERR failed, or no last-WQE event within
-    /// [`QP_DRAIN_LIMIT`]: the QP and `held` stay with the control thread for good).
+    /// [`QP_DRAIN_LIMIT`]: the QP is given up and stays with the control thread, unless its event comes late: it is then
+    /// destroyed and `held` answered with an unsolicited [`Reply::Destroyed`]).
     pub fn quiesce(&mut self, tag: u64, qp: Q, held: Release) -> Result<(), Full<(Q, Release)>> {
         match self.submit(Request::Quiesce { tag, qp, held }) {
             Ok(()) => Ok(()),
@@ -192,10 +202,19 @@ impl<Q> CoreLink<Q> {
         self.submit(Request::Retire { tag }).map_err(|_| Full(()))
     }
 
-    /// Next reply, if any. Call until `None` after a wake.
+    /// Next reply, if any. Call until `None` after a wake. Frees the reply slot and, when the control thread waits for room
+    /// (a reply it kept back), wakes it.
     pub fn poll(&mut self) -> Option<Reply<Q>> {
         let r = self.rep.pop()?;
-        self.inflight -= 1;
+        // the reclaim of a QP given up after the drain limit answers no request: it frees no slot here
+        if !matches!(r, Reply::Destroyed { tag: RECLAIM, .. }) {
+            self.inflight -= 1;
+        }
+        // Dekker with the control thread's space-wake registration (`spsc::Producer::push_or_want`)
+        fence(Ordering::SeqCst);
+        if self.rep.take_want() {
+            self.thread.unpark();
+        }
         Some(r)
     }
 }
@@ -204,6 +223,8 @@ impl<Q> CoreLink<Q> {
 struct CoreState<Q> {
     req: Consumer<Request<Q>>,
     rep: Producer<Reply<Q>>,
+    /// Replies [`Producer::push_or_want`] could not place, oldest first: delivered as room appears, never dropped.
+    deferred: VecDeque<Reply<Q>>,
     /// Ready INIT QPs.
     pool: Vec<Q>,
     /// Prepare requests waiting for a QP, oldest first.
@@ -239,8 +260,8 @@ struct Engine<B: Backend, W> {
     /// Round-robin start for the next create.
     next: usize,
     quiescing: Vec<Quiescing<B::Qp>>,
-    /// QPs whose quiesce failed or timed out, by core: never destroyed while the core runs, what they held never
-    /// released.
+    /// QPs whose quiesce failed or timed out, by core: not destroyed while the core runs, unless their last-WQE event
+    /// comes late (then destroyed, their `held` answered).
     stuck: Vec<(usize, B::Qp, Release)>,
     /// Last-WQE events read from the backend (scratch).
     events: Vec<u32>,
@@ -251,13 +272,37 @@ struct Engine<B: Backend, W> {
 }
 
 impl<B: Backend, W: Fn(usize)> Engine<B, W> {
+    /// Queue `r` for `core`, in order: the core's reply queue holds one reply per request in flight, so a further one (a
+    /// late reclaim, a request reply next to it) is kept and delivered once the core polled ([`Engine::flush`]). A reply
+    /// is never dropped.
     fn reply(&mut self, core: usize, r: Reply<B::Qp>) {
         let c = &mut self.cores[core];
-        // cannot fail: each request produces one reply and a core keeps at most `cap` requests in flight
-        if c.rep.push(r).is_err() {
-            diag::diag!("rdma control: core {core} reply queue overflow, reply dropped (bug)");
-        }
         c.unsignaled = true;
+        if !c.deferred.is_empty() {
+            // in order: never overtake a reply the queue had no room for
+            c.deferred.push_back(r);
+            return;
+        }
+        if let Err(r) = c.rep.push_or_want(r) {
+            // registered for a wake when the core pops (`CoreLink::poll`)
+            c.deferred.push_back(r);
+        }
+    }
+
+    /// Push the replies a core's queue had no room for, oldest first, while it has room. Returns whether one was queued.
+    fn flush(&mut self) -> bool {
+        let mut worked = false;
+        for c in &mut self.cores {
+            while let Some(r) = c.deferred.pop_front() {
+                if let Err(r) = c.rep.push_or_want(r) {
+                    c.deferred.push_front(r);
+                    break;
+                }
+                c.unsignaled = true;
+                worked = true;
+            }
+        }
+        worked
     }
 
     fn fail(&mut self, core: usize, tag: u64, op: &str, e: &io::Error) {
@@ -457,22 +502,43 @@ impl<B: Backend, W: Fn(usize)> Engine<B, W> {
         self.reply(core, r);
     }
 
-    /// Read the backend's last-WQE events: a waiting QP is quiesced, any other event is kept for its QP ([`Engine::early`]).
-    /// Returns whether a QP was quiesced.
+    /// Read the backend's last-WQE events: a waiting QP is quiesced, a QP given up after the drain limit is reclaimed
+    /// (destroyed, its `held` answered with [`Reply::Destroyed`]), any other event is kept for its QP ([`Engine::early`]).
+    /// A QP's event is applied once: the QP leaves `quiescing`/`stuck` and a repeated event is kept like that of a QP
+    /// nobody waits for. Returns whether a QP was quiesced or reclaimed.
     fn take_events(&mut self) -> bool {
         let mut worked = false;
         self.backend.last_wqe(&mut self.events);
         for qpn in std::mem::take(&mut self.events) {
-            match self.quiescing.iter().position(|q| q.qpn == qpn) {
-                Some(i) => {
-                    let q = self.quiescing.swap_remove(i);
-                    self.quiesced(q.core, q.tag, q.qp, q.held, q.failed);
-                    worked = true;
-                }
-                None => {
-                    self.early.insert(qpn);
-                }
+            if let Some(i) = self.quiescing.iter().position(|q| q.qpn == qpn) {
+                let q = self.quiescing.swap_remove(i);
+                self.quiesced(q.core, q.tag, q.qp, q.held, q.failed);
+                worked = true;
+                continue;
             }
+            if let Some(i) = self
+                .stuck
+                .iter()
+                .position(|s| self.backend.qpn(&s.1) == qpn)
+            {
+                let (core, qp, held) = self.stuck.swap_remove(i);
+                match self.destroy_qp(qp) {
+                    Ok(()) => {
+                        diag::diag!(
+                            "rdma control: qp {qpn} (core {core}) reported its last-WQE event after the drain limit gave it up: destroyed, its {} send slots and {} receive credits returned",
+                            held.slots.len(),
+                            held.credits
+                        );
+                        self.reply(core, Reply::Destroyed { tag: RECLAIM, held });
+                    }
+                    Err(e) => diag::diag!(
+                        "rdma control: qp {qpn} (core {core}) destroy after the drain limit failed: {e}; what it held stays reserved"
+                    ),
+                }
+                worked = true;
+                continue;
+            }
+            self.early.insert(qpn);
         }
         worked
     }
@@ -534,6 +600,7 @@ impl<B: Backend, W: Fn(usize)> Engine<B, W> {
             }
         }
         worked |= self.quiesce_progress();
+        worked |= self.flush();
         self.signal();
         if self.refill() {
             worked = true;
@@ -662,6 +729,7 @@ fn endpoints<Q: Send>(cap: usize) -> (CoreState<Q>, Ends<Q>) {
         CoreState {
             req: req_c,
             rep: rep_p,
+            deferred: VecDeque::new(),
             pool: Vec::new(),
             waiters: VecDeque::new(),
             refill_failed: false,
@@ -1192,7 +1260,11 @@ mod tests {
     #[test]
     fn destroy_returns_slots_and_reports_failure() {
         let (mut e, mut links, sh, _) = rig(1, 0, 8);
-        let held = |slots: Vec<u32>, credits| Release { slots, credits };
+        let held = |slots: Vec<u32>, credits| Release {
+            slots,
+            credits,
+            session: None,
+        };
         links[0].destroy(1, FakeQp(1), held(vec![4, 5], 7)).unwrap();
         run(&mut e);
         let Some(Reply::Destroyed { tag: 1, held: h }) = links[0].poll() else {
@@ -1209,7 +1281,11 @@ mod tests {
     }
 
     fn held(slots: Vec<u32>, credits: u32) -> Release {
-        Release { slots, credits }
+        Release {
+            slots,
+            credits,
+            session: None,
+        }
     }
 
     /// Quiesce answers only after the QP's last-WQE event; a never-connected QP at once; the destroy comes after.
@@ -1255,8 +1331,8 @@ mod tests {
         assert!(e.quiescing.is_empty() && e.next_deadline().is_none());
     }
 
-    /// No event within the limit: loud, counted, Failed; the QP is kept (never destroyed, `held` never handed back) and
-    /// destroyed only when its core retires.
+    /// No event within the limit: loud, counted, Failed; the QP is given up and what it held stays reserved until its
+    /// event comes late (then the QP is destroyed and `held` handed back) or its core retires.
     #[test]
     fn a_missing_last_wqe_event_keeps_the_qp_and_what_it_held() {
         let (mut e, mut links, sh, _) = rig(1, 0, 8);
@@ -1271,11 +1347,17 @@ mod tests {
         assert!(qp_drain_timeouts() > before);
         assert_eq!(e.stuck.len(), 1);
         assert_eq!(e.stuck[0].2, held(vec![2], 4));
-        // a late event changes nothing
+        // nothing is destroyed and nothing handed back while the event is missing
+        assert_eq!(sh.destroyed.load(Ordering::Relaxed), 0);
+        // a late event destroys the QP and hands what it held back
         sh.events.lock().unwrap().push(7);
         run(&mut e);
-        assert!(links[0].poll().is_none());
-        assert_eq!(sh.destroyed.load(Ordering::Relaxed), 0);
+        let Some(Reply::Destroyed { held: h, .. }) = links[0].poll() else {
+            panic!("the late event reclaims the QP")
+        };
+        assert_eq!(h, held(vec![2], 4));
+        assert_eq!(sh.destroyed.load(Ordering::Relaxed), 1);
+        assert!(e.stuck.is_empty());
         // a failed move to ERR is kept the same way
         sh.fail_quiesce.store(true, Ordering::Relaxed);
         links[0].quiesce(2, FakeQp(8), held(vec![], 1)).unwrap();
@@ -1284,7 +1366,7 @@ mod tests {
             links[0].poll(),
             Some(Reply::Failed { tag: 2, .. })
         ));
-        assert_eq!(e.stuck.len(), 2);
+        assert_eq!(e.stuck.len(), 1);
         // the core retires: its QPs go before its CQ/SRQ
         links[0].retire(9).unwrap();
         run(&mut e);
@@ -1295,6 +1377,142 @@ mod tests {
         assert_eq!(sh.destroyed.load(Ordering::Relaxed), 2);
         assert!(e.stuck.is_empty());
         assert!(e.early.is_empty(), "the late event of QP 7 went with it");
+    }
+
+    /// rev6 NET-8: a last-WQE event that arrives after the drain limit gave its QP up (the QP is in `stuck` then) reclaims
+    /// it: the QP is destroyed and what it held comes back as `Reply::Destroyed`, the reply whose `held` the core releases
+    /// to its grant pool (`Done::Reclaim` -> `Core::reclaim`), so its send slots, receive credits and session slot stop
+    /// being reserved. The event is applied once; a second one for the same number destroys nothing.
+    #[test]
+    fn a_late_last_wqe_event_reclaims_a_stuck_qp() {
+        let (mut e, mut links, sh, _) = rig(1, 0, 8);
+        e.drain_limit = Duration::ZERO; // the wait times out at once: the QP goes to `stuck`
+        links[0].quiesce(1, FakeQp(7), held(vec![2, 3], 4)).unwrap();
+        run(&mut e);
+        assert!(matches!(
+            links[0].poll(),
+            Some(Reply::Failed { tag: 1, .. })
+        ));
+        assert_eq!(
+            e.stuck.len(),
+            1,
+            "given up at the limit, held still reserved"
+        );
+        // its event comes late: the QP is destroyed and what it held handed back
+        sh.events.lock().unwrap().push(7);
+        run(&mut e);
+        let Some(Reply::Destroyed { held: h, .. }) = links[0].poll() else {
+            panic!("the late event of a stuck QP reclaims it")
+        };
+        assert_eq!(h, held(vec![2, 3], 4));
+        assert_eq!(sh.destroyed.load(Ordering::Relaxed), 1);
+        assert!(e.stuck.is_empty(), "reclaimed, nothing stays reserved");
+        assert!(e.early.is_empty(), "and no kept event is left behind");
+        // the event is not applied twice: the qpn is gone from `stuck`, a second event reclaims and destroys nothing
+        sh.events.lock().unwrap().push(7);
+        run(&mut e);
+        assert!(links[0].poll().is_none(), "no second reply");
+        assert_eq!(sh.destroyed.load(Ordering::Relaxed), 1);
+        assert!(e.stuck.is_empty());
+    }
+
+    /// One `Reply::Destroyed` the core takes now, as `(tag, held)`.
+    fn destroyed_now(link: &mut CoreLink<FakeQp>) -> Option<(u64, Release)> {
+        match link.poll()? {
+            Reply::Destroyed { tag, held } => Some((tag, held)),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Every `Reply::Destroyed` in reach: poll until empty, run the engine (a core's poll frees reply slots and wakes the
+    /// control thread, [`CoreLink::poll`]; `run` is that step here), poll again.
+    fn destroyed_replies(
+        e: &mut Engine<Fake, Box<dyn Fn(usize)>>,
+        link: &mut CoreLink<FakeQp>,
+    ) -> Vec<(u64, Release)> {
+        let mut out: Vec<(u64, Release)> = std::iter::from_fn(|| destroyed_now(link)).collect();
+        run(e);
+        out.extend(std::iter::from_fn(|| destroyed_now(link)));
+        out
+    }
+
+    /// rev6 NET-8: the unsolicited [`Reply::Destroyed`] that reclaims a QP given up after the drain limit must never cost a
+    /// request reply its place in the core's reply queue (capacity = the core's in-flight bound): with the queue full the
+    /// reclaim waits for room and arrives after the request replies, and a reclaim already queued never lets a request
+    /// reply be dropped (that would leave the core waiting for it for good).
+    #[test]
+    fn a_late_reclaim_cannot_displace_request_replies() {
+        let (mut e, mut links, sh, _) = rig(1, 0, 4); // a full reply queue holds 4 request replies
+        e.drain_limit = Duration::ZERO;
+        links[0].quiesce(1, FakeQp(7), held(vec![2], 3)).unwrap();
+        run(&mut e);
+        assert!(matches!(
+            links[0].poll(),
+            Some(Reply::Failed { tag: 1, .. })
+        ));
+        assert_eq!((e.stuck.len(), links[0].inflight), (1, 0));
+        // the core fills its budget: 4 answered requests it has not polled yet, the queue is full
+        for tag in 2..6 {
+            links[0]
+                .destroy(tag, FakeQp(100 + tag as u32), Release::default())
+                .unwrap();
+        }
+        run(&mut e);
+        assert_eq!(links[0].inflight, 4);
+        // the stuck QP's event comes late: its reclaim finds no room and must wait, not push a request reply out
+        sh.events.lock().unwrap().push(7);
+        run(&mut e);
+        let got = destroyed_replies(&mut e, &mut links[0]);
+        assert_eq!(
+            got.len(),
+            5,
+            "4 request replies and the reclaim, none dropped"
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|(tag, _)| *tag != RECLAIM)
+                .map(|(tag, _)| *tag)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+        assert_eq!(
+            got.iter()
+                .find(|(tag, _)| *tag == RECLAIM)
+                .map(|(_, held)| held),
+            Some(&held(vec![2], 3))
+        );
+        assert_eq!(links[0].inflight, 0);
+        // the other order: the reclaim is queued first and the core then fills its budget behind it
+        links[0].quiesce(10, FakeQp(20), held(vec![5], 6)).unwrap();
+        run(&mut e);
+        assert!(matches!(
+            links[0].poll(),
+            Some(Reply::Failed { tag: 10, .. })
+        ));
+        sh.events.lock().unwrap().push(20);
+        run(&mut e);
+        for tag in 11..15 {
+            links[0]
+                .destroy(tag, FakeQp(200 + tag as u32), Release::default())
+                .unwrap();
+        }
+        run(&mut e);
+        let got = destroyed_replies(&mut e, &mut links[0]);
+        assert_eq!(got.len(), 5, "the reclaim plus 4 request replies");
+        assert_eq!(
+            got.iter()
+                .filter(|(tag, _)| *tag != RECLAIM)
+                .map(|(tag, _)| *tag)
+                .collect::<Vec<_>>(),
+            vec![11, 12, 13, 14]
+        );
+        assert_eq!(
+            got.iter()
+                .find(|(tag, _)| *tag == RECLAIM)
+                .map(|(_, held)| held),
+            Some(&held(vec![5], 6))
+        );
+        assert_eq!(links[0].inflight, 0);
     }
 
     /// Finding F1 (doc/perf/rdma-fault-20261022.md): a last-WQE event that arrives before the teardown asks for it (the QP
@@ -1414,6 +1632,7 @@ mod tests {
         let h = Release {
             slots: vec![1],
             credits: 2,
+            session: None,
         };
         let Full((qp, held)) = links[0].destroy(9, FakeQp(9), h).unwrap_err();
         assert_eq!((qp.0, held.slots, held.credits), (9, vec![1], 2));
@@ -1508,6 +1727,7 @@ mod tests {
         let h = Release {
             slots: vec![3],
             credits: 0,
+            session: None,
         };
         links[0].destroy(2, qp, h).unwrap();
         let t = Instant::now();

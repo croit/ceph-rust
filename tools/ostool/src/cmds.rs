@@ -138,7 +138,7 @@ pub fn op_set_super<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>) -> R {
     }
     if !c.o.dry_run {
         c.meta
-            .store_superblock(&sb)
+            .store_superblock(&store::Mounting::new(), &sb)
             .map_err(|e| format!("Error setting superblock: {e}"))?;
         crate::checkpoint(c)?;
     }
@@ -211,7 +211,7 @@ pub fn op_set_map<D: BlockDev, C: Clock>(c: &mut Ctx<'_, D, C>, inc: bool) -> R 
     }
     let sb = crate::superblock(c)?;
     c.meta
-        .commit_maps(&[(e, kind, b)], &sb)
+        .commit_maps(&store::Mounting::new(), &[(e, kind, b)], &sb)
         .map_err(|x| x.to_string())?;
     crate::checkpoint(c)
 }

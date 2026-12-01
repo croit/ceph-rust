@@ -10,7 +10,7 @@ use cls::errno::*;
 use cls::mem::{MemStore, Obj};
 use cls::rgw::types::*;
 use common::*;
-use denc::types::UTime;
+use denc::types::{Time, UTime};
 
 const O: &str = "head";
 
@@ -24,7 +24,7 @@ fn with_attrs(attrs: &[(&str, &[u8])]) -> MemStore {
     for (k, v) in attrs {
         o.xattrs.insert((*k).into(), v.to_vec());
     }
-    o.mtime = UTime::new(1000, 500);
+    o.mtime = Time::new(1000, 500);
     s.objects.insert(O.into(), o);
     s
 }

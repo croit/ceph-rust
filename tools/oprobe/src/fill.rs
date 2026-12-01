@@ -7,6 +7,7 @@
 //! writefull + xattrs + omap keys). Values are incompressible (random) or compressible (repeating
 //! 64 B text block), reproducible from `--seed`. Prints one summary line with the logical byte counts.
 
+use crate::Failure;
 use crate::client::{Opts, Probe};
 use crate::omapbench::{
     MAX_CLIENTS, MAX_QD, Rng, flag, num, num_max, secs, splitmix, take, target,
@@ -171,7 +172,6 @@ fn worker(o: Opts, c: Cfg, lo: u64, hi: u64) -> Result<Worked, String> {
     let mut o = o;
     o.timeout = c.timeout;
     let mut p = Probe::connect(o)?;
-    p.idle_sleep = Duration::from_micros(100);
     let pool = p
         .osdmap()
         .pool_id_by_name(&c.pool)
@@ -214,7 +214,7 @@ fn worker(o: Opts, c: Cfg, lo: u64, hi: u64) -> Result<Worked, String> {
     Ok((done, errs, tot, lat))
 }
 
-pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, String> {
+pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, Failure> {
     let (fmt, mut a) = outfmt::extract(&a, false)?;
     let objects: u64 = num(&mut a, "--objects", 0u64)?;
     let clients: u64 = num_max(&mut a, "--clients", MAX_CLIENTS, 4u64)?.max(1);
@@ -236,9 +236,9 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
         timeout: secs(&mut a, "--op-timeout", 60.0)?,
     };
     if objects == 0 || !a.is_empty() {
-        return Err(format!(
+        return Err(Failure::Usage(format!(
             "fill: --objects N required / unknown args {a:?}\n{HELP}"
-        ));
+        )));
     }
     let t0 = Instant::now();
     let per = objects.div_ceil(clients);
@@ -252,7 +252,10 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     let (mut done, mut errs, mut tot) = (0u64, 0u64, [0u64; 4]);
     let mut lat: Vec<u64> = Vec::new();
     for h in hs {
-        let (d, e, b, l) = h.join().map_err(|_| "fill: worker panicked")??;
+        let (d, e, b, l) = h
+            .join()
+            .map_err(|_| Failure::Runtime("fill: worker panicked".into()))?
+            .map_err(Failure::Runtime)?;
         lat.extend(l);
         done += d;
         errs += e;
@@ -262,12 +265,9 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     }
     lat.sort_unstable();
     let elapsed_s = t0.elapsed().as_secs_f64();
-    let (avg, p50, p99, max) = (
-        pct(&lat, -1.0),
-        pct(&lat, 0.5),
-        pct(&lat, 0.99),
-        pct(&lat, 1.0),
-    );
+    let ms = |q: f64| outfmt::percentile(&lat, q).unwrap_or(0) as f64 / 1000.0;
+    let avg = lat.iter().sum::<u64>() as f64 / lat.len().max(1) as f64 / 1000.0;
+    let (p50, p99, max) = (ms(0.5), ms(0.99), ms(1.0));
     if fmt == outfmt::Format::Plain {
         println!(
             "fill objects={done} errs={errs} data_B={} omap_key_B={} omap_val_B={} xattr_B={} secs={elapsed_s:.1} lat_avg_ms={avg:.1} lat_p50_ms={p50:.1} lat_p99_ms={p99:.1} lat_max_ms={max:.1}",
@@ -288,15 +288,4 @@ pub fn cli(a: Vec<String>, o: Opts, pool: Option<String>) -> Result<ExitCode, St
     } else {
         ExitCode::from(1)
     })
-}
-
-/// Latency statistic in ms of the sorted microsecond samples: `q` in 0..=1, or -1 for the mean.
-fn pct(lat: &[u64], q: f64) -> f64 {
-    if lat.is_empty() {
-        return 0.0;
-    }
-    if q < 0.0 {
-        return lat.iter().sum::<u64>() as f64 / lat.len() as f64 / 1000.0;
-    }
-    lat[((lat.len() - 1) as f64 * q).round() as usize] as f64 / 1000.0
 }

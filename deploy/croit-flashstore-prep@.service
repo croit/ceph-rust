@@ -17,6 +17,10 @@ RemainAfterExit=yes
 Environment=CLUSTER=ceph
 EnvironmentFile=-/etc/default/ceph
 EnvironmentFile=-/etc/default/croit-flashstore-osd
+# sed-unlock waits up to flashstore_sed_unlock_wait (default 600 s) for the mon at boot (the mons can come up later
+# than the OSD host after a full-site power outage): give the unit that budget plus 120 s of margin for hugepages and
+# the driver bind. Raise both together if you raise flashstore_sed_unlock_wait.
+TimeoutStartSec=720
 ExecStart=/usr/libexec/croit-flashstore-osd/croit-flashstore-prep.sh %i
 SyslogIdentifier=croit-flashstore-prep-%i
 

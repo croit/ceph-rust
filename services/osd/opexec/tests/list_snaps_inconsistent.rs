@@ -71,7 +71,7 @@ fn list_snaps_refuses_an_inconsistent_snapset() {
     // snap 3 + delete: clone 3 + whiteout head, a consistent SnapSet
     let mut d = mkop(b"s", vec![OsdOp::delete()]);
     d.snap_seq = 3;
-    d.snaps = vec![3];
+    d.snaps = vec![3].into();
     assert_eq!(
         run(&mut pg, &mut eng, 1, 2, client(7), d).len(),
         1,
@@ -116,7 +116,7 @@ fn list_snaps_refuses_an_inconsistent_snapset() {
         );
         let mut d = mkop(b"s", vec![OsdOp::delete()]);
         d.snap_seq = 3;
-        d.snaps = vec![3];
+        d.snaps = vec![3].into();
         run(&mut pg, &mut eng, 1, 2, client(7), d);
         assert_eq!(list_snaps(&mut pg, &mut eng, 3).result, 0);
         edit_ss(&mut pg, edit);
@@ -140,7 +140,7 @@ fn map_snap_clone_requires_snapset_membership() {
     );
     let mut w = mkop(b"s", vec![OsdOp::writefull(b"after".to_vec())]);
     w.snap_seq = 3;
-    w.snaps = vec![3];
+    w.snaps = vec![3].into();
     run(&mut pg, &mut eng, 1, 2, client(7), w);
     let mut read = mkop(b"s", vec![OsdOp::read(0, 100)]);
     read.snapid = 3;

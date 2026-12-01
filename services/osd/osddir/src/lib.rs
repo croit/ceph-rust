@@ -24,19 +24,21 @@ pub struct Conf(cephconf::Conf);
 
 impl Conf {
     /// Parse ceph.conf text with the daemon's lenient line rules (the shared
-    /// `cephconf` reader: a line without `=` is ignored, the daemon's comment
-    /// rule and key normalisation apply).
+    /// `cephconf` reader: a line without `=` is ignored and reports nothing here
+    /// (text without a file name), the daemon's comment rule and key
+    /// normalisation apply). [`Conf::load`] warns with the file and line.
     pub fn parse(text: &str) -> Conf {
         Conf(cephconf::Conf::parse_lenient(text))
     }
 
-    /// Read and parse the conf at `path`; the error names the path.
+    /// Read and parse the conf at `path`; the error names the path. Every line the lenient rule ignores (no `=`) is
+    /// reported on stderr as `WARNING conf <file>:<line>: ignored line without '=': <text>`; the start continues.
     pub fn load(path: &Path) -> Result<Conf, String> {
         cephconf::Conf::load_lenient(path).map(Conf)
     }
 
     /// [`Conf::load`] with the `io::Error` kept, for callers that must tell "no such file" from "cannot read it".
-    fn load_io(path: &Path) -> std::io::Result<Conf> {
+    pub fn load_io(path: &Path) -> std::io::Result<Conf> {
         cephconf::Conf::load_io_lenient(path).map(Conf)
     }
 
@@ -149,46 +151,43 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// [`write_atomic`] with the file mode (before the umask) the new file is created with, e.g. `0o600` for keys.
 /// The temp name is unlinked first and then created with `O_CREAT|O_EXCL|O_NOFOLLOW`: an entry planted at the
 /// predictable `<name>.tmp` (symlink, hard link, stale file) is never written through, and a race loses with `EEXIST`.
-/// The rename replaces any symlink at `path` itself.
+/// The rename replaces any symlink at `path` itself. The parent directory is opened once and every step runs on that
+/// descriptor ([`write_in`]), so a symlink swap of the parent path cannot redirect the rename or the directory fsync.
 pub fn write_atomic_mode(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let res = (|| {
-        // a stale temp file from a crash keeps its old mode: remove it, then create with `mode` (no reuse).
-        // `create_new` refuses an entry planted at the name (symlink or hard link) instead of following it.
-        match std::fs::remove_file(&tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(mode)
-            .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return res;
-    }
-    // the rename is only durable with the parent entry on disk: its fsync error is the caller's (not "written")
-    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let at = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", p.display()));
-        let d = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(p)
-            .map_err(at)?;
-        d.sync_all().map_err(at)?;
-    }
-    Ok(())
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{}: no file name", path.display()),
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = open_dir(parent)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", parent.display())))?;
+    write_in(&dir, name, data, mode)
+}
+
+/// `flashstore_build`: the OSD data dir file that names the build which last wrote the store (adr 0788). Written at mkfs
+/// and at every writable OSD mount, read (never written) by the offline tools; a dir without it (an older store) reads
+/// as "unknown".
+pub const BUILD_FILE: &str = "flashstore_build";
+
+/// Record `build` in `dir`'s [`BUILD_FILE`] atomically. An unknown extra file in the data dir is ignored by every reader
+/// (see [`OsdDir::read`] and [`OsdDir::complete`]), so a build before adr 0788 neither fails on it nor removes it.
+pub fn write_build(dir: &Path, build: &str) -> Result<(), String> {
+    let path = dir.join(BUILD_FILE);
+    write_atomic(&path, format!("{build}\n").as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The build named in `dir`'s [`BUILD_FILE`]: `None` when it is missing, unreadable or empty (a store written before
+/// adr 0788, or a dir this build cannot read).
+pub fn read_build(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(BUILD_FILE)).ok()?;
+    let build = text.trim();
+    (!build.is_empty()).then(|| build.to_owned())
 }
 
 /// Open a directory without following a symlink in the final component and refuse anything that is not a directory.
@@ -211,8 +210,10 @@ fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// NUL-terminated file name for the `*at` calls; an interior NUL is `InvalidInput`.
-fn cstr(s: &str) -> std::io::Result<std::ffi::CString> {
-    std::ffi::CString::new(s).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+fn cstr(s: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(s.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
 }
 
 // Directory fsyncs of `write_in` on this thread (test seam: the durability ordering has no other observable effect).
@@ -226,13 +227,21 @@ thread_local! {
 /// (`fchmod`, exact, never a path `chmod`), fsync, `renameat` it over `name` (`rename` replaces a symlink at the name
 /// itself, never writes through it), then fsync `dir` so the rename is on disk. A stale temp file from a crash is
 /// unlinked first.
-fn write_in(dir: &std::fs::File, name: &str, data: &[u8], mode: u32) -> std::io::Result<()> {
+fn write_in(
+    dir: &std::fs::File,
+    name: impl AsRef<std::ffi::OsStr>,
+    data: &[u8],
+    mode: u32,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{name}: {e}"));
+    let name = name.as_ref();
+    let shown = name.to_string_lossy();
+    let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{shown}: {e}"));
     let own = dir.metadata().map_err(named)?;
-    let tmp = format!("{name}.tmp");
+    let mut tmp = name.to_os_string();
+    tmp.push(".tmp");
     let (ct, cn) = (cstr(&tmp).map_err(named)?, cstr(name).map_err(named)?);
     // a stale temp file from a crash keeps its old mode: unlink (never follows), then create with `mode`
     // SAFETY: dirfd is open for the life of `dir`; the name is NUL-terminated.
@@ -284,7 +293,7 @@ fn write_in(dir: &std::fs::File, name: &str, data: &[u8], mode: u32) -> std::io:
 /// Unlink `name` inside the open directory (never follows a symlink; a missing file is fine).
 fn remove_in(dir: &std::fs::File, name: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    let c = cstr(name)?;
+    let c = cstr(name.as_ref())?;
     // SAFETY: dirfd is open for the life of `dir`; the name is NUL-terminated.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) } != 0 {
         let e = std::io::Error::last_os_error();
@@ -299,19 +308,11 @@ fn remove_in(dir: &std::fs::File, name: &str) -> std::io::Result<()> {
 pub fn civil_from_secs(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (y, m, d) = denc::types::time::civil_from_days(days);
     (
         y as u64,
-        m as u64,
-        d as u64,
+        u64::from(m),
+        u64::from(d),
         rem / 3600,
         rem % 3600 / 60,
         rem % 60,
@@ -424,6 +425,16 @@ pub struct OsdDir {
     pub crush_device_class: String,
     /// `[osd.N]\n\tkey = ...` text.
     pub keyring: String,
+}
+
+/// Identity a store superblock carries: the three fields an OSD directory must agree with. Plain values, so this crate
+/// stays free of the store layout; the daemon, the provisioning tool and the offline tools all compare through
+/// [`OsdDir::store_mismatch`], one rule for `activate`, a daemon start and a `--dev` selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreIdentity {
+    pub osd_uuid: [u8; 16],
+    pub osd_id: i64,
+    pub cluster_fsid: [u8; 16],
 }
 
 impl OsdDir {
@@ -675,6 +686,26 @@ impl OsdDir {
         dir.join("ready").exists()
     }
 
+    /// The store behind this directory's device must be this OSD's: `None` = it is, `Some(why)` = the two disagree.
+    /// OSD UUID always; the OSD id and the cluster fsid only once the store carries them (provisioning labels keep -1 /
+    /// a zero cluster fsid until the OSD first mounts). One rule for `activate`, the daemon's pre-mount admission and the
+    /// offline tools (adr 0034 am. 12).
+    pub fn store_mismatch(&self, sb: &StoreIdentity) -> Option<String> {
+        let uuid = denc::types::Uuid(sb.osd_uuid).to_string();
+        let cluster = denc::types::Uuid(sb.cluster_fsid).to_string();
+        if uuid == self.osd_uuid
+            && (sb.osd_id == -1 || sb.osd_id == self.whoami)
+            && (sb.cluster_fsid == [0; 16] || cluster == self.cluster_fsid)
+        {
+            return None;
+        }
+        Some(format!(
+            "store identity disagrees: the store is osd.{} (UUID {uuid}, cluster {cluster}), the OSD directory is osd.{} \
+             (UUID {}, cluster {})",
+            sb.osd_id, self.whoami, self.osd_uuid, self.cluster_fsid
+        ))
+    }
+
     /// PCI address of the device spec (`spdk:<pci>[,ns=N]`); `None` for a spec that is not `spdk:`. [`OsdDir::read`]
     /// has validated it ([`spec_pci`]).
     pub fn pci(&self) -> Option<&str> {
@@ -921,11 +952,6 @@ pub fn memlock_unlimited() -> bool {
         .is_ok_and(|t| memlock_soft(&t) == Some("unlimited"))
 }
 
-/// Parse a size option: plain bytes or with a K/M/G/T suffix (powers of 1024).
-pub fn parse_size(s: &str) -> Option<u64> {
-    cephconf::size_with_units(s)
-}
-
 /// Can this process pin `need` bytes (RDMA memory registration)? The soft `RLIMIT_MEMLOCK` must cover it, unless the process
 /// holds CAP_IPC_LOCK (then the limit does not apply). `Err` = the startup error with the fix.
 pub fn memlock_covers(need: u64) -> Result<(), String> {
@@ -970,7 +996,7 @@ fn push(a: &mut Vec<String>, k: &str, v: &str) {
 }
 
 /// `flashstore_lcores` (`FIRST[-LAST]`) -> `(first core, core count)`; `None` for a malformed or reversed range.
-fn lcore_range(v: &str) -> Option<(usize, usize)> {
+pub fn lcore_range(v: &str) -> Option<(usize, usize)> {
     let (f, l) = v.split_once('-').unwrap_or((v, v));
     let (f, l): (usize, usize) = (f.trim().parse().ok()?, l.trim().parse().ok()?);
     Some((f, l.checked_sub(f)?.checked_add(1)?))
@@ -980,11 +1006,14 @@ fn lcore_range(v: &str) -> Option<(usize, usize)> {
 /// `flashstore_dev` (default: the dir's device), `flashstore_ip`, `flashstore_lcores` (`FIRST[-LAST]`), `flashstore_hugepages_mb` (alias
 /// `flashstore_mem`, both MB, K/M/G/T suffix ok), `flashstore_hugepages` (bare flag), `flashstore_cores`,
 /// `flashstore_idle`, `flashstore_hostname`, `flashstore_port_base`, `flashstore_huge_dir`; `mon_host`
-/// (an empty value is unset, as in [`Conf::mon_host`]). Unknown `flashstore_<k>` keys become `--<k-with-dashes> value`.
+/// (an empty value is unset, as in [`Conf::mon_host`]). Other `flashstore_<k>` keys become `--<k-with-dashes> value`,
+/// except `flashstore_store_*` and the keys `local_option` names: options the daemon reads from its local config, which
+/// `croit-flashstore-osd run` forwards as settings (`--conf-set`), never as flags.
 pub fn run_args(
     opts: &BTreeMap<String, String>,
     dir: Option<&OsdDir>,
     data_dir: &Path,
+    local_option: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>, String> {
     let mut a: Vec<String> = Vec::new();
     let dev = opts
@@ -1006,8 +1035,8 @@ pub fn run_args(
     if let Some(h) = opts.get("mon_host").filter(|h| !h.is_empty()) {
         push(&mut a, "--mon-host", h);
     }
-    for (k, v) in opts {
-        let Some(k) = k.strip_prefix("flashstore_") else {
+    for (key, v) in opts {
+        let Some(k) = key.strip_prefix("flashstore_") else {
             continue;
         };
         match k {
@@ -1024,6 +1053,7 @@ pub fn run_args(
             "set" | "driver" | "hugepage_kb" | "nic_bind" => {}
             // `flashstore_store_*` (`store_shards` is a prepare/mkfs option): `croit-flashstore-osd run` forwards them as `--set k=v`
             _ if k.starts_with("store_") => {}
+            _ if local_option(key) => {}
             _ => {
                 let flag = format!("--{}", k.replace('_', "-"));
                 match v.as_str() {
@@ -1041,16 +1071,6 @@ pub fn run_args(
     Ok(a)
 }
 
-/// mkfs inputs from the conf (adr 0160): `flashstore_store_shards` (`auto` | N) and the core count the OSD will run with
-/// (`flashstore_cores`, else the length of the `flashstore_lcores` range).
-pub fn mkfs_shard_opts(opts: &BTreeMap<String, String>) -> (Option<String>, Option<usize>) {
-    let cores = opts
-        .get("flashstore_cores")
-        .and_then(|v| v.trim().parse().ok())
-        .or_else(|| lcore_range(opts.get("flashstore_lcores")?).map(|(_, c)| c));
-    (opts.get("flashstore_store_shards").cloned(), cores)
-}
-
 /// A hugepage budget value in MB: a bare number is MB, a `K`/`M`/`G`/`T` suffix is bytes and must be a whole number of
 /// MB. `Err` = a value nobody can act on (never silently replaced by the default).
 fn mem_mb(key: &str, v: &str) -> Result<u64, String> {
@@ -1058,7 +1078,8 @@ fn mem_mb(key: &str, v: &str) -> Result<u64, String> {
     if !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()) {
         return t.parse().map_err(|_| format!("bad {key} {v:?} (MB)"));
     }
-    let b = parse_size(t).ok_or_else(|| format!("bad {key} {v:?} (MB, or a K/M/G/T suffix)"))?;
+    let b = cephconf::size_with_units(t)
+        .ok_or_else(|| format!("bad {key} {v:?} (MB, or a K/M/G/T suffix)"))?;
     if b < (1 << 20) || b % (1 << 20) != 0 {
         return Err(format!("bad {key} {v:?}: not a whole number of MB"));
     }
@@ -1088,6 +1109,48 @@ pub fn hugepages_need_mb(opts: &BTreeMap<String, String>) -> Result<u64, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conf line without `=` is ignored: the load warns with file and line and the other options still apply.
+    #[test]
+    fn conf_load_ignores_a_line_without_an_equals_sign() {
+        let path = std::env::temp_dir().join(format!("osddir-conf-{}.conf", std::process::id()));
+        std::fs::write(&path, "[osd.3]\nflashstore_dev = file:/x\nnot an entry\n").unwrap();
+        let c = Conf::load(&path).expect("load");
+        assert_eq!(
+            c.for_osd(3).get("flashstore_dev").map(String::as_str),
+            Some("file:/x")
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The one store/dir identity rule (adr 0034 am. 12): UUID always, OSD id and cluster fsid once the store carries them.
+    #[test]
+    fn store_identity_must_match_the_dir() {
+        let d = dir_of(
+            5,
+            &denc::types::Uuid([5; 16]).to_string(),
+            &denc::types::Uuid([1; 16]).to_string(),
+        );
+        let store = |id: i64, uuid: [u8; 16], cluster: [u8; 16]| StoreIdentity {
+            osd_uuid: uuid,
+            osd_id: id,
+            cluster_fsid: cluster,
+        };
+        assert_eq!(d.store_mismatch(&store(5, [5; 16], [1; 16])), None);
+        // a provisioning label (id -1, zero cluster fsid) names the OSD by its UUID only
+        assert_eq!(d.store_mismatch(&store(-1, [5; 16], [0; 16])), None);
+        let m = d.store_mismatch(&store(6, [6; 16], [2; 16])).unwrap();
+        assert!(m.contains("osd.6") && m.contains("osd.5"), "{m}");
+        assert!(
+            m.contains(&d.osd_uuid) && m.contains(&d.cluster_fsid),
+            "{m}"
+        );
+        // a foreign OSD UUID is refused even next to a matching id and cluster
+        assert!(d.store_mismatch(&store(5, [6; 16], [1; 16])).is_some());
+        // a set cluster fsid must match, a set OSD id must match
+        assert!(d.store_mismatch(&store(5, [5; 16], [2; 16])).is_some());
+        assert!(d.store_mismatch(&store(6, [5; 16], [1; 16])).is_some());
+    }
 
     fn dir_of(id: i64, uuid: &str, fsid: &str) -> OsdDir {
         OsdDir {
@@ -1153,15 +1216,6 @@ mod tests {
         std::fs::remove_dir_all(&t).unwrap();
     }
 
-    #[test]
-    fn size_suffixes() {
-        assert_eq!(parse_size("256M"), Some(256 << 20));
-        assert_eq!(parse_size(" 1g "), Some(1 << 30));
-        assert_eq!(parse_size("4096"), Some(4096));
-        assert_eq!(parse_size("x"), None);
-        assert_eq!(parse_size(""), None);
-    }
-
     /// Pages reserved by an existing mapping are still in `free_hugepages` but not available to a new OSD.
     #[test]
     fn reserved_hugepages_are_not_free() {
@@ -1223,26 +1277,70 @@ mod tests {
             ("flashstore_mem".to_string(), "8192".to_string()),
         ]);
         assert!(hugepages_need_mb(&both).is_err());
-        assert!(run_args(&both, None, Path::new("/x")).is_err());
+        assert!(run_args(&both, None, Path::new("/x"), |_| false).is_err());
         // the alias is the same option: one `--mem` with the parsed value, no second default appended
         assert_eq!(
-            mem(&run_args(&o("flashstore_mem", "8192"), None, Path::new("/x")).unwrap()),
+            mem(
+                &run_args(&o("flashstore_mem", "8192"), None, Path::new("/x"), |_| {
+                    false
+                })
+                .unwrap()
+            ),
             ["8192"]
         );
         assert_eq!(
-            mem(&run_args(&o("flashstore_hugepages_mb", "4G"), None, Path::new("/x")).unwrap()),
+            mem(&run_args(
+                &o("flashstore_hugepages_mb", "4G"),
+                None,
+                Path::new("/x"),
+                |_| false
+            )
+            .unwrap()),
             ["4096"]
         );
         assert_eq!(
             mem(&run_args(
                 &o("flashstore_dev", "spdk:0000:03:00.0"),
                 None,
-                Path::new("/x")
+                Path::new("/x"),
+                |_| false,
             )
             .unwrap()),
             [DEFAULT_HUGEPAGES_MB.to_string()]
         );
-        assert!(run_args(&o("flashstore_hugepages_mb", "x"), None, Path::new("/x")).is_err());
+        assert!(
+            run_args(
+                &o("flashstore_hugepages_mb", "x"),
+                None,
+                Path::new("/x"),
+                |_| false
+            )
+            .is_err()
+        );
+    }
+
+    /// A key `local_option` names is a daemon setting, never a flag; other `flashstore_<k>` keys stay flags.
+    #[test]
+    fn local_options_are_not_flags() {
+        let o = BTreeMap::from([
+            (
+                "flashstore_dev".to_string(),
+                "spdk:0000:03:00.0".to_string(),
+            ),
+            ("flashstore_rocksdb_dir".to_string(), "/r".to_string()),
+            ("flashstore_idle".to_string(), "sleep".to_string()),
+        ]);
+        let a = run_args(&o, None, Path::new("/x"), |k| k == "flashstore_rocksdb_dir")
+            .unwrap()
+            .join(" ");
+        assert!(
+            !a.contains("--rocksdb-dir") && a.contains("--idle sleep"),
+            "{a}"
+        );
+        let a = run_args(&o, None, Path::new("/x"), |_| false)
+            .unwrap()
+            .join(" ");
+        assert!(a.contains("--rocksdb-dir /r"), "{a}");
     }
 
     /// OD11: an empty `mon_host` is unset (it cannot be a usable address), never `--mon-host ""`.
@@ -1251,7 +1349,7 @@ mod tests {
         let c = Conf::parse(
             "[global]\nmon host = v2:192.0.2.14:3300\n[osd.3]\nflashstore_dev = spdk:0000:03:00.0\nmon host =\n",
         );
-        let a = run_args(&c.for_osd(3), None, Path::new("/x")).unwrap();
+        let a = run_args(&c.for_osd(3), None, Path::new("/x"), |_| false).unwrap();
         assert!(!a.iter().any(|x| x == "--mon-host"), "{a:?}");
         let a = run_args(
             &BTreeMap::from([
@@ -1263,6 +1361,7 @@ mod tests {
             ]),
             None,
             Path::new("/x"),
+            |_| false,
         )
         .unwrap();
         assert!(!a.iter().any(|x| x == "--mon-host"), "{a:?}");
@@ -1468,7 +1567,7 @@ flashstore_ip = 192.0.2.6/24
     #[test]
     fn args_from_conf() {
         let o = Conf::parse(CONF).for_osd(3);
-        let a = run_args(&o, None, Path::new("/x")).unwrap();
+        let a = run_args(&o, None, Path::new("/x"), |_| false).unwrap();
         let s = a.join(" ");
         assert!(
             s.starts_with("--dev spdk:0000:03:00.0 --mon-host [v2"),
@@ -1479,7 +1578,12 @@ flashstore_ip = 192.0.2.6/24
         assert!(s.contains("--ip 192.0.2.5/24"), "{s}");
         assert!(!s.contains("--driver"), "{s}");
         // osd.4 has no device and no dir
-        assert!(run_args(&Conf::parse(CONF).for_osd(4), None, Path::new("/x")).is_err());
+        assert!(
+            run_args(&Conf::parse(CONF).for_osd(4), None, Path::new("/x"), |_| {
+                false
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1487,13 +1591,10 @@ flashstore_ip = 192.0.2.6/24
         let c = Conf::parse(&format!(
             "{CONF}[osd.5]\nflashstore_dev = spdk:0000:04:00.0\nflashstore_store_shards = 6\nflashstore_cores = 3\n"
         ));
-        let o = c.for_osd(5);
-        let s = run_args(&o, None, Path::new("/x")).unwrap().join(" ");
+        let s = run_args(&c.for_osd(5), None, Path::new("/x"), |_| false)
+            .unwrap()
+            .join(" ");
         assert!(!s.contains("store-shards"), "{s}");
-        assert_eq!(mkfs_shard_opts(&o), (Some("6".into()), Some(3)));
-        // cores from the lcores range when flashstore_cores is unset; no store_shards = None (prepare: auto)
-        assert_eq!(mkfs_shard_opts(&c.for_osd(3)), (None, Some(4)));
-        assert_eq!(mkfs_shard_opts(&c.for_osd(4)), (None, None));
     }
 
     #[test]
@@ -1597,6 +1698,44 @@ flashstore_ip = 192.0.2.6/24
         );
         assert_eq!(std::fs::read_to_string(t.join("whoami")).unwrap(), "10\n");
         assert!(!OsdDir::is_ready(&t));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// The build record ([`BUILD_FILE`], adr 0788) is an ordinary extra file: a build that does not know it reads the dir
+    /// normally ([`OsdDir::read`]) and [`OsdDir::complete`] neither refuses nor removes it, so an older build keeps
+    /// working on a dir a newer one stamped.
+    #[test]
+    fn a_build_record_is_an_unknown_extra_file_the_dir_tolerates() {
+        let t = std::env::temp_dir().join(format!("osddir-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let d = OsdDir {
+            whoami: 4,
+            osd_uuid: "u-4".into(),
+            cluster_fsid: "c-4".into(),
+            dev: "spdk:0000:04:00.0".into(),
+            crush_device_class: "nvme".into(),
+            keyring: keyring_text(4, "K"),
+        };
+        d.write(&t).unwrap();
+        assert_eq!(read_build(&t), None, "no record before one is written");
+        write_build(&t, "0123456789ab").unwrap();
+        assert_eq!(read_build(&t).as_deref(), Some("0123456789ab"));
+        assert_eq!(
+            std::fs::read_to_string(t.join(BUILD_FILE)).unwrap(),
+            "0123456789ab\n"
+        );
+        // the record is no part of the identity: read returns the same dir, complete writes nothing and keeps the file
+        assert_eq!(OsdDir::read(&t).unwrap(), d);
+        assert_eq!(d.complete(&t).unwrap(), Vec::<String>::new());
+        assert_eq!(read_build(&t).as_deref(), Some("0123456789ab"));
+        // and it is no file `write` owns either
+        d.write(&t).unwrap();
+        assert_eq!(read_build(&t).as_deref(), Some("0123456789ab"));
+        // a later build overwrites it in place (atomic replace), an empty file reads as no record
+        write_build(&t, "fedcba987654").unwrap();
+        assert_eq!(read_build(&t).as_deref(), Some("fedcba987654"));
+        std::fs::write(t.join(BUILD_FILE), "\n").unwrap();
+        assert_eq!(read_build(&t), None);
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -1749,7 +1888,7 @@ flashstore_ip = 192.0.2.6/24
         };
         // SAFETY: an open path; `-1` keeps the owner, the group is one the test user belongs to.
         assert_eq!(
-            unsafe { libc::chown(cstr(t.to_str().unwrap()).unwrap().as_ptr(), !0, other) },
+            unsafe { libc::chown(cstr(t.as_os_str()).unwrap().as_ptr(), !0, other) },
             0
         );
         d.write(&t).unwrap();
@@ -1769,7 +1908,7 @@ flashstore_ip = 192.0.2.6/24
         let _ = std::fs::remove_dir_all(&t);
     }
 
-    /// OD1 on a real root prepare (Linux lab/CI): root rewrites a dir the daemon user owns; the files must change hands.
+    /// OD1 on a real root prepare (Linux internal/CI): root rewrites a dir the daemon user owns; the files must change hands.
     #[test]
     fn root_prepare_gives_the_files_to_the_daemon_user() {
         use std::os::unix::fs::MetadataExt as _;
@@ -1784,7 +1923,7 @@ flashstore_ip = 192.0.2.6/24
         let daemon = 65534; // nobody
         // SAFETY: an existing path; both ids are explicit.
         assert_eq!(
-            unsafe { libc::chown(cstr(t.to_str().unwrap()).unwrap().as_ptr(), daemon, daemon) },
+            unsafe { libc::chown(cstr(t.as_os_str()).unwrap().as_ptr(), daemon, daemon) },
             0
         );
         let d = OsdDir {
@@ -1825,15 +1964,15 @@ flashstore_ip = 192.0.2.6/24
         assert_eq!(d.pci(), Some("0000:03:00.0"));
         let mut o = BTreeMap::new();
         o.insert("flashstore_dev".to_owned(), "spdk:0000:04:00.0".to_owned());
-        assert!(run_args(&o, Some(&d), &t).is_err());
+        assert!(run_args(&o, Some(&d), &t, |_| false).is_err());
         // same controller, other namespace: a different device
         o.insert(
             "flashstore_dev".to_owned(),
             "spdk:0000:03:00.0,ns=2".to_owned(),
         );
-        assert!(run_args(&o, Some(&d), &t).is_err());
+        assert!(run_args(&o, Some(&d), &t, |_| false).is_err());
         o.insert("flashstore_dev".to_owned(), "spdk:0000:03:00.0".to_owned()); // ns=1 implied
-        assert!(run_args(&o, Some(&d), &t).is_ok());
+        assert!(run_args(&o, Some(&d), &t, |_| false).is_ok());
         std::fs::write(t.join("whoami"), "8\n").unwrap();
         assert!(OsdDir::read(&t).is_err());
 
@@ -1905,7 +2044,13 @@ flashstore_ip = 192.0.2.6/24
         let path = root.join("keyring");
         // a symlink planted at the predictable temp name is removed, not followed
         symlink(&victim, root.join("keyring.tmp")).unwrap();
+        let syncs = DIR_SYNCS.with(std::cell::Cell::get);
         write_atomic_mode(&path, b"SECRET", 0o600).unwrap();
+        assert_eq!(
+            DIR_SYNCS.with(std::cell::Cell::get) - syncs,
+            1,
+            "the parent directory is fsynced through the one dirfd-based write"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "SECRET");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
         // a hard link at the temp name is unlinked, the shared inode keeps its content
@@ -2003,7 +2148,7 @@ flashstore_ip = 192.0.2.6/24
             keyring: String::new(),
         };
         let opts = BTreeMap::from([("flashstore_dev".into(), "spdk:AF:00.0".into())]);
-        assert!(run_args(&opts, Some(&dir), Path::new("/unused")).is_ok());
+        assert!(run_args(&opts, Some(&dir), Path::new("/unused"), |_| false).is_ok());
     }
 
     #[test]
@@ -2049,7 +2194,7 @@ flashstore_ip = 192.0.2.6/24
             "flashstore_dev".into(),
             "spdk:0000:03:00.0,ns=1,ns=2".into(),
         )]);
-        assert!(run_args(&opts, Some(&dir), Path::new("/unused")).is_err());
+        assert!(run_args(&opts, Some(&dir), Path::new("/unused"), |_| false).is_err());
         assert_eq!(spec_ns("spdk:0000:03:00.0,ns=1,ns=2"), Some(2));
         assert_eq!(spec_ns("spdk:0000:03:00.0,ns=0"), None);
         assert_eq!(spec_ns("spdk:0000:03:00.0,ns=4294967295"), None);

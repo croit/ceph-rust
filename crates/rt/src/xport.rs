@@ -11,9 +11,11 @@
 //! so a sender with a held backlog may sleep.
 //!
 //! The legacy single-ring backlog is bounded ([`MAX_BACKLOG`] messages over all destinations): beyond it the port stops taking messages
-//! from the OSD, which then queues them itself and, past `osd::xcore::XOUT_MAX`, refuses new client ops (EAGAIN: the
-//! objecter retries) instead of forwarding them. A stalled core therefore costs bounded memory on its peers; what is
-//! still queued are replies to already admitted ops and peer messages, bounded by the work admitted before.
+//! from the OSD, which then queues them itself and, past a destination's lane bound (`osd::xcore::XOUT_MAX` split over the
+//! other cores, so `XOUT_MAX` per core in total), holds new client input for that destination (no EAGAIN; arrival order,
+//! adr 0031 am. 12) instead of forwarding it. A stalled core therefore costs bounded memory on its peers and never holds
+//! the input of the others; what is still queued are replies to already admitted ops and peer messages, bounded by the
+//! work admitted before.
 //! Production lane backlogs have separate fixed limits, so blocked data cannot consume control/progress capacity.
 use crate::mesh::{Endpoint, Route, Stamped};
 use osd::{Backend, Osd, XMsg};
@@ -82,6 +84,16 @@ fn lane_limit(lanes: usize, lane: usize) -> usize {
     } else {
         32
     }
+}
+
+/// The inbox gate of one drain: the source core's work share ([`Shares::open`]) and the OSD's admission for the head
+/// (`Osd::xmsg_ready`). One definition for the drain ([`XPort::pump_with`]) and the sleeper's re-check
+/// ([`XPort::inbox_idle`]), so the two can never disagree about a head.
+fn inbox_gate<'a, B: Backend>(
+    shares: &'a Shares,
+    osd: &'a Osd<B>,
+) -> impl FnMut(usize, usize, &XMsg) -> bool + 'a {
+    move |from, _, m| shares.open(from) && osd.xmsg_ready(from, m)
 }
 
 /// Move the head of `queue` into the ring to `dst` until the ring is full (the refused message stays at the head).
@@ -177,9 +189,11 @@ impl XPort {
         self.wake = Some(w);
     }
 
-    /// Nothing waits in the inbox (the sleeper's re-check after announcing its sleep, see `crate::wake`).
-    pub fn inbox_empty(&self) -> bool {
-        self.ep.inbox_empty()
+    /// No inbox head is admissible now (the drain's own gate, `inbox_gate`): the sleeper's re-check after it announced
+    /// its sleep. A head refused only by store admission does not keep the core awake; the store's progress (its device
+    /// completion / off-owner wake) and a share that a new drain resets both end this idle.
+    pub fn inbox_idle<B: Backend>(&self, osd: &Osd<B>) -> bool {
+        self.ep.inbox_idle(inbox_gate(&self.shares, osd))
     }
 
     /// This core's index.
@@ -206,11 +220,7 @@ impl XPort {
         let mut units = 0usize;
         self.shares.start(osd.start_drain());
         loop {
-            let shares = &self.shares;
-            let Some((from, message)) = self
-                .ep
-                .poll_ready(|from, _, m| shares.open(from) && osd.xmsg_ready(from, m))
-            else {
+            let Some((from, message)) = self.ep.poll_ready(inbox_gate(&self.shares, osd)) else {
                 break;
             };
             received += 1;
@@ -405,7 +415,7 @@ mod tests {
     /// and `send_lanes` (store mesh), the receiver drained between batches. Prints ns per message.
     /// `cargo test --release -p rt --lib perf_xport_drain -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "T4: microbench of the backlog-to-ring drain path"]
     fn perf_xport_drain() {
         use ingress::order::{Outbox, Sequencer};
         const N: usize = 4_000_000;
@@ -648,7 +658,7 @@ mod tests {
         );
         source.push(
             0,
-            sequence.stamp(0, Route::Data(5), XMsg::CopyReply { id: 4, r: Err(2) }),
+            sequence.stamp(0, Route::Data(5), XMsg::CallReply { id: 4, r: Err(2) }),
         );
         source.push(
             0,
@@ -660,7 +670,7 @@ mod tests {
             assert_eq!(from, 1);
             assert!(matches!(
                 message,
-                XMsg::ReqMap { have: 2 } | XMsg::CopyReply { id: 4, .. } | XMsg::Stats(_)
+                XMsg::ReqMap { have: 2 } | XMsg::CallReply { id: 4, .. } | XMsg::Stats(_)
             ));
             seen += 1;
             assert!(seen <= 3);

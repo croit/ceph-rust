@@ -50,8 +50,8 @@ macro_rules! env_noop {
         }
     };
     (@one removed_snaps) => {
-        fn removed_snaps(&self) -> Vec<(u64, u64)> {
-            Vec::new()
+        fn removed_snaps(&self) -> ::opexec::snap::RemovedSnaps<'_> {
+            ::opexec::snap::RemovedSnaps::empty()
         }
     };
     (@one pool_snapc) => {
@@ -86,6 +86,9 @@ macro_rules! env_noop {
     };
     (@one kick_recovery) => {
         fn kick_recovery(&mut self, _head: &::denc::types::Hobject) {}
+    };
+    (@one start_object_recovery) => {
+        fn start_object_recovery(&mut self, _oid: &::denc::types::Hobject) {}
     };
     (@one failsafe_full) => {
         fn failsafe_full(&self) -> bool {
@@ -168,8 +171,24 @@ macro_rules! env_noop {
         }
     };
     (@one ec_wait) => {
-        fn ec_wait(&mut self, _head: &::denc::types::Hobject, _snapid: u64, _off: u64, _len: u64) -> Option<u64> {
+        fn ec_wait(
+            &mut self,
+            _head: &::denc::types::Hobject,
+            _snapid: u64,
+            _off: u64,
+            _len: u64,
+        ) -> Result<Option<u64>, ::peering::StoreReadError> {
+            Ok(None)
+        }
+    };
+    (@one ec_read_on) => {
+        fn ec_read_on(&self, _head: &::denc::types::Hobject) -> Option<u64> {
             None
+        }
+    };
+    (@one ec_link_peers) => {
+        fn ec_link_peers(&self) -> bool {
+            false
         }
     };
     (@one pool_caps_info) => {
@@ -177,9 +196,19 @@ macro_rules! env_noop {
             (b"", None)
         }
     };
+    (@one pool_caps_info_of) => {
+        fn pool_caps_info_of(&self, _pool: i64) -> (&[u8], Option<&::opexec::caps::AppMeta>) {
+            (b"", None)
+        }
+    };
     (@one trim_poll) => {
-        fn trim_poll(&mut self) -> ::peering::TrimPoll {
+        fn trim_poll(&mut self, _in_flight: bool) -> ::peering::TrimPoll {
             ::peering::TrimPoll::No
+        }
+    };
+    (@one trim_seek) => {
+        fn trim_seek(&mut self) -> ::peering::TrimSeek {
+            ::peering::TrimSeek::Go { purged: 0 }
         }
     };
     (@one trim_cfg) => {
@@ -187,8 +216,13 @@ macro_rules! env_noop {
             ::opexec::trim::TrimCfg::default()
         }
     };
+    (@one trim_admit) => {
+        fn trim_admit(&mut self, _cost: u64) -> ::peering::qos::Admit {
+            ::peering::qos::Admit::Go
+        }
+    };
     (@one snap_mapper_next) => {
-        fn snap_mapper_next(&self, _snap: u64, _max: usize) -> Result<Vec<::denc::types::Hobject>, ::peering::StoreReadError> {
+        fn snap_mapper_next(&mut self, _snap: u64, _max: usize) -> Result<Vec<::denc::types::Hobject>, ::peering::StoreReadError> {
             Ok(Vec::new())
         }
     };
@@ -211,6 +245,20 @@ macro_rules! env_noop {
         fn list_turn(&mut self, _held: bool) -> bool {
             true
         }
+    };
+    (@one interval_since) => {
+        fn interval_since(&self) -> u32 { 0 }
+    };
+    (@one dedup_record_del) => {
+        fn dedup_record_del(&self, _key: &[u8], _incarnation: u64) -> bool { true }
+    };
+    (@one dedup_master) => {
+        fn dedup_master(&self, _user_pool: i64) -> Result<::opexec::engine::DedupMaster<'_>, i32> {
+            Err(::opwire::errno::EOPNOTSUPP)
+        }
+    };
+    (@one link_warn) => {
+        fn link_warn(&mut self, msg: String) { eprintln!("{msg}"); }
     };
     (@one list_ran) => {
         fn list_ran(&mut self) {}

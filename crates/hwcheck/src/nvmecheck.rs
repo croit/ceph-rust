@@ -55,12 +55,13 @@ fn link(fs: &Fs, base: &str, which: &str) -> Option<(f64, u32)> {
     Some((s, w))
 }
 
-struct Ns {
-    blk: String,
-    nsid: u32,
+pub(crate) struct Ns {
+    pub(crate) blk: String,
+    pub(crate) nsid: u32,
 }
 
-fn namespaces(fs: &Fs, ctrl_dir: &str, ctrl: &str) -> Vec<Ns> {
+/// Namespaces of the kernel NVMe controller `ctrl` below `ctrl_dir` (multipath `nvme0c0n1` maps to block `nvme0n1`).
+pub(crate) fn namespaces(fs: &Fs, ctrl_dir: &str, ctrl: &str) -> Vec<Ns> {
     let mut out: Vec<Ns> = Vec::new();
     for e in fs.list(ctrl_dir) {
         let Some(rest) = e.strip_prefix(ctrl) else {

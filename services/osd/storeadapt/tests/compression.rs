@@ -60,7 +60,7 @@ fn write(ad: &mut Ad, s: SpgT, name: &str, hint: Option<u32>, d: &[u8]) {
         middle: Default::default(),
         data: b.encode_v9().unwrap().into(),
     });
-    ad.submit(s, &t);
+    ad.try_submit(&store::Mounting::for_tests(), s, &t).unwrap();
     assert_eq!(ad.object(s, &h).unwrap().data, d, "{name} reads back");
 }
 

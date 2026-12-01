@@ -10,8 +10,9 @@
 //!
 //! * primary ([`Pg::local_damage`]): called by the op engine on EIO of a head or clone read, and by backfill when its
 //!   own copy is corrupt. The op waits (`read_blocked`), never fails with EIO while a repair may still work.
-//! * replica ([`Pg::replica_damage`]): a pull we could not serve. The item is persisted in our missing set, the
-//!   primary learns it at the next peering (classic-compatible: nothing new on the wire) and pushes the object.
+//! * replica ([`Pg::replica_damage`]): a pull we could not serve. The item is persisted in our missing set and the
+//!   blank answer we send makes the primary record the object in its peer missing set for us, so its recovery pushes
+//!   the recovered version back in the same interval (classic-compatible: nothing new on the wire).
 //!
 //! Version: the object_info version when the caller has it, else the newest log entry of the object, else
 //! [`NEED_ANY`]: the object is older than the log, any version at or above 0'1 satisfies the item and the pull
@@ -43,8 +44,14 @@ impl Pg {
     /// not here yet would answer ENOENT; the missing set is durable, so this holds across restarts too). Clones sort
     /// right before their head.
     pub fn read_blocked(&self, head: &Hobject) -> bool {
+        self.missing_family(head).is_some()
+    }
+
+    /// Our own missing head or clone of `head`: the object a client op on the head family waits for, the first one in
+    /// snap order (clones sort right before their head). `None` = the family is complete here.
+    pub(crate) fn missing_family(&self, head: &Hobject) -> Option<Hobject> {
         if self.missing.is_empty() {
-            return false;
+            return None;
         }
         let mut lo = head.clone();
         lo.snap = SnapId(0);
@@ -53,7 +60,7 @@ impl Pg {
             .missing
             .range(lo..=head.clone())
             .next()
-            .is_some()
+            .map(|(o, _)| o.clone())
     }
 
     fn damage_need(&self, oid: &Hobject, known: Option<Eversion>) -> Option<Eversion> {
@@ -125,8 +132,9 @@ impl Pg {
         }
     }
 
-    /// Get recovery going for a missing item added outside peering.
-    fn damage_kick_recovery(&mut self) {
+    /// Get recovery going for a missing item added outside peering, or for a failed pull source (spec replication.md
+    /// 6.7 rule 10: the failure handler queues further recovery).
+    pub(crate) fn damage_kick_recovery(&mut self) {
         match self.st {
             St::Primary(PSt::Active(ASt::Clean | ASt::Recovered)) => {
                 self.state &= !pgs::CLEAN;
@@ -158,8 +166,9 @@ impl Pg {
         }
     }
 
-    /// Replica: a read of `oid` failed while serving a pull. Remember it as missing (persisted); the primary gets to
-    /// know at the next peering and pushes the object. Objects beyond `last_backfill` are the primary's backfill job.
+    /// Replica: a read of `oid` failed while serving a pull. Remember it as missing (persisted); the blank answer lets
+    /// the primary push the object back in the same interval (adr 0065 am. 3), a peering after a crash still repairs
+    /// it. Objects beyond `last_backfill` are the primary's backfill job.
     pub(crate) fn replica_damage(&mut self, oid: &Hobject) {
         if self.st != St::ReplicaActive
             || self.pool.is_erasure

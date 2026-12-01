@@ -11,18 +11,6 @@ use denc::types::{EntityAddr, Hobject, SnapId};
 use opexec::{ClientReq, Engine};
 use opwire::{OsdOp, errno};
 
-fn head(oid: &str) -> Hobject {
-    let mut h = Hobject::new(
-        oid.as_bytes(),
-        SnapId::NOSNAP,
-        0x1234_5678,
-        POOL as i64,
-        b"",
-    );
-    h.set_key(b"");
-    h
-}
-
 fn read_req(tid: u64, oid: &str) -> ClientReq {
     ClientReq {
         placement_read: None,
@@ -122,7 +110,7 @@ fn with_clone(pg: &mut TPg, eng: &mut Engine, oid: &str, before: &[u8]) -> Hobje
     put(pg, eng, oid, before);
     let mut w = mkop(oid.as_bytes(), vec![OsdOp::write(0, b"NEW".to_vec())]);
     w.snap_seq = 3;
-    w.snaps = vec![3];
+    w.snaps = vec![3].into();
     let mut outs = run(pg, eng, 1, 10, client(7), w);
     assert_eq!(reply_of(&mut outs, 1, 10).unwrap().result, 0);
     let mut c = head(oid);
@@ -197,7 +185,7 @@ fn rollback_to_a_damaged_clone_repairs_the_clone() {
     *clone_oi_slot(&mut pg, &c) = vec![0xff; 3];
     let mut rb = mkop(b"r", vec![OsdOp::rollback(3)]);
     rb.snap_seq = 3;
-    rb.snaps = vec![3];
+    rb.snaps = vec![3].into();
     eng.on_op(&mut pg, req(30, rb));
     assert!(settle(&mut pg, &mut eng).is_empty());
     assert_eq!(pg.damaged, vec![c]);

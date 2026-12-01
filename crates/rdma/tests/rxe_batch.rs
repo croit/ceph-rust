@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Batching on a real verbs device (soft-RoCE, lab/rdma-spike/rxe-teardown-test.sh): small chunks packed into shared
+//! Batching on a real verbs device (soft-RoCE, internal/rdma-spike/rxe-teardown-test.sh): small chunks packed into shared
 //! SENDs arrive byte-exact and in order, a call's SENDs go out as one chained list (one doorbell), a header and the first
 //! bytes of its payload by reference share a two-SGE SEND, receive slots are re-posted in lists, every core's CQ takes
 //! its own completion vector, and completion channel events are acknowledged in batches without losing one.
@@ -135,7 +135,7 @@ fn transfer(
 /// Thousands of chunks smaller than a slot (a few bytes up to 400): the stream arrives byte-exact and in order, in far
 /// fewer SENDs than chunks, and the receive slots are re-posted in lists.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn packed_small_chunks_arrive_byte_exact() {
     let dev = device();
     let (mut sc, mut rc, qs, qr) = pair(&dev);
@@ -170,7 +170,7 @@ fn packed_small_chunks_arrive_byte_exact() {
 /// Message layout of the msgr2 frames the OSD sends: a header chunk, the payload by reference from registered memory, an
 /// epilogue chunk. The header and the first payload bytes share one two-SGE SEND; the stream is exact.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn header_and_zero_copy_payload_share_a_send() {
     const MSGS: usize = 24;
     const PAY: usize = 3 * SLOT + 777;
@@ -221,7 +221,7 @@ fn header_and_zero_copy_payload_share_a_send() {
 
 /// A call that posts N SENDs rings the doorbell once: a burst of slot-sized chunks after the credit window opened.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn chained_post_of_n_sends_is_one_doorbell() {
     let dev = device();
     let (mut sc, mut rc, qs, qr) = pair(&dev);
@@ -264,7 +264,7 @@ fn chained_post_of_n_sends_is_one_doorbell() {
 /// Each core's CQ is created on its own completion vector, round robin over the device's vectors; cores on different
 /// vectors exchange data.
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn cores_use_their_own_completion_vectors() {
     let dev = device();
     let n = dev.comp_vectors();
@@ -330,7 +330,7 @@ fn wait_readable(c: &Core, t: Instant) {
 /// 100 armed wake-ups: each yields exactly one event, none is lost, the acknowledgements go out in batches (the CQ is
 /// destroyed afterwards without blocking: every read event was acknowledged).
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn completion_events_are_acknowledged_in_batches() {
     const WAKES: usize = 100;
     let dev = device();

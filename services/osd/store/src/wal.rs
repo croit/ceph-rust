@@ -29,13 +29,15 @@
 
 use crate::BLK;
 use crate::codec::{Dec, Enc, blk_crc, crc};
-use crate::dev::{BlockDev, Clock};
+use crate::dev::{BlockDev, Clock, IoError};
 use crate::error::{Result, StoreError};
 use crate::layout::{RootSlot, ShardDir};
+use crate::obj::keys::OmapId;
 use crate::olsm::wire::OOp;
-use crate::runs::{RunBlob, omap_id};
+use crate::runs::{RUN_OP_HDR, RunBlob, omap_id};
 use crate::sio::Sio;
 use crate::state::{Extent, Op, Record, State};
+use crate::wal_tail_loss::Fence;
 use denc::types::{CollT, Ghobject};
 use std::collections::VecDeque;
 
@@ -89,8 +91,8 @@ fn newer_incarnation(
 const TAG_PUT: u8 = 1;
 const TAG_DEL: u8 = 2;
 const TAG_DELR: u8 = 3;
-/// Omap runs (adr 0476): `RunPut` (order lsn u64: 0 = a new run, else a re-log of that run; id u64, entries u32,
-/// bytes u32, entries; an entry with an empty value is a removal, `FEAT_OMAP_TOMBS`) and `RunMerge` (id u64, upto u64,
+/// Omap runs (adr 0476): `RunPut` (order lsn u64: 0 = a new run, else a re-log of that run; id [u8; 20], entries u32,
+/// bytes u32, entries; an entry with an empty value is a removal, `FEAT_OMAP_TOMBS`) and `RunMerge` (id [u8; 20], upto u64,
 /// fin u8, range bounds u16-prefixed).
 const TAG_RUN: u8 = 4;
 const TAG_RMERGE: u8 = 5;
@@ -99,8 +101,17 @@ const TAG_RMERGE: u8 = 5;
 const TAG_ODEL: u8 = 6;
 const TAG_OPUT: u8 = 7;
 /// Omap LSM ops (adr 0610 (1), store with `FEAT_OMAP_LSM`): batch put / point deletes / range delete of one object.
+/// Each op starts with its 20-byte big-endian OMAP identity.
 const TAG_LPUT: u8 = 8;
 const TAG_LDEL: u8 = 9;
+/// Pile tier (adr 0815, store with `FEAT_OMAP_PILE`): `PileSpill` (upto u64) and `PileFile` (omap id 20 bytes, entries u32, bytes
+/// u32, entries in the `RunPut` entry format).
+const TAG_PSPILL: u8 = 11;
+const TAG_PFILE: u8 = 12;
+/// Pile filing slice by reference (adr 0815 am. 26, store with `FEAT_PILE_FILE_REF`): omap id 20 bytes, entries u32,
+/// entries crc u32, sources u32, range cutoffs u32, first and last user key lengths u16, the two keys, per source run id
+/// u64 and spill cutoff u64, per range cutoff its cutoff u64, encoding length u32 and encoding (`RangeCut::encode`).
+const TAG_PFREF: u8 = 13;
 const TAG_LRANGE: u8 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,12 +208,55 @@ pub const REC_HDR_LEN: usize = 24;
 const TAG_DEL_LEN: usize = 3;
 /// Smallest encoded data extent: block u64, blocks u32 (its crcs follow once per block).
 const EXT_LEN: usize = 12;
+fn decode_omap_id(d: &mut Dec<'_>) -> Option<OmapId> {
+    Some(OmapId::from_be_bytes(
+        d.bytes(OmapId::LEN)?.try_into().ok()?,
+    ))
+}
+
 /// Smallest encoded free run: block u64, blocks u32.
 const FREE_LEN: usize = 12;
+
+/// Encoded length, without walking batch entries. Reserving once avoids reallocating and
+/// copying a large put blob when later ops/extents/frees are appended to the record.
+fn record_len(rec: &Record) -> usize {
+    24 + rec
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Put(k, v) => 7 + k.len() + v.len(),
+            Op::Del(k) => 3 + k.len(),
+            Op::DelRange(a, b) => 5 + a.len() + b.len(),
+            Op::RunPut(r) => RUN_OP_HDR + r.raw().len(),
+            Op::RunMerge { a, b, .. } => 14 + OmapId::LEN + a.len() + b.len(),
+            Op::PileSpill { .. } => 9,
+            Op::PileFile(r) => 9 + OmapId::LEN + r.raw().len(),
+            Op::PileFileRef(f) => {
+                41 + f.first.len()
+                    + f.last.len()
+                    + 16 * f.srcs.len()
+                    + f.rcuts.iter().map(|r| 12 + r.enc_len()).sum::<usize>()
+            }
+            Op::Omap(o) => match o {
+                OOp::Put { .. } | OOp::CheckedPut(_) => 9 + OmapId::LEN + o.wal_bytes(),
+                OOp::Del { blob, .. } => 5 + OmapId::LEN + blob.len(),
+                OOp::Range { .. } => 10 + OmapId::LEN + o.wal_bytes(),
+            },
+        })
+        .sum::<usize>()
+        + rec
+            .data
+            .iter()
+            .map(|x| 12 + 4 * x.crcs.len())
+            .sum::<usize>()
+        + 12 * rec.frees.len()
+}
 
 /// Serialize one record (appends to `e`).
 pub fn encode_record(rec: &Record, e: &mut Enc) {
     let start = e.b.len();
+    let expected_len = record_len(rec);
+    e.b.reserve_exact(expected_len);
     e.u32(0)
         .u64(rec.lsn)
         .u32(rec.ops.len() as u32)
@@ -230,7 +284,7 @@ pub fn encode_record(rec: &Record, e: &mut Enc) {
             Op::RunPut(r) => {
                 e.u8(TAG_RUN)
                     .u64(r.ord())
-                    .u64(r.id())
+                    .bytes(&r.id().to_be_bytes())
                     .u32(r.len() as u32)
                     .u32(r.raw().len() as u32)
                     .bytes(r.raw());
@@ -243,7 +297,7 @@ pub fn encode_record(rec: &Record, e: &mut Enc) {
                 fin,
             } => {
                 e.u8(TAG_RMERGE)
-                    .u64(*id)
+                    .bytes(&id.to_be_bytes())
                     .u64(*upto)
                     .u8(*fin as u8)
                     .u16(a.len() as u16)
@@ -251,20 +305,54 @@ pub fn encode_record(rec: &Record, e: &mut Enc) {
                     .bytes(a)
                     .bytes(b);
             }
+            Op::PileSpill { upto } => {
+                e.u8(TAG_PSPILL).u64(*upto);
+            }
+            Op::PileFile(r) => {
+                e.u8(TAG_PFILE)
+                    .bytes(&r.id().to_be_bytes())
+                    .u32(r.len() as u32)
+                    .u32(r.raw().len() as u32)
+                    .bytes(r.raw());
+            }
+            Op::PileFileRef(f) => {
+                debug_assert!(f.first.len().max(f.last.len()) <= usize::from(u16::MAX));
+                e.u8(TAG_PFREF)
+                    .bytes(&f.obj.to_be_bytes())
+                    .u32(f.n)
+                    .u32(f.crc)
+                    .u32(f.srcs.len() as u32)
+                    .u32(f.rcuts.len() as u32)
+                    .u16(f.first.len() as u16)
+                    .u16(f.last.len() as u16)
+                    .bytes(&f.first)
+                    .bytes(&f.last);
+                for &(run, upto) in &f.srcs {
+                    e.u64(run).u64(upto);
+                }
+                for r in &f.rcuts {
+                    let x = r.encode();
+                    e.u64(r.cut).u32(x.len() as u32).bytes(&x);
+                }
+            }
             Op::Omap(o) => match o {
-                OOp::Put { id, n, blob } => {
+                OOp::Put { .. } | OOp::CheckedPut(_) => {
+                    let (id, n, blob) = o.put().unwrap();
                     e.u8(TAG_LPUT)
-                        .u64(*id)
-                        .u32(*n)
+                        .bytes(&id.to_be_bytes())
+                        .u32(n)
                         .u32(blob.len() as u32)
                         .bytes(blob);
                 }
                 OOp::Del { id, blob } => {
-                    e.u8(TAG_LDEL).u64(*id).u32(blob.len() as u32).bytes(blob);
+                    e.u8(TAG_LDEL)
+                        .bytes(&id.to_be_bytes())
+                        .u32(blob.len() as u32)
+                        .bytes(blob);
                 }
                 OOp::Range { id, first, end } => {
                     e.u8(TAG_LRANGE)
-                        .u64(*id)
+                        .bytes(&id.to_be_bytes())
                         .u8(end.is_some() as u8)
                         .u32(first.len() as u32)
                         .u32(end.as_ref().map_or(0, |x| x.len()) as u32)
@@ -283,6 +371,7 @@ pub fn encode_record(rec: &Record, e: &mut Enc) {
     for &(b, n) in &rec.frees {
         e.u64(b).u32(n);
     }
+    debug_assert_eq!(e.b.len() - start, expected_len);
     let len = (e.b.len() - start) as u32;
     e.b[start..start + 4].copy_from_slice(&len.to_le_bytes());
 }
@@ -330,7 +419,7 @@ pub fn decode_record(d: &mut Dec) -> Option<Record> {
                 Op::DelRange(d.bytes(al)?.to_vec(), d.bytes(bl)?.to_vec())
             }
             TAG_RUN => {
-                let (ord, id) = (d.u64()?, d.u64()?);
+                let (ord, id) = (d.u64()?, decode_omap_id(d)?);
                 let (n, len) = (d.u32()? as usize, d.u32()? as usize);
                 let buf = bytes::Bytes::copy_from_slice(d.bytes(len)?);
                 let r = RunBlob::decode(id, n, buf)?;
@@ -341,7 +430,7 @@ pub fn decode_record(d: &mut Dec) -> Option<Record> {
                 Op::RunPut(if ord == 0 { r } else { r.with_ord(ord) })
             }
             TAG_RMERGE => {
-                let (id, upto, fin) = (d.u64()?, d.u64()?, d.u8()?);
+                let (id, upto, fin) = (decode_omap_id(d)?, d.u64()?, d.u8()?);
                 let (al, bl) = (d.u16()? as usize, d.u16()? as usize);
                 if fin > 1 {
                     return None;
@@ -354,15 +443,63 @@ pub fn decode_record(d: &mut Dec) -> Option<Record> {
                     fin: fin == 1,
                 }
             }
+            TAG_PSPILL => {
+                let upto = d.u64()?;
+                // the spilled runs are older than the record
+                if upto >= lsn {
+                    return None;
+                }
+                Op::PileSpill { upto }
+            }
+            TAG_PFILE => {
+                let id = decode_omap_id(d)?;
+                let (n, len) = (d.u32()? as usize, d.u32()? as usize);
+                let buf = bytes::Bytes::copy_from_slice(d.bytes(len)?);
+                Op::PileFile(RunBlob::decode(id, n, buf)?)
+            }
+            TAG_PFREF => {
+                let obj = decode_omap_id(d)?;
+                let (n, crc) = (d.u32()?, d.u32()?);
+                let (ns, nr) = (d.u32()? as usize, d.u32()? as usize);
+                let (fl, ll) = (d.u16()? as usize, d.u16()? as usize);
+                let (first, last) = (d.bytes(fl)?.to_vec(), d.bytes(ll)?.to_vec());
+                if n == 0 || ns == 0 || first > last {
+                    return None;
+                }
+                let mut srcs: Vec<(u64, u64)> = Vec::with_capacity(ns.min(d.left() / 16));
+                for _ in 0..ns {
+                    let (run, upto) = (d.u64()?, d.u64()?);
+                    // the sources were spilled before the record, oldest first (replay takes the last holder per key)
+                    if upto >= lsn || srcs.last().is_some_and(|&(_, u)| u >= upto) {
+                        return None;
+                    }
+                    srcs.push((run, upto));
+                }
+                let mut rcuts = Vec::with_capacity(nr.min(d.left() / 12));
+                for _ in 0..nr {
+                    let (cut, len) = (d.u64()?, d.u32()? as usize);
+                    rcuts.push(crate::pile::RangeCut::decode(cut, d.bytes(len)?)?);
+                }
+                Op::PileFileRef(Box::new(crate::pile::FileRef {
+                    obj,
+                    first,
+                    last,
+                    srcs,
+                    rcuts,
+                    n,
+                    crc,
+                    blob: None,
+                }))
+            }
             TAG_LPUT => {
-                let (id, n, len) = (d.u64()?, d.u32()?, d.u32()? as usize);
+                let (id, n, len) = (decode_omap_id(d)?, d.u32()?, d.u32()? as usize);
                 let blob = bytes::Bytes::copy_from_slice(d.bytes(len)?);
                 let o = OOp::Put { id, n, blob };
                 o.validate()?;
                 Op::Omap(o)
             }
             TAG_LDEL => {
-                let (id, len) = (d.u64()?, d.u32()? as usize);
+                let (id, len) = (decode_omap_id(d)?, d.u32()? as usize);
                 let o = OOp::Del {
                     id,
                     blob: bytes::Bytes::copy_from_slice(d.bytes(len)?),
@@ -371,7 +508,7 @@ pub fn decode_record(d: &mut Dec) -> Option<Record> {
                 Op::Omap(o)
             }
             TAG_LRANGE => {
-                let (id, has_end) = (d.u64()?, d.u8()?);
+                let (id, has_end) = (decode_omap_id(d)?, d.u8()?);
                 let (fl, el) = (d.u32()? as usize, d.u32()? as usize);
                 if has_end > 1 || (has_end == 0 && el != 0) {
                     return None;
@@ -395,7 +532,9 @@ pub fn decode_record(d: &mut Dec) -> Option<Record> {
         if (nblk as usize) * 4 > d.left() {
             return None;
         }
-        let crcs = (0..nblk).map(|_| d.u32()).collect::<Option<Vec<_>>>()?;
+        let crcs = (0..nblk)
+            .map(|_| d.u32())
+            .collect::<Option<crate::state::Crcs>>()?;
         data.push(Extent { blk, nblk, crcs });
     }
     let mut frees = Vec::with_capacity(nfree as usize);
@@ -432,10 +571,13 @@ pub struct ReplayStats {
     pub txns: u64,
     pub wal_blocks_read: u64,
     pub data_blocks_checked: u64,
-    /// Valid-looking units dropped because a data block failed crc validation.
+    /// Parsed units dropped because their data could not be validated.
     pub data_invalid_units: u64,
     /// Records of the omap run window (`floor..=ckpt_lsn`, adr 0476) replayed into the runs only.
     pub run_txns: u64,
+    /// Pile filing records by reference (adr 0815 am. 26) re-merged from their pile chunks, and the chunks read.
+    pub pile_refs: u64,
+    pub pile_ref_chunks: u64,
     /// Multi-part txns (ADR 0028) replayed / dropped because a part (or its data) was missing or invalid.
     pub multi_txns: u64,
     pub multi_dropped: u64,
@@ -444,13 +586,11 @@ pub struct ReplayStats {
     pub lost: Option<(u64, u64)>,
     /// Last lsn the WAL replay recovered (the root's checkpoint lsn when nothing followed it).
     pub last_lsn: u64,
-    /// The log ended at a unit whose data failed validation and no later unit witnessed its ack: replay treated it
-    /// as a torn tail. Also what media corruption of the newest acked, not yet checkpointed data looks like (adr 0021
-    /// S2 residual, accepted by design, am. 84): logged and reported by fsck/repair, no health alert.
+    /// A terminal cut caused by a device-reported read error, without an acknowledgement witness (ADR 0828).
     pub tail_dropped: Option<TailDropped>,
 }
 
-/// A WAL tail replay dropped because its data failed validation ([`ReplayStats::tail_dropped`]).
+/// A suspect WAL tail replay dropped ([`ReplayStats::tail_dropped`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailDropped {
     pub shard: u32,
@@ -459,9 +599,15 @@ pub struct TailDropped {
     pub first_lsn: u64,
     pub last_lsn: u64,
     pub txns: u64,
-    /// First block that failed: data crc mismatch, or an extent outside the data region.
+    /// Start block of the unreadable WAL unit or data extent.
     pub blk: u64,
     pub reason: &'static str,
+    /// Original WAL generation and position of the cut.
+    pub generation: u32,
+    pub pos: u64,
+    pub prev_crc: u32,
+    /// Collection keys explicitly named by the dropped records, or unknown scope.
+    pub scope: Option<std::collections::BTreeSet<denc::types::SpgT>>,
 }
 
 impl std::fmt::Display for TailDropped {
@@ -488,6 +634,8 @@ pub struct ReplayOut {
     /// them, or the next replay would validate a record's data against recycled blocks.
     pub frees: Vec<(u64, Vec<(u64, u32)>)>,
     pub stats: ReplayStats,
+    /// The selected checkpoint published a cut that still needs its WAL block zeroed.
+    pub(crate) pending_fence: Option<Fence>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -558,15 +706,25 @@ impl Win {
             return Ok(0);
         }
         let want = n.max(chunk).min(dir.wal_blocks - blk);
-        self.buf = io.read_one(dir.wal_start + blk, want as u32)?;
+        self.buf = match io.read_one(dir.wal_start + blk, want as u32) {
+            Err(StoreError::Io(IoError::Media)) if want > n => {
+                io.read_one(dir.wal_start + blk, n as u32)?
+            }
+            r => r?,
+        };
         self.start = blk;
-        Ok(want)
+        Ok(self.buf.len() as u64 / BLK as u64)
     }
 
     /// Header bytes of the unit at ring block `pos` (present: [`Win::ensure`]).
     fn header(&self, pos: u64) -> &[u8] {
         let off = ((pos - self.start) as usize) * BLK;
         &self.buf[off..off + HDR_LEN]
+    }
+
+    fn header_at(&self, pos: u64) -> Option<&[u8]> {
+        let off = pos.checked_sub(self.start)? as usize * BLK;
+        self.buf.get(off..off + HDR_LEN)
     }
 
     /// Payload of the unit `h` at ring block `pos` (its blocks present: [`Win::ensure`]) when its crc matches.
@@ -598,6 +756,33 @@ struct Chain {
     next_idx: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CutReason {
+    WalValidation,
+    InterruptedChain,
+    IncompleteChain,
+    IndexGap,
+    OutsideData,
+    DataCrc,
+    UnreadableWal,
+    UnreadableData,
+}
+
+impl CutReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::WalValidation => "WAL header or payload failed validation",
+            Self::InterruptedChain => "interrupted multi-part WAL unit",
+            Self::IncompleteChain => "incomplete multi-part WAL unit",
+            Self::IndexGap => "multi-part WAL unit index gap",
+            Self::OutsideData => "extent outside data region",
+            Self::DataCrc => "data crc mismatch",
+            Self::UnreadableWal => "unreadable WAL unit",
+            Self::UnreadableData => "unreadable data extent",
+        }
+    }
+}
+
 /// Replay the WAL of one shard onto `state` (which must be the state as of `root.ckpt_lsn`).
 ///
 /// Omap run window (adr 0476): the ring starts at `root.tail_lsn()`; records below `root.floor()` are
@@ -622,6 +807,7 @@ pub fn replay<D: BlockDev, C: Clock>(
         ring: VecDeque::new(),
         frees: Vec::new(),
         stats: ReplayStats::default(),
+        pending_fence: None,
     };
     let mut win = Win {
         start: 0,
@@ -631,15 +817,20 @@ pub fn replay<D: BlockDev, C: Clock>(
     let mut chain = root.wal_tail_prev_crc;
     let mut expected = root.tail_lsn();
     let (floor, ckpt) = (root.floor(), root.ckpt_lsn);
+    let mut refs = crate::pile::RefReplay::default();
     // last record lsn seen (replayed, run-only or skipped)
     let mut seen = expected - 1;
     let mut last_epoch = 0u32;
-    let mut ended = false;
+    let fence = Fence::load(io, state)?;
     if pos >= n_ring {
         return Err(StoreError::Corrupt("wal tail outside ring".into()));
     }
 
-    while !ended {
+    // replay ended at the persisted fence itself (not at a unit behind or at it that failed to parse)
+    let mut at_fence = false;
+    let (cut, batch, headers_ended) = loop {
+        let mut ended = false;
+        let mut terminal = None;
         // ---- parse phase: header chain only
         let mut batch: Vec<Parsed> = Vec::new();
         let mut pend_data = 0u64;
@@ -647,7 +838,37 @@ pub fn replay<D: BlockDev, C: Clock>(
         // a multi-part chain is parsed to its END before the batch limits apply
         while acc.is_some() || (batch.len() < cfg.batch_units && pend_data < cfg.batch_data_blocks)
         {
-            let Some((mut p, next)) = parse_unit(
+            if let Some(f) = &fence
+                && f.matches(pos, expected, chain, root.epoch)
+            {
+                // Only a valid unit of a newer generation continues past the fence: units written after this mount's
+                // roots (also when the newest root was lost and an older one carries the fence).
+                match win.ensure(io, dir, pos, 1, u64::from(cfg.chunk_blocks)) {
+                    Ok(n) => {
+                        out.stats.wal_blocks_read += n;
+                        if UnitHeader::read(win.header(pos))
+                            .is_none_or(|(h, _)| h.epoch <= f.generation)
+                        {
+                            at_fence = true;
+                            ended = true;
+                            break;
+                        }
+                    }
+                    // Until zeroing is published, an unreadable block is the cut already in the checkpoint.
+                    Err(StoreError::Io(IoError::Media)) if !f.zeroed => {
+                        at_fence = true;
+                        ended = true;
+                        break;
+                    }
+                    Err(StoreError::Io(IoError::Media)) => {
+                        terminal = Some((dir.wal_start + pos, CutReason::UnreadableWal));
+                        ended = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let parsed = parse_unit(
                 io,
                 dir,
                 root,
@@ -658,10 +879,23 @@ pub fn replay<D: BlockDev, C: Clock>(
                 chain,
                 expected,
                 last_epoch,
-            )?
-            else {
-                ended = true; // an unfinished chain in `acc` is dropped: all-or-nothing
-                break;
+            );
+            let (mut p, next) = match parsed {
+                Ok(Some(x)) => x,
+                Ok(None) => {
+                    let stop = end_of_log(&win, dir, pos, chain, expected, last_epoch);
+                    if stop.reason == StopReason::Torn {
+                        terminal = Some((dir.wal_start + pos, CutReason::WalValidation));
+                    }
+                    ended = true;
+                    break;
+                }
+                Err(StoreError::Io(IoError::Media)) => {
+                    terminal = Some((dir.wal_start + pos, CutReason::UnreadableWal));
+                    ended = true;
+                    break;
+                }
+                Err(e) => return Err(e),
             };
             let is_pad = p.recs.is_empty() && p.part.is_none();
             match p.part.take() {
@@ -670,7 +904,8 @@ pub fn replay<D: BlockDev, C: Clock>(
                     acc.as_mut().unwrap().rings.append(&mut p.rings);
                 }
                 None if acc.is_some() => {
-                    ended = true; // a normal unit inside a chain: the chain is broken
+                    terminal = Some((dir.wal_start + pos, CutReason::InterruptedChain));
+                    ended = true;
                     break;
                 }
                 None => {
@@ -690,6 +925,7 @@ pub fn replay<D: BlockDev, C: Clock>(
                         next_idx: 0,
                     });
                     if pi.idx != c.next_idx {
+                        terminal = Some((dir.wal_start + pos, CutReason::IndexGap));
                         ended = true;
                         break;
                     }
@@ -730,7 +966,9 @@ pub fn replay<D: BlockDev, C: Clock>(
         }
         if acc.is_some() {
             out.stats.multi_dropped += 1;
+            terminal.get_or_insert((dir.wal_start + pos, CutReason::IncompleteChain));
         }
+        let headers_ended = ended && terminal.is_none();
 
         // ---- validate phase: parallel-commit data crcs, whole-unit granularity. An extent outside the data region
         // invalidates its unit like a bad crc: only a unit that was never acked can name one (a torn tail whose borrowed
@@ -740,7 +978,7 @@ pub fn replay<D: BlockDev, C: Clock>(
         let mut jobs: Vec<(u64, u32)> = Vec::new();
         let mut owner: Vec<(usize, usize, usize)> = Vec::new(); // (unit, rec, extent)
         let mut bad_unit = batch.len();
-        let mut bad_at = (0, ""); // (first failing block of `bad_unit`, reason)
+        let mut bad_at = None;
         'units: for (ui, u) in batch.iter().enumerate() {
             for (ri, r) in u.recs.iter().enumerate().filter(|(_, r)| r.lsn > ckpt) {
                 for (xi, x) in r.data.iter().enumerate() {
@@ -749,7 +987,7 @@ pub fn replay<D: BlockDev, C: Clock>(
                     }
                     if !dir.in_data(x.blk, x.nblk as u64) {
                         bad_unit = ui;
-                        bad_at = (x.blk, "extent outside data region");
+                        bad_at = Some((x.blk, CutReason::OutsideData));
                         break 'units;
                     }
                     jobs.push((x.blk, x.nblk));
@@ -757,42 +995,22 @@ pub fn replay<D: BlockDev, C: Clock>(
                 }
             }
         }
-        let bufs = io.read(&jobs)?;
-        for (&(ui, ri, xi), buf) in owner.iter().zip(bufs.iter()) {
+        let bufs = read_data(io, &jobs)?;
+        for (&(ui, ri, xi), buf) in owner.iter().zip(&bufs) {
             let x = &batch[ui].recs[ri].data[xi];
             out.stats.data_blocks_checked += x.nblk as u64;
-            let bad = buf
-                .chunks(BLK)
-                .zip(&x.crcs)
-                .enumerate()
-                .position(|(i, (b, &c))| blk_crc(x.blk + i as u64, b) != c);
-            if let Some(i) = bad
+            if let Some((blk, cause)) = bad_extent(x, buf.as_deref())
                 && ui < bad_unit
             {
                 bad_unit = ui;
-                bad_at = (x.blk + i as u64, "data crc mismatch");
+                bad_at = Some((blk, cause));
             }
         }
         if bad_unit < batch.len() {
             out.stats.data_invalid_units += 1;
             ended = true;
-            let lsns = || {
-                batch[bad_unit..]
-                    .iter()
-                    .flat_map(|u| &u.recs)
-                    .map(|r| r.lsn)
-                    .filter(|&l| l > ckpt)
-            };
-            out.stats.tail_dropped = Some(TailDropped {
-                shard: dir.shard,
-                first_lsn: lsns().next().unwrap_or(0),
-                last_lsn: lsns().next_back().unwrap_or(0),
-                txns: lsns().count() as u64,
-                blk: bad_at.0,
-                reason: bad_at.1,
-            });
         }
-        for u in batch.drain(..bad_unit) {
+        for mut u in batch.drain(..bad_unit) {
             let last = u.rings.last().unwrap();
             let fr: Vec<(u64, u32)> = u
                 .recs
@@ -803,9 +1021,16 @@ pub fn replay<D: BlockDev, C: Clock>(
             if !fr.is_empty() {
                 out.frees.push((last.last_lsn, fr));
             }
-            for r in &u.recs {
+            for r in &mut u.recs {
                 seen = r.lsn;
                 if r.lsn > ckpt {
+                    // filing references read their pile chunks here only, past the checkpoint: in the run window the
+                    // chunks may be reused, and `apply_runs_only` ignores filings
+                    if state.pile_ref {
+                        refs.resolve_record(io, &mut state.tree, r)?;
+                        (out.stats.pile_refs, out.stats.pile_ref_chunks) =
+                            (refs.records, refs.chunks);
+                    }
                     state.apply_blocking(io, r)?;
                     out.last_lsn = r.lsn;
                     out.stats.txns += 1;
@@ -830,16 +1055,29 @@ pub fn replay<D: BlockDev, C: Clock>(
             out.head_crc = last.crc;
             out.ring.extend(u.rings);
         }
-    }
+        if ended {
+            break (bad_at.or(terminal), batch, headers_ended);
+        }
+    };
     // the run window must be whole: its records were acked before the checkpoint
     if seen < ckpt {
         return Err(StoreError::Corrupt(format!(
             "wal ends at lsn {seen} inside the omap run window {floor}..={ckpt}"
         )));
     }
-    // the log ends here: torn tail (never acked, fine) or lost acked txns (media corruption)?
     let e = out.last_lsn + 1;
-    if let Some(acked) = acked_beyond(io, dir, root, store_id, out.head_pos, e, cfg)? {
+    out.stats.last_lsn = out.last_lsn;
+    // A later acknowledgement witness takes precedence over the terminal stop reason and over a pending fence: the
+    // witness scan only counts units of this root's epoch or newer, so the original cut's generation never matches.
+    let acked = acked_beyond(io, dir, root, store_id, out.head_pos, e, cfg)?;
+    if acked.is_none() {
+        out.pending_fence = fence.filter(|f| at_fence && !f.zeroed);
+        if out.pending_fence.is_some() {
+            // R1 already accounted for the original cut and its suffix.
+            return Ok(out);
+        }
+    }
+    if let Some(acked) = acked {
         if !cfg.accept_loss {
             return Err(StoreError::WalLost {
                 shard: dir.shard,
@@ -852,16 +1090,51 @@ pub fn replay<D: BlockDev, C: Clock>(
             dir.shard, out.head_pos
         );
         out.stats.lost = Some((e, acked));
-        // a lost acked range is reported above, not as a torn tail
-        out.stats.tail_dropped = None;
-    } else if let Some(t) = &out.stats.tail_dropped {
-        // BlueStore / RocksDB point-in-time recovery: the log ends at the first corrupt record, one log line, no alert
+    } else if let Some((blk, cause)) = cut {
+        let reason = cause.message();
+        let shard = dir.shard;
+        if matches!(cause, CutReason::UnreadableWal | CutReason::UnreadableData) {
+            // Both the parsed chain and the witness window must be accounted for.
+            let suffix = if headers_ended && cause == CutReason::UnreadableData {
+                Some(dropped_records(
+                    io,
+                    dir,
+                    root,
+                    store_id,
+                    out.head_pos,
+                    e,
+                    cfg,
+                )?)
+            } else {
+                None
+            };
+            let dropped = batch.iter().flat_map(|u| &u.recs).filter(|r| r.lsn >= e);
+            let scope = if let Some(suffix) = &suffix {
+                if suffix.complete {
+                    crate::wal_tail_loss::scope(io, state, dropped.clone().chain(&suffix.records))?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            out.stats.tail_dropped = Some(TailDropped {
+                shard,
+                first_lsn: e,
+                last_lsn: dropped.clone().next_back().map_or(e, |r| r.lsn),
+                txns: dropped.count() as u64,
+                blk,
+                reason,
+                generation: root.epoch,
+                pos: out.head_pos,
+                prev_crc: out.head_crc,
+                scope,
+            });
+        }
         eprintln!(
-            "croit-flashstore-osd: WAL replay stopped at lsn {} ({} at block {}, shard {}): tail from lsn {} dropped as torn (unacknowledged in-flight writes or media corruption)",
-            t.first_lsn, t.reason, t.blk, t.shard, t.first_lsn
+            "croit-flashstore-osd: WAL replay stopped at lsn {e} ({reason} at block {blk}, shard {shard}): tail from lsn {e} dropped as torn (unacknowledged in-flight writes or media corruption)"
         );
     }
-    out.stats.last_lsn = out.last_lsn;
     Ok(out)
 }
 
@@ -910,7 +1183,17 @@ fn acked_witness<D: BlockDev, C: Clock>(
         buf: Vec::new(),
     };
     while counted < total && scanned < n_ring {
-        win.ensure(io, dir, at, 1, chunk.min(total - counted))?;
+        match win.ensure(io, dir, at, 1, chunk.min(total - counted)) {
+            Err(StoreError::Io(IoError::Media)) => {
+                at = (at + 1) % n_ring;
+                counted += 1;
+                scanned += 1;
+                continue;
+            }
+            r => {
+                r?;
+            }
+        }
         let mut step = 1;
         let mut part = false;
         if let Some((h, _)) = UnitHeader::read(win.header(at))
@@ -934,9 +1217,10 @@ fn acked_witness<D: BlockDev, C: Clock>(
                     part = true;
                 }
                 if sane && witness {
-                    win.ensure(io, dir, at, nb, chunk.min(total - counted))?;
-                    if win.payload(at, &h).is_some() {
-                        best = Some((h.acked_lsn, at));
+                    match win.ensure(io, dir, at, nb, chunk.min(total - counted)) {
+                        Ok(_) if win.payload(at, &h).is_some() => best = Some((h.acked_lsn, at)),
+                        Ok(_) | Err(StoreError::Io(IoError::Media)) => {}
+                        Err(e) => return Err(e),
                     }
                 }
             }
@@ -1108,7 +1392,7 @@ pub struct WalInspect {
     pub units: Vec<InspectUnit>,
     /// Where replay stops and why.
     pub stop: InspectStop,
-    /// Decodable records a `--accept-wal-loss` cut drops (`WalLost` only): txns with `lsn >= stop.lsn` from the units
+    /// Decodable records a suspect or proven cut drops: txns with `lsn >= stop.lsn` from the units
     /// behind the cut within the witness scan window. The cut drops every lsn `>= stop.lsn`; records of the unreadable
     /// unit at the cut are unknown and not listed.
     pub dropped: Vec<InspectRecord>,
@@ -1183,12 +1467,16 @@ pub struct InspectOp {
 pub enum StopReason {
     /// The ring ends cleanly (no unit continues the chain, no acked txn lost).
     End,
-    /// A torn unit (header or payload does not verify) ends the log.
+    /// An invalid or interrupted unit ends the log.
     Torn,
     /// A foreign unit (another shard / store / chain) ends the log.
     Foreign,
-    /// A data block of a unit fails its crc; without a later witness this is a torn tail (nothing acked lost).
+    /// Readable data named by the unit failed CRC validation.
     DataCrc,
+    /// The device reported a read error on a WAL unit.
+    UnreadableWal,
+    /// The device reported a read error on data named by a post-checkpoint record.
+    UnreadableData,
     /// A crc-valid unit this build cannot decode (written by a newer build, or a bug): replay refuses.
     Undecodable,
     /// A unit of a newer incarnation continues the chain (the newest root slot is lost): replay refuses.
@@ -1202,8 +1490,7 @@ pub enum StopReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectStop {
     pub reason: StopReason,
-    /// Ring block of the unit that ends the log; for `WalLost` / `DataCrc` / `RunWindow` the ring block after the last
-    /// applied unit (replay's head, the block its loss report names).
+    /// Ring block of the unit that ends the log. For data failures, `WalLost` and `RunWindow`, this is replay's head.
     pub pos: u64,
     /// First lsn after the last applied record (replay's `last_lsn + 1`): the cut point.
     pub lsn: u64,
@@ -1211,9 +1498,9 @@ pub struct InspectStop {
     pub acked_lsn: Option<u64>,
     /// Ring block of the proving witness unit (WalLost only).
     pub witness: Option<u64>,
-    /// Data block whose crc failed (DataCrc only).
+    /// Data block or extent start that failed validation or could not be read.
     pub blk: Option<u64>,
-    /// Human detail (undecodable / newer-incarnation / foreign / run-window).
+    /// Human-readable detail about the stop.
     pub message: Option<String>,
 }
 
@@ -1241,15 +1528,17 @@ fn torn_stop(pos: u64, lsn: u64, what: &str) -> InspectStop {
     }
 }
 
-fn data_crc_stop(pos: u64, lsn: u64, blk: u64) -> InspectStop {
+fn data_stop(pos: u64, lsn: u64, blk: u64, cause: CutReason) -> InspectStop {
     InspectStop {
-        reason: StopReason::DataCrc,
+        reason: match cause {
+            CutReason::DataCrc => StopReason::DataCrc,
+            CutReason::UnreadableData => StopReason::UnreadableData,
+            _ => StopReason::Torn,
+        },
         pos,
         lsn,
         blk: Some(blk),
-        message: Some(format!(
-            "data block {blk} fails its recorded crc or lies outside the data region"
-        )),
+        message: Some(cause.message().into()),
         ..InspectStop::default()
     }
 }
@@ -1265,7 +1554,8 @@ fn end_of_log(
     last_epoch: u32,
 ) -> InspectStop {
     let hdr = win.header(pos);
-    if hdr.iter().all(|&b| b == 0) {
+    let block = (pos - win.start) as usize * BLK;
+    if win.buf[block..block + BLK].iter().all(|&b| b == 0) {
         return InspectStop {
             reason: StopReason::End,
             pos,
@@ -1365,18 +1655,53 @@ fn terminal_unit(win: &Win, stop: &InspectStop) -> InspectUnit {
     }
 }
 
+fn read_media<D: BlockDev, C: Clock>(
+    io: &mut Sio<D, C>,
+    blk: u64,
+    nblk: u32,
+) -> Result<Option<Vec<u8>>> {
+    match io.read_one(blk, nblk) {
+        Err(StoreError::Io(IoError::Media)) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+fn read_data<D: BlockDev, C: Clock>(
+    io: &mut Sio<D, C>,
+    jobs: &[(u64, u32)],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    match io.read(jobs) {
+        Ok(bufs) => Ok(bufs.into_iter().map(Some).collect()),
+        Err(StoreError::Io(IoError::Media)) => {
+            jobs.iter().map(|&(b, n)| read_media(io, b, n)).collect()
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn bad_extent(x: &Extent, buf: Option<&[u8]>) -> Option<(u64, CutReason)> {
+    let Some(buf) = buf else {
+        return Some((x.blk, CutReason::UnreadableData));
+    };
+    buf.chunks(BLK)
+        .zip(&x.crcs)
+        .enumerate()
+        .find(|(i, (b, c))| blk_crc(x.blk + *i as u64, b) != **c)
+        .map(|(i, _)| (x.blk + i as u64, CutReason::DataCrc))
+}
+
 /// [`replay`]'s validate phase over one parsed batch, same order and same checks: the first unit whose data is bad
-/// (`(unit index, first bad block)`): a data block failing its crc or an extent outside the data region (adr 0021
-/// am. 49). An empty extent is `Corrupt`, as in replay.
+/// (`(unit index, first bad block, cause)`): a read error, CRC mismatch or out-of-region extent (adr 0021 am. 49).
+/// An empty extent is `Corrupt`, as in replay.
 fn batch_bad_unit<D: BlockDev, C: Clock>(
     io: &mut Sio<D, C>,
     dir: &ShardDir,
     batch: &[(Parsed, u64, u32)],
     ckpt: u64,
-) -> Result<Option<(usize, u64)>> {
+) -> Result<Option<(usize, u64, CutReason)>> {
     let mut jobs: Vec<(u64, u32)> = Vec::new();
     let mut owner: Vec<(usize, &Extent)> = Vec::new();
-    let mut bad: Option<(usize, u64)> = None;
+    let mut bad = None;
     'units: for (ui, (u, ..)) in batch.iter().enumerate() {
         for r in u.recs.iter().filter(|r| r.lsn > ckpt) {
             for x in &r.data {
@@ -1384,7 +1709,7 @@ fn batch_bad_unit<D: BlockDev, C: Clock>(
                     return Err(StoreError::Corrupt(format!("lsn {}: empty extent", r.lsn)));
                 }
                 if !dir.in_data(x.blk, x.nblk as u64) {
-                    bad = Some((ui, x.blk));
+                    bad = Some((ui, x.blk, CutReason::OutsideData));
                     break 'units;
                 }
                 jobs.push((x.blk, x.nblk));
@@ -1392,18 +1717,13 @@ fn batch_bad_unit<D: BlockDev, C: Clock>(
             }
         }
     }
-    let bufs = io.read(&jobs)?;
-    for (&(ui, x), buf) in owner.iter().zip(bufs.iter()) {
-        if bad.is_some_and(|(b, _)| b <= ui) {
+    let bufs = read_data(io, &jobs)?;
+    for (&(ui, x), buf) in owner.iter().zip(&bufs) {
+        if bad.is_some_and(|(b, ..)| b <= ui) {
             continue;
         }
-        if let Some(i) = buf
-            .chunks(BLK)
-            .zip(&x.crcs)
-            .enumerate()
-            .position(|(i, (b, &c))| blk_crc(x.blk + i as u64, b) != c)
-        {
-            bad = Some((ui, x.blk + i as u64));
+        if let Some((blk, cause)) = bad_extent(x, buf.as_deref()) {
+            bad = Some((ui, blk, cause));
         }
     }
     Ok(bad)
@@ -1430,7 +1750,7 @@ fn inspect_unit(u: &Parsed, acked: u64, store_id: u32) -> InspectUnit {
 }
 
 /// A stop where replay refuses the mount (`Corrupt`).
-fn refused(reason: StopReason, pos: u64, lsn: u64, message: String) -> InspectStop {
+fn stop_with_message(reason: StopReason, pos: u64, lsn: u64, message: String) -> InspectStop {
     InspectStop {
         reason,
         pos,
@@ -1496,7 +1816,7 @@ fn op_summary(op: &Op) -> InspectOp {
             kind: "run-put",
             coll: None,
             object: None,
-            id: Some(r.id()),
+            id: Some(r.id().onode),
             key: Vec::new(),
             bytes: r.raw().len(),
         },
@@ -1504,24 +1824,51 @@ fn op_summary(op: &Op) -> InspectOp {
             kind: "run-merge",
             coll: None,
             object: None,
-            id: Some(*id),
+            id: Some(id.onode),
             key: a.clone(),
             bytes: b.len(),
         },
+        Op::PileSpill { .. } => InspectOp {
+            kind: "pile-spill",
+            coll: None,
+            object: None,
+            id: None,
+            key: Vec::new(),
+            bytes: 0,
+        },
+        Op::PileFile(r) => InspectOp {
+            kind: "pile-file",
+            coll: None,
+            object: None,
+            id: Some(r.id().onode),
+            key: Vec::new(),
+            bytes: r.raw().len(),
+        },
+        Op::PileFileRef(f) => InspectOp {
+            kind: "pile-file-ref",
+            coll: None,
+            object: None,
+            id: Some(f.obj.onode),
+            key: f.first.clone(),
+            bytes: 0,
+        },
         Op::Omap(o) => match o {
-            OOp::Put { id, blob, .. } => InspectOp {
-                kind: "omap-put",
-                coll: None,
-                object: None,
-                id: Some(*id),
-                key: Vec::new(),
-                bytes: blob.len(),
-            },
+            OOp::Put { .. } | OOp::CheckedPut(_) => {
+                let (id, _, blob) = o.put().unwrap();
+                InspectOp {
+                    kind: "omap-put",
+                    coll: None,
+                    object: None,
+                    id: Some(id.onode),
+                    key: Vec::new(),
+                    bytes: blob.len(),
+                }
+            }
             OOp::Del { id, blob } => InspectOp {
                 kind: "omap-del",
                 coll: None,
                 object: None,
-                id: Some(*id),
+                id: Some(id.onode),
                 key: Vec::new(),
                 bytes: blob.len(),
             },
@@ -1529,7 +1876,7 @@ fn op_summary(op: &Op) -> InspectOp {
                 kind: "omap-range",
                 coll: None,
                 object: None,
-                id: Some(*id),
+                id: Some(id.onode),
                 key: first.to_vec(),
                 bytes: end.as_ref().map_or(0, |e| e.len()),
             },
@@ -1556,8 +1903,8 @@ fn record_summary(rec: &Record) -> InspectRecord {
 
 /// Read-only WAL decode of one shard (`croit-flashstore-tool wal-inspect`): walk the ring from the root's tail with
 /// [`replay`]'s parse and validate phases (same batches, same checks, same order), but apply nothing and write nothing.
-/// Returns the units replay would apply (with their records), where replay stops and why, and — for a `WalLost` stop —
-/// the decodable records a `--accept-wal-loss` cut drops. The device is only ever read.
+/// Returns the valid units, the stop reason and decodable records behind the cut. This scans the ring as written;
+/// mount can also consult a cut fence in the checkpoint tree.
 pub fn inspect<D: BlockDev, C: Clock>(
     io: &mut Sio<D, C>,
     dir: &ShardDir,
@@ -1598,7 +1945,20 @@ pub fn inspect<D: BlockDev, C: Clock>(
             ) {
                 Ok(Some(x)) => x,
                 Ok(None) => {
-                    end = Some(end_of_log(&win, dir, pos, chain, expected, last_epoch));
+                    end = Some(if acc.is_some() {
+                        torn_stop(pos, expected, "incomplete multi-part WAL unit")
+                    } else {
+                        end_of_log(&win, dir, pos, chain, expected, last_epoch)
+                    });
+                    break;
+                }
+                Err(StoreError::Io(IoError::Media)) => {
+                    end = Some(stop_with_message(
+                        StopReason::UnreadableWal,
+                        pos,
+                        expected,
+                        CutReason::UnreadableWal.message().into(),
+                    ));
                     break;
                 }
                 Err(StoreError::Corrupt(m)) => {
@@ -1610,7 +1970,7 @@ pub fn inspect<D: BlockDev, C: Clock>(
                     } else {
                         StopReason::Undecodable
                     };
-                    out.stop = refused(reason, pos, expected, m);
+                    out.stop = stop_with_message(reason, pos, expected, m);
                     return Ok(out);
                 }
                 Err(e) => return Err(e),
@@ -1677,7 +2037,7 @@ pub fn inspect<D: BlockDev, C: Clock>(
                             }
                             _ => {
                                 let at = c.rings.last().map_or(pos, |r| r.pos);
-                                out.stop = refused(
+                                out.stop = stop_with_message(
                                     StopReason::Undecodable,
                                     at,
                                     first,
@@ -1696,12 +2056,12 @@ pub fn inspect<D: BlockDev, C: Clock>(
         let bad = match batch_bad_unit(io, dir, &batch, ckpt) {
             Ok(b) => b,
             Err(StoreError::Corrupt(m)) => {
-                out.stop = refused(StopReason::Undecodable, head_pos, last_lsn + 1, m);
+                out.stop = stop_with_message(StopReason::Undecodable, head_pos, last_lsn + 1, m);
                 return Ok(out);
             }
             Err(e) => return Err(e),
         };
-        let n_ok = bad.map_or(batch.len(), |(ui, _)| ui);
+        let n_ok = bad.map_or(batch.len(), |(ui, ..)| ui);
         for (u, acked, sid) in batch.iter().take(n_ok) {
             for r in &u.recs {
                 seen = r.lsn;
@@ -1713,8 +2073,8 @@ pub fn inspect<D: BlockDev, C: Clock>(
             head_pos = (last.pos + last.blocks) % n_ring;
             out.units.push(inspect_unit(u, *acked, *sid));
         }
-        if let Some((_, blk)) = bad {
-            break data_crc_stop(head_pos, last_lsn + 1, blk);
+        if let Some((_, blk, cause)) = bad {
+            break data_stop(head_pos, last_lsn + 1, blk, cause);
         }
         if let Some(s) = end {
             break s;
@@ -1722,11 +2082,14 @@ pub fn inspect<D: BlockDev, C: Clock>(
     };
 
     // the terminal torn/foreign unit (best-effort header) shows where and why replay stops
-    if matches!(stop.reason, StopReason::Torn | StopReason::Foreign) {
+    if stop.blk.is_none()
+        && matches!(stop.reason, StopReason::Torn | StopReason::Foreign)
+        && win.header_at(stop.pos).is_some()
+    {
         out.units.push(terminal_unit(&win, &stop));
     }
     if seen < ckpt {
-        out.stop = refused(
+        out.stop = stop_with_message(
             StopReason::RunWindow,
             head_pos,
             seen + 1,
@@ -1738,7 +2101,11 @@ pub fn inspect<D: BlockDev, C: Clock>(
     let e = last_lsn + 1;
     out.stop = match acked_witness(io, dir, root, store_id, head_pos, e, cfg)? {
         Some((acked, witness)) => {
-            out.dropped = dropped_records(io, dir, root, store_id, head_pos, e, cfg)?;
+            out.dropped = dropped_records(io, dir, root, store_id, head_pos, e, cfg)?
+                .records
+                .iter()
+                .map(record_summary)
+                .collect();
             InspectStop {
                 reason: StopReason::WalLost,
                 pos: head_pos,
@@ -1748,15 +2115,34 @@ pub fn inspect<D: BlockDev, C: Clock>(
                 ..stop
             }
         }
-        None => InspectStop { lsn: e, ..stop },
+        None => {
+            if matches!(
+                stop.reason,
+                StopReason::Torn
+                    | StopReason::DataCrc
+                    | StopReason::UnreadableWal
+                    | StopReason::UnreadableData
+            ) {
+                out.dropped = dropped_records(io, dir, root, store_id, head_pos, e, cfg)?
+                    .records
+                    .iter()
+                    .map(record_summary)
+                    .collect();
+            }
+            InspectStop { lsn: e, ..stop }
+        }
     };
     Ok(out)
 }
 
+struct DroppedRecords {
+    records: Vec<Record>,
+    complete: bool,
+}
+
 /// Read-only scan of the ring behind the cut over the window [`acked_beyond`] covers (same start, budget and filter:
 /// units of this shard and store, current or newer incarnation): the decodable records with `lsn >= e`, i.e. the txns
-/// a `--accept-wal-loss` cut drops. Records of an unreadable unit (the one at the cut) or beyond the window are not
-/// listed; the cut drops every lsn `>= e` regardless.
+/// a `--accept-wal-loss` cut drops, and whether the window was inventoried completely.
 fn dropped_records<D: BlockDev, C: Clock>(
     io: &mut Sio<D, C>,
     dir: &ShardDir,
@@ -1765,7 +2151,7 @@ fn dropped_records<D: BlockDev, C: Clock>(
     from: u64,
     e: u64,
     cfg: &ReplayCfg,
-) -> Result<Vec<InspectRecord>> {
+) -> Result<DroppedRecords> {
     let n_ring = dir.wal_blocks;
     let total = cfg.scan_blocks.min(n_ring);
     let chunk = (cfg.chunk_blocks as u64).max(1);
@@ -1774,63 +2160,112 @@ fn dropped_records<D: BlockDev, C: Clock>(
         buf: Vec::new(),
     };
     let mut out = Vec::new();
-    // a multi-part chain being assembled: (next part index, record bytes so far); a wrap PAD may sit between parts
-    let mut parts: Option<(u32, Vec<u8>)> = None;
+    let mut complete = true;
+    // A wrap PAD can sit between parts of the same record.
+    let mut parts: Option<(u64, u32, Vec<u8>)> = None;
     let (mut at, mut counted, mut scanned) = (from, 0u64, 0u64);
     while counted < total && scanned < n_ring {
-        win.ensure(io, dir, at, 1, chunk.min(total - counted))?;
+        match win.ensure(io, dir, at, 1, chunk.min(total - counted)) {
+            Err(StoreError::Io(IoError::Media)) => {
+                complete = false;
+                at = (at + 1) % n_ring;
+                counted += 1;
+                scanned += 1;
+                parts = None;
+                continue;
+            }
+            r => {
+                r?;
+            }
+        }
         let (mut step, mut free) = (1u64, false);
-        if let Some((h, _)) = UnitHeader::read(win.header(at))
+        let header = UnitHeader::read(win.header(at));
+        if header.is_none() {
+            let off = ((at - win.start) as usize) * BLK;
+            complete &= win.buf[off..off + BLK].iter().all(|&b| b == 0);
+        }
+        if let Some((h, _)) = header
             && h.shard == dir.shard
             && h.epoch >= root.epoch
             && h.store_id == store_id
-            && h.flags & FLAG_PAD == 0
-            && h.fits(at, n_ring)
         {
-            let nb = u64::from(h.nblocks);
-            win.ensure(io, dir, at, nb, chunk.min(total - counted))?;
-            if let Some(payload) = win.payload(at, &h) {
-                step = nb;
-                if h.flags & (FLAG_PART | FLAG_END) != 0 {
-                    // multi-part txn unit: payload = slice of the record encoding, ntxn = part index
-                    if h.ntxn == 0 {
-                        parts = Some((0, Vec::new()));
+            complete &= h.flags & !FLAGS_KNOWN == 0;
+            if h.flags & FLAG_PAD != 0 {
+                complete &= h.flags == FLAG_PAD && h.is_pad_shape();
+            } else if !h.fits(at, n_ring) {
+                complete = false;
+            } else {
+                let nb = u64::from(h.nblocks);
+                let readable = match win.ensure(io, dir, at, nb, chunk.min(total - counted)) {
+                    Err(StoreError::Io(IoError::Media)) => false,
+                    r => {
+                        r?;
+                        true
                     }
-                    match parts.as_mut() {
-                        Some((idx, bytes)) if *idx == h.ntxn => {
-                            *idx += 1;
-                            bytes.extend_from_slice(payload);
+                };
+                if readable && let Some(payload) = win.payload(at, &h) {
+                    step = nb;
+                    if h.flags & (FLAG_PART | FLAG_END) != 0 {
+                        // multi-part txn unit: payload = slice of the record encoding, ntxn = part index
+                        complete &= h.flags & (FLAG_PART | FLAG_END) != (FLAG_PART | FLAG_END)
+                            && !payload.is_empty();
+                        if h.ntxn == 0 {
+                            complete &= parts.is_none();
+                            parts = Some((h.first_lsn, 0, Vec::new()));
                         }
-                        _ => parts = None,
-                    }
-                    if h.flags & FLAG_END != 0 {
-                        if let Some((_, bytes)) = parts.take() {
-                            let mut d = Dec::new(&bytes);
-                            if let Some(r) = decode_record(&mut d)
-                                && r.lsn >= e
-                                && d.left() == 0
-                            {
-                                out.push(record_summary(&r));
+                        match parts.as_mut() {
+                            Some((lsn, idx, bytes)) if *idx == h.ntxn => {
+                                complete &= *lsn == h.first_lsn;
+                                *idx += 1;
+                                bytes.extend_from_slice(payload);
+                            }
+                            _ => {
+                                complete = false;
+                                parts = None;
                             }
                         }
+                        if h.flags & FLAG_END != 0 {
+                            if let Some((_, _, bytes)) = parts.take() {
+                                let mut d = Dec::new(&bytes);
+                                if let Some(r) = decode_record(&mut d)
+                                    && d.left() == 0
+                                {
+                                    complete &= r.lsn == h.first_lsn;
+                                    if r.lsn >= e {
+                                        out.push(r);
+                                    }
+                                } else {
+                                    complete = false;
+                                }
+                            }
+                        } else {
+                            // as in the witness scan: a chain part sealed after the cut is free of charge
+                            free = h.first_lsn >= e;
+                        }
                     } else {
-                        // as in the witness scan: a chain part sealed after the cut is free of charge
-                        free = h.first_lsn >= e;
+                        complete &= parts.is_none() && h.ntxn != 0;
+                        parts = None;
+                        let mut d = Dec::new(payload);
+                        for i in 0..h.ntxn {
+                            let Some(r) = decode_record(&mut d) else {
+                                complete = false;
+                                break;
+                            };
+                            complete &= h.first_lsn.checked_add(u64::from(i)) == Some(r.lsn);
+                            if r.lsn >= e {
+                                out.push(r);
+                            }
+                        }
+                        complete &= d.left() == 0;
                     }
                 } else {
-                    parts = None;
-                    let mut d = Dec::new(payload);
-                    for _ in 0..h.ntxn {
-                        let Some(r) = decode_record(&mut d) else {
-                            break;
-                        };
-                        if r.lsn >= e {
-                            out.push(record_summary(&r));
-                        }
-                    }
+                    complete = false;
                 }
             }
+        } else if parts.is_some() {
+            complete = false;
         }
+        complete &= step <= n_ring - scanned;
         let step = step.min(n_ring - scanned);
         scanned += step;
         if !free {
@@ -1838,7 +2273,10 @@ fn dropped_records<D: BlockDev, C: Clock>(
         }
         at = (at + step) % n_ring;
     }
-    Ok(out)
+    Ok(DroppedRecords {
+        records: out,
+        complete: complete && parts.is_none() && total != 0 && counted <= total,
+    })
 }
 
 #[cfg(test)]
@@ -1864,7 +2302,7 @@ mod tests {
             e.b[..4].copy_from_slice(&len.to_le_bytes());
             e.b
         };
-        let k = crate::obj::keys::omap_key(5, b"name");
+        let k = crate::obj::keys::omap_key(OmapId::test(5), b"name");
         let r = decode_record(&mut Dec::new(&rec(&k))).expect("an earlier build's record");
         let plain = vec![Op::Del(k.clone()), Op::Put(k, b"val".to_vec())];
         assert_eq!((r.lsn, &r.ops), (9, &plain));
@@ -1902,7 +2340,6 @@ mod tests {
             data_blocks: 0,
             ext: Vec::new(),
             chunk_blocks: 0,
-            #[cfg(feature = "elastic")]
             lent: Vec::new(),
         };
         let root = RootSlot {
@@ -2036,7 +2473,6 @@ mod tests {
             data_blocks: 0,
             ext: Vec::new(),
             chunk_blocks: 0,
-            #[cfg(feature = "elastic")]
             lent: Vec::new(),
         };
         let root = RootSlot {
@@ -2106,23 +2542,129 @@ mod tests {
     }
 
     #[test]
+    fn checked_put_has_identical_encoding_and_recovery_validates_again() {
+        let (n, blob) = put_blob(&[(b"a", b"1"), (b"b", b"2")]);
+        let encoding = [n.to_le_bytes().as_slice(), &blob].concat();
+        let run = crate::obj::KvRunData::from_encoding(encoding.into()).unwrap();
+        let checked = OOp::from_run(OmapId::test(3), &run);
+        let unchecked = OOp::Put {
+            id: OmapId::test(3),
+            n,
+            blob,
+        };
+        let record = |op| Record {
+            lsn: 7,
+            ops: vec![Op::Omap(op)],
+            ..Default::default()
+        };
+        let mut a = Enc::default();
+        let mut b = Enc::default();
+        encode_record(&record(checked), &mut a);
+        encode_record(&record(unchecked), &mut b);
+        assert_eq!(a.b, b.b);
+        let decoded = decode_record(&mut Dec::new(&a.b)).unwrap();
+        assert!(matches!(decoded.ops[0], Op::Omap(OOp::Put { .. })));
+        // A same-length duplicate key preserves record framing but must fail recovery validation.
+        let offset =
+            a.b.windows(10)
+                .position(|w| w == b"\x01\0\0\0b\x01\0\0\x002")
+                .unwrap();
+        a.b[offset + 4] = b'a';
+        assert!(decode_record(&mut Dec::new(&a.b)).is_none());
+    }
+
+    /// adr 0815 am. 26: a filing reference round-trips without its entries (they are resolved at replay); a source not
+    /// older than the record, sources out of order, no source or reversed key bounds do not decode.
+    #[test]
+    fn pile_filing_references_roundtrip_without_entries() {
+        let obj = OmapId::from_parts(1, 2, 3);
+        let mut b = crate::runs::RunBuilder::default();
+        b.push(&crate::pile::omap_prefix(obj), b"a", &[], &[0, 1]);
+        b.push(&crate::pile::omap_prefix(obj), b"c", &[], &[]);
+        let rc = crate::pile::RangeCut {
+            a: b"b".to_vec(),
+            b: None,
+            cut: 40,
+        };
+        let fr =
+            crate::pile::FileRef::new(b.finish(obj).unwrap(), vec![(3, 30), (8, 50)], vec![rc]);
+        let rec = |fr: crate::pile::FileRef| Record {
+            lsn: 99,
+            ops: vec![Op::PileFileRef(Box::new(fr))],
+            data: vec![],
+            frees: vec![],
+        };
+        let mut e = Enc::default();
+        encode_record(&rec(fr.clone()), &mut e);
+        assert_eq!(e.b.len(), record_len(&rec(fr.clone())));
+        let got = decode_record(&mut Dec::new(&e.b)).expect("decodes");
+        let Op::PileFileRef(g) = &got.ops[0] else {
+            panic!("{:?}", got.ops)
+        };
+        assert_eq!(**g, fr);
+        assert!(g.blob.is_none());
+        assert_eq!(
+            (g.first.as_slice(), g.last.as_slice(), g.n),
+            (&b"a"[..], &b"c"[..], 2)
+        );
+        for bad in [
+            crate::pile::FileRef {
+                srcs: vec![(3, 30), (8, 99)],
+                ..fr.clone()
+            },
+            crate::pile::FileRef {
+                srcs: vec![],
+                ..fr.clone()
+            },
+            crate::pile::FileRef {
+                srcs: vec![(8, 50), (3, 30)],
+                ..fr.clone()
+            },
+            crate::pile::FileRef {
+                first: b"d".to_vec(),
+                ..fr.clone()
+            },
+            crate::pile::FileRef {
+                srcs: vec![(3, 50), (8, 50)],
+                ..fr.clone()
+            },
+            crate::pile::FileRef {
+                n: 0,
+                blob: None,
+                ..fr.clone()
+            },
+        ] {
+            // the live check (`FileRef::replayable`, used before logging) refuses what the decoder refuses
+            assert!(!bad.replayable(99), "{bad:?}");
+            let mut e = Enc::default();
+            encode_record(&rec(bad), &mut e);
+            assert!(decode_record(&mut Dec::new(&e.b)).is_none());
+        }
+        assert!(fr.replayable(99));
+        // a count that is not the built entries' would fail the re-merge at replay: refused before logging too
+        assert!(!crate::pile::FileRef { n: 3, ..fr.clone() }.replayable(99));
+    }
+
+    #[test]
     fn omap_lsm_ops_roundtrip_and_reject_corruption() {
+        let id = OmapId::from_parts(u64::MAX, 0x1234_abcd, 3);
+        let range_id = OmapId::from_parts(1 << 40, 7, 4);
         let (n, blob) = put_blob(&[(&b"a"[..], &b"1"[..]), (b"b", b"22")]);
         let rec = Record {
             lsn: 7,
             ops: vec![
-                Op::Omap(OOp::Put { id: 3, n, blob }),
+                Op::Omap(OOp::Put { id, n, blob }),
                 Op::Omap(OOp::Del {
-                    id: 3,
+                    id,
                     blob: del_blob(&[b"x"]),
                 }),
                 Op::Omap(OOp::Range {
-                    id: 4,
+                    id: range_id,
                     first: bytes::Bytes::new(),
                     end: None,
                 }),
                 Op::Omap(OOp::Range {
-                    id: 4,
+                    id: range_id,
                     first: bytes::Bytes::from_static(b"c"),
                     end: Some(bytes::Bytes::from_static(b"d")),
                 }),
@@ -2137,7 +2679,7 @@ mod tests {
         // an entry count that does not match the blob is corrupt
         let mut bad = rec.clone();
         bad.ops[0] = Op::Omap(OOp::Put {
-            id: 3,
+            id,
             n: n + 1,
             blob: put_blob(&[(&b"a"[..], &b"1"[..]), (b"b", b"22")]).1,
         });

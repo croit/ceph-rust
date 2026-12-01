@@ -17,7 +17,7 @@ const CLIENT_IP: [u8; 4] = [10, 2, 0, 7];
 
 /// A public-messenger connection on `core` with the unauthenticated handshake, so a test client can complete it. The
 /// link carries what `Osd::on_accept` installs for clients: the frame gate and the data probe.
-fn accept_client(mc: &mut Mc, core: usize, port: u16) -> u64 {
+pub(super) fn accept_client(mc: &mut Mc, core: usize, port: u16) -> u64 {
     let t = mc.t;
     let o = &mut mc.osds[core];
     o.set_now(t);
@@ -63,7 +63,9 @@ fn accept_client(mc: &mut Mc, core: usize, port: u16) -> u64 {
             pre: None,
             placement: Default::default(),
             preauth_charged: 0,
+            dedup_refused: false,
             pull: None,
+            rx_loan: 0,
         },
     );
     o.pump();
@@ -71,7 +73,7 @@ fn accept_client(mc: &mut Mc, core: usize, port: u16) -> u64 {
 }
 
 /// A classic client of the public messenger (unauthenticated handshake).
-fn dial_client(mc: &Mc, port: u16) -> Connection {
+pub(super) fn dial_client(mc: &Mc, port: u16) -> Connection {
     let name = EntityName::client(4100);
     let mut c = Connection::client(
         1,
@@ -94,7 +96,7 @@ fn dial_client(mc: &Mc, port: u16) -> Connection {
 }
 
 /// Move bytes between the client and the OSD link (`core`) until both sides are quiet.
-fn relay(mc: &mut Mc, client: &mut Connection, core: usize, link: u64) {
+pub(super) fn relay(mc: &mut Mc, client: &mut Connection, core: usize, link: u64) {
     for _ in 0..200 {
         let mut moved = false;
         let t = mc.t;

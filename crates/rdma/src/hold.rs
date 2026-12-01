@@ -1,9 +1,10 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Receive throttling of one connection (0469-rdma-transport, design D7): while the upper layer cannot take input, the
 //! connection HOLDS its completed receive slots. A held slot is neither delivered nor re-posted, so no credit is owed
-//! for it and the peer runs out of credits: backpressure without touching the other connections of the core.
+//! for it and the peer runs out of credits: backpressure without touching the other connections of the core. The peer's
+//! sender stays credit-blocked for as long as the hold lasts — that is backpressure, never a stall (adr 0175 am. 1).
 //!
 //! Invariant: the peer posts at most `window` SENDs (data and credit-only) before credits come back, and only data
 //! SENDs are held (credit-only ones are consumed and re-posted at once), so at most `window` slots are held per

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -6,16 +6,20 @@
 use super::*;
 
 fn ready(rev: Revision, secure: bool, lossy: bool) -> Connection {
+    ready_with(rev, secure, lossy, Limits::default())
+}
+fn ready_with(rev: Revision, secure: bool, lossy: bool, limits: Limits) -> Connection {
     let policy = if lossy {
         Policy::lossy_client(0)
     } else {
         Policy::lossless_client(0)
     };
-    let cfg = Config::new(
+    let mut cfg = Config::new(
         EntityName::new(EntityName::CLIENT, 1),
         EntityAddrVec::single(EntityAddr::blank()),
         PolicyTable::uniform(policy),
     );
+    cfg.limits = limits;
     let table = SessionTable::new(1);
     let mut session = Session::new(
         SessionKey::Anon(1),
@@ -405,18 +409,16 @@ fn never_sent_carried_message_keeps_its_receipt_when_the_old_session_is_removed(
     let mut old = ready(Revision::V21, false, false);
     assert!(old.configure_write_receipts(1));
     let receipt = old.send_message_tracked(message(1)).unwrap();
-    let (queued, pool) = old
-        .sess(|s| (s.take_unsent_tracked(), s.carry_writes()))
+    let (queued, tokens, pool) = old
+        .sess(|s| {
+            let (queued, tokens) = s.take_unsent_tracked();
+            (queued, tokens, s.carry_writes())
+        })
         .unwrap();
     drop(old.table.remove(old.sid.unwrap()));
     assert_eq!(receipt.status(), crate::WriteStatus::Pending);
     let mut next = ready(Revision::V21, false, false);
-    next.sess(|s| {
-        s.writes = pool;
-        for q in queued {
-            s.queue_carried(q);
-        }
-    });
+    next.sess(|s| s.adopt_carried(Some(pool), queued, tokens));
     assert!(next.configure_write_receipts(1));
     let wire = next.poll_output();
     assert!(next.acknowledge_output(wire.len()));
@@ -462,6 +464,130 @@ fn unconfigured_connection_never_accounts_exported_output() {
     }
 }
 
+/// Every output-drain variant hands out the same wire bytes and accounts them exactly once, with write
+/// receipts on and off: the unbounded buffer, bounded buffers drained in small steps, bounded runs drained in
+/// small steps, and the unbounded run list.
+#[test]
+fn every_drain_variant_exports_the_same_bytes_and_accounts_them_once() {
+    fn drain_bytes(c: &mut Connection) -> Vec<u8> {
+        let mut wire = Vec::new();
+        loop {
+            let part = c.poll_output_bounded(7);
+            if part.is_empty() {
+                return wire;
+            }
+            wire.extend_from_slice(&part);
+        }
+    }
+    fn drain_runs(c: &mut Connection) -> Vec<u8> {
+        let mut wire: Vec<u8> = Vec::new();
+        loop {
+            let part = c.poll_output_chunks_bounded(7);
+            if part.is_empty() {
+                return wire;
+            }
+            wire.extend(part.concat());
+        }
+    }
+    for receipts in [false, true] {
+        for rev in [Revision::V20, Revision::V21] {
+            for secure in [false, true] {
+                let mut expected: Option<Vec<u8>> = None;
+                for variant in 0..4 {
+                    let mut c = ready(rev, secure, false);
+                    if receipts {
+                        assert!(c.configure_write_receipts(4));
+                    }
+                    for tid in 1..=3u64 {
+                        let mut m = message(tid);
+                        m.priority = tid as u16 * 60;
+                        assert!(c.send_message(m));
+                    }
+                    let wire = match variant {
+                        0 => c.poll_output(),
+                        1 => drain_bytes(&mut c),
+                        2 => drain_runs(&mut c),
+                        _ => c.poll_output_chunks().concat(),
+                    };
+                    let first = expected.get_or_insert_with(|| wire.clone());
+                    assert_eq!(
+                        &wire, first,
+                        "receipts={receipts} rev={rev:?} secure={secure} variant={variant}"
+                    );
+                    let accounted = if receipts { wire.len() as u64 } else { 0 };
+                    assert_eq!(
+                        c.output_exported, accounted,
+                        "receipts={receipts} rev={rev:?} secure={secure} variant={variant}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A message of `bytes` unpadded segment bytes (the measure of `Limits::max_frame`).
+fn small(tid: u64, bytes: usize) -> Message {
+    Message {
+        tid,
+        msg_type: 42,
+        data: Bytes::from(vec![tid as u8; bytes]),
+        ..Default::default()
+    }
+}
+
+/// The per-connection lossless replay credit the removed budget granted by default (rev 1, 4 KiB): the send path
+/// must pass this cumulative retained byte count without refusing a single send.
+const FORMER_REPLAY_CREDIT: usize = 4 << 10;
+
+/// The retention is accounted, never a gate: a peer that withholds ACK frames cannot refuse a send (the old
+/// per-connection replay budget did, which made output depend on RX), and its ACK releases exactly the messages
+/// it covers (spec msgr2.md 7.19).
+#[test]
+fn replay_retention_never_refuses_a_send_and_the_ack_releases_it() {
+    let mut c = ready(Revision::V21, false, false);
+    assert!(c.configure_write_receipts(64));
+    let each = small(0, 1024).wire_bytes();
+    // The peer never ACKs: every send is accepted and the retention grows past the former per-connection
+    // credit by at least 4x. A gate like the removed budget would answer `Temporary` long before.
+    let margin = 4 * FORMER_REPLAY_CREDIT as u64;
+    let mut sent = 0u64;
+    // 64 sends of 1 KiB always reach the margin; the bound only stops a run whose accounting stalls.
+    for tid in 1..=64u64 {
+        let receipt = c.send_message_tracked(small(tid, 1024)).expect(
+            "the replay retention never refuses a send, not even past the former per-connection credit \
+             of FORMER_REPLAY_CREDIT bytes",
+        );
+        drop(receipt);
+        while !c.poll_output_chunks().is_empty() {}
+        assert_eq!(c.replay_retained(), (tid as usize, tid * each));
+        sent = tid;
+        if c.replay_retained().1 >= margin {
+            break;
+        }
+    }
+    assert!(
+        c.replay_retained().1 >= margin,
+        "the retention reached {} bytes after {sent} sends, not the 4x former credit of {margin}",
+        c.replay_retained().1
+    );
+    // The peer read the first half of them and acknowledges exactly that: half of the account is released.
+    let half = sent / 2;
+    assert_eq!(c.replay_retained(), (sent as usize, sent * each));
+    let mut peer = ready(Revision::V21, false, false);
+    peer.sess(|s| s.in_seq = half);
+    let ack = peer.poll_output();
+    assert!(!ack.is_empty());
+    c.on_bytes(&ack, Duration::from_secs(1));
+    assert_eq!(
+        c.replay_retained(),
+        ((sent - half) as usize, (sent - half) * each)
+    );
+    peer.sess(|s| s.in_seq = sent);
+    let ack = peer.poll_output();
+    c.on_bytes(&ack, Duration::from_secs(1));
+    assert_eq!(c.replay_retained(), (0, 0));
+}
+
 #[test]
 fn unwritten_bound_falls_on_write_while_unacked_waits_for_the_peer_ack() {
     let mut c = ready(Revision::V21, false, false);
@@ -475,4 +601,40 @@ fn unwritten_bound_falls_on_write_while_unacked_waits_for_the_peer_ack() {
     assert_eq!(c.queued_messages(), 2);
     c.sess(|s| s.trim_sent(2));
     assert_eq!((c.unwritten_messages(), c.unacked_messages()), (0, 0));
+}
+
+/// Tracking entries end when the socket took the message or the caller dropped its receipt, not at the peer's
+/// ACK: with ACKs withheld (retention is no longer gated) `tracked` must stay within the receipt pool, so the
+/// send path never grows its table.
+#[test]
+fn tracking_entries_stay_within_the_receipt_pool_without_peer_acks() {
+    const POOL: usize = 8;
+    let mut c = ready(Revision::V21, false, false);
+    assert!(c.configure_write_receipts(POOL));
+    for tid in 1..=(64 * POOL as u64) {
+        let receipt = c
+            .send_message_tracked(small(tid, 256))
+            .expect("retention never refuses a send");
+        // Half the callers drop the receipt before the write.
+        let kept = (tid % 2 == 1).then_some(receipt);
+        // The socket takes every exported byte; the peer never ACKs.
+        let mut wire = 0;
+        loop {
+            let chunks = c.poll_output_chunks();
+            if chunks.is_empty() {
+                break;
+            }
+            wire += chunks.iter().map(|chunk| chunk.len()).sum::<usize>();
+        }
+        assert!(c.acknowledge_output(wire));
+        if let Some(receipt) = kept {
+            assert_eq!(receipt.status(), crate::WriteStatus::Written);
+        }
+        let tracked = c.sess(|s| s.tracked_len()).unwrap();
+        assert!(
+            tracked <= POOL,
+            "tid {tid}: {tracked} tracking entries without peer ACKs, pool {POOL}"
+        );
+    }
+    assert_eq!(c.sess(|s| s.tracked_len()), Some(0));
 }

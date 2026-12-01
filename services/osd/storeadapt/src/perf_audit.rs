@@ -43,7 +43,7 @@ unsafe impl GlobalAlloc for Meter {
 static ALLOCATOR: Meter = Meter;
 
 #[test]
-#[ignore = "local release accounting allocator/CPU comparison; no hardware throughput claim"]
+#[ignore = "T4: local release accounting allocator/CPU comparison; no hardware throughput claim"]
 fn perf_queued_metadata_size() {
     let mut log = pgwire::PgLog::default();
     for i in 1..=128 {

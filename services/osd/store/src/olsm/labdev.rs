@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Lab / test backends of [`BlockSink`] + [`ChunkRead`] (feature `lab`, tests): [`MemBlocks`] (RAM, for
-//! microbenchmarks and write-amplification sims) and [`SimBlocks`] (the store's [`SimDev`] with its crash and
-//! corruption injection, driven synchronously by a [`SimClock`]).
+//! microbenchmarks and write-amplification sims), [`WarmMeta`] (a [`MemBlocks`] whose run meta pages are cached, the
+//! data reads counted apart) and [`SimBlocks`] (the store's [`SimDev`] with its crash and corruption injection, driven
+//! synchronously by a [`SimClock`]).
 
-use super::{BlockSink, ChunkRead};
+use super::{BlockSink, ChunkRead, ExtMap};
 use crate::dev::{BlockDev, Clock, SimClock, SimDev};
 use crate::{BLK, StoreError};
 use bytes::Bytes;
@@ -54,6 +55,69 @@ impl BlockSink for MemBlocks {
     }
 }
 
+/// [`MemBlocks`] with a warm cache of run meta pages: a read inside one of the meta extents `metas` is read once and
+/// then answered from memory (checked), every other read is counted in `data_reads` / `data_read` (bytes).
+#[derive(Debug)]
+pub struct WarmMeta<'a> {
+    pub dev: &'a mut MemBlocks,
+    /// Meta extents by first block.
+    metas: BTreeMap<u64, u32>,
+    cached: ExtMap<Bytes>,
+    pub data_reads: u64,
+    pub data_read: u64,
+}
+
+impl<'a> WarmMeta<'a> {
+    pub fn new(
+        dev: &'a mut MemBlocks,
+        metas: impl IntoIterator<Item = (u64, u32)>,
+    ) -> WarmMeta<'a> {
+        WarmMeta {
+            dev,
+            metas: metas.into_iter().collect(),
+            cached: ExtMap::default(),
+            data_reads: 0,
+            data_read: 0,
+        }
+    }
+}
+
+impl BlockSink for WarmMeta<'_> {
+    fn alloc(&mut self, nblk: u32) -> Result<u64, StoreError> {
+        self.dev.alloc(nblk)
+    }
+    fn write(&mut self, blk: u64, data: Vec<u8>, crcs: &[u32]) -> Result<(), StoreError> {
+        self.dev.write(blk, data, crcs)
+    }
+    fn sync(&mut self) -> Result<(), StoreError> {
+        self.dev.sync()
+    }
+}
+
+impl ChunkRead for WarmMeta<'_> {
+    fn read(&mut self, blk: u64, nblk: u32) -> Result<Bytes, StoreError> {
+        self.read_checked(blk, nblk).map(|(b, _)| b)
+    }
+    fn read_checked(&mut self, blk: u64, nblk: u32) -> Result<(Bytes, bool), StoreError> {
+        if let Some(b) = self.cached.get(&(blk, nblk)) {
+            return Ok((b.clone(), true));
+        }
+        let meta = self
+            .metas
+            .range(..=blk)
+            .next_back()
+            .is_some_and(|(&b, &n)| blk + u64::from(nblk) <= b + u64::from(n));
+        if !meta {
+            self.data_reads += 1;
+            self.data_read += u64::from(nblk) * BLK as u64;
+            return self.dev.read(blk, nblk).map(|b| (b, false));
+        }
+        let b = self.dev.read(blk, nblk)?;
+        self.cached.insert((blk, nblk), b.clone());
+        Ok((b, false))
+    }
+}
+
 impl ChunkRead for MemBlocks {
     fn read(&mut self, blk: u64, nblk: u32) -> Result<Bytes, StoreError> {
         let (start, b) = self
@@ -63,12 +127,30 @@ impl ChunkRead for MemBlocks {
             .ok_or(StoreError::Invalid("read of an unwritten extent"))?;
         let off = (blk - start) as usize * BLK;
         let len = nblk as usize * BLK;
-        if off + len > b.len() {
-            return Err(StoreError::Invalid("read beyond the written extent"));
-        }
+        let result = if off + len <= b.len() {
+            b.slice(off..off + len)
+        } else {
+            if off >= b.len() {
+                return Err(StoreError::Invalid("read of an unwritten extent"));
+            }
+            let mut out = Vec::with_capacity(len);
+            out.extend_from_slice(&b[off..]);
+            let mut next = *start + (b.len() / BLK) as u64;
+            while out.len() < len {
+                let fragment = self
+                    .ext
+                    .get(&next)
+                    .filter(|b| !b.is_empty())
+                    .ok_or(StoreError::Invalid("read across an unwritten gap"))?;
+                let take = fragment.len().min(len - out.len());
+                out.extend_from_slice(&fragment[..take]);
+                next += (fragment.len() / BLK) as u64;
+            }
+            Bytes::from(out)
+        };
         self.read += len as u64;
         self.reads += 1;
-        Ok(b.slice(off..off + len))
+        Ok(result)
     }
 }
 
@@ -190,5 +272,25 @@ impl ChunkRead for SimBlocks {
             b += n;
         }
         Ok(Bytes::from(v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_across_32_block_write_boundary() {
+        let mut d = MemBlocks::new();
+        d.write(0, vec![1; 32 * BLK], &[]).unwrap();
+        d.write(32, vec![2; 32 * BLK], &[]).unwrap();
+        let b = d.read(31, 3).unwrap();
+        assert_eq!(&b[..BLK], &[1; BLK]);
+        assert_eq!(&b[BLK..], &[2; 2 * BLK]);
+        assert_eq!((d.reads, d.read), (1, 3 * BLK as u64));
+        d.write(65, vec![3; BLK], &[]).unwrap();
+        assert!(d.read(63, 3).is_err());
+        assert!(d.read(64, 1).is_err());
+        assert_eq!(d.reads, 1);
     }
 }

@@ -405,7 +405,7 @@ pub fn bi_log_trim<C: ClsCtx>(c: &mut C, input: &[u8]) -> Result<(), Errno> {
 fn bilog_marker_entry<C: ClsCtx>(c: &mut C, opcode: u8, stopped: bool) -> Result<(), Errno> {
     let mut h = read_header(c)?;
     let e = BiLogEntry {
-        timestamp: c.now(),
+        timestamp: c.now().to_wire(),
         op: opcode,
         state: state::COMPLETE,
         ..Default::default()

@@ -117,7 +117,7 @@ impl OpRec {
         extra: &[(u64, String)],
     ) -> Value {
         let dur = if done {
-            self.end - self.start
+            self.end.saturating_sub(self.start)
         } else {
             now.saturating_sub(self.start)
         };
@@ -376,7 +376,11 @@ impl OpTracker {
                 } else {
                     Vec::new()
                 };
-                (r.end, r.end - r.start, r.json(now, wall, true, &x))
+                (
+                    r.end,
+                    r.end.saturating_sub(r.start),
+                    r.json(now, wall, true, &x),
+                )
             })
             .collect()
     }
@@ -465,6 +469,41 @@ mod tests {
         assert_eq!(live.len(), 0); // 21 s < 30 s complaint
         t.forget_conn(1);
         assert_eq!(t.len(), 0);
+    }
+
+    /// OSD-12: a finished record whose end lies before its start (a clock that stepped back between the two stamps)
+    /// must not panic in a debug build: the duration saturates and the classic shape stays.
+    #[test]
+    fn json_saturates_a_finished_record_ending_before_it_started() {
+        let w = |ns: u64| format!("t{ns}");
+        let mut early = rec(1, 1, 50);
+        early.end = 20;
+        let mut sane = rec(1, 2, 50);
+        sane.end = 70;
+        let a = early.json(60, &w, true, &[]);
+        let b = sane.json(60, &w, true, &[]);
+        let shape = |v: &Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            let mut t: Vec<String> = v["type_data"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            k.sort();
+            t.sort();
+            (k, t)
+        };
+        assert_eq!(shape(&a), shape(&b));
+        assert_eq!(a["duration"].as_f64(), Some(0.0));
+        assert_eq!(a["type_data"]["flag_point"], "done");
+        assert_eq!(a["initiated_at"], "t50");
+        let ev = a["type_data"]["events"].as_array().unwrap();
+        assert_eq!(ev.len(), 3);
+        assert_eq!(
+            (ev[2]["event"].as_str(), ev[2]["time"].as_str()),
+            (Some("done"), Some("t20"))
+        );
     }
 
     #[test]

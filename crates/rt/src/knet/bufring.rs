@@ -36,16 +36,27 @@ impl std::fmt::Debug for Spill {
 }
 
 impl Spill {
+    /// `nbuf` slots of `bsz` bytes, mapped zeroed and untouched: the global allocator serves a region of this size from
+    /// fresh pages (`alloc_zeroed` -> `calloc`, `mmap` above the allocator's threshold), so a core's default store
+    /// (512 x 64 KiB = 32 MiB) costs address space and turns resident only as paused receives spill into it. Zero
+    /// filling the whole region at startup (`resize`) committed 32 MiB of zero pages per core (MSGR-8).
     pub fn new(nbuf: u16, bsz: u32) -> io::Result<Self> {
         let bytes = (nbuf as usize)
             .checked_mul(bsz as usize)
+            .filter(|n| *n > 0)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut mem = Vec::new();
-        mem.try_reserve_exact(bytes)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        mem.resize(bytes, 0);
+        let layout =
+            Layout::array::<u8>(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `layout` has a size of `bytes` > 0; the returned pointer is null-checked below.
+        let mem = unsafe { alloc_zeroed(layout) };
+        if mem.is_null() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        // SAFETY: `mem` is a live allocation of the global allocator with `layout`, every byte of it initialized (zeroed)
+        // for the whole length, and the box is its only owner (freed with the same layout).
+        let mem = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(mem, bytes)) };
         Ok(Self {
-            mem: mem.into_boxed_slice(),
+            mem,
             free: (0..nbuf).collect(),
             bsz: bsz as usize,
         })

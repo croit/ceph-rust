@@ -12,6 +12,32 @@ croit-flashstore-osd --check --format json-pretty
 
 Check results have four states: `OK`, `WARN`, `FAIL` and `N/A`. `N/A` means the check could not run on this host, for example because sysfs is not available.
 
+## Network card selection
+
+The OSD runs on any Ethernet NIC with kernel TCP. Some features need specific NIC capabilities. The OSD probes every capability at start and falls back to the plain path when one is missing; the startup line names what is missing.
+
+| Feature | NIC capability needed |
+|---|---|
+| Kernel TCP (default) | Several RX/TX queues (one per NIC-local cpu), large rings, hardware GRO where the driver supports it. |
+| Zero-copy receive (`flashstore_knet_zcrx`) | Physical function (no SR-IOV VF, no virtio), driver with queue memory providers, TCP header/data split with threshold 0, ntuple flow rules, configurable RSS table. |
+| RDMA (`flashstore_rdma`) | RoCEv2 with a kernel RDMA driver; lossless class (PFC) and ECN on the switches, jumbo frames end to end. |
+
+Recommended NICs (kernel 7.2):
+
+| NIC family (driver) | Kernel TCP | Zero-copy receive | RDMA (RoCEv2) | GPU direct | Recommendation |
+|---|---|---|---|---|---|
+| NVIDIA ConnectX-7, ConnectX-8 (`mlx5`) | yes | yes (4 KiB receive buffers) | yes | yes | Recommended when all features are wanted, including GPU direct. |
+| Broadcom NetXtreme-E BCM575xx, e.g. BCM57508, BCM57608 (`bnxt_en`, `bnxt_re`) | yes | yes (receive buffers up to 32 KiB) | yes | not validated | Recommended for storage without GPU direct. |
+| NVIDIA ConnectX-6 and older (`mlx5`) | yes | no (no header/data split) | yes | yes | Supported; no zero-copy receive. |
+| Intel E810 (`ice`, `irdma`) | yes | no (driver has no queue memory providers yet) | yes | not validated | Supported; no zero-copy receive. |
+| Other NICs, SR-IOV VFs, virtio | yes | no | depends on the NIC | no | Kernel TCP only. |
+
+Notes:
+
+- Zero-copy receive is off by default until it is validated (`flashstore_knet_zcrx = off`). The NIC setup it needs is in [how to tune the host](../how-to/tune-host.md#5-zero-copy-receive-zcrx-nic-setup).
+- On a bond or VLAN the OSD resolves the physical ports below it; every port of the bond needs the capabilities above.
+- Driver support for zero-copy receive comes with the kernel. The table reflects mainline Linux 7.2; distribution kernels may carry more or less. `croit-flashstore-tool hwcheck` shows what the running host offers (`os.zcrx`, `net.<if>.zcrx_ready`).
+
 ## Checks
 
 ### NVMe devices
@@ -42,19 +68,20 @@ The IOMMU check records why VFIO is needed: DMA isolation, MSI-X interrupts and 
 | Check | Result | Condition |
 |---|---|---|
 | RAM | FAIL | Total memory is below 4 GiB. |
-| RAM | WARN | Total memory is below 16 GiB. |
-| RAM | OK | Total memory is 16 GiB or more. |
+| RAM | WARN | Total memory is below the need of the [memory size](../how-to/choose-hardware.md) formula: 16 GiB for the operating system plus, per OSD, the hugepage pool, `osd_memory_target` and 0.08 GiB per TB of drive capacity. |
+| RAM | OK | Total memory covers the need. |
 | Hugepages | FAIL | No hugepages are reserved. |
 | Hugepages | WARN | Free hugepages are below the need. |
 | Hugepages | OK | Free hugepages cover the need. |
 
-The need is the sum of `flashstore_hugepages_mb` over the OSDs in the configuration file. Without a configuration file the check assumes 2048 MiB per OSD. The RAM messages recommend at least 8 GiB per OSD. This is a recommendation in the check output. The daemon does not enforce it.
+The need is the sum of `flashstore_hugepages_mb` over the OSDs in the configuration file. Without a configuration file the check assumes 2048 MiB per OSD. The RAM need adds `osd_memory_target` (default 4 GiB) per OSD, 0.08 GiB per TB of drive capacity and 16 GiB for the operating system. The capacity comes from `sys/block/<dev>/size` when the store device is a block device path (`/dev/nvme0n1`, `/dev/disk/by-id/...`) or a PCI NVMe controller on the kernel `nvme` driver; several namespaces of one controller are summed. Without a readable device (SPDK on vfio-pci/uio, an unbound controller, no `flashstore_dev`) the capacity part is left out and the value names those OSDs: `device capacity unknown for osd.N (base only)`. The need is a recommendation in the check output. The daemon does not enforce it.
 
 ### CPU
 
 | Check | Result | Condition |
 |---|---|---|
 | `isolcpus` / `nohz_full` | WARN | Neither is set. This check is optional latency tuning. |
+| Core budget | WARN | An OSD has fewer than 4 physical cores. `flashstore_lcores` is mapped through the sysfs topology, so SMT siblings share one core; a bare `flashstore_cores` count is assumed at the host's threads per core. 4 = entry minimum, 6 = recommended, 8 = optimum ([how to choose hardware](../how-to/choose-hardware.md)). |
 
 ### Network
 
@@ -89,7 +116,7 @@ Only relevant with `flashstore_rdma = true`. Without RDMA devices the section re
 | RoCE loss | N/A | The port has no RoCE loss counters. |
 | PCIe link | WARN | The current speed or width is below the maximum. |
 
-Requirements behind the checks: a RoCEv2 NIC (for example ConnectX-class or Broadcom NetXtreme-E with the kernel RDMA driver loaded), rdma-core on hosts that build or run the client, jumbo frames end to end (best; 1500 works with lower throughput), and `RLIMIT_MEMLOCK` (or `CAP_IPC_LOCK`) that covers `flashstore_rdma_memory`. The memlock limit is checked by the daemon at start, not by `croit-flashstore-osd --check`.
+Requirements behind the checks: a RoCEv2 NIC (for example ConnectX-class or Broadcom NetXtreme-E with the kernel RDMA driver loaded), the host package `libibverbs1` + `ibverbs-providers` (Debian/Ubuntu) or `libibverbs` (AlmaLinux/Rocky/RHEL) on every host that runs RDMA (the library is loaded at run time, adr 0809; rdma-core headers are a build-time need only), jumbo frames end to end (best; 1500 works with lower throughput), and `RLIMIT_MEMLOCK` (or `CAP_IPC_LOCK`) that covers `flashstore_rdma_memory`. The memlock limit is checked by the daemon at start, not by `croit-flashstore-osd --check`.
 
 ### Kernel and OS
 
@@ -107,8 +134,21 @@ Kernel version: Linux 5.19 or newer (the store ring uses 128-byte submission ent
 | `CAP_IPC_LOCK` and `CAP_SYS_NICE` | WARN | At least one is missing. |
 | Virtualization | WARN | The host is a virtual machine. Production runs on bare metal. |
 
+### At-rest encryption (optional)
+
+Only needed for OSDs prepared with `--sed-opal`. `prepare` refuses a drive that does not meet them; `croit-flashstore-tool sed-status --device <dev>` shows each item read-only.
+
+| Requirement | Why |
+|---|---|
+| TCG Opal 2 with Locking and media encryption | The drive encrypts; the OSD only locks and unlocks it. TCG Enterprise, Ruby, Pyrite and drives without TCG support are refused. |
+| Kernel with `CONFIG_BLK_SED_OPAL` | The OSD uses the kernel sed-opal interface. |
+| One active namespace per drive | Ownership is per drive, so one OSD owns the whole drive. |
+| BlockSID off at boot (firmware setting) | BlockSID blocks taking ownership until the next power cycle. |
+| PSID recorded from the label | Last-resort factory reset (`sed-psid-revert`). |
+
 ## Related
 
 - [How to prepare the host](../how-to/prepare-host.md)
 - [Reference: exit codes](exit-codes.md)
 - [Explanation: network tiers](../explanation/network-tiers.md)
+- [How to tune the host: zero-copy receive](../how-to/tune-host.md#5-zero-copy-receive-zcrx-nic-setup)

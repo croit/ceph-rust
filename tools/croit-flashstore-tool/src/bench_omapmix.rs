@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! `bench --omapmix N`: the omapgate mix cells (tools/oprobe `omapgate mix-delete` / `mix-range`, e9455 OMAP phase 1) at
+//! `bench --omapmix N`: the omapgate mix cells (tools/oprobe `omapgate mix-delete` / `mix-range`, reference_host OMAP phase 1) at
 //! store level on one core, without network and replicas: ONE object prefilled with N keys (64-byte hex ids, values of
 //! `--mix-vlen` B, `--mix-keys` keys per op as client runs, 4 txns in flight), then `--mix-ops` ops per kind, QD1, round
 //! robin insert (new ids above the prefill) / update (scattered live keys) / delete (`--mix-shape delete`: omap_rm_keys
@@ -271,7 +271,8 @@ pub(crate) fn run(st: &mut St, a: &[String]) -> Result<(), String> {
     });
     t.touch(c, &pgmeta(0));
     t.touch(c, &o);
-    st.commit(&t).map_err(|e| e.to_string())?;
+    st.commit(&store::Mounting::new(), &t)
+        .map_err(|e| e.to_string())?;
     let mut tok = 0u64;
     // prefill: N keys in kpo-key runs, 4 txns in flight
     let t0 = Instant::now();

@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
-//! Send-slot progress on a real verbs device (soft-RoCE in lab/rdma-spike/rxe-teardown-test.sh): `rdma::tx` invariants I1
+//! Send-slot progress on a real verbs device (soft-RoCE in internal/rdma-spike/rxe-teardown-test.sh): `rdma::tx` invariants I1
 //! (every slot back within a round trip once a sender is quiet) and I2 (a connection refused for slots is woken through
 //! the core's wait queue). Two connections on one sender core whose send pool (8 slots) is smaller than one window (16):
 //! A posts a 6-slot burst and goes quiet, B streams 256 MiB and offers bytes only after `Event::Writable`, as the knet and
@@ -46,7 +46,7 @@ fn link(sc: &mut Core, rc: &mut Core, s: Qp, r: Qp) -> (u32, u32) {
 }
 
 #[test]
-#[ignore = "needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
+#[ignore = "T3: needs a RoCEv2 device: FLASHSTORE_TEST_RDMA_ADDR"]
 fn quiet_burst_does_not_stall_a_large_transfer_on_the_same_core() {
     let ip: IpAddr = std::env::var("FLASHSTORE_TEST_RDMA_ADDR")
         .expect("FLASHSTORE_TEST_RDMA_ADDR (local IP of a RoCEv2 device)")

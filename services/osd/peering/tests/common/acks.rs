@@ -44,7 +44,9 @@ impl Sim {
                 (m.pgid, m.rep_tid, es.last().map(|e| e.version), m.map_epoch)
             }
             Body::Ec(ecwire::EcMsg::Write(m)) => {
-                let last = m.op.log_entries.last().map(|e| e.version);
+                let last = denc::from_slice::<Vec<pgwire::LogEntry>>(&m.op.logbl)
+                    .ok()
+                    .and_then(|es| es.last().map(|e| e.version));
                 (m.pgid, m.op.tid, last, m.map_epoch)
             }
             _ => return,

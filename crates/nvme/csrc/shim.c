@@ -21,6 +21,8 @@ struct nvs_ctrlr {
     struct spdk_nvme_ctrlr *ctrlr;
     struct spdk_nvme_ns *ns;
     uint32_t nsid;
+    _Atomic int failed;  /* an IO command timed out and could not be aborted, or an admin command timed out */
+    _Atomic int aborts;  /* abort commands in flight: the owners of io queues poll the admin queue while > 0 */
 };
 
 struct nvs_info {
@@ -38,6 +40,10 @@ struct nvs_info {
     uint32_t dsm_range_lbas;
     uint64_t dsm_total_lbas;
     uint32_t dsm_gran_lbas;
+    /* NPWG/NPWA (0's based logical blocks, NSFEAT OPTPERF 01b/10b only): the larger one is the indirection unit in bytes
+     * (0 = the namespace reports none, consumers use the LBA size); NOWS (optimal write size) in bytes, 0 = not reported */
+    uint32_t iu_bytes;
+    uint32_t nows_bytes;
 };
 
 struct nvs_done { uint32_t slot; int32_t status; }; /* status: 0 ok, else (sct<<8|sc) | 0x10000 (| 0x20000 when DNR) or -1 on abort */
@@ -61,7 +67,7 @@ static int g_env_inited;
 
 /* OpenSSL is linked static (adr 0052 am. 5): its built-in config path is the build machine's (Debian /usr/lib/ssl), and
  * SPDK's env init loads that config and fails where the file is missing (non-Debian hosts, minimal images; found by
- * lab/e2e). One self-contained binary reads no host OpenSSL config: initialising without it first makes SPDK's later
+ * internal/e2e). One self-contained binary reads no host OpenSSL config: initialising without it first makes SPDK's later
  * OPENSSL_INIT_LOAD_CONFIG a no-op (config init runs once). Both env entry points (own EAL, shared EAL) call it. */
 static int nvs_openssl_init(void) { return OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1 ? 0 : -1; }
 
@@ -94,6 +100,45 @@ int nvs_env_init(const char *name, const char *core_mask, int shm_id, int mem_mb
     return 0;
 }
 
+/* IO/admin command timeout, the Linux driver default (`nvme_core.io_timeout` / `admin_timeout` 30 s): the kernel tier
+ * gets abort -> reset -> error completion from the driver, the SPDK tier registers the same bound (NVME-3). */
+#define NVS_CMD_TIMEOUT_US (30ull * 1000 * 1000)
+
+/* Abort command finished: an error status or CDW0 bit 0 ("command not aborted") means the controller did not take the
+ * command back; the controller is then failed (every queue of it reports it on its next poll). */
+static void nvs_abort_done(void *arg, const struct spdk_nvme_cpl *cpl) {
+    struct nvs_ctrlr *c = arg;
+    if (spdk_nvme_cpl_is_error(cpl) || (cpl->cdw0 & 1)) {
+        fprintf(stderr, "WARNING TIMEOUT nvme io abort exceeded %llus (command not aborted; controller failed)\n",
+                (unsigned long long)(NVS_CMD_TIMEOUT_US / 1000000));
+        atomic_store(&c->failed, 1);
+    }
+    atomic_fetch_sub(&c->aborts, 1);
+}
+
+/* Called by SPDK from `spdk_nvme_qpair_process_completions` / `process_admin_completions` of the polling thread (once
+ * per command): no lock of ours is held, and the controller serializes the admin submit below. An io command is aborted;
+ * the controller completes it with an abort status that reaches the shard through `done_cb` as an IO error (the kernel
+ * tier's contract). A controller that does not answer the abort fails it (`nvs_abort_done`, or the admin timeout of the
+ * abort itself, which the io queues poll for while an abort is in flight). No controller reset: it is not safe against
+ * other threads polling their qpairs of the same controller (thread-per-core), and the OSD fail-stops the store anyway. */
+static void nvs_timeout_cb(void *arg, struct spdk_nvme_ctrlr *ctrlr, struct spdk_nvme_qpair *qp, uint16_t cid) {
+    struct nvs_ctrlr *c = arg;
+    long long lim = (long long)(NVS_CMD_TIMEOUT_US / 1000000);
+    if (!qp) {
+        fprintf(stderr, "WARNING TIMEOUT nvme admin command exceeded %llds (cid %u; controller failed)\n", lim, cid);
+        atomic_store(&c->failed, 1);
+        return;
+    }
+    fprintf(stderr, "WARNING TIMEOUT nvme io command exceeded %llds (cid %u; abort submitted)\n", lim, cid);
+    atomic_fetch_add(&c->aborts, 1);
+    if (spdk_nvme_ctrlr_cmd_abort(ctrlr, qp, cid, nvs_abort_done, c) != 0) {
+        fprintf(stderr, "WARNING TIMEOUT nvme io abort exceeded %llds (abort not submitted; controller failed)\n", lim);
+        atomic_store(&c->failed, 1);
+        atomic_fetch_sub(&c->aborts, 1);
+    }
+}
+
 struct nvs_ctrlr *nvs_attach(const char *trid_str, uint32_t nsid, struct nvs_info *out) {
     struct spdk_nvme_transport_id trid;
     memset(&trid, 0, sizeof trid);
@@ -112,6 +157,7 @@ struct nvs_ctrlr *nvs_attach(const char *trid_str, uint32_t nsid, struct nvs_inf
     struct nvs_ctrlr *c = calloc(1, sizeof *c);
     if (!c) { spdk_nvme_detach(ctrlr); return NULL; }
     c->ctrlr = ctrlr; c->ns = ns; c->nsid = nsid;
+    spdk_nvme_ctrlr_register_timeout_callback(ctrlr, NVS_CMD_TIMEOUT_US, NVS_CMD_TIMEOUT_US, nvs_timeout_cb, c);
     out->lba_size = ss;
     out->lba_count = spdk_nvme_ns_get_num_sectors(ns);
     out->awupf_lbas = awupf;
@@ -127,6 +173,19 @@ struct nvs_ctrlr *nvs_attach(const char *trid_str, uint32_t nsid, struct nvs_inf
     out->dsm_range_lbas = nvm ? nvm->dmrsl : 0;
     out->dsm_total_lbas = nvm ? nvm->dmsl : 0;
     out->dsm_gran_lbas = nd->nsfeat.optperf ? (uint32_t)nd->npdg + 1 : 1;
+    /* NPWG/NPWA/NOWS are 0's based and defined while the OPTPERF field (NSFEAT bits 5:4) is 01b or 10b: a 4 KiB TLC
+     * namespace that reports NPWG = NPWA = 0 with OPTPERF valid gives one logical block (the LBA size), not "absent".
+     * The raw NSFEAT byte (Identify Namespace byte 24) decodes both encodings without SPDK's bitfield names. */
+    const uint8_t nsfeat = ((const uint8_t *)nd)[24];
+    const uint8_t optperf = (nsfeat & 0x30u) >> 4;
+    uint64_t iu_bytes = 0, nows_bytes = 0;
+    if (optperf == 0x1u || optperf == 0x2u) {
+        uint32_t np = nd->npwg > nd->npwa ? nd->npwg : nd->npwa;
+        iu_bytes = (uint64_t)(np + 1) * ss;
+        nows_bytes = (uint64_t)((uint32_t)nd->nows + 1) * ss;
+    }
+    out->iu_bytes = iu_bytes > UINT32_MAX ? UINT32_MAX : (uint32_t)iu_bytes;
+    out->nows_bytes = nows_bytes > UINT32_MAX ? UINT32_MAX : (uint32_t)nows_bytes;
     return c;
 }
 
@@ -213,11 +272,16 @@ int nvs_q_write_zeroes(struct nvs_q *q, uint32_t slot, uint64_t lba, uint32_t n,
 }
 
 /* Process completions and write the SQ doorbell for commands submitted since the last call (delay_cmd_submit);
- * returns number of finished IOs now in the ring; on qpair failure (process_completions < 0) the ring count when
+ * returns number of finished IOs now in the ring; on qpair failure or a controller failed by a command timeout (-ETIMEDOUT) (process_completions < 0) the ring count when
  * IOs (e.g. ones SPDK just aborted) wait in it, else the negative error: finished IOs are never hidden by a failure. */
 int nvs_q_poll(struct nvs_q *q) {
+    struct nvs_ctrlr *c = q->c;
+    /* an abort is in flight: its completion (and the admin timeout of a dead controller) needs the admin queue polled */
+    if (atomic_load_explicit(&c->aborts, memory_order_relaxed) > 0) spdk_nvme_ctrlr_process_admin_completions(c->ctrlr);
     int64_t r = spdk_nvme_qpair_process_completions(q->qp, 0);
     if (r < 0 && !q->count) return (int)r;
+    /* timed-out controller (no abort took the command back): reported once the ring is drained, like a qpair failure */
+    if (!q->count && atomic_load_explicit(&c->failed, memory_order_acquire)) return -ETIMEDOUT;
     return (int)q->count;
 }
 
@@ -282,14 +346,13 @@ int nvs_format(struct nvs_ctrlr *c, uint32_t lbaf) {
 }
 
 /* ---- identity + SMART (device metadata, devicehealth): admin commands only, safe next to running io queues. */
-struct nvs_ident { char model[41]; char serial[21]; char fw[9]; };
-
-int nvs_ident(struct nvs_ctrlr *c, struct nvs_ident *o) {
-    const struct spdk_nvme_ctrlr_data *cd = spdk_nvme_ctrlr_get_data(c->ctrlr);
-    memset(o, 0, sizeof *o);
-    memcpy(o->model, cd->mn, 40);
-    memcpy(o->serial, cd->sn, 20);
-    memcpy(o->fw, cd->fr, 8);
+/* Identify Controller + Identify Namespace pages (4096 B each) exactly as SPDK caches them: the same two pages the kernel
+ * passthrough returns, parsed once in Rust for both backends (no admin command: SPDK holds both pages from attach). */
+int nvs_ident_pages(struct nvs_ctrlr *c, uint8_t *ctrl, uint8_t *ns) {
+    _Static_assert(sizeof(struct spdk_nvme_ctrlr_data) == 4096, "SPDK identify controller page is 4096 bytes");
+    _Static_assert(sizeof(struct spdk_nvme_ns_data) == 4096, "SPDK identify namespace page is 4096 bytes");
+    memcpy(ctrl, spdk_nvme_ctrlr_get_data(c->ctrlr), 4096);
+    memcpy(ns, spdk_nvme_ns_get_data(c->ns), 4096);
     return 0;
 }
 
@@ -345,18 +408,38 @@ static int nvs_admin_wait(struct nvs_ctrlr *c, struct nvs_log_done *d, const cha
     return 0;
 }
 
-/* Get Log Page 0x02 (SMART / Health Information, 512 B) into out[512]. 0 ok, <0 failure/timeout (~5 s). */
-int nvs_smart(struct nvs_ctrlr *c, uint8_t *out) {
-    struct nvs_log_done *d = nvs_admin_alloc(512);
+/* Get Log Page (`log_id`, broadcast NSID, `rae` = retain asynchronous events) into out[len]; `op` names the page in a
+ * timeout. 0 ok, <0 failure/timeout (~5 s). */
+static int nvs_get_log_page(struct nvs_ctrlr *c, uint32_t log_id, uint32_t rae, uint8_t *out, uint32_t len,
+                            const char *op) {
+    struct nvs_log_done *d = nvs_admin_alloc(len);
     if (!d) return -1;
-    int r = spdk_nvme_ctrlr_cmd_get_log_page(c->ctrlr, SPDK_NVME_LOG_HEALTH_INFORMATION, SPDK_NVME_GLOBAL_NS_TAG,
-                                              d->buf, 512, 0, log_cb, d);
-    if (r != 0) { nvs_admin_release(d); return -2; }
-    if (!nvs_admin_wait(c, d, "nvme get-log-page 0x02 (smart read)")) return -3;
-    r = d->err ? -4 : 0;
-    if (!r) memcpy(out, d->buf, 512);
+    struct spdk_nvme_cmd cmd;
+    memset(&cmd, 0, sizeof cmd);
+    cmd.opc = SPDK_NVME_OPC_GET_LOG_PAGE;
+    cmd.nsid = SPDK_NVME_GLOBAL_NS_TAG;
+    /* CDW10: log page id, RAE (bit 15), NUMD = dwords - 1 (0's based) */
+    cmd.cdw10 = log_id | (rae ? (1u << 15) : 0) | (((len / 4) - 1) << 16);
+    if (spdk_nvme_ctrlr_cmd_admin_raw(c->ctrlr, &cmd, d->buf, len, log_cb, d) != 0) {
+        nvs_admin_release(d); return -2;
+    }
+    if (!nvs_admin_wait(c, d, op)) return -3;
+    int r = d->err ? -4 : 0;
+    if (!r) memcpy(out, d->buf, len);
     nvs_admin_release(d);
     return r;
+}
+
+/* Get Log Page 0x02 (SMART / Health Information, 512 B) into out[512]. 0 ok, <0 failure/timeout (~5 s). */
+int nvs_smart(struct nvs_ctrlr *c, uint8_t *out) {
+    return nvs_get_log_page(c, SPDK_NVME_LOG_HEALTH_INFORMATION, 0, out, 512,
+                            "nvme get-log-page 0x02 (smart read)");
+}
+
+/* Get Log Page `log_id` (broadcast NSID) into out[len]: the device-health logs (error information 0x01, self-test
+ * 0x06). `rae` keeps the read from clearing asynchronous events (error information log). 0 ok, <0 failure/timeout. */
+int nvs_get_log(struct nvs_ctrlr *c, uint32_t log_id, uint32_t rae, uint8_t *out, uint32_t len) {
+    return nvs_get_log_page(c, log_id, rae, out, len, "nvme get-log-page (device-health log)");
 }
 
 /* ---- Format NVM scope (mkfs safety): FNA + how many namespaces exist. With FNA bit 0 set a format of ONE namespace

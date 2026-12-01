@@ -33,7 +33,7 @@ Date: 2026-11-08
 ## Rationale
 
 - Thin adapters over the C core keep one implementation and one test surface. The C core already carries the qualified semantics (ADR 0526 and the rustyrbd specs).
-- Mangled exports from Rust follow a technique proven in rados-ffi. That avoids a C++ toolchain in the build and the ban on C++ outside contrib/nixl.
+- Mangled exports from Rust follow a technique proven in rados-ffi. That avoids a C++ toolchain in the build.
 - First-word handles make the C++ layer independent of which librados is loaded, so the ADR 0526 pairings (ours+ours, stock librados+our librbd) both work.
 - The self-pointer completion design gives stock's C/C++ handle interchangeability without an extra allocation per C aio. The cost is one load per call.
 - Accepted trade-off: librbd.so.1 with `librbd-cxx` NEEDs libstdc++.so.6 and the `rados` profile. The glibc-only static link mode cannot carry the C++ profile.
@@ -49,7 +49,7 @@ Date: 2026-11-08
 
 ## Alternatives
 
-- C++ shim library (`.cc` over librbd.h): rejected. C++ is banned outside contrib/nixl, it needs a C++ toolchain in every build, and it duplicates the rados-ffi technique.
+- C++ shim library (`.cc` over librbd.h): rejected. it needs a C++ toolchain in every build and duplicates the rados-ffi technique.
 - Separate C and C++ completion objects (no mixing): rejected. Stock treats `rbd_completion_t` as the C++ wrapper, and the self-pointer costs one load.
 - Allocating a C++ wrapper for every C completion: rejected. It adds a malloc to the QEMU hot path.
 - Linking rados-ffi C++ helpers into rbd-ffi: rejected by ADR 0526 (no rados-ffi rlib in librbd).

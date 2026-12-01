@@ -408,7 +408,7 @@ fn registered_mutators_apply_disjoint_keys_concurrently() {
 /// (64 B keys, 256 B values, three registered threads on contiguous ranges) with
 /// and without the library log, plus the barrier after each batch.
 #[test]
-#[ignore = "measurement; run explicitly with --ignored --nocapture"]
+#[ignore = "T4: measurement; run explicitly with --ignored --nocapture"]
 fn measure_apply_and_barrier_cost_with_and_without_the_library_log() {
     use nvmeosd_splinterdb::{Mutator, Options};
     const BATCH: u32 = 80_000;

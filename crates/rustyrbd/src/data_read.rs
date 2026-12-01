@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 //! Raw data-object READ segments, before image-level fallback.
@@ -167,6 +167,22 @@ impl DataLocator {
         namespace: Vec<u8>,
     ) -> Result<Self, QueryError> {
         Self::from_header_with_stripe(header, None, metadata_pool, namespace)
+    }
+
+    /// Capture a head view for a block writer from the two values a native block path already
+    /// has: the decoded header and the header snapshot context. Parent overlap stays unset, so a
+    /// caller that refuses clone heads cannot accidentally write around a parent; the header
+    /// geometry (including the STRIPINGV2 refusal) is validated exactly as `from_header` does.
+    pub fn for_head_write(
+        header: &ImageHeader,
+        snap_context: ImageSnapContext,
+        metadata_pool: i64,
+        namespace: Vec<u8>,
+    ) -> Result<Self, QueryError> {
+        let mut locator = Self::from_header(header, metadata_pool, namespace)?;
+        locator.required_snapshot_id = Some(opwire::NOSNAP);
+        locator.head_snap_context = Some(snap_context);
+        Ok(locator)
     }
 
     /// Capture the complete geometry of a coherent head observation.
@@ -466,6 +482,33 @@ mod tests {
             object_prefix: b"rbd_data.native".to_vec(),
             data_pool_id,
         }
+    }
+
+    #[test]
+    fn head_write_locator_carries_the_snapshot_context_and_writes() {
+        let snap_context = ImageSnapContext {
+            sequence: 3,
+            ids: vec![3, 1],
+        };
+        let locator =
+            DataLocator::for_head_write(&header(8 << 20, 23), snap_context.clone(), 7, Vec::new())
+                .unwrap();
+        assert_eq!(locator.required_snapshot_id, Some(opwire::NOSNAP));
+        assert_eq!(locator.head_snap_context.as_ref(), Some(&snap_context));
+        assert_eq!(locator.parent_overlap, None);
+        let plan = locator
+            .plan_raw_write(4096, FrozenPayload::from(vec![7u8; 512]), 1 << 20)
+            .expect("write plan");
+        assert_eq!(plan.extent.object_number, 0);
+        assert_eq!(plan.extent.length, 512);
+        assert_eq!(plan.request.target.pool, 23);
+        // a snapshot-only locator must not write
+        let read_only = DataLocator::from_header(&header(8 << 20, 23), 7, Vec::new()).unwrap();
+        assert!(
+            read_only
+                .plan_raw_write(0, FrozenPayload::from(vec![7u8; 512]), 1 << 20)
+                .is_err()
+        );
     }
 
     #[test]

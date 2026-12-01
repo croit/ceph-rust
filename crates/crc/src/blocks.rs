@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
-//! Per-4 KiB block crcs of a payload, computed in the receive pass (DAOS lessons L1, adr 0061 am. 4).
+//! Per-4 KiB block crcs of a payload, computed in the receive pass (doc/design/prior-store-lessons.md L1, adr 0061 am. 4).
 //!
 //! A large msgr2 data segment is checksummed once, on a 4 KiB grid that starts at the segment's first byte: one raw
 //! crc32c (seed 0) per whole block. The segment crc of the wire (seed `!0` over all bytes) follows from the block crcs

@@ -18,8 +18,10 @@ fn pool_full_of(map: &osdmap::OsdMap) -> (bool, bool) {
     let mut tr = crate::trace::Tracer::default();
     let mut refuse_own = None;
     let mut bad_txns = 0;
+    let dedup = crate::dedupmaster::DedupConf::default();
     PgEnv {
         conn_open: &|_| true,
+        dedup: &dedup,
         facts: Default::default(),
         refuse_own: &mut refuse_own,
         bad_txns: &mut bad_txns,
@@ -27,7 +29,7 @@ fn pool_full_of(map: &osdmap::OsdMap) -> (bool, bool) {
         store: &mut store,
         spg,
         now: 0,
-        wall: UTime::default(),
+        wall: Time::default(),
         map: Some(map),
         whoami: 0,
         rest: Vec::new(),

@@ -58,6 +58,51 @@ pub(crate) fn data_spg(body: &Body) -> Option<SpgT> {
     data.then(|| peering::body_spg(body)).flatten()
 }
 
+pub(crate) fn replica_request(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::Repl(replwire::ReplMsg::RepOp(_))
+            | Body::Ec(ecwire::EcMsg::Write(_) | ecwire::EcMsg::Read(_))
+    )
+}
+
+pub(crate) fn replica_reply(ty: u16) -> bool {
+    matches!(
+        ty,
+        replwire::ty::REPOP_REPLY | ecwire::ty::EC_WRITE_REPLY | ecwire::ty::EC_READ_REPLY
+    )
+}
+
+/// The replica side of a peer's in-flight write that a draining OSD (still up and acting, adr 0034 am. 16) serves, so the
+/// peer's op completes instead of waiting for the map that marks us down: sub-writes and sub-reads
+/// ([`replica_request`]; EC ones reach the same EC gate as in normal operation), log-only writes (`UpdateLogMissing`)
+/// and the recovery of a degraded object a write waits for (`Push`, `Pull`, `RecoveryDelete`). `Push`/`Pull` also
+/// carry background recovery and backfill: those continue too, bounded by the drain window. The PG still checks the
+/// interval and our acting position as always.
+pub(crate) fn drain_serves(body: &Body) -> bool {
+    use replwire::ReplMsg;
+    replica_request(body)
+        || matches!(
+            body,
+            Body::Repl(
+                ReplMsg::UpdateLogMissing(_)
+                    | ReplMsg::Push(_)
+                    | ReplMsg::Pull(_)
+                    | ReplMsg::RecoveryDelete(_)
+            )
+        )
+}
+
+/// The [`drain_serves`] bodies that add PG log entries (`RepOp`, `UpdateLogMissing`, EC sub-write): a refused one
+/// fences its PG shard while stopping ([`Osd::drain_pg_admits`]).
+pub(crate) fn drain_log_write(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::Repl(replwire::ReplMsg::RepOp(_) | replwire::ReplMsg::UpdateLogMissing(_))
+            | Body::Ec(ecwire::EcMsg::Write(_))
+    )
+}
+
 pub(crate) fn pg_progress(body: &Body) -> bool {
     use pgwire::PeeringMsg;
     use replwire::ReplMsg;
@@ -75,6 +120,8 @@ pub(crate) fn pg_progress(body: &Body) -> bool {
                 | ReplMsg::PushReply(_)
                 | ReplMsg::RecoveryDeleteReply(_)
                 | ReplMsg::RepScrubMap(_)
+                | ReplMsg::DedupEcFp(_)
+                | ReplMsg::DedupMismatch(_)
                 | ReplMsg::Scrub2(_)
         ),
         Body::Ec(e) => matches!(
@@ -87,9 +134,11 @@ pub(crate) fn pg_progress(body: &Body) -> bool {
 /// Cores per OSD: the migration round tracks cores in `u64` bit masks.
 pub const MAX_CORES: usize = 64;
 
-/// Messages the OSD may hold for other cores (the driver stops draining them when its backlog is full): beyond it a
-/// client op stays on its link (`Cl::xout_wait`, arrival order) until the lane has room, so a stalled core cannot make
-/// the others grow without bound and no op is answered EAGAIN (classic never answers load with it).
+/// Messages this core may hold for all other cores (the driver stops draining them when its backlog is full): one
+/// [`XOUT_MAX`] per core, split evenly over the other cores as the per-destination lane bound
+/// ([`Cl::xout_lane_max`]). Beyond a lane's bound a client op stays on its link (`Cl::xout_wait`, arrival order) until
+/// that destination's lane has room, so a stuck core cannot make the others grow without bound, no op is answered
+/// EAGAIN (classic never answers load with it) and the other destinations keep flowing.
 pub const XOUT_MAX: usize = 8 * 1024;
 
 /// Link ids of core `c` are `c << CORE_SHIFT | counter`.
@@ -129,29 +178,31 @@ impl CoreSpec {
         if shards as usize == cores && asked == cores {
             return None;
         }
+        let head =
+            format!("WARNING: suboptimal config: store has {shards} shards on {cores} cores");
         let fix = format!(
-            "for one shard (one WAL ring) per core redeploy this OSD with {asked} cores \
-             (croit-flashstore-tool prepare --store-shards auto or {asked}; the cluster backfills it)"
+            "redeploy this OSD with --store-shards {asked} (croit-flashstore-tool prepare on a zapped device; the \
+             cluster backfills it)"
         );
-        if asked > cores {
-            return Some(format!(
-                "WARNING: {asked} cores configured but the store has {shards} shards: running on {cores} cores \
-                 (a core owns at least one shard); {fix}"
-            ));
-        }
-        let (lo, hi) = (shards as usize / cores, (shards as usize).div_ceil(cores));
-        Some(if lo == hi {
+        let what = if asked > cores {
             format!(
-                "WARNING: store has {shards} shards on {cores} cores: {lo} WAL rings per core (balanced, but WAL group \
-                 commit is split {lo} ways per core); {fix}"
+                "{asked} cores configured but the store has {shards} shards: running on {cores} cores \
+                 (a core owns at least one shard)"
             )
         } else {
-            let heavy = shards as usize % cores;
-            format!(
-                "WARNING: store has {shards} shards on {cores} cores: unbalanced, cores 0..{heavy} own {hi} shards, \
-                 the others {lo} (PG load follows shards); {fix}"
-            )
-        })
+            let (lo, hi) = (shards as usize / cores, (shards as usize).div_ceil(cores));
+            if lo == hi {
+                format!(
+                    "{lo} WAL rings per core (balanced, but WAL group commit is split {lo} ways per core)"
+                )
+            } else {
+                let heavy = shards as usize % cores;
+                format!(
+                    "unbalanced, cores 0..{heavy} own {hi} shards, the others {lo} (PG load follows shards)"
+                )
+            }
+        };
+        Some(format!("{head}: {what}; {fix}"))
     }
 
     /// Ownership filter handed to the PG machinery (None on a single core).
@@ -235,6 +286,9 @@ pub struct MapUpdate {
 pub struct MapBlobs {
     /// Epoch of `MapUpdate::new`.
     pub epoch: u32,
+    /// First epoch this update carries (`prev + 1`): every epoch in `from..=epoch` is answered from it, also when the
+    /// mon sent no `MOSDMap` entry for it (a map share must not fall back to the store inside that range).
+    pub from: u32,
     /// The mon message (incrementals / fulls).
     pub msg: MOSDMap,
     /// Encoded full map of `epoch` (when `msg` has none).
@@ -267,6 +321,8 @@ pub struct CoreStats {
     pub num_pgs: u32,
     /// Creates of PGs this core leads withheld by the PG hard limit (`PENDING_CREATING_PGS`).
     pub pending_creating: u64,
+    /// Durable incident entries on this core.
+    pub wal_tail_loss_pending: usize,
     /// Primary PGs of the core.
     pub primary_pgs: Vec<PgT>,
     /// Other OSDs in the up or acting set of the core's PGs (heartbeat PG peers, osd-lifecycle 5.2), sorted.
@@ -292,6 +348,12 @@ pub struct CoreStats {
     /// Bytes the core's held backfill reservations still expect (`PgSet::backfill_held`): the control core adds them
     /// to the OSD's fill for FULL / BACKFILLFULL and the other cores' reservation judgement (osd-lifecycle 4.4).
     pub bf_held: u64,
+    /// Snap-trim queue length over the core's PGs (`snap_trimq`, spec snaptrim.md 7.3): the control core sums it into
+    /// the OSD-wide value behind `osd_scrub_queued_snaptrims_limit` (spec scrub.md 12.1.3).
+    pub snap_trimq: u64,
+    /// What this core parks for a newer osdmap epoch and its outstanding map ask (the map re-ask, adr 0022 am. 3):
+    /// the control core aggregates it into the re-ask decision, the WARN line and the `status` report.
+    pub map_wait: peering::MapWait,
 }
 
 /// Data-segment extras of an encoded frame: the crc hint of `segs.data` and further parts sent by reference after it
@@ -324,21 +386,28 @@ pub enum XMsg {
         info: Arc<ConnInfo>,
         op: Box<MOSDOp>,
     },
-    /// Source read `tid` of a copy-from for OSD `osd`: put it on the client link to it (receiver = `peer_core(osd)`).
-    CopyOut {
+    /// OSD client op `tid` for OSD `osd`: put it on the client link to it (receiver = `peer_core(osd)`).
+    CallOut {
         osd: i32,
         tid: u64,
-        op: Box<MOSDOp>,
+        msg: Box<crate::clientop::CallMsg>,
     },
-    /// Origin expired or rerouted a copy source read: release the link owner's retained request.
-    CopyCancel {
-        osd: i32,
+    /// Forget a cancelled or finished call on every client link (ordered after CallOut).
+    CallForget {
         tid: u64,
     },
-    /// A source read of a copy-from (pseudo connection `conn`, see copy.rs) for a PG of the receiver.
-    CopyRead {
+    /// An OSD client op (pseudo connection `conn`, see clientop.rs) for a PG of the receiver.
+    CallExec {
         conn: u64,
         op: Box<MOSDOp>,
+    },
+    /// A dedup linking call (dedupsrc.rs) that arrived on link `link` for a PG of the receiver.
+    DedupCall {
+        /// The PG of the call's object (routing, adr 0031 am. 8).
+        pgid: PgT,
+        link: u64,
+        tid: u64,
+        call: Box<crate::dedupsrc::LinkCall>,
     },
     /// Client acked a backoff.
     BackoffAck {
@@ -383,10 +452,10 @@ pub enum XMsg {
         conn: u64,
     },
     // ---- PG core -> connection core
-    /// Answer of a source read of a copy-from, to the core of the destination PG (`Err` = errno, re-sent there).
-    CopyReply {
+    /// Answer of an OSD client op, to the core that issued it (`Err` = errno, EAGAIN = re-sent there).
+    CallReply {
         id: u64,
-        r: Result<Box<opwire::MOSDOpReply>, i32>,
+        r: Result<Box<crate::clientop::CallRep>, i32>,
     },
     /// Frame for link `link`.
     Wire {
@@ -430,7 +499,8 @@ pub enum XMsg {
         to: i32,
         /// Map epoch of the sending PG (`flow::Tx::epoch`).
         epoch: u32,
-        target: Option<(u32, EntityAddrVec)>,
+        /// Incarnation and cluster addresses of `to` in the sender's map (addresses shared, not copied per frame).
+        target: Option<(u32, Arc<EntityAddrVec>)>,
         tid: u64,
         prio: u16,
         hdr: (u16, u16, u16),
@@ -444,6 +514,11 @@ pub enum XMsg {
     /// Send the map delta a client lacks.
     ShareMap {
         conn: u64,
+        epoch: u32,
+    },
+    /// Send OSD `osd` (a receiver = `peer_core(osd)`) the map delta its ping showed it lacks (spec osd-lifecycle 3.9, 5.4).
+    SharePeerMap {
+        osd: i32,
         epoch: u32,
     },
     /// Negotiated features of the cluster link to `osd` incarnation `up_from` (all cores encode with them).
@@ -478,6 +553,15 @@ pub enum XMsg {
     Fatal(String),
     /// Periodic per-core numbers.
     Stats(Box<CoreStats>),
+    WalTailLossLog {
+        shard: u32,
+        id: Box<str>,
+        message: Box<str>,
+    },
+    WalTailLossLogged {
+        shard: u32,
+        id: Box<str>,
+    },
     /// Answer to [`XMsg::Query`] (`id` of the scatter, per-core result).
     QueryReply {
         id: u64,
@@ -557,6 +641,10 @@ pub enum XMsg {
     /// queues (adr 0031 am. 8).
     MigHandoff {
         pgid: PgT,
+        /// The PG's shards fenced by a refused sub-write while stopping (`PgHost::drain_fenced`): they stay fenced.
+        fenced: Vec<SpgT>,
+        /// Outstanding classic push ACKs and the sender TID high-water mark, per PG instance.
+        push_acks: Vec<(SpgT, peering::UnloadedPushAcks)>,
     },
     /// This core finished its part of the PG moves of map epoch `epoch` (to the control core); `deferred` = its moves
     /// that did not start for lack of headroom at the destination, `stay` = its placements of arriving PGs that found
@@ -597,8 +685,23 @@ pub enum XMsg {
     },
     /// Reply to [`XMsg::MapsReq`]: maps, placement table, duplicates to drop, moves to run before loading.
     Boot(Box<BootInfo>),
+    /// Control -> candidate core: fully decode duplicate copies before arbitration.
+    BootValidate(Vec<SpgT>),
+    /// Worker -> control: the boot answer is installed and the stored PGs are loaded; MOSDBoot waits for every core
+    /// (adr 0780).
+    BootInstalled,
+    /// Candidate core -> control: the instances decoded and retained here, and the copies that failed with their
+    /// decode error (adr 0780: the control core names both in its refusal line).
+    BootValidated {
+        valid: Vec<SpgT>,
+        failed: Vec<(SpgT, String)>,
+    },
     /// New osdmap epochs.
     Map(Arc<MapUpdate>),
+    /// The control core re-asked the mon for maps (the map re-ask, `flashstore_map_reask_s`, adr 0022 am. 3): drop the
+    /// map request latches (`PgHost::last_map_req`, peering's `map_req`) so a still-behind core asks again with its next
+    /// parked message.
+    MapReask,
     /// OSD state changed.
     State(State, u32),
     /// cephx keys changed.
@@ -631,6 +734,8 @@ pub enum XMsg {
     NumPgs(u32),
     /// Any recovery reservation is held OSD-wide (control core reads its budget): `osd_scrub_during_recovery`.
     ScrubRecovering(bool),
+    /// Snap-trim queue length over all PGs of the OSD (control core): `osd_scrub_queued_snaptrims_limit`.
+    ScrubSnapTrims(u64),
     /// New mon session: re-send mon-bound state.
     MonSession,
     /// Run the per-core part of a scattered command (JSON command text); the answer is an [`XMsg::QueryReply`].
@@ -674,9 +779,19 @@ pub enum XMsg {
     /// publishes.
     CompactWork(store::shard::HelperJob),
     CompactDone(store::shard::HelperJob),
+    /// Queue an accepted manual key span on each store owner, using its own admission boundary.
+    ManualCompactStart {
+        job_id: u64,
+        span: Box<store::olsm::manifest::KeySpan>,
+    },
+    /// An owning core's latest snapshot, including any owner-level failure.
+    ManualCompactProgress {
+        job_id: u64,
+        shards: Vec<store::olsm::manual::ManualCompactStatus>,
+        error: Option<String>,
+    },
     /// Elastic pool (adr 0021 am. 53): store pool message between cores (request to core 0, the owner; answer to the core of the
     /// borrowing shard). Own FIFO lane, delivered exactly once.
-    #[cfg(feature = "elastic")]
     Pool(peering::PoolMsg),
     /// Wrongly marked down in map `epoch`: the cluster + heartbeat identity of the OSD takes this nonce (spec 7.4); PG
     /// frames stamped before `epoch` belong to the old identity (`Osd::rebind_epoch`).
@@ -684,8 +799,23 @@ pub enum XMsg {
         nonce: u32,
         epoch: u32,
     },
-    /// Graceful shutdown.
-    Shutdown,
+    /// Core 0 -> every core: stop serving clients and drain. `drain` = the control core runs a graceful drain window:
+    /// this core's [`crate::osd::DrainGate`] opens (it serves peers' sub-writes until it closes); `false` =
+    /// fatal stop or no window, the gate closes.
+    Shutdown {
+        drain: bool,
+    },
+    /// Core 0 -> every core: close the [`crate::osd::DrainGate`] for good (a map marked us down, fatal stop, exit
+    /// checkpoint).
+    DrainEnd,
+    /// Core 0 -> every core: the drain timed out; log your unfinished ops (`drain_diag`).
+    DrainDiag,
+    /// Core 0 -> every core: run the exit checkpoint of your store now (adr 0756 step 12). Sent once the drain is over
+    /// and the mon acked the mark-down; the receiving core's polls drive it.
+    ExitCheckpoint,
+    /// A core -> core 0: my exit checkpoint ended (adr 0756 step 12). `None` = the store checkpointed its target,
+    /// `Some` = skipped, the reason (it replays the WAL at the next start).
+    ExitDone(Option<String>),
 }
 
 /// Time slice of one drain (adr 0006 am. 4): the link-event pump and, per source core, the PG-core inbox (`rt::xport`, am. 6)
@@ -801,7 +931,7 @@ impl XMsg {
     pub fn slice_work(&self) -> usize {
         use replwire::ReplMsg;
         let n = match self {
-            XMsg::Op { op, .. } | XMsg::CopyRead { op, .. } => op_work(op),
+            XMsg::Op { op, .. } | XMsg::CallExec { op, .. } => op_work(op),
             XMsg::Pg { body, .. } => match &**body {
                 Body::Repl(ReplMsg::RepOp(m)) => m.txn_data.len(),
                 Body::Repl(ReplMsg::Push(m)) => m.pushes.iter().map(|p| p.data.len()).sum(),
@@ -824,10 +954,11 @@ impl std::fmt::Debug for XMsg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             XMsg::Op { .. } => "Op",
-            XMsg::CopyRead { .. } => "CopyRead",
-            XMsg::CopyReply { .. } => "CopyReply",
-            XMsg::CopyOut { .. } => "CopyOut",
-            XMsg::CopyCancel { .. } => "CopyCancel",
+            XMsg::CallExec { .. } => "CallExec",
+            XMsg::DedupCall { .. } => "DedupCall",
+            XMsg::CallReply { .. } => "CallReply",
+            XMsg::CallOut { .. } => "CallOut",
+            XMsg::CallForget { .. } => "CallForget",
             XMsg::BackoffAck { .. } => "BackoffAck",
             XMsg::PrePiece { .. } => "PrePiece",
             XMsg::Pg { .. } => "Pg",
@@ -845,6 +976,7 @@ impl std::fmt::Debug for XMsg {
             XMsg::PeerWire { .. } => "PeerWire",
             XMsg::CloseLink { .. } => "CloseLink",
             XMsg::ShareMap { .. } => "ShareMap",
+            XMsg::SharePeerMap { .. } => "SharePeerMap",
             XMsg::PeerFeat { .. } => "PeerFeat",
             XMsg::Ctl { .. } => "Ctl",
             XMsg::Mon(_) => "Mon",
@@ -853,6 +985,8 @@ impl std::fmt::Debug for XMsg {
             XMsg::PgCreatesFrom { .. } => "PgCreatesFrom",
             XMsg::Fatal(_) => "Fatal",
             XMsg::Stats(_) => "Stats",
+            XMsg::WalTailLossLog { .. } => "WalTailLossLog",
+            XMsg::WalTailLossLogged { .. } => "WalTailLossLogged",
             XMsg::QueryReply { .. } => "QueryReply",
             XMsg::Query { .. } => "Query",
             XMsg::CmdDone { .. } => "CmdDone",
@@ -860,6 +994,9 @@ impl std::fmt::Debug for XMsg {
             XMsg::OldMapsReq { .. } => "OldMapsReq",
             XMsg::OldMaps { .. } => "OldMaps",
             XMsg::Boot(_) => "Boot",
+            XMsg::BootValidate(_) => "BootValidate",
+            XMsg::BootValidated { .. } => "BootValidated",
+            XMsg::BootInstalled => "BootInstalled",
             XMsg::MigData { .. } => "MigData",
             XMsg::MigCredit { .. } => "MigCredit",
             XMsg::MigAck { .. } => "MigAck",
@@ -876,6 +1013,7 @@ impl std::fmt::Debug for XMsg {
             XMsg::MigDeferred { .. } => "MigDeferred",
             XMsg::Release { .. } => "Release",
             XMsg::Map(_) => "Map",
+            XMsg::MapReask => "MapReask",
             XMsg::State(..) => "State",
             XMsg::Keys(_) => "Keys",
             XMsg::NoneAuthorizer(_) => "NoneAuthorizer",
@@ -889,6 +1027,7 @@ impl std::fmt::Debug for XMsg {
             XMsg::LocalFull(_) => "LocalFull",
             XMsg::NumPgs(_) => "NumPgs",
             XMsg::ScrubRecovering(_) => "ScrubRecovering",
+            XMsg::ScrubSnapTrims(_) => "ScrubSnapTrims",
             XMsg::MonSession => "MonSession",
             XMsg::Handoff { .. } => "Handoff",
             XMsg::PipeIn { .. } => "PipeIn",
@@ -897,10 +1036,15 @@ impl std::fmt::Debug for XMsg {
             XMsg::PipeClose { .. } => "PipeClose",
             XMsg::CompactWork(_) => "CompactWork",
             XMsg::CompactDone(_) => "CompactDone",
-            #[cfg(feature = "elastic")]
+            XMsg::ManualCompactStart { .. } => "ManualCompactStart",
+            XMsg::ManualCompactProgress { .. } => "ManualCompactProgress",
             XMsg::Pool(_) => "Pool",
             XMsg::Rebind { .. } => "Rebind",
-            XMsg::Shutdown => "Shutdown",
+            XMsg::Shutdown { .. } => "Shutdown",
+            XMsg::DrainEnd => "DrainEnd",
+            XMsg::DrainDiag => "DrainDiag",
+            XMsg::ExitCheckpoint => "ExitCheckpoint",
+            XMsg::ExitDone(_) => "ExitDone",
             #[cfg(feature = "lab")]
             XMsg::LabStall(_) => "LabStall",
         })
@@ -925,15 +1069,33 @@ pub fn input_credits(shards: u32) -> ingress::IngressCredits {
 /// the frame window. 16384 cover thousands of connections with deep queues; running out is backpressure like a full pool.
 pub(crate) const FRAME_SLOTS: usize = 16384;
 
-/// Header-time frame admission per ingress pool (client, peer) of `credits`; none without frame windows.
-fn frame_gates_of(credits: &ingress::IngressCredits) -> Option<[ingress::FrameGate; 2]> {
-    credits
-        .has_frames()
-        .then(|| [credits.frame_gate(0), credits.frame_gate(1)])
+/// Header-time frame admission per ingress pool (client, peer) of `credits`; none without frame windows. `core` owns
+/// the connections of these gates: a frame that parks at its header reports it (`ingress::HeadWait::core`).
+fn frame_gates_of(
+    credits: &ingress::IngressCredits,
+    core: usize,
+) -> Option<[ingress::FrameGate; 2]> {
+    credits.has_frames().then(|| {
+        let core = u32::try_from(core).expect("core index fits the ingress core id");
+        [
+            credits.frame_gate(0).with_core(core),
+            credits.frame_gate(1).with_core(core),
+        ]
+    })
 }
 
-/// Newest map updates a worker keeps for map sharing with clients.
+/// Newest map updates a core keeps for map sharing with clients.
 const RECENT_UPDATES: usize = 64;
+
+/// A client op waiting for room in the lane to its PG core (`Cl::xout_wait`): the op and when it was queued (ns on the
+/// OSD clock), for the queue-wait histogram.
+#[derive(Debug)]
+pub struct OutWait {
+    pub conn: u64,
+    pub tid: u64,
+    pub op: MOSDOp,
+    pub at: u64,
+}
 
 /// Multi-core state of one [`Osd`].
 #[derive(Debug)]
@@ -953,8 +1115,9 @@ pub(crate) struct Cl {
     /// Bytes this core may buffer for unauthenticated handshake transcripts per messenger (`Cl::preauth_used`,
     /// `PREAUTH_TRANSCRIPT_MAX` per link): `Envelope::pool() / MsgrId::COUNT` each, so the budgets of all messengers
     /// together stay inside one ingress pool share and one listener's handshakes can never use another's. Idle links
-    /// buffer nothing (they are closed by `ms_connection_ready_timeout`); a transcript beyond its messenger's budget
-    /// closes the link loudly, the peer retries.
+    /// buffer nothing (they are closed by `ms_connection_ready_timeout`); over a messenger's budget, the largest
+    /// transcript holder of that messenger closes loudly and its peer retries, so many transcripts just under the cap
+    /// can never make a new handshake pay for the room they hold.
     pub preauth_limit: u64,
     /// Links whose message header waits for pool space, one queue per pool of `frame_gates` (client, peer); the pool
     /// decides the admission order across cores (`Osd::resume_frames`), a full pool never delays the other one.
@@ -963,9 +1126,10 @@ pub(crate) struct Cl {
     pub waker: Option<Arc<ingress::Parker>>,
     pub pending_input: Vec<VecDeque<u64>>,
     pub pending_count: usize,
-    /// Client ops admitted here whose owner core is not reachable (cross-core queue full): the head of every link's
-    /// input until the queue drains, in arrival order (no EAGAIN: classic never answers load with it).
-    pub xout_wait: VecDeque<(u64, u64, MOSDOp)>,
+    /// Client ops admitted here whose destination core has no room for them (its lane is full): that core's input queue,
+    /// in arrival order (no EAGAIN: classic never answers load with it). One queue per destination core, so a full lane
+    /// never holds ops bound for another core.
+    pub xout_wait: Vec<VecDeque<OutWait>>,
     pub resuming_input: bool,
     pub resuming_conn: Option<u64>,
     pub raw_input: Option<(u64, ingress::InputGuard)>,
@@ -987,7 +1151,7 @@ pub(crate) struct Cl {
     pub meta_growth_seen: HashMap<u32, u64>,
     /// Control: `LocalFull` last sent per core (index = core; own slot unused).
     pub local_full_sent: Vec<Option<peering::LocalFull>>,
-    /// Workers: recent map updates (map sharing source).
+    /// Recent map updates (map sharing source; the control core ingests and keeps them too).
     pub recent: VecDeque<Arc<MapBlobs>>,
     /// Worker: waiting for the control core's maps before loading PGs.
     pub boot_wait: bool,
@@ -1010,7 +1174,7 @@ pub(crate) struct Cl {
 impl Cl {
     pub(crate) fn new(spec: CoreSpec) -> Cl {
         let ingress = input_credits(spec.shards);
-        let frame_gates = frame_gates_of(&ingress);
+        let frame_gates = frame_gates_of(&ingress, spec.id);
         Cl {
             spec,
             out: Outbox::sparse(spec.n, spec.shards as usize + 4, spec.id),
@@ -1025,7 +1189,7 @@ impl Cl {
             waker: None,
             pending_input: (0..=2 * spec.shards).map(|_| VecDeque::new()).collect(),
             pending_count: 0,
-            xout_wait: VecDeque::new(),
+            xout_wait: (0..spec.n).map(|_| VecDeque::new()).collect(),
             resuming_input: false,
             resuming_conn: None,
             raw_input: None,
@@ -1050,6 +1214,36 @@ impl Cl {
             compact_work: VecDeque::with_capacity(spec.n.saturating_sub(1)),
             helper_ns: 0,
         }
+    }
+
+    /// Bound of one destination lane: the per-core total [`XOUT_MAX`] split over the other cores, so all lanes together
+    /// never exceed it.
+    pub(crate) fn xout_lane_max(&self) -> usize {
+        XOUT_MAX / self.spec.n.saturating_sub(1).max(1)
+    }
+
+    /// The lane to core `dst` takes another message.
+    pub(crate) fn xout_room(&self, dst: usize) -> bool {
+        self.out.len_to(dst) < self.xout_lane_max()
+    }
+
+    /// Peer data this core would forward to `dst` waits for its lane alone (never behind waiting client ops of it).
+    pub(crate) fn xout_lane_full(&self, dst: usize) -> bool {
+        dst != self.spec.id && !self.xout_room(dst)
+    }
+
+    /// Input this core would forward to `dst` waits: its lane is full or an older op of its queue goes first. Input for
+    /// a PG of this core never waits for a cross-core lane.
+    pub(crate) fn xout_waits(&self, dst: usize) -> bool {
+        dst != self.spec.id && (!self.xout_room(dst) || !self.xout_wait[dst].is_empty())
+    }
+
+    /// A waiting op's destination lane has room again.
+    pub(crate) fn xout_resumable(&self) -> bool {
+        self.xout_wait
+            .iter()
+            .enumerate()
+            .any(|(dst, q)| !q.is_empty() && self.xout_room(dst))
     }
 }
 
@@ -1116,7 +1310,7 @@ impl<B: Backend> Osd<B> {
     pub fn set_ingress_credits(&mut self, credits: ingress::IngressCredits) {
         assert!(self.cl.ingress.idle() && self.cl.pending_count == 0);
         assert_eq!(credits.windows(), 2 * self.cl.spec.shards as usize);
-        self.cl.frame_gates = frame_gates_of(&credits);
+        self.cl.frame_gates = frame_gates_of(&credits, self.cl.spec.id);
         self.cl.ingress = credits;
         if let Some(p) = self.cl.waker.clone() {
             self.install_parker(p);
@@ -1215,7 +1409,7 @@ impl<B: Backend> Osd<B> {
 
     pub(crate) fn xroute(&self, message: &XMsg) -> Route {
         match message {
-            XMsg::Op { op, .. } | XMsg::CopyRead { op, .. } => {
+            XMsg::Op { op, .. } | XMsg::CallExec { op, .. } => {
                 Route::Data(self.input_shard(op.pgid.pgid))
             }
             // a PG message lands on the lane of the op (client) or repop (peer) its frame becomes, else on the progress
@@ -1229,10 +1423,13 @@ impl<B: Backend> Osd<B> {
             // the lane of the op/repop its frame becomes: the pieces come first, the op follows
             XMsg::PrePiece { spg, .. } => Route::Data(self.input_shard(spg.pgid)),
             XMsg::PipeIn { .. } => Route::Data(self.cl.spec.shards as usize),
-            XMsg::BackoffAck { .. }
-            | XMsg::CopyReply { .. }
-            | XMsg::CopyOut { .. }
-            | XMsg::CopyCancel { .. }
+            // A BLOCK's ACK releases the ops of its (connection, PG): it shares their lane, so it cannot be served
+            // after an op the client sent behind it (the op would meet its own DELETING backoff record and be dropped
+            // without a reply, client-ops 6.5)
+            XMsg::BackoffAck { b, .. } => Route::Data(self.input_shard(b.pgid.pgid)),
+            XMsg::CallReply { .. }
+            | XMsg::CallOut { .. }
+            | XMsg::CallForget { .. }
             | XMsg::Wire { .. }
             | XMsg::ClientReply { .. }
             | XMsg::PlacementDone { .. }
@@ -1248,7 +1445,6 @@ impl<B: Backend> Osd<B> {
             XMsg::CompactWork(_) | XMsg::CompactDone(_) => {
                 Route::Data(self.cl.spec.shards as usize + 1)
             }
-            #[cfg(feature = "elastic")]
             XMsg::Pool(_) => Route::Data(self.cl.spec.shards as usize + 1),
             // Samples replace an earlier sample; they do not mutate PG, connection or placement state.
             XMsg::Stats(_) => Route::Progress,
@@ -1272,7 +1468,7 @@ impl<B: Backend> Osd<B> {
             return false;
         }
         match message {
-            XMsg::Op { op, .. } | XMsg::CopyRead { op, .. } => {
+            XMsg::Op { op, .. } | XMsg::CallExec { op, .. } => {
                 op.ingress.0.is_some() || self.pg.store.admission_ready_for(op.pgid)
             }
             XMsg::Pg { ingress, body, .. } => {
@@ -1286,7 +1482,6 @@ impl<B: Backend> Osd<B> {
     /// Elastic pool (adr 0021 am. 53): forward the store's pool messages. A request goes to core 0 (the store mounting shard 0 owns
     /// the pool), an answer to the core mounting the borrowing shard (`shard % cores`, as `mount_dev_core`). Each message is
     /// taken out of the store once and handed to exactly one lane push: no loss, no duplicate by construction.
-    #[cfg(feature = "elastic")]
     pub(crate) fn pool_forward(&mut self) {
         use peering::{PgStoreOps as _, PoolMsg};
         let mut out = Vec::new();
@@ -1348,17 +1543,23 @@ impl<B: Backend> Osd<B> {
     pub fn on_xmsg(&mut self, from: usize, m: XMsg, now: Duration) {
         self.set_now(now);
         self.settle_late(); // a driver without `apply_late` (adr 0008 am. 2): nothing runs before it
+        if matches!(&m, XMsg::Op { .. } | XMsg::ClientReply { .. })
+            || matches!(&m, XMsg::Pg { body, .. } if replica_request(body))
+        {
+            self.mark_client_activity();
+        }
         match m {
             // the sender routed by its own placement table; a PG in a move or whose owner changed is taken care of
             // (adr 0031 am. 8)
             m @ (XMsg::Op { .. }
-            | XMsg::CopyRead { .. }
+            | XMsg::CallExec { .. }
+            | XMsg::DedupCall { .. }
             | XMsg::BackoffAck { .. }
             | XMsg::PrePiece { .. }
             | XMsg::Pg { .. }) => self.pg_item(Some(from), m),
-            XMsg::CopyOut { osd, tid, op } => self.copy_out(osd, tid, *op),
-            XMsg::CopyCancel { osd, tid } => self.copy_cancel_out(osd, tid),
-            XMsg::CopyReply { id, r } => self.copy_back(id, r.map(|b| *b)),
+            XMsg::CallOut { osd, tid, msg } => self.call_out(osd, tid, *msg),
+            XMsg::CallForget { tid } => self.call_forget(tid),
+            XMsg::CallReply { id, r } => self.call_back(id, r.map(|b| *b)),
             XMsg::Scrub2(m) => self.pg_scrub2_local(*m),
             XMsg::ForceRecovery(m) => self.pg_force_recovery_local(*m),
             XMsg::Slot(r) => self.pg_slot_req(r),
@@ -1420,6 +1621,7 @@ impl<B: Backend> Osd<B> {
             }
             XMsg::CloseLink { link } => self.close_link(link),
             XMsg::ShareMap { conn, epoch } => self.pg_share_map(conn, epoch),
+            XMsg::SharePeerMap { osd, epoch } => self.pg_share_peer_map(osd, epoch),
             XMsg::PeerFeat {
                 osd,
                 up_from,
@@ -1440,13 +1642,23 @@ impl<B: Backend> Osd<B> {
                 self.send_mon(*m);
             }
             XMsg::UpThru { want } => self.want_up_thru_inner(want),
-            XMsg::ReqMap { have } => self.pg_request_map(have),
+            XMsg::ReqMap { have } => self.req_map_answer(from, have),
             XMsg::PgCreatesFrom { epoch } => self.pg_resolicit_creates(epoch),
             XMsg::Fatal(why) => self.fail_stop(&why),
+            XMsg::WalTailLossLog { shard, id, message } => {
+                self.emit_wal_tail_loss(from, shard, id, &message);
+            }
+            XMsg::WalTailLossLogged { shard, id } => self.mark_wal_tail_loss_reported(shard, &id),
             XMsg::Stats(s) => {
                 if from < self.cl.stats.len() {
                     self.report_meta_growth_failures(from, s.sampled_at, &s.space_shards);
+                    let first = self.cl.stats[from].is_none();
                     self.cl.stats[from] = Some(*s);
+                    // the maps held back while this core's PG epochs were unknown (`trim_maps_inner`) go now; a no-op
+                    // until the trim floor passes the batching threshold
+                    if first && self.is_control() {
+                        self.trim_stored_maps();
+                    }
                 }
                 self.mig_retry_check();
             }
@@ -1457,6 +1669,9 @@ impl<B: Backend> Osd<B> {
             XMsg::OldMapsReq { from: lo, to } => self.pg_serve_old_maps(from, lo, to),
             XMsg::OldMaps { from: lo, maps } => self.pg_old_maps_in(lo, maps),
             XMsg::Boot(b) => self.worker_boot(*b),
+            XMsg::BootValidate(spgs) => self.boot_validate(spgs),
+            XMsg::BootValidated { valid, failed } => self.boot_validated(from, valid, failed),
+            XMsg::BootInstalled => self.boot_installed(from),
             XMsg::MigData {
                 spg,
                 shard,
@@ -1476,8 +1691,15 @@ impl<B: Backend> Osd<B> {
             XMsg::MigAbort { pgid, imported } => self.on_mig_abort(pgid, imported),
             XMsg::MigObsolete { pgid } => self.on_mig_obsolete(pgid),
             XMsg::MigGrant { pgid, ok } => self.on_mig_grant(pgid, ok),
-            XMsg::MigHold { round } => self.on_mig_hold(round),
-            XMsg::MigHandoff { pgid } => self.on_mig_handoff(pgid),
+            XMsg::MigHold { round } => self.on_mig_hold(from, round),
+            XMsg::MigHandoff {
+                pgid,
+                fenced,
+                push_acks,
+            } => {
+                self.pg.drain_fenced.extend(fenced);
+                self.on_mig_handoff(pgid, push_acks);
+            }
             XMsg::MigDone {
                 epoch,
                 deferred,
@@ -1492,8 +1714,20 @@ impl<B: Backend> Osd<B> {
                 deferred,
                 stay,
             } => self.on_mig_release(epoch, deferred, stay),
+            // an update that arrives before this core's boot answer waits behind it (adr 0780)
+            XMsg::Map(u) if self.cl.boot_wait => self.cl.mig.boot_early.push((0, XMsg::Map(u))),
             XMsg::Map(u) => self.worker_map(u),
+            XMsg::MapReask => {
+                // the latches only block asks for epochs this core still holds, so dropping them is safe: a fresh ask
+                // either still matches the mon's outstanding subscription or follows the control core's re-ask
+                self.pg.last_map_req = None;
+                self.pg.set.unlatch_map_req();
+            }
             XMsg::State(s, up) => {
+                // Stopping seen before this core's drain window opened: it never opens (DrainGate is monotonic)
+                if s == State::Stopping && self.drain_gate == crate::osd::DrainGate::Unopened {
+                    self.drain_gate = crate::osd::DrainGate::Closed;
+                }
                 self.state = s;
                 self.up_epoch = up;
                 self.pg_retry_parked(false);
@@ -1509,6 +1743,7 @@ impl<B: Backend> Osd<B> {
                 self.scrub_recovering = v;
                 self.pg.set.set_scrub_recovering(v);
             }
+            XMsg::ScrubSnapTrims(n) => self.pg.set.set_scrub_snaptrims(n),
             XMsg::TraceTx { key, stage } => self.pg.tr.await_tx(key, stage),
             XMsg::Keys(k) => self.keys.set(*k),
             XMsg::NoneAuthorizer(p) => self.keys.set_none_authorizer(p),
@@ -1548,7 +1783,6 @@ impl<B: Backend> Osd<B> {
             XMsg::PipeClosed { zid } => self.on_pipe_closed(zid),
             XMsg::PipeOut { zid, runs } => self.on_pipe_out(zid, runs),
             XMsg::PipeClose { zid } => self.on_pipe_close(zid),
-            #[cfg(feature = "elastic")]
             XMsg::Pool(m) => {
                 use peering::PgStoreOps as _;
                 self.pg.store.pool_in(m);
@@ -1582,12 +1816,36 @@ impl<B: Backend> Osd<B> {
                     );
                 }
             }
-            XMsg::Shutdown => {
+            XMsg::ManualCompactStart { job_id, span } => {
+                if from == 0 {
+                    self.manual_compact_start_local(job_id, &span);
+                }
+            }
+            XMsg::ManualCompactProgress {
+                job_id,
+                shards,
+                error,
+            } => self.manual_compact_progress(from, job_id, shards, error),
+            XMsg::Shutdown { drain } => {
                 self.state = State::Stopping;
+                if !drain {
+                    self.drain_gate = crate::osd::DrainGate::Closed;
+                }
                 if self.done.is_none() && self.drain_until.is_none() {
                     self.drain_begin();
                 }
             }
+            XMsg::DrainEnd => self.drain_gate = crate::osd::DrainGate::Closed,
+            XMsg::DrainDiag => {
+                if self.tracker.len() > 0 {
+                    self.drain_diag();
+                }
+            }
+            XMsg::ExitCheckpoint => {
+                self.state = State::Stopping;
+                self.exit_begin();
+            }
+            XMsg::ExitDone(r) => self.exit_report(from, r),
         }
         self.pump();
         self.cl.raw_input = None;
@@ -1595,8 +1853,8 @@ impl<B: Backend> Osd<B> {
 
     // ------------------------------------------------------------ control -> workers
 
-    /// Worker: new epochs from the control core.
-    fn worker_map(&mut self, u: Arc<MapUpdate>) {
+    /// Worker: new epochs from the control core (also from the boot answer's held updates, adr 0780).
+    pub(crate) fn worker_map(&mut self, u: Arc<MapUpdate>) {
         self.sb.cluster_osdmap_trim_lower_bound = self
             .sb
             .cluster_osdmap_trim_lower_bound
@@ -1610,10 +1868,7 @@ impl<B: Backend> Osd<B> {
         }
         self.map = Some(u.new.clone());
         // blobs only: decoded maps pinned here would outlive the PG set map cache (64 updates x epochs each)
-        self.cl.recent.push_back(u.blobs.clone());
-        while self.cl.recent.len() > RECENT_UPDATES {
-            self.cl.recent.pop_front();
-        }
+        self.keep_recent(u.blobs.clone());
         // the PGs advance from what this core held, not from what the control core held
         let prev_map = if prev == u.prev {
             u.prev_map.clone()
@@ -1625,6 +1880,15 @@ impl<B: Backend> Osd<B> {
         self.pg_maps(prev_map, chain);
     }
 
+    /// Keep one encoded map update for map sharing: the newest [`RECENT_UPDATES`] (the control core shares from these
+    /// as well, so a share is never a meta-store read on its event loop).
+    fn keep_recent(&mut self, blobs: Arc<MapBlobs>) {
+        self.cl.recent.push_back(blobs);
+        while self.cl.recent.len() > RECENT_UPDATES {
+            self.cl.recent.pop_front();
+        }
+    }
+
     /// Control core: publish freshly ingested epochs.
     pub(crate) fn publish_map(
         &mut self,
@@ -1634,9 +1898,6 @@ impl<B: Backend> Osd<B> {
         full: Option<Vec<u8>>,
         chain: &[Arc<OsdMap>],
     ) {
-        if !self.multi() {
-            return;
-        }
         let Some(new) = self.map.clone() else { return };
         let new_epoch = new.epoch;
         let u = Arc::new(MapUpdate {
@@ -1646,11 +1907,15 @@ impl<B: Backend> Osd<B> {
             chain: chain.to_vec(),
             blobs: Arc::new(MapBlobs {
                 epoch: new_epoch,
+                from: prev + 1,
                 msg: msg.clone(),
                 full,
             }),
         });
-        self.xbcast(|| XMsg::Map(u.clone()));
+        self.keep_recent(u.blobs.clone());
+        if self.multi() {
+            self.xbcast(|| XMsg::Map(u.clone()));
+        }
     }
 
     /// Control core: tell the workers the cephx keys changed.
@@ -1705,6 +1970,7 @@ impl<B: Backend> Osd<B> {
             pg_osds: pg_osds.into_iter().collect(),
             num_pgs,
             pending_creating: self.pg.set.pending_creating_pgs(),
+            wal_tail_loss_pending: B::wal_tail_loss_count(&self.pg.store),
             lce: self.pg.set.min_last_epoch_clean(),
             min_epoch: self.pg.set.min_pg_epoch(),
             omap: self.pg_omap_bytes_local(),
@@ -1717,6 +1983,7 @@ impl<B: Backend> Osd<B> {
             ),
             mig_rooms: peering::PgStoreOps::mig_rooms(&self.pg.store),
             bf_held: self.pg.set.backfill_held(&self.pg.store),
+            snap_trimq: self.pg.set.snap_trimq_len(),
             ec_declined: self
                 .pg
                 .set
@@ -1725,6 +1992,7 @@ impl<B: Backend> Osd<B> {
                 .map(|(k, v)| (*k, *v))
                 .collect(),
             pg_bounds_stopped: self.pg.set.bounds_stopped(),
+            map_wait: self.pg_map_wait(),
         }
     }
 
@@ -1835,7 +2103,7 @@ impl<B: Backend> Osd<B> {
             s.internal_metadata += sp.internal_metadata as i64;
         }
         // compressed extents (adr 0059 am. 1): summed over the PGs of every core, physical / logical bytes
-        for (_, _, cp, co) in self.pg_pool_bytes_local().into_iter().chain(
+        for (_, _, cp, co, _, _, _) in self.pg_pool_bytes_local().into_iter().chain(
             self.cl
                 .stats
                 .iter()
@@ -1866,38 +2134,40 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    /// Stored map blob from the meta store (control core).
+    /// Stored map blob from the meta store (control core), read without waiting (form R): a blob not resident reads as
+    /// missing now, its load is submitted for the next ask.
     pub(crate) fn meta_map(&self, epoch: u32, kind: crate::meta::MapKind) -> Option<Vec<u8>> {
-        use crate::meta::MetaStore as _;
-        self.store.as_ref()?.get_map(epoch, kind).ok().flatten()
+        use crate::meta::MetaQueue as _;
+        #[cfg(test)]
+        self.t.map_reads.set(self.t.map_reads.get() + 1);
+        self.store
+            .as_ref()?
+            .get_map_later(epoch, kind, 0)
+            .ok()
+            .flatten()
     }
 
-    /// Map blob for sharing with clients: the meta store on core 0, the recent updates on workers.
+    /// Map blob for sharing with clients: the recent updates (every core keeps them), else the meta store on core 0.
+    /// An epoch inside a kept update's range is answered from it alone - a missing `MOSDMap` entry there is a miss the
+    /// store cannot fill either (the mon sent one full map instead), so a share never stats and reads the store for an
+    /// epoch the core still holds.
     pub(crate) fn map_blob(&self, epoch: u32, kind: crate::meta::MapKind) -> Option<Vec<u8>> {
         use crate::meta::MapKind;
-        if self.store.is_some() {
-            return self.meta_map(epoch, kind);
-        }
         for u in self.cl.recent.iter().rev() {
-            match kind {
-                MapKind::Inc => {
-                    if let Some(b) = u.msg.incremental_maps.get(&epoch) {
-                        return Some(b.clone());
-                    }
-                }
-                MapKind::Full => {
-                    if let Some(b) = u.msg.maps.get(&epoch) {
-                        return Some(b.clone());
-                    }
-                    if u.epoch == epoch
-                        && let Some(b) = &u.full
-                    {
-                        return Some(b.clone());
-                    }
-                }
+            if epoch > u.epoch || epoch < u.from {
+                continue;
             }
+            return match kind {
+                MapKind::Inc => u.msg.incremental_maps.get(&epoch).cloned(),
+                MapKind::Full => u
+                    .msg
+                    .maps
+                    .get(&epoch)
+                    .cloned()
+                    .or_else(|| (u.epoch == epoch).then(|| u.full.clone()).flatten()),
+            };
         }
-        None
+        self.meta_map(epoch, kind)
     }
 
     // ------------------------------------------------------------ routing helpers

@@ -99,6 +99,11 @@ pub const OPT_ALIGN: u64 = 4096;
 /// Mode O shard file size (ec-optimized.md 2.2): full stripes contribute `C` to every shard; the partial stripe
 /// remainder fills raw data shards in order (`C` each); parity shards size like raw 0; rounded up to 4 KiB.
 pub fn opt_shard_size(logical: u64, stripe_width: u64, chunk: u64, k: u32, raw: u32) -> u64 {
+    opt_shard_data_len(logical, stripe_width, chunk, k, raw).next_multiple_of(OPT_ALIGN)
+}
+
+/// [`opt_shard_size`] without the 4 KiB rounding: the bytes of real data in the column.
+pub fn opt_shard_data_len(logical: u64, stripe_width: u64, chunk: u64, k: u32, raw: u32) -> u64 {
     if stripe_width == 0 || k == 0 {
         return 0;
     }
@@ -108,7 +113,7 @@ pub fn opt_shard_size(logical: u64, stripe_width: u64, chunk: u64, k: u32, raw: 
     if rem > raw * chunk {
         size += (rem - raw * chunk).min(chunk);
     }
-    size.next_multiple_of(OPT_ALIGN)
+    size
 }
 
 #[cfg(test)]
@@ -164,12 +169,9 @@ mod tests {
 
     #[test]
     fn bijection_property() {
-        for (k, m, map) in [
-            (2, 1, None),
-            (4, 2, None),
-            (2, 1, Some("_DD")),
-            (3, 2, Some("D_DD_")),
-        ] {
+        // legacy isa declines every non-identity mapping (it rewrites client data, ec-parity.md 3.4); mapped
+        // geometry is covered by `opt_tests`
+        for (k, m, map) in [(2, 1, None), (4, 2, None), (3, 2, None)] {
             let f = facts(k, m, map, 64);
             for raw in 0..k + m {
                 assert_eq!(f.raw_of_shard(f.shard_of_raw(raw)), Some(raw));

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0 OR LGPL-2.1-only OR LGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 croit GmbH
 // SPDX-FileContributor: Martin Verges, croit GmbH
 // SPDX-FileContributor: Igor Fedotov, croit GmbH
@@ -255,6 +255,17 @@ fn class_of(l: core::alloc::Layout) -> Option<usize> {
     CLASSES.iter().position(|c| *c >= l.size())
 }
 
+/// A realloc that stays inside one pooled class keeps the block: it already has the room, so the pointer is returned
+/// unchanged (no payload copy, no new reservation). Both sizes stay in the pooled range, so a later `dealloc` with the
+/// new layout still routes to the EAL heap (below [`HUGE_MIN`] it would go to the inner allocator).
+#[inline]
+fn same_pooled_class(old: core::alloc::Layout, new: core::alloc::Layout) -> bool {
+    match class_of(old) {
+        Some(c) => new.size() >= HUGE_MIN && class_of(new) == Some(c),
+        None => false,
+    }
+}
+
 /// A parked block of class `c`, if any.
 fn pool_take(c: usize) -> *mut u8 {
     let p = POOL.get().map_or(core::ptr::null_mut(), |q| q.take(c));
@@ -345,6 +356,13 @@ fn pool_release(need: usize) -> usize {
     got
 }
 
+/// After a failed reservation: is there room to retry it? `short` = bytes over the cap now. Another thread may have
+/// freed blocks since (`short == 0`): retry at once, no parked block is freed for nothing; else `release` (the parked
+/// pool) must free some.
+fn made_room(short: usize, release: impl FnOnce(usize) -> usize) -> bool {
+    short == 0 || release(short) > 0
+}
+
 unsafe fn try_huge(l: core::alloc::Layout, zero: c_int) -> *mut u8 {
     use std::sync::atomic::Ordering::Relaxed;
     // rte_malloc accepts unsigned alignment. Never truncate a valid Rust layout's
@@ -381,7 +399,7 @@ unsafe fn try_huge(l: core::alloc::Layout, zero: c_int) -> *mut u8 {
     };
     let reserved = reserve() || {
         let short = (HUGE_USED.load(Relaxed) + size).saturating_sub(cap);
-        pool_release(short) > 0 && reserve()
+        made_room(short, pool_release) && reserve()
     };
     if reserved {
         // SAFETY: forwarded allocation contract. Reservation is released on failure or deallocation.
@@ -472,6 +490,10 @@ unsafe impl<A: core::alloc::GlobalAlloc> core::alloc::GlobalAlloc for HugeAlloc<
         }
         // SAFETY: valid layout (size/align from the caller's, new size > 0 and fits isize by the caller's contract).
         let nl = unsafe { core::alloc::Layout::from_size_align_unchecked(new, l.align()) };
+        // A pooled block of the same class already has the room: keep it (no payload copy, no new reservation).
+        if is_dpdk_mem(p) && same_pooled_class(l, nl) {
+            return p;
+        }
         // SAFETY: allocate, copy the common prefix, release the old block.
         unsafe {
             let np = self.alloc(nl);
@@ -486,6 +508,7 @@ unsafe impl<A: core::alloc::GlobalAlloc> core::alloc::GlobalAlloc for HugeAlloc<
 #[cfg(test)]
 mod pool_class_tests {
     use super::*;
+    use core::alloc::GlobalAlloc;
     use core::alloc::Layout;
 
     fn lay(n: usize, a: usize) -> Layout {
@@ -499,6 +522,17 @@ mod pool_class_tests {
         // SAFETY: valid nonzero layout; unsupported alignment must be rejected
         // before any EAL access, so this test needs no initialized EAL heap.
         assert!(unsafe { try_huge(layout, 0) }.is_null());
+    }
+
+    /// rev5 NVME-4: a reservation that failed while another thread freed the room retries without freeing a parked
+    /// block; over the cap the parked pool must free some.
+    #[test]
+    fn a_failed_reserve_frees_parked_blocks_only_when_still_short() {
+        assert!(made_room(0, |_| panic!(
+            "no parked block freed for nothing"
+        )));
+        assert!(made_room(4096, |n| n));
+        assert!(!made_room(4096, |_| 0));
     }
 
     #[test]
@@ -572,5 +606,95 @@ mod pool_class_tests {
         assert_eq!(park.take(15), a);
         assert!(park.take(15).is_null());
         assert_eq!(park.take(16), b);
+    }
+
+    /// ECNV-4: a realloc inside one pooled class keeps the block (the class already has the room); crossing a class,
+    /// leaving the pooled range or an over-aligned request takes a new block.
+    #[test]
+    fn realloc_inside_a_pooled_class_keeps_the_block() {
+        assert!(same_pooled_class(
+            lay(HUGE_MIN + 1, 4096),
+            lay(HUGE_MIN + 4096, 4096)
+        ));
+        assert!(same_pooled_class(
+            lay(1 << 20, 4096),
+            lay((1 << 20) + 24, 4096)
+        ));
+        assert!(!same_pooled_class(
+            lay(HUGE_MIN, 4096),
+            lay(HUGE_MIN + 1, 4096)
+        ));
+        assert!(!same_pooled_class(
+            lay(4 << 20, 4096),
+            lay((4 << 20) + (64 << 10) + 1, 4096)
+        ));
+        // below the pooled range a later dealloc would go to the inner allocator: never kept
+        assert!(!same_pooled_class(
+            lay(HUGE_MIN, 4096),
+            lay(HUGE_MIN - 1, 4096)
+        ));
+        // over-aligned requests are not pooled at all
+        assert!(!same_pooled_class(
+            lay(HUGE_MIN, 8192),
+            lay(HUGE_MIN + 1, 8192)
+        ));
+    }
+
+    /// The EAL heap of these tests (no hugepages, no PCI, in memory), once per test process.
+    fn huge_heap() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eal_init(&[
+                "eal-heap-test",
+                "--no-pci",
+                "--no-huge",
+                "--in-memory",
+                "--iova-mode=va",
+                "--no-telemetry",
+                "-m",
+                "64",
+            ])
+            .expect("EAL init without hugepages");
+            enable_huge_alloc_with_budget(64 << 20);
+        });
+    }
+
+    /// ECNV-4: in the EAL heap, a realloc inside one class returns the same block and takes nothing new from the heap;
+    /// a realloc across classes copies the payload into a new block.
+    #[test]
+    fn realloc_keeps_a_class_block_and_copies_across_classes() {
+        huge_heap();
+        let a = HugeAlloc(std::alloc::System);
+        let old = lay(HUGE_MIN + 1, 4096); // class 1
+        let same = lay(HUGE_MIN + 4096, 4096); // class 1 as well
+        let big = lay(1 << 20, 4096); // class 5
+        let fill = |p: *mut u8| {
+            for i in 0..old.size() {
+                // SAFETY: `p` holds at least `old.size()` bytes (every class block is at least that).
+                unsafe { p.add(i).write((i % 251) as u8) };
+            }
+        };
+        let check = |p: *mut u8| {
+            for i in 0..old.size() {
+                // SAFETY: as `fill`.
+                assert_eq!(unsafe { *p.add(i) }, (i % 251) as u8, "contents preserved");
+            }
+        };
+        // SAFETY: allocator calls on a valid, aligned layout.
+        unsafe {
+            let p = a.alloc(old);
+            assert!(!p.is_null() && is_dpdk_mem(p));
+            fill(p);
+            let used = huge_alloc_stats().0;
+            let q = a.realloc(p, old, same.size());
+            assert_eq!(q, p, "one class: the block is kept");
+            assert_eq!(huge_alloc_stats().0, used, "no new block from the heap");
+            check(q);
+            let r = a.realloc(q, same, big.size());
+            assert!(!r.is_null() && r != q, "another class takes a new block");
+            assert!(huge_alloc_stats().0 > used);
+            check(r);
+            a.dealloc(r, big);
+        }
     }
 }

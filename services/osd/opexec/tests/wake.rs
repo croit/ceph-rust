@@ -8,10 +8,24 @@
 mod common;
 use common::*;
 use denc::types::EntityAddr;
-use opexec::{ClientReq, Engine, Out};
+use opexec::{ClientReq, Engine, ObjView, Out};
 use opwire::OsdOp;
 use peering::wake::{CAUSE_MAX, WAKE_MAX, WakeSet};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Drive the host's scheduled continuations without a new wake. Output remains
+/// queued for the caller, which still verifies every reply.
+fn finish_slices(pg: &mut TPg, eng: &mut Engine) {
+    for _ in 0..1000 {
+        if !eng.runs_again() {
+            return;
+        }
+        let before = eng.c.gate_visit_steps;
+        eng.retry_woken(pg, &WakeSet::NONE);
+        assert!(eng.c.gate_visit_steps - before <= 128);
+    }
+    panic!("gate continuations did not finish");
+}
 
 fn req(tid: u64, oid: &str) -> ClientReq {
     ClientReq {
@@ -106,6 +120,7 @@ fn only_the_ops_whose_page_arrived_are_probed() {
     // `all` (unnamed change, tick, EC wake) wakes everyone
     pg.obj_pages.borrow_mut().clear();
     eng.retry_woken(&mut pg, &WakeSet::ALL);
+    finish_slices(&mut pg, &mut eng);
     let r = replied(&settle(&mut pg, &mut eng));
     assert_eq!(r.len(), 199);
     assert!(!eng.has_parked());
@@ -179,15 +194,51 @@ fn seed_scan_object(pg: &mut TPg, eng: &mut Engine) {
     assert_eq!(replied(&settle(pg, eng)), [100]);
 }
 
+/// `Engine::gate_depth` is the gate's length now and its high-water mark (`dump_pgs` and the `gate_depth` /
+/// `gate_depth_max` gauges): every push and every removal moves the depth, the peak survives the gate draining.
 #[test]
-fn local_credit_wait_never_blocks_the_owner_after_try_or_time_limits() {
+fn gate_depth_tracks_the_gate_and_keeps_the_high_water_mark() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    for i in 0..5u64 {
+        let name = format!("d{i}");
+        pages(&pg, &name, &[900 + i]);
+        eng.on_op(&mut pg, read(i + 1, &name));
+        assert_eq!(
+            eng.gate_depth(),
+            (i as usize + 1, i as usize + 1),
+            "one gated op per cold page"
+        );
+    }
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(eng.gate_depth(), (5, 5));
+    // d2's page arrives: it runs and leaves the gate, the peak stays
+    arrive(&pg, &[902]);
+    eng.retry_woken(&mut pg, &ws(&[902]));
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), vec![3]);
+    assert_eq!(eng.gate_depth(), (4, 5));
+    // the others arrive: the gate drains to zero, the high-water mark is kept
+    arrive(&pg, &[900, 901, 903, 904]);
+    eng.retry_woken(&mut pg, &ws(&[900, 901, 903, 904]));
+    let mut r = replied(&settle(&mut pg, &mut eng));
+    r.sort_unstable();
+    assert_eq!(r, vec![1, 2, 4, 5]);
+    assert_eq!(eng.gate_depth(), (0, 5));
+}
+
+/// Waiting for a local credit another request owns is a refusal like a cold page: however many refusals and however long,
+/// never a blocking run (the test env panics on a store read outside a non-blocking run).
+#[test]
+fn local_credit_wait_never_blocks_however_long() {
     for elapsed in [false, true] {
         let mut pg = TPg::new();
         let mut eng = engine(&pg);
         seed_scan_object(&mut pg, &mut eng);
-        pg.credit_owner.set(Some((1, 1)));
+        pg.credit_enabled.set(true);
         pg.credit_slices.set(u32::MAX);
         eng.on_op(&mut pg, scan(1));
+        assert_eq!(pg.credit_owner.get(), Some((1, 1)));
+        assert_eq!(pg.credit_slices.get(), u32::MAX - 1);
         eng.on_op(&mut pg, scan(2));
         assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
         if elapsed {
@@ -196,11 +247,7 @@ fn local_credit_wait_never_blocks_the_owner_after_try_or_time_limits() {
         for _ in 0..130 {
             eng.retry_woken(&mut pg, &WakeSet::ALL);
             assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
-            assert_eq!(
-                pg.credit_blocking.get(),
-                0,
-                "credit waiter entered blocking mode"
-            );
+            assert_eq!(pg.credit_owner.get(), Some((1, 1)));
         }
         pg.credit_slices.set(0);
         let mut replies = Vec::new();
@@ -218,52 +265,63 @@ fn local_credit_wait_never_blocks_the_owner_after_try_or_time_limits() {
     }
 }
 
+/// A refused listing that is abandoned gives its credit back before the next store access, even without teardown
+/// (the structural owner queues a release, like `StoreAdapter`). Explicit reset releases it immediately.
 #[test]
-fn blocking_io_fallback_still_yields_when_it_first_meets_a_local_credit() {
-    let mut pg = TPg::new();
-    let mut eng = engine(&pg);
-    seed_scan_object(&mut pg, &mut eng);
-    pg.cold_scan.set(u32::MAX);
-    eng.on_op(&mut pg, scan(2));
-    for _ in 1..64 {
-        eng.retry_woken(&mut pg, &WakeSet::ALL);
+fn local_credit_is_released_on_reset_or_engine_drop() {
+    for reset in [false, true] {
+        let mut pg = TPg::new();
+        let mut eng = engine(&pg);
+        seed_scan_object(&mut pg, &mut eng);
+        pg.credit_enabled.set(true);
+        pg.credit_slices.set(u32::MAX);
+        eng.on_op(&mut pg, scan(1));
+        assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+        assert_eq!(pg.credit_owner.get(), Some((1, 1)));
+        if reset {
+            eng.reset(released(&pg), |key| pg.ov_read_session_release(key));
+            assert_eq!(pg.credit_owner.get(), None);
+        }
+        drop(eng);
+        pg.credit_slices.set(0);
+        let mut eng = engine(&pg);
+        eng.on_op(&mut pg, scan(2));
+        assert_eq!(replied(&settle(&mut pg, &mut eng)), [2]);
+        assert_eq!(pg.credit_owner.get(), None);
+        assert!(!eng.has_parked());
     }
-    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
-    pg.credit_owner.set(Some((1, 1)));
-    eng.retry_woken(&mut pg, &WakeSet::ALL);
-    assert_eq!(
-        pg.credit_blocking.get(),
-        1,
-        "genuine misses selected fallback"
-    );
-    assert!(
-        replied(&settle(&mut pg, &mut eng)).is_empty(),
-        "local refusal is not an EIO reply"
-    );
-    eng.retry_woken(&mut pg, &WakeSet::ALL);
-    assert_eq!(
-        pg.credit_blocking.get(),
-        1,
-        "known local dependency stays yieldable"
-    );
-    pg.credit_owner.set(None);
-    pg.cold_scan.set(0);
-    eng.retry_woken(&mut pg, &WakeSet::ALL);
-    assert_eq!(replied(&settle(&mut pg, &mut eng)), [2]);
 }
 
-/// A read whose every refused run claims progress (a data wait) and never finishes: the stuck detector counts from its
-/// first refusal (a re-park never restarts it); 30 s later its next run is blocking and answers. Before: progress
-/// refusals were not counted, the op was re-run on every wake forever.
+/// An explicit release invalidates a suspended session, but its matching end still owns the stack pop.
 #[test]
-fn an_op_refused_with_progress_runs_blocking_30s_after_its_first_refusal() {
+fn releasing_a_suspended_read_session_preserves_the_nested_run() {
+    let pg = TPg::new();
+    pg.ov_read_session(Some((1, 1)), true);
+    pg.ov_read_session(Some((2, 2)), true);
+    pg.ov_read_session_release((1, 1));
+    assert_eq!(pg.credit_session.get(), Some((2, 2)));
+    pg.ov_read_session(None, false);
+    assert_eq!(
+        pg.credit_session.get(),
+        None,
+        "released outer session stays gone"
+    );
+    pg.ov_read_session(None, false);
+    assert_eq!(pg.credit_session.get(), None);
+}
+
+/// A read whose every refused run claims progress (a data wait) and does not finish keeps waiting non-blocking under
+/// the one lease of its first refusal (adr 0756 step 6): no blocking run after 30 s, only the `WARNING TIMEOUT` per
+/// period. It answers once its reads are served, and its lease goes.
+#[test]
+fn an_op_refused_for_minutes_never_runs_blocking_and_keeps_one_lease() {
     let mut pg = TPg::new();
     let mut eng = engine(&pg);
     pg.refuse_runs.set(u32::MAX);
     pg.refuse_progress.set(true);
     eng.on_op(&mut pg, read(1, "a"));
     assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
-    for s in 1..30 {
+    for s in 1..=90 {
         pg.now += 1_000_000_000;
         eng.retry_woken(&mut pg, &WakeSet::ALL);
         assert!(
@@ -271,12 +329,12 @@ fn an_op_refused_with_progress_runs_blocking_30s_after_its_first_refusal() {
             "answered after {s} s"
         );
     }
-    // refused 30 s after the first refusal: the next run is blocking
-    pg.now += 1_000_000_000;
-    eng.retry_woken(&mut pg, &WakeSet::ALL);
-    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(pg.leases.borrow().last, 1, "one lease for all its runs");
+    assert_eq!(pg.leases.borrow().open.len(), 1);
+    pg.refuse_runs.set(0);
     eng.retry_woken(&mut pg, &WakeSet::ALL);
     assert_eq!(replied(&settle(&mut pg, &mut eng)), vec![1]);
+    assert!(pg.leases.borrow().open.is_empty(), "released at its reply");
     assert!(!eng.has_parked());
 }
 
@@ -687,7 +745,8 @@ fn cold_prefix_does_not_starve_an_unrelated_client() {
     assert_eq!(eng.c.wake_probes, probes, "cold gate must not busy-loop");
 }
 
-/// Removing the preceding clients must preserve an unfinished gate sweep.
+/// Removing the preceding clients must preserve an unfinished gate sweep. The victim waits for more pages than a cause
+/// names (unnamed): only the sweep reaches it (a named one would run on its wake ahead of the sweep).
 #[test]
 fn blocklisting_a_cold_prefix_preserves_the_ready_tail_continuation() {
     let mut pg = TPg::new();
@@ -700,13 +759,14 @@ fn blocklisting_a_cold_prefix_preserves_the_ready_tail_continuation() {
         flood.addr = EntityAddr::v4(EntityAddr::TYPE_MSGR2, 9, flood_ip, 0);
         eng.on_op(&mut pg, flood);
     }
-    pages(&pg, "victim", &[1]);
+    let vp: Vec<u64> = (1..=CAUSE_MAX as u64 + 1).collect();
+    pages(&pg, "victim", &vp);
     eng.on_op(&mut pg, req(1000, "victim"));
     assert!(settle(&mut pg, &mut eng).is_empty());
     for _ in 0..3 {
         eng.retry_woken(&mut pg, &WakeSet::NONE);
     }
-    arrive(&pg, &[1]);
+    arrive(&pg, &vp);
     eng.retry_woken(&mut pg, &ws(&[1]));
     assert!(settle(&mut pg, &mut eng).is_empty());
     pg.blocklist.borrow_mut().push(flood_ip);
@@ -750,7 +810,7 @@ fn prefix_wake_survives_multiple_suffix_continuations() {
 /// Cost of one wake event with `G` gated ops waiting for different pages (mock store: a probe is nearly free, so this is
 /// the engine's own cost; real probes are tree walks). `cargo test --release -p opexec --test wake perf -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "T4: cost of one wake event with many gated ops waiting"]
 fn perf_wake_per_event() {
     let g: u64 = std::env::var("G")
         .ok()
@@ -1137,6 +1197,40 @@ fn gate_scan_work_is_linear_in_the_gate() {
     assert!(steps <= 2 * N + 200, "{steps} steps for a gate of {N}");
 }
 
+/// A sweep that has to probe a long gate stops at each probe-budget cursor and resumes there: it walks every op once
+/// per sweep (linear in the gate), it does not re-walk the ops before the cursor for every slice (quadratic).
+#[test]
+fn gate_sweep_is_linear_across_probe_budget_slices() {
+    const N: u64 = 4000;
+    let mut pg = TPg::new();
+    let mut eng: Engine = engine(&pg);
+    // unnamed cold ops: every probe costs one of the 64 probes of a slice, so the sweep needs many slices
+    for i in 0..N {
+        let name = format!("u{i}");
+        pages(&pg, &name, &[1000 + i]);
+        pg.untracked_objs
+            .borrow_mut()
+            .insert(name.as_bytes().to_vec());
+        eng.on_op(&mut pg, req(i + 1, &name));
+    }
+    settle(&mut pg, &mut eng);
+    assert_eq!(eng.parked_len(), N as usize);
+    let steps0 = eng.c.gate_scan_steps;
+    eng.retry_woken(&mut pg, &WakeSet::ALL);
+    let mut passes = 0;
+    while eng.runs_again() {
+        passes += 1;
+        assert!(passes <= N, "sweep does not finish: {passes} slices");
+        eng.retry_woken(&mut pg, &WakeSet::NONE);
+    }
+    assert!(passes > 1, "the gate needs several budget slices: {passes}");
+    let steps = eng.c.gate_scan_steps - steps0;
+    assert!(
+        steps <= 3 * N + 200,
+        "{steps} steps over {passes} slices for a gate of {N}"
+    );
+}
+
 /// A write the store's size check refuses while its pages load (`WriteErr::Blocked`, adr 0021 S8) logs nothing and runs
 /// again after the store wake: one reply, one log entry.
 #[test]
@@ -1184,6 +1278,783 @@ fn a_cold_log_head_costs_one_probe_per_scan() {
 
     pg.cold_log.set(0);
     eng.retry_woken(&mut pg, &WakeSet::ALL);
+    finish_slices(&mut pg, &mut eng);
     assert_eq!(replied(&settle(&mut pg, &mut eng)).len(), 200);
     assert!(!eng.has_parked());
+}
+
+/// Repro of a field report (adr 0082 am. 5): 4K randwrite, a few PGs with ~1100 writes gated behind a cold PG log head,
+/// every store commit unit of the core woke all of them (`WakeSet::ALL`) and each wake walked the whole gate (~2 ordering
+/// steps per gated op, two object hashes each): ~27,700 scan steps per completed write, the core saturated. A scan behind a
+/// cold log head with only writes past it must cost O(1), whatever the gate length; the writes are not lost.
+#[test]
+fn a_cold_log_head_scan_does_not_walk_the_gate() {
+    const WAKES: u64 = 100;
+    for n in [100u64, 1000, 4000] {
+        let mut pg = TPg::new();
+        let mut eng = engine(&pg);
+        pg.cold_log.set(u32::MAX);
+        for i in 0..n {
+            eng.on_op(&mut pg, req(i + 1, &format!("o{i}")));
+        }
+        assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+        assert_eq!(eng.parked_len(), n as usize);
+        let (s0, p0) = (eng.c.gate_scan_steps, eng.c.wake_probes);
+        for _ in 0..WAKES {
+            eng.retry_woken(&mut pg, &WakeSet::ALL);
+        }
+        let steps = (eng.c.gate_scan_steps - s0) as f64 / WAKES as f64;
+        let probes = (eng.c.wake_probes - p0) as f64 / WAKES as f64;
+        eprintln!("gate={n} wake_all: scan steps/wake={steps:.1} probes/wake={probes:.1}");
+        assert!(steps <= 2.0, "gate {n}: {steps} scan steps per wake");
+        assert_eq!(probes, 1.0, "one log probe per scan");
+        pg.cold_log.set(0);
+        eng.retry_woken(&mut pg, &WakeSet::ALL);
+        finish_slices(&mut pg, &mut eng);
+        let mut r = replied(&settle(&mut pg, &mut eng));
+        r.sort_unstable();
+        assert_eq!(r, (1..=n).collect::<Vec<_>>());
+        assert!(!eng.has_parked());
+    }
+}
+
+/// The early stop behind a cold log head keeps every gate guarantee: a read behind it still runs when no earlier op of its
+/// object orders before it, a read of an object with an earlier gated write stays behind that write, and the ops of one
+/// object complete in arrival order once the log head is ready.
+#[test]
+fn a_cold_log_head_scan_keeps_per_object_order() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    pg.cold_log.set(u32::MAX);
+    for i in 0..100u64 {
+        eng.on_op(&mut pg, req(i + 1, &format!("w{i}")));
+    }
+    eng.on_op(&mut pg, req(201, "a"));
+    eng.on_op(&mut pg, req(202, "a"));
+    eng.on_op(&mut pg, read(203, "a"));
+    eng.on_op(&mut pg, req(204, "a"));
+    eng.on_op(&mut pg, read(205, "b"));
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), vec![205]);
+    let s0 = eng.c.gate_scan_steps;
+    eng.retry_woken(&mut pg, &WakeSet::ALL);
+    assert!(
+        replied(&settle(&mut pg, &mut eng)).is_empty(),
+        "203 stays behind 201/202"
+    );
+    // the walk reaches the last op that does not write (203), not the whole gate
+    assert!(eng.c.gate_scan_steps - s0 <= 2 * 104);
+    pg.cold_log.set(0);
+    eng.retry_woken(&mut pg, &WakeSet::ALL);
+    let r = replied(&settle(&mut pg, &mut eng));
+    let a: Vec<u64> = r
+        .iter()
+        .copied()
+        .filter(|t| (201..=204).contains(t))
+        .collect();
+    assert_eq!(a, vec![201, 202, 203, 204]);
+    assert_eq!(r.len(), 104);
+    assert!(!eng.has_parked());
+}
+
+/// A deep gate of cold ops, each waiting for its own page (a named cause): every wake that names one page runs that
+/// op from the cause index, without walking the gate (adr 0043 am. 25). Scan steps and probes per completed op are
+/// O(1) at any gate depth, for reads (no probe: direct) and writes (one probe), on top of a few unnamed ops (more pages
+/// than a cause names) that every wake probes: those cost per wake what they are, not the gate.
+#[test]
+fn a_named_wake_costs_o1_per_completion_at_any_gate_depth() {
+    const UNNAMED: u64 = 4;
+    for write in [false, true] {
+        for n in [1000u64, 4000] {
+            let mut pg = TPg::new();
+            let mut eng = engine(&pg);
+            let many: Vec<u64> = (1_000_000..=1_000_000 + CAUSE_MAX as u64).collect();
+            for i in 0..UNNAMED {
+                let name = format!("u{i}");
+                pages(&pg, &name, &many);
+                eng.on_op(&mut pg, read(900_000 + i, &name));
+            }
+            for i in 0..n {
+                let name = format!("o{i}");
+                pages(&pg, &name, &[i + 1]);
+                let r = if write {
+                    req(i + 1, &name)
+                } else {
+                    read(i + 1, &name)
+                };
+                eng.on_op(&mut pg, r);
+            }
+            assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+            // settle the arrival probes / sweeps
+            while eng.runs_again() {
+                eng.retry_woken(&mut pg, &WakeSet::NONE);
+            }
+            assert_eq!(eng.parked_len(), (n + UNNAMED) as usize);
+            let (s0, p0) = (eng.c.gate_scan_steps, eng.c.wake_probes);
+            // complete in reverse arrival order: the op named is always at the far end of the gate
+            let mut done = Vec::new();
+            for i in (0..n).rev() {
+                arrive(&pg, &[i + 1]);
+                eng.retry_woken(&mut pg, &ws(&[i + 1]));
+                while eng.runs_again() {
+                    eng.retry_woken(&mut pg, &WakeSet::NONE);
+                }
+                done.extend(replied(&settle(&mut pg, &mut eng)));
+            }
+            let steps = (eng.c.gate_scan_steps - s0) as f64 / n as f64;
+            let probes = (eng.c.wake_probes - p0) as f64 / n as f64;
+            eprintln!(
+                "gate={n} write={write}: scan steps/completion={steps:.1} probes/completion={probes:.1}"
+            );
+            done.sort_unstable();
+            assert_eq!(done, (1..=n).collect::<Vec<_>>());
+            // per wake: the unnamed ops (probe + ordering entry each) and the named op
+            let bound = (2 * UNNAMED + 2) as f64;
+            assert!(
+                steps <= bound,
+                "gate {n}: {steps} scan steps per completion"
+            );
+            assert!(
+                probes <= (UNNAMED + 1) as f64,
+                "gate {n}: {probes} probes per completion"
+            );
+            arrive(&pg, &many);
+            eng.retry_woken(&mut pg, &WakeSet::ALL);
+            let mut r = replied(&settle(&mut pg, &mut eng));
+            r.sort_unstable();
+            assert_eq!(r, (900_000..900_000 + UNNAMED).collect::<Vec<_>>());
+            assert!(!eng.has_parked());
+        }
+    }
+}
+
+/// An `all` wake over a deep cold gate probes at most the probe budget per slice: its sweep goes on in later slices
+/// (named ops included, it started on `all`) instead of one slice walking the whole gate.
+#[test]
+fn an_all_wake_costs_the_probe_budget_per_slice_at_any_gate_depth() {
+    for n in [1000u64, 4000] {
+        let mut pg = TPg::new();
+        let mut eng = engine(&pg);
+        for i in 0..n {
+            let name = format!("o{i}");
+            pages(&pg, &name, &[i + 1]);
+            eng.on_op(&mut pg, read(i + 1, &name));
+        }
+        while eng.runs_again() {
+            eng.retry_woken(&mut pg, &WakeSet::NONE);
+        }
+        let (s0, p0) = (eng.c.gate_scan_steps, eng.c.wake_probes);
+        eng.retry_woken(&mut pg, &WakeSet::ALL);
+        let mut slices = 1u64;
+        let mut max_steps = eng.c.gate_scan_steps - s0;
+        while eng.runs_again() {
+            let s = eng.c.gate_scan_steps;
+            eng.retry_woken(&mut pg, &WakeSet::NONE);
+            max_steps = max_steps.max(eng.c.gate_scan_steps - s);
+            slices += 1;
+        }
+        let probes = eng.c.wake_probes - p0;
+        eprintln!("gate={n} wake_all: slices={slices} probes={probes} max steps/slice={max_steps}");
+        assert_eq!(probes, n, "the sweep probes every op once");
+        assert!(
+            max_steps <= 2 * 64 + 2,
+            "gate {n}: {max_steps} scan steps in one slice"
+        );
+        assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+        assert_eq!(eng.parked_len(), n as usize);
+    }
+}
+
+/// An EC read whose object-state read on the primary was refused (`Env::ec_wait` answers `Later`: a store load was
+/// submitted, adr 0756 step 8) parks for that load like any refused store read, not on its object's EC token: the EC
+/// wake of the object leaves it parked, the load's store wake re-runs it and it is answered.
+#[test]
+fn ec_read_whose_object_state_read_was_refused_parks_for_the_load() {
+    let mut pg = TPg::new();
+    pg.ec = true;
+    let mut eng: Engine = engine(&pg);
+    pg.ec_refused.set(1);
+    eng.on_op(&mut pg, ec_read(1, "o"));
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(eng.parked_len(), 1);
+    assert_eq!(pg.ec_refused.get(), 0, "refused once");
+    eng.retry_woken(&mut pg, &ws(&[ec_tok_of("o")]));
+    assert!(
+        replied(&settle(&mut pg, &mut eng)).is_empty(),
+        "not parked on the EC token"
+    );
+    eng.retry_woken(&mut pg, &ws(&[EC_STATE_LOAD]));
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), vec![1]);
+    assert_eq!(eng.parked_len(), 0);
+}
+
+fn read_at(tid: u64, oid: &str, off: u64) -> ClientReq {
+    let mut r = req_at(tid, oid, off);
+    r.op.ops = vec![OsdOp::read(off, 8)];
+    r
+}
+
+/// Field report (adr 0043 am. 27): a warm op of another object passed a gate of cold ops only while the gate held at
+/// most 64 ops, so above that every new op queued behind the gate and the gate only grew. The bypass now asks the
+/// gate's object index (O(1)) at any depth, with the exact per-object order: behind 1,000 cold reads of `x` a warm
+/// write of `y` and a warm read of `x` run at once, a warm write of `x` waits, and a read of `x` behind that write
+/// waits too; once the pages arrive the ops of `x` complete in arrival order.
+#[test]
+fn a_warm_op_passes_a_deep_cold_gate_unless_its_object_orders_it() {
+    const N: u64 = 1000;
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    pg.slot_pages
+        .borrow_mut()
+        .insert((b"x".to_vec(), 0), vec![7]);
+    for i in 0..N {
+        eng.on_op(&mut pg, read_at(i + 1, "x", 0));
+    }
+    while eng.runs_again() {
+        eng.retry_woken(&mut pg, &WakeSet::NONE);
+    }
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(eng.parked_len(), N as usize);
+    let steps0 = eng.c.gate_scan_steps;
+
+    // a pure read of `x` behind only reads of `x`, and a write of another object: both run at once
+    eng.on_op(&mut pg, read_at(2001, "x", 8192));
+    eng.on_op(&mut pg, req(2002, "y"));
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), vec![2001, 2002]);
+    // a write of `x` keeps its place behind the gated reads of `x`; a read of `x` now waits for that write
+    eng.on_op(&mut pg, req_at(2003, "x", 8192));
+    eng.on_op(&mut pg, read_at(2004, "x", 8192));
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(eng.parked_len(), N as usize + 2);
+    // the bypass decisions walked nothing, and a wake that names none of the gated ops leaves the engine alone (the
+    // two ops of `x` wait for the op ahead of them, a named cause)
+    assert!(
+        eng.c.gate_scan_steps - steps0 <= 8,
+        "{} scan steps",
+        eng.c.gate_scan_steps - steps0
+    );
+    assert!(eng.skip_wake(&ws(&[99]), true, || true));
+    // another object still passes the deeper gate
+    eng.on_op(&mut pg, req(2005, "z"));
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), vec![2005]);
+
+    pg.slot_pages.borrow_mut().clear();
+    eng.retry_woken(&mut pg, &ws(&[7]));
+    while eng.runs_again() {
+        eng.retry_woken(&mut pg, &WakeSet::NONE);
+    }
+    let r = replied(&settle(&mut pg, &mut eng));
+    let x: Vec<u64> = r.iter().copied().filter(|t| *t > N).collect();
+    assert_eq!(x, vec![2003, 2004]);
+    assert_eq!(r.len(), N as usize + 2);
+    assert!(!eng.has_parked());
+}
+
+/// [`no_wakeup_is_lost_with_per_object_order_under_random_events`] with pure reads among the writes and `all` wakes: a
+/// read waits only for an earlier write of its object, a write for any earlier op of it (an op held only by that order
+/// is named for it and unnamed when the op ahead leaves the gate, adr 0043 am. 27). No op completes before an earlier
+/// op of its object that orders ahead of it, and none stays gated while nothing it waits for is pending.
+#[test]
+fn no_wakeup_is_lost_with_reads_and_writes_per_object_under_random_events() {
+    for seed in 1..=seeds(600) {
+        let mut s = seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1;
+        let mut pg = TPg::new();
+        let mut eng = engine(&pg);
+        let nobj = 1 + rnd(&mut s) % 3;
+        let names: Vec<String> = (0..nobj).map(|i| format!("obj{i}")).collect();
+        let (mut next_page, mut tid) = (1u64, 0u64);
+        // tid -> (object, slot, writes)
+        let mut sent: BTreeMap<u64, (usize, u64, bool)> = BTreeMap::new();
+        let mut done: BTreeSet<u64> = BTreeSet::new();
+        let pend = |pg: &TPg, k: usize, j: u64| {
+            pg.slot_pages
+                .borrow()
+                .get(&(names[k].as_bytes().to_vec(), j))
+                .is_some_and(|p| !p.is_empty())
+        };
+        let orders = |a: (usize, u64, bool), b: (usize, u64, bool)| a.0 == b.0 && (a.2 || b.2);
+        for step in 0..150 {
+            let ev = rnd(&mut s) % 8;
+            if ev <= 3 {
+                let k = (rnd(&mut s) % nobj) as usize;
+                let j = rnd(&mut s) % 3;
+                // one page per slot: a read whose wake names its page runs without a second probe, and the mock's
+                // run of a read does not check slot pages (two pages per op: the writes-only test above)
+                if !pend(&pg, k, j) && !rnd(&mut s).is_multiple_of(3) {
+                    pg.slot_pages
+                        .borrow_mut()
+                        .insert((names[k].as_bytes().to_vec(), j), vec![next_page]);
+                    next_page += 1;
+                }
+                let w = rnd(&mut s).is_multiple_of(2);
+                tid += 1;
+                sent.insert(tid, (k, j, w));
+                let r = if w {
+                    req_at(tid, &names[k], j * 4096)
+                } else {
+                    read_at(tid, &names[k], j * 4096)
+                };
+                eng.on_op(&mut pg, r);
+            } else if ev <= 5 {
+                let all: Vec<u64> = pg.slot_pages.borrow().values().flatten().copied().collect();
+                let mut w = WakeSet::default();
+                if !all.is_empty() {
+                    let p = all[(rnd(&mut s) % all.len() as u64) as usize];
+                    for v in pg.slot_pages.borrow_mut().values_mut() {
+                        v.retain(|x| *x != p);
+                    }
+                    w.push(p);
+                }
+                if rnd(&mut s).is_multiple_of(10) {
+                    w.push(1 << 40);
+                }
+                eng.retry_woken(&mut pg, &w);
+            } else if ev == 6 && rnd(&mut s).is_multiple_of(3) {
+                eng.retry(&mut pg);
+            } else {
+                eng.retry_woken(&mut pg, &WakeSet::default());
+            }
+            while eng.runs_again() {
+                eng.retry_woken(&mut pg, &WakeSet::NONE);
+            }
+            for t in replied(&settle(&mut pg, &mut eng)) {
+                let o = sent[&t];
+                assert!(
+                    !pend(&pg, o.0, o.1),
+                    "seed {seed} step {step}: op {t} ran while its page is pending"
+                );
+                for (&u, &o2) in sent.range(..t) {
+                    assert!(
+                        !orders(o2, o) || done.contains(&u),
+                        "seed {seed} step {step}: op {t} completed before op {u} of its object"
+                    );
+                }
+                done.insert(t);
+            }
+            for (&t, &o) in &sent {
+                let earlier = sent
+                    .range(..t)
+                    .any(|(&u, &o2)| orders(o2, o) && !done.contains(&u));
+                assert!(
+                    done.contains(&t) || pend(&pg, o.0, o.1) || earlier,
+                    "seed {seed} step {step}: op {t} {o:?} stays gated with nothing pending (lost wake-up)"
+                );
+            }
+        }
+    }
+}
+
+/// adr 0082 am. 6: four PGs on a core, each with 50 gated ops refused on a token of its own shard FIFO fence. The FIFO
+/// step after which PG 1's fence is clear carries PG 1's fence token and the FIFO's step token (named by no op): PG 1's
+/// ops are probed and run, every other engine skips the wake without a probe or a walk. Before, every FIFO step was
+/// `all` and every gated op of every PG on the core was probed.
+#[test]
+fn a_fifo_step_probes_only_the_pg_whose_fence_cleared() {
+    // The token kinds of `store::toks` (opexec does not depend on the store): bit 58 = a shard FIFO fence on a
+    // collection (`tok_park`), bit 57 = a FIFO step (`tok_fifo`, in every step's wake).
+    const PARK: u64 = 1 << 58;
+    const FIFO: u64 = 1 << 57;
+    let fence = |i: usize| PARK | i as u64;
+    let mut pgs: Vec<(TPg, Engine)> = (0..4)
+        .map(|_| {
+            let pg = TPg::new();
+            let eng = engine(&pg);
+            (pg, eng)
+        })
+        .collect();
+    for (i, (pg, eng)) in pgs.iter_mut().enumerate() {
+        for j in 0..50u64 {
+            let o = format!("o{j}");
+            pages(pg, &o, &[fence(i)]);
+            eng.on_op(pg, req(j + 1, &o));
+        }
+        assert!(replied(&settle(pg, eng)).is_empty());
+        assert_eq!(eng.parked_len(), 50);
+        pg.warm_calls.borrow_mut().clear();
+    }
+    pgs[1].0.obj_pages.borrow_mut().clear();
+    let w = ws(&[fence(1), FIFO]);
+    for (i, (pg, eng)) in pgs.iter_mut().enumerate() {
+        let (steps0, skips0) = (eng.c.gate_scan_steps, eng.c.wake_skips);
+        assert_eq!(eng.skip_wake(&w, true, || true), i != 1, "pg {i}");
+        eng.retry_woken(pg, &w);
+        let r = replied(&settle(pg, eng));
+        assert_eq!(eng.c.wake_all, 0, "pg {i} woke every gated op");
+        if i == 1 {
+            assert_eq!(r.len(), 50);
+            assert_eq!(pg.warm_calls.borrow().len(), 50);
+            assert!(!eng.has_parked());
+        } else {
+            assert!(r.is_empty());
+            assert!(pg.warm_calls.borrow().is_empty(), "pg {i} probed");
+            assert_eq!(eng.c.gate_scan_steps, steps0, "pg {i} walked its gate");
+            // 50 ops, left alone by this `skip_wake` and by the one inside `retry_woken`
+            assert_eq!(eng.c.wake_skips - skips0, 100);
+        }
+    }
+}
+
+/// The op of [`refused_op_warning_names_object_and_cause`]: every run refused on its object state for 90 s, one
+/// `WARNING TIMEOUT` per `REPOP_HELD_COMPLAINT_NS` period.
+#[test]
+fn refused_op_warning_scenario() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    pg.refuse_runs.set(u32::MAX);
+    eng.on_op(&mut pg, read(1, "a"));
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    for _ in 1..=90 {
+        pg.now += 1_000_000_000;
+        eng.retry_woken(&mut pg, &WakeSet::ALL);
+        assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    }
+}
+
+/// The op of [`refused_write_warning_names_the_store_cause`]: every write refused by the store's write check for 90 s,
+/// the store naming the parked transactions of the PG's shard.
+#[test]
+fn refused_write_warning_scenario() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    pg.check_blocks = u32::MAX;
+    pg.check_why.set(opexec::view::gate_why::CHECK_PARKED);
+    eng.on_op(&mut pg, req(1, "w"));
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    for _ in 1..=90 {
+        pg.now += 1_000_000_000;
+        eng.retry_woken(&mut pg, &WakeSet::ALL);
+        assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    }
+}
+
+/// The `WARNING TIMEOUT refused op runs exceeded` lines the scenario test `name` printed (it runs again in a child
+/// process whose stderr is visible).
+fn refused_warning_lines(name: &str) -> Vec<String> {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "refusal scenario failed: {output:?}"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let lines: Vec<String> = stderr
+        .lines()
+        .filter(|l| l.starts_with("WARNING TIMEOUT refused op runs exceeded "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 3, "one report per 30 s period: {stderr}");
+    lines
+}
+
+/// The refusal timeout line names the client request, its object, what refused it last and how often it was refused
+/// (adr 0756 Decision 6): a production log tells which op is stuck and why, not just that some op is.
+#[test]
+fn refused_op_warning_names_object_and_cause() {
+    let lines = refused_warning_lines("refused_op_warning_scenario");
+    assert_eq!(
+        lines[2],
+        "WARNING TIMEOUT refused op runs exceeded 30s (pg 1.0, client client.7 tid 1, object a, \
+         ops [read], last refusal: state read: cold store page, refusals 91)"
+    );
+}
+
+/// A write the store's check refuses names what the store refused it for (the parked transactions of the PG's shard),
+/// not just "store blocked": the case of the stalled client write.
+#[test]
+fn refused_write_warning_names_the_store_cause() {
+    let lines = refused_warning_lines("refused_write_warning_scenario");
+    assert_eq!(
+        lines[2],
+        "WARNING TIMEOUT refused op runs exceeded 30s (pg 1.0, client client.7 tid 1, object w, \
+         ops [write], last refusal: write refused: shard has parked txns, refusals 91)"
+    );
+}
+
+#[test]
+fn three_hundred_gated_4m_reads_need_at_most_two_rechecks_each() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    let mut seed = req(1000, "large");
+    seed.op.ops = vec![OsdOp::write(0, vec![0x5a; 4 << 20])];
+    eng.on_op(&mut pg, seed);
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), [1000]);
+    *pg.read_admission.borrow_mut() = Some(ReadAdmission::default());
+    for tid in 1..=300 {
+        let mut r = read(tid, "large");
+        r.op.ops = vec![OsdOp::read(0, 4 << 20)];
+        eng.on_op(&mut pg, r);
+    }
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(eng.parked_len(), 300);
+    assert_eq!(
+        pg.leases.borrow().last,
+        300,
+        "admission refusals lease at intake"
+    );
+    assert_eq!(
+        pg.read_admission.borrow().as_ref().unwrap().queue.len(),
+        300
+    );
+    let before = eng.c.wake_probes + eng.c.wake_direct;
+    let all = eng.c.wake_all;
+    let first = {
+        let mut model = pg.read_admission.borrow_mut();
+        let a = model.as_mut().unwrap();
+        a.cap = 8;
+        a.wakes()
+    };
+    eng.retry_woken(&mut pg, &first);
+    let mut got = Vec::new();
+    for _ in 0..300 {
+        let w = pg
+            .read_admission
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .complete()
+            .expect("one read in flight");
+        assert!(!w.all);
+        eng.retry_woken(&mut pg, &w);
+        for out in settle(&mut pg, &mut eng) {
+            if let Out::Reply { tid, reply, .. } = out {
+                assert_eq!(reply.result, 0);
+                assert_eq!(reply.ops[0].outdata_len(), 4 << 20);
+                got.push(tid);
+            }
+        }
+    }
+    assert_eq!(got, (1..=300).collect::<Vec<_>>());
+    assert!(eng.c.wake_probes + eng.c.wake_direct - before <= 2 * 300);
+    assert_eq!(eng.c.wake_all, all);
+    assert!(!eng.has_parked());
+    assert!(pg.leases.borrow().open.is_empty());
+    let model = pg.read_admission.borrow();
+    let a = model.as_ref().unwrap();
+    assert!(a.queue.is_empty());
+    assert_eq!(a.admitted, (1..=300).collect::<Vec<_>>());
+}
+
+#[test]
+fn admission_waiters_leave_on_reset_teardown_connection_loss_and_blocklist() {
+    for exit in 0..4 {
+        let mut pg = TPg::new();
+        let mut eng = engine(&pg);
+        eng.on_op(&mut pg, req(1000, "large"));
+        settle(&mut pg, &mut eng);
+        *pg.read_admission.borrow_mut() = Some(ReadAdmission::default());
+        for tid in 1..=3 {
+            let mut r = read(tid, "large");
+            r.op.ops = vec![OsdOp::read(0, 4 << 20)];
+            r.addr = EntityAddr::v4(EntityAddr::TYPE_MSGR2, 9, [192, 0, 2, 1], 0);
+            r.peer_addr = r.addr;
+            eng.on_op(&mut pg, r);
+        }
+        assert_eq!(pg.read_admission.borrow().as_ref().unwrap().queue.len(), 3);
+        match exit {
+            0 => eng.reset(released(&pg), |_| {}),
+            1 => {
+                eng.teardown(released(&pg), |_| {});
+            }
+            2 => {
+                eng.conn_closed(1, pg.now, released(&pg), |_| {});
+            }
+            _ => {
+                pg.blocklist.borrow_mut().push([192, 0, 2, 1]);
+                eng.check_blocklist(&mut pg);
+            }
+        }
+        assert!(pg.leases.borrow().open.is_empty());
+        assert!(
+            pg.read_admission
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .queue
+                .is_empty()
+        );
+    }
+}
+
+/// Drive the admission model until `want` ops replied (a completion per step, else the fitting prefix's wakes): the
+/// replied tids in reply order.
+fn admit_until(pg: &mut TPg, eng: &mut Engine, want: usize) -> Vec<u64> {
+    let mut got = Vec::new();
+    for _ in 0..4 * want + 4 {
+        let w = {
+            let mut m = pg.read_admission.borrow_mut();
+            let a = m.as_mut().unwrap();
+            a.complete().unwrap_or_else(|| a.wakes())
+        };
+        eng.retry_woken(pg, &w);
+        got.extend(replied(&settle(pg, eng)));
+        if got.len() == want {
+            break;
+        }
+    }
+    got
+}
+
+/// BLOCK 1 of the FIFO review: a pure read ordered behind a gated write of its object never takes an admission place
+/// ahead of that write. Else the write (which reads too, so it needs admission) must fit the read's reservation plus
+/// its own, and the read waits for the write: with room for one of them neither ever runs.
+#[test]
+fn a_read_ordered_behind_a_gated_write_takes_no_admission_place_ahead_of_it() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    let mut seed = req(1000, "large");
+    seed.op.ops = vec![OsdOp::write(0, vec![0x5a; 4 << 20])];
+    eng.on_op(&mut pg, seed);
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), [1000]);
+    *pg.read_admission.borrow_mut() = Some(ReadAdmission::default());
+    // the write's probes miss a page nothing names: gated, unnamed, no admission place yet
+    pg.cold.set(100);
+    let mut w = req(1, "large");
+    w.op.ops = vec![
+        OsdOp::read(0, 4 << 20),
+        OsdOp::write(0, vec![0xa5; 4 << 20]),
+    ];
+    eng.on_op(&mut pg, w);
+    assert!(
+        pg.read_admission
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .queue
+            .is_empty()
+    );
+    pg.cold.set(0);
+    // the read arrives behind it; the write's probe in the same pass asks for admission
+    let mut r = read(2, "large");
+    r.op.ops = vec![OsdOp::read(0, 4 << 20)];
+    eng.on_op(&mut pg, r);
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(
+        pg.read_admission.borrow().as_ref().unwrap().queue.len(),
+        1,
+        "only the write waits for admission"
+    );
+    // room for one 4 MiB request: the write runs, then the read
+    pg.read_admission.borrow_mut().as_mut().unwrap().cap = 1;
+    assert_eq!(admit_until(&mut pg, &mut eng, 2), [1, 2]);
+    assert!(!eng.has_parked());
+    assert!(pg.leases.borrow().open.is_empty());
+    assert!(
+        pg.read_admission
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .queue
+            .is_empty()
+    );
+}
+
+/// BLOCK 2 of the FIFO review: a connection closes while its reads wait for admission. Their leases are released
+/// with the connection; the release wakes each op (its old lease's admission token never comes again), the op probes,
+/// leases and queues again, and completes once admitted, it is not left waiting.
+#[test]
+fn admission_waiters_of_a_closed_connection_leave_the_gate_and_complete() {
+    let mut pg = TPg::new();
+    let mut eng = engine(&pg);
+    let mut seed = req(1000, "large");
+    seed.op.ops = vec![OsdOp::write(0, vec![0x5a; 4 << 20])];
+    eng.on_op(&mut pg, seed);
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), [1000]);
+    *pg.read_admission.borrow_mut() = Some(ReadAdmission::default());
+    for tid in 1..=3 {
+        let mut r = read(tid, "large");
+        r.op.ops = vec![OsdOp::read(0, 4 << 20)];
+        eng.on_op(&mut pg, r);
+    }
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(pg.leases.borrow().open.len(), 3);
+    eng.conn_closed(1, pg.now, released(&pg), |_| {});
+    assert!(pg.leases.borrow().open.is_empty());
+    let wake = {
+        let mut m = pg.read_admission.borrow_mut();
+        let a = m.as_mut().unwrap();
+        assert!(a.queue.is_empty());
+        a.take_released()
+    };
+    eng.retry_woken(&mut pg, &wake);
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(
+        pg.read_admission.borrow().as_ref().unwrap().queue.len(),
+        3,
+        "each op probed again and queued under a new lease"
+    );
+    pg.read_admission.borrow_mut().as_mut().unwrap().cap = 1;
+    assert_eq!(admit_until(&mut pg, &mut eng, 3), [1, 2, 3]);
+    assert!(!eng.has_parked());
+    assert!(pg.leases.borrow().open.is_empty());
+}
+
+/// Codex re-review of the FIFO fix: an op whose admission place outlives its cause (it queued, then its next probe
+/// stopped at a page miss) and that is then held by its object's order (a write of its object refused its state load
+/// and went back to the gate front ahead of it) releases its lease and place unconditionally. Kept, the write (which
+/// reads too) would queue behind that place, and with room for one request neither would ever run.
+#[test]
+fn an_order_held_op_whose_cause_moved_off_admission_still_leaves_its_place() {
+    let mut pg = TPg::new();
+    pg.obj_cap = 0;
+    let mut eng = engine(&pg);
+    let mut seed = req(1000, "large");
+    seed.op.ops = vec![OsdOp::write(0, vec![0x5a; 4 << 20])];
+    eng.on_op(&mut pg, seed);
+    assert_eq!(replied(&settle(&mut pg, &mut eng)), [1000]);
+    // two writes in flight; the first fails: the object's projected state is dropped while the second is in flight
+    pg.deferred = true;
+    eng.on_op(&mut pg, req(1001, "large"));
+    eng.on_op(&mut pg, req(1002, "large"));
+    eng.take_out(); // not `settle`: it would commit the writes
+    let d = std::mem::take(&mut pg.done);
+    assert_eq!(d.len(), 2);
+    eng.on_write_done(&mut pg, d[0].0, d[0].1, -5);
+    settle(&mut pg, &mut eng);
+    // the write waits for its object (state reload once nothing is in flight), outside the gate
+    let mut w = req(1, "large");
+    w.op.ops = vec![
+        OsdOp::read(0, 4 << 20),
+        OsdOp::write(0, vec![0xa5; 4 << 20]),
+    ];
+    eng.on_op(&mut pg, w);
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    // the read is gated with a lease and an admission place (no room yet)
+    *pg.read_admission.borrow_mut() = Some(ReadAdmission::default());
+    let mut r = read(2, "large");
+    r.op.ops = vec![OsdOp::read(0, 4 << 20)];
+    eng.on_op(&mut pg, r);
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    let queue = |pg: &TPg| pg.read_admission.borrow().as_ref().unwrap().queue.clone();
+    assert_eq!(queue(&pg).len(), 1, "the read holds an admission place");
+    let lease = queue(&pg)[0];
+    // its next probe stops at a page miss: the cause moves off admission, the place stays
+    pages(&pg, "large", &[7]);
+    eng.retry_woken(&mut pg, &WakeSet::ALL);
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(queue(&pg).len(), 1, "the place outlives the cause");
+    // the second write commits: the waiting write runs, its state load is refused, it goes back to the gate front
+    pg.cold_attr.set(1);
+    eng.on_write_done(&mut pg, d[1].0, d[1].1, 0);
+    settle(&mut pg, &mut eng);
+    assert_eq!(pg.cold_attr.get(), 0, "the write's state load was refused");
+    // the page arrives: the read is now held by the write ahead of it and leaves its place
+    arrive(&pg, &[7]);
+    eng.retry_woken(&mut pg, &ws(&[7]));
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert!(
+        !queue(&pg).contains(&lease),
+        "the order-held read left its admission place"
+    );
+    assert!(!pg.leases.borrow().open.contains(&lease), "with its lease");
+    // room for one 4 MiB request: the write runs, then the read
+    pg.deferred = false;
+    pg.read_admission.borrow_mut().as_mut().unwrap().cap = 1;
+    eng.retry_woken(&mut pg, &WakeSet::ALL);
+    let mut got = replied(&settle(&mut pg, &mut eng));
+    got.extend(admit_until(&mut pg, &mut eng, 2 - got.len()));
+    assert_eq!(got, [1, 2]);
+    assert!(!eng.has_parked());
+    assert!(pg.leases.borrow().open.is_empty());
+    assert!(queue(&pg).is_empty());
 }

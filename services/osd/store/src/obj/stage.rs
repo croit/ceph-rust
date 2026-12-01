@@ -10,13 +10,15 @@
 use super::dirty::{Dirty, INF};
 use super::keys::*;
 use super::onode::*;
-use super::shardio::{PfAdmit, PfState, RangeKey, RangeMemo, ScanMemo, ShardStore};
+use super::shardio::{
+    CollRec, CoreClock, PfAdmit, PfState, RangeKey, RangeMemo, ScanMemo, ShardStore,
+};
 use super::txn::{KvRunData, OTxn, TOp};
 use super::{KvList, ObjError, Result, SharedRead};
 use crate::BLK;
 use crate::codec::blk_seed;
 use crate::compress::{Alg, Codec, CompSpec, bound, sample_incompressible};
-use crate::dev::{BlockDev, Clock, IoBuf};
+use crate::dev::{BlockDev, IoBuf};
 use crate::error::StoreError;
 use crate::fx::FxMap;
 use crate::olsm::Memtable;
@@ -69,6 +71,34 @@ const LSM_LIST_PAGE_BYTES: usize = 1 << 20;
 const LSM_LIST_VISITS: usize = 4096;
 /// Largest read-ahead window of a listing (leaves; the tree clamps it to an eighth of its cache).
 const SCAN_RA_MAX: usize = 128;
+/// Entries per leaf an omap listing's read-ahead window assumes before its tree measured any (`Stage::list_ra_leaves`):
+/// low on purpose (an 8 KiB leaf of 64 B keys and 256 B values holds about 20), a window too wide costs a few reads, one
+/// too narrow a serial device round trip.
+const LIST_LEAF_ENTS: usize = 16;
+/// Largest listing encoding reserved up front (`list_enc_guess`); a larger page grows once (`Stage::omap_walk`).
+const LIST_ENC_MAX: usize = 1 << 20;
+
+/// Bytes to reserve for an omap listing's encoding before its walk: a typical page then fits without regrowth (each
+/// regrowth reallocates and copies what the page encoded so far). With values, the measured mean listing-leaf entry
+/// (`Tree::listing_leaf`: full key + raw value, a few bytes above the encoded key + value + two lengths) times the
+/// entries asked for, bounded by the byte budget plus one entry; key-only listings and an unmeasured tree keep the low
+/// guess of 32 B per entry, at most 64 KiB. Never above `LIST_ENC_MAX`.
+fn list_enc_guess(
+    leaf: Option<(usize, usize)>,
+    max: usize,
+    max_bytes: usize,
+    mode: OmapScanMode,
+) -> usize {
+    match leaf {
+        Some((ents, bytes)) if mode != OmapScanMode::Keys => {
+            let per = bytes.div_ceil(ents.max(1)).saturating_add(8);
+            max.saturating_mul(per)
+                .min(max_bytes.saturating_add(per))
+                .min(LIST_ENC_MAX)
+        }
+        _ => max.saturating_mul(32).min(64 << 10),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Slot {
@@ -100,24 +130,59 @@ impl Slot {
             Slot::Hdr => F_HEXT,
         }
     }
-    fn main_key(self, id: u64, k: &[u8]) -> Vec<u8> {
-        let mut out = crate::vpool::take(10 + k.len());
+    fn key_prefix_len(self) -> usize {
+        match self {
+            Slot::Omap => OMAP_PREFIX_LEN,
+            _ => 10,
+        }
+    }
+
+    fn main_key(self, id: OmapId, k: &[u8]) -> Vec<u8> {
+        let mut out = crate::vpool::take(self.key_prefix_len() + k.len());
         self.main_key_into(id, k, &mut out);
         out
     }
+
     /// [`Self::main_key`] into a reused buffer (cleared first).
-    fn main_key_into(self, id: u64, k: &[u8], out: &mut Vec<u8>) {
-        let (tag, sub) = match self {
-            Slot::Attr => (T_ATTR, S_ATTR),
-            Slot::Omap => (T_OMAP, S_OMAP),
-            Slot::Hdr => (T_HDR, S_HDR),
-        };
+    fn main_key_into(self, id: OmapId, k: &[u8], out: &mut Vec<u8>) {
         out.clear();
-        out.push(tag);
-        out.extend_from_slice(&id.to_be_bytes());
-        out.push(sub);
+        match self {
+            Slot::Attr | Slot::Hdr => {
+                let (tag, sub) = match self {
+                    Slot::Attr => (T_ATTR, S_ATTR),
+                    _ => (T_HDR, S_HDR),
+                };
+                out.push(tag);
+                out.extend_from_slice(&id.onode.to_be_bytes());
+                out.push(sub);
+            }
+            Slot::Omap => out.extend_from_slice(&omap_key_arr(id)),
+        }
         if self != Slot::Hdr {
             out.extend_from_slice(k);
+        }
+    }
+}
+
+/// Attrs the store keeps state for (dedup linking, denc::dedup names): every attr write path (SetAttrs, RmAttr,
+/// RmAttrs) calls `reserved_set` / `reserved_rm`, `dedup_gate` makes `FEAT_DEDUP` durable before a txn sets one. Plain
+/// attrs otherwise (read, pushed, listed like any other).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reserved {
+    /// [`LINK_ATTR`]: the object is a link (`F_LINK`; its removal queues the UNREF).
+    Link,
+    /// [`PEND_ATTR`]: a master's pending key list (its pending index record).
+    Pend,
+}
+
+impl Reserved {
+    const ALL: [Reserved; 2] = [Reserved::Link, Reserved::Pend];
+
+    pub(super) fn of(k: &[u8]) -> Option<Reserved> {
+        match k {
+            LINK_ATTR => Some(Reserved::Link),
+            PEND_ATTR => Some(Reserved::Pend),
+            _ => None,
         }
     }
 }
@@ -131,11 +196,11 @@ struct CollEnt {
 #[derive(Debug, Default)]
 pub struct OmapTake {
     /// `(object id, key, value)` in keyspace order.
-    pub entries: Vec<(u64, Bytes, Bytes)>,
+    pub entries: Vec<(OmapId, Bytes, Bytes)>,
     /// Run entry bytes of `entries`.
     pub bytes: usize,
     /// Per object the tree key span `[a, b)` the entries came from.
-    spans: Vec<(u64, Vec<u8>, Vec<u8>)>,
+    spans: Vec<(OmapId, Vec<u8>, Vec<u8>)>,
     /// Fragment records of fragmented values.
     frags: Vec<Vec<u8>>,
     /// Data blocks of values stored there (adr 0021 am. 46).
@@ -143,9 +208,13 @@ pub struct OmapTake {
 }
 
 struct Work<'a> {
+    omap: OmapId,
+    cache_id: Option<(u64, crate::obj::DataVersion)>,
     on: Onode,
     /// Compression counters of the onode as loaded (`comp`, `comp_orig`).
     orig_comp: (u64, u64),
+    /// `F_LINK` / `F_LINKP` of the onode as loaded (`CollInfo::link_objs`, `CollInfo::link_bytes`).
+    orig_link: u32,
     /// (collection, size, counted) as loaded; `None` = created in this txn.
     orig: Option<(u64, u64, bool)>,
     /// Collection the object currently lives in (its name key is found in `Stage::names` by id).
@@ -194,9 +263,27 @@ impl<'a> ObjTab<'a> {
     }
 }
 
+/// Cloning work of one staged txn (`ShardStats::shared_clones` / `shared_ranges`). Staging counts it on the txn, not on
+/// the shard: an attempt that is refused is discarded and staged again, and the txn is counted once, when the shard
+/// accepts it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Shared {
+    /// Clone ops that shared their extents (`Stage::share_extents`).
+    pub clones: u64,
+    /// Ranges cloned by reference (`Stage::share_range`).
+    pub ranges: u64,
+}
+
 pub(crate) struct Built<B> {
     pub txn: Txn<B>,
     pub needs_compression: bool,
+    pub shared: Shared,
+    /// Index puts notify background walkers only after this transaction becomes visible.
+    pub unrefs: u64,
+    pub pending: u64,
+    /// Collection records the txn's tree puts carry, installed in the shard's in-memory copy when the txn is submitted
+    /// (`None`: the collection is removed; adr 0756 step 13).
+    pub colls: Vec<(CollT, Option<CollInfo>)>,
 }
 
 struct Encoding {
@@ -208,18 +295,37 @@ struct Encoding {
     meta: CompMeta,
 }
 
+/// An ordered prefix of `oops`, materialised only when a transaction reads its omap.
+/// Keep the cursor with the memtable across preparation parking/resumption. Writes append
+/// to `oops`; even after a read, subsequent writes stay lazy until the next read.
+#[derive(Default)]
+struct OmapOverlay {
+    mem: Memtable,
+    applied: usize,
+}
+
+impl OmapOverlay {
+    fn materialise(&mut self, ops: &[OOp]) -> &Memtable {
+        for op in &ops[self.applied..] {
+            op.apply(&mut self.mem, 0);
+        }
+        self.applied = ops.len();
+        &self.mem
+    }
+}
+
 /// Lifetime-free preparation state once borrowed payloads have acquired their existing owners.
 pub(crate) type Saved<B> = Parts<'static, B>;
 pub(crate) struct Parts<'a, B> {
     map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     dels: Vec<(Vec<u8>, Vec<u8>)>,
-    sruns: Vec<(u64, RunBuilder)>,
+    sruns: Vec<(OmapId, RunBuilder)>,
     /// Omap LSM ops of the txn (store with `FEAT_OMAP_LSM`, adr 0610), in op order: emitted as `Op::Omap`.
     oops: Vec<OOp>,
     /// Selected point-range ops and their native equivalents, for exact final WAL-size fallback.
     point_ranges: Vec<(usize, OOp)>,
-    /// The same ops applied: the newest source of this txn's own omap reads (clone after writes of the txn).
-    omem: Memtable,
+    /// Lazy prefix of `oops`: the newest source of this txn's own omap reads.
+    omem: OmapOverlay,
     #[cfg(feature = "rocksdb")]
     rocks_omem: Option<crate::rocks_omap::mem::Memtable>,
     #[cfg(feature = "splinterdb")]
@@ -230,14 +336,16 @@ pub(crate) struct Parts<'a, B> {
     seq: u64,
     frees: Vec<(u64, u32)>,
     pub data: Vec<(u64, B)>,
-    data_crcs: Vec<Vec<u32>>,
+    data_crcs: Vec<crate::state::Crcs>,
     copies: Vec<CopyRun>,
     tails: Vec<u32>,
+    written: Vec<(u64, u64, u32, crate::obj::DataVersion)>,
     /// Pre-written pieces claimed so far (adr 0477).
     pub pre: Vec<PreClaim>,
     planning: bool,
     planned: Vec<Extent>,
     freeing: bool,
+    debt_oops: Vec<usize>,
     shrink: bool,
     grows: bool,
     comp: Option<CompSpec>,
@@ -254,6 +362,8 @@ pub(crate) struct Parts<'a, B> {
     encoding: Option<Encoding>,
     compression_at_start: bool,
     payloads: Vec<crc::Payload>,
+    /// Cloning work of this txn, counted on the shard only when it is accepted ([`Built::shared`]).
+    shared: Shared,
 }
 
 impl<B> Parts<'_, B> {
@@ -289,8 +399,11 @@ impl<B> Parts<'_, B> {
                     (
                         id,
                         Work {
+                            omap: w.omap,
+                            cache_id: w.cache_id,
                             on: w.on,
                             orig_comp: w.orig_comp,
+                            orig_link: w.orig_link,
                             orig: w.orig,
                             coll: w.coll,
                             counted: w.counted,
@@ -324,10 +437,12 @@ impl<B> Parts<'_, B> {
             data_crcs: self.data_crcs,
             copies: self.copies,
             tails: self.tails,
+            written: self.written,
             pre: self.pre,
             planning: self.planning,
             planned: self.planned,
             freeing: self.freeing,
+            debt_oops: self.debt_oops,
             shrink: self.shrink,
             grows: self.grows,
             comp: self.comp,
@@ -343,6 +458,7 @@ impl<B> Parts<'_, B> {
             encoding: self.encoding,
             compression_at_start: self.compression_at_start,
             payloads: self.payloads,
+            shared: self.shared,
         }
     }
 }
@@ -572,6 +688,16 @@ fn comp_read_crc(parts: &[Part], blk: u64, n: u64, out: &[MaybeUninit<u8>], got:
     hole(r, blk + n - pos)
 }
 
+/// Whether plain read pieces `ps` go out by reference ([`Stage::read_eff_shared`]): a single piece at any size (a cold
+/// 4K read costs one owner and one iovec entry either way, and the transport copy into its frame happens for a copied
+/// piece as well below `msgr2::ZC_MIN`), several pieces when they average [`SHARE_MIN_AVG`] - below it the shared owner
+/// and the iovec entry of every piece cost more than one copy of the read (adr 0043 am. 13).
+fn share_plain(ps: &[Part]) -> bool {
+    ps.iter().all(|p| p.comp.is_none())
+        && (ps.len() == 1
+            || ps.iter().map(|p| p.n as usize).sum::<usize>() * BLK >= SHARE_MIN_AVG * ps.len())
+}
+
 /// One extent run found by a lookup: logical start block + location of its encoded value in `ext_raw`.
 #[derive(Clone, Copy, Debug)]
 struct ExtIdx {
@@ -580,7 +706,7 @@ struct ExtIdx {
     len: u32,
 }
 
-pub(crate) struct Stage<'s, 'a, D: BlockDev, C: Clock> {
+pub(crate) struct Stage<'s, 'a, D: BlockDev, C: CoreClock> {
     pub cpu_yield: bool,
     pub s: &'s mut ShardStore<D>,
     pub clk: &'s mut C,
@@ -588,7 +714,7 @@ pub(crate) struct Stage<'s, 'a, D: BlockDev, C: Clock> {
     dels: Vec<(Vec<u8>, Vec<u8>)>,
     /// Omap batches staged as runs (adr 0476), in txn order: (object, entries). Emitted as `RunPut`
     /// after the record's tree ops; a later op of the txn on one of their keys demotes it to a tree op first.
-    sruns: Vec<(u64, RunBuilder)>,
+    sruns: Vec<(OmapId, RunBuilder)>,
     /// Omap LSM ops of the txn (store with `FEAT_OMAP_LSM`, adr 0610), in op order: emitted as `Op::Omap`.
     oops: Vec<OOp>,
     /// Selected point-range ops and their native equivalents, for exact final WAL-size fallback.
@@ -596,8 +722,8 @@ pub(crate) struct Stage<'s, 'a, D: BlockDev, C: Clock> {
     /// Index in the transaction of the operation being applied: the identity of a point range removal's enumeration
     /// ([`RangeKey::seq`]), the same on every retry whatever earlier operations select.
     op_index: u32,
-    /// The same ops applied: the newest source of this txn's own omap reads (clone after writes of the txn).
-    omem: Memtable,
+    /// Lazy prefix of `oops`: the newest source of this txn's own omap reads.
+    omem: OmapOverlay,
     #[cfg(feature = "rocksdb")]
     rocks_omem: Option<crate::rocks_omap::mem::Memtable>,
     #[cfg(feature = "splinterdb")]
@@ -608,17 +734,19 @@ pub(crate) struct Stage<'s, 'a, D: BlockDev, C: Clock> {
     seq: u64,
     frees: Vec<(u64, u32)>,
     data: Vec<(u64, D::Buf)>,
-    data_crcs: Vec<Vec<u32>>,
+    data_crcs: Vec<crate::state::Crcs>,
     /// `Txn::copies` so far: runs the DMA budget refused a staging copy for (adr 0175 am. 4).
     copies: Vec<CopyRun>,
     /// `Txn::tails` so far.
     tails: Vec<u32>,
+    written: Vec<(u64, u64, u32, crate::obj::DataVersion)>,
     /// Pre-written pieces this txn claimed instead of allocating and writing (adr 0477): released if it is discarded.
     pre: Vec<PreClaim>,
     planning: bool,
     planned: Vec<Extent>,
     /// System class (`OTxn::sys` or meta-collection only): data and meta reserve floor = half the user reserve.
     freeing: bool,
+    debt_oops: Vec<usize>,
     /// Op-triggered shrink (remove, truncate, zero, rmcoll): with `!grows` the txn may use ALL reserves (adr 0021 am. 21).
     shrink: bool,
     /// The txn can add state: an op outside the remove-only set (write, clone, attrs, omap set, touch, mkcoll, rename,
@@ -634,6 +762,8 @@ pub(crate) struct Stage<'s, 'a, D: BlockDev, C: Clock> {
     /// entirely from verified committed blocks (no overlay, no hole): lets the transport skip its own pass.
     pub read_crc: Option<u32>,
     discovered: bool,
+    /// The txn queues UNREF records for the links it removes ([`OTxn::unref`], doc/spec/dedup-linking.md 8).
+    unref: bool,
     /// Values staged for data blocks (adr 0021 am. 46): `(main key, onode id, slot, bytes)`; the overlay holds `[V_PEND][index]`
     /// until `flush_ext_vals` (finish) allocates and stages the blocks of those still referenced.
     pending_ext: Vec<(Vec<u8>, u64, Slot, Vec<u8>)>,
@@ -650,9 +780,39 @@ pub(crate) struct Stage<'s, 'a, D: BlockDev, C: Clock> {
     /// Payload buffers of the txn (`OTxn::payloads`): device writes by reference + receive-pass block crcs (adr 0061
     /// am. 4).
     payloads: Vec<crc::Payload>,
+    /// Cloning work of this txn, counted on the shard only when it is accepted ([`Built::shared`]).
+    shared: Shared,
 }
 
 /// Value of a `V_CINL` record when its dictionary is in the table (`None` = unknown dictionary or corrupt: slow path).
+/// The prefetch windows of a value scan: `(from, to, frags)` ranges of `kv` (stored records) in order, covering it,
+/// each holding at most `win` fragment entries (at least one record), `frags` = it holds fragmented values. A window of
+/// `win` fragments spans at most `win + 1` tree leaves, so a scan over a value range larger than its cache share loads
+/// it in bounded rounds instead of asking for every leaf at once (pages of one round evicting those of the next, a
+/// rewalk of the whole range per completed read).
+fn frag_windows(kv: &[(Vec<u8>, Vec<u8>)], win: usize) -> Vec<(usize, usize, bool)> {
+    let frags = |raw: &[u8]| match raw.first() {
+        Some(&V_FRAG) if raw.len() == 9 => denc::le::rd_u32(raw, 5) as usize,
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < kv.len() {
+        let (mut j, mut n) = (i, 0usize);
+        while j < kv.len() {
+            let f = frags(&kv[j].1);
+            if j > i && n + f > win {
+                break;
+            }
+            n += f;
+            j += 1;
+        }
+        out.push((i, j, n > 0));
+        i = j;
+    }
+    out
+}
+
 fn vc_fast(raw: &[u8], tab: &crate::state::DictTab) -> Option<Vec<u8>> {
     vcomp_unpack(raw, vc_dict(raw, tab)?)
 }
@@ -735,7 +895,7 @@ enum OmapScanMode {
 
 type Kv = Vec<(Vec<u8>, Vec<u8>)>;
 
-impl<D: BlockDev, C: Clock> Drop for Stage<'_, '_, D, C> {
+impl<D: BlockDev, C: CoreClock> Drop for Stage<'_, '_, D, C> {
     fn drop(&mut self) {
         if let Some(enc) = self.encoding.take() {
             self.s.cbuf = enc.bytes;
@@ -753,7 +913,7 @@ impl<D: BlockDev, C: Clock> Drop for Stage<'_, '_, D, C> {
     }
 }
 
-impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
+impl<'s, 'a, D: BlockDev, C: CoreClock> Stage<'s, 'a, D, C> {
     pub fn new(s: &'s mut ShardStore<D>, clk: &'s mut C) -> Self {
         let t = &s.sh.state().tree;
         let (max_key, soft_entry) = (t.max_key(), t.soft_entry());
@@ -761,6 +921,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         let compression_at_start = s.compression;
         let mut sc = std::mem::take(&mut s.scratch);
         sc.ids.clear();
+        // the data containers of the last committed txn (empty): this staging allocates none of them again
+        let runs = s.sh.txn_runs();
         #[cfg(feature = "rocksdb")]
         let rocks_omem =
             s.sh.rocks_selected()
@@ -779,7 +941,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             oops: Vec::new(),
             point_ranges: Vec::new(),
             op_index: 0,
-            omem: Memtable::new(),
+            omem: OmapOverlay::default(),
             #[cfg(feature = "rocksdb")]
             rocks_omem,
             #[cfg(feature = "splinterdb")]
@@ -788,15 +950,17 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             objs: ObjTab(Vec::new()),
             base_id,
             seq: 0,
-            frees: Vec::new(),
-            data: Vec::new(),
-            data_crcs: Vec::new(),
-            copies: Vec::new(),
-            tails: Vec::new(),
-            pre: Vec::new(),
+            frees: runs.frees,
+            data: runs.data,
+            data_crcs: runs.data_crcs,
+            copies: runs.copies,
+            tails: runs.tails,
+            written: Vec::new(),
+            pre: runs.pre,
             planning: false,
             planned: Vec::new(),
             freeing: false,
+            debt_oops: Vec::new(),
             shrink: false,
             grows: false,
             comp: None,
@@ -804,6 +968,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             soft_entry,
             read_crc: None,
             discovered: false,
+            unref: false,
             pending_ext: Vec::new(),
             pending_dicts: 0,
             material_obj: 0,
@@ -814,6 +979,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             encoding: None,
             compression_at_start,
             payloads: Vec::new(),
+            shared: Shared::default(),
         }
     }
 
@@ -842,10 +1008,12 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             data_crcs: p.data_crcs,
             copies: p.copies,
             tails: p.tails,
+            written: p.written,
             pre: p.pre,
             planning: p.planning,
             planned: p.planned,
             freeing: p.freeing,
+            debt_oops: p.debt_oops,
             shrink: p.shrink,
             grows: p.grows,
             comp: p.comp,
@@ -853,6 +1021,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             soft_entry: p.soft_entry,
             read_crc: p.read_crc,
             discovered: p.discovered,
+            unref: false,
             pending_ext: Vec::new(),
             pending_dicts: 0,
             material_obj: p.material_obj,
@@ -863,6 +1032,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             encoding: p.encoding,
             compression_at_start: p.compression_at_start,
             payloads: p.payloads,
+            shared: p.shared,
         }
     }
 
@@ -891,10 +1061,12 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             data_crcs: std::mem::take(&mut self.data_crcs),
             copies: std::mem::take(&mut self.copies),
             tails: std::mem::take(&mut self.tails),
+            written: std::mem::take(&mut self.written),
             pre: std::mem::take(&mut self.pre),
             planning: self.planning,
             planned: std::mem::take(&mut self.planned),
             freeing: self.freeing,
+            debt_oops: std::mem::take(&mut self.debt_oops),
             shrink: self.shrink,
             grows: self.grows,
             comp: self.comp,
@@ -910,6 +1082,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             encoding: self.encoding.take(),
             compression_at_start: self.compression_at_start,
             payloads: std::mem::take(&mut self.payloads),
+            shared: self.shared,
         }
     }
 
@@ -1019,7 +1192,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     }
 
     /// [`Stage::demote`] for every staged run key of `id` in `[a, b)`.
-    fn demote_range(&mut self, id: u64, a: &[u8], b: &[u8]) -> Result<()> {
+    fn demote_range(&mut self, id: OmapId, a: &[u8], b: &[u8]) -> Result<()> {
         if self.sruns.is_empty() {
             return Ok(());
         }
@@ -1042,7 +1215,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     }
 
     /// The staged runs of `id` leave (its omap is cleared or the object removed by this txn).
-    fn drop_sruns(&mut self, id: u64) {
+    fn drop_sruns(&mut self, id: OmapId) {
         self.sruns.retain(|(rid, _)| *rid != id);
     }
 
@@ -1054,8 +1227,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         }
         let ext_min = self.s.val_ext_min;
         for (k, v) in run.view().iter() {
-            let mkl = 10 + k.len();
-            if 15 + k.len() > self.max_key
+            let mkl = OMAP_PREFIX_LEN + k.len();
+            if mkl > self.max_key
                 || v.len() > self.inline_room(mkl)
                 || (ext_min > 0 && v.len() >= ext_min)
             {
@@ -1064,17 +1237,25 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         }
         // WAL op bytes of the run: header, per entry its header and the tree key prefix + value tag
         let v = run.view();
-        let bytes = crate::runs::RUN_OP_HDR + v.entries().len() + v.len() * (6 + 10 + 1);
-        self.run_admit(id, bytes)
+        let bytes =
+            crate::runs::RUN_OP_HDR + v.entries().len() + v.len() * (6 + OMAP_PREFIX_LEN + 1);
+        self.run_admit(self.omap_id(id), bytes)
     }
 
     /// A batch of `n` entries of `id` may become a run (adr 0476): store feature, at least `run_min` entries, a pool
     /// object (not pgmeta, temp or an EC stash generation) with no value outside its record (fragments, data blocks: a
     /// blind write could not release them), and no run of `id` staged by this txn yet: one new run per object and record
     /// (its order lsn is the record's); a further batch of the txn takes the tree path (it demotes the staged run's keys
-    /// it takes).
+    /// it takes). An object with pile entries (adr 0815) takes a run of any size: its tree path would wait for its filing.
+    /// On a pile store the smallest run is `pile_run_min` (am. 13, default 1): small writes stay blind, the pile files
+    /// them into the tree later in key order.
     fn run_eligible(&mut self, id: u64, n: usize) -> bool {
-        if !self.s.omap_runs || n < self.s.run_min || self.sruns.iter().any(|(rid, _)| *rid == id) {
+        let min = self.s.sh.pile_run_min().unwrap_or(self.s.run_min);
+        if !self.s.omap_runs
+            || n == 0
+            || n < min && !self.s.sh.pile_live(self.omap_id(id))
+            || self.sruns.iter().any(|(rid, _)| rid.onode == id)
+        {
             return false;
         }
         let w = self.w(id);
@@ -1086,7 +1267,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     /// object at `run_max` runs waits for its compaction; blocking callers, a size pre-flight ([`Stage::plan`]: it sizes
     /// the tree path, the larger record, and never waits for merges) and a store whose merges cannot proceed take the
     /// tree path (`Ok(false)`).
-    fn run_admit(&mut self, id: u64, bytes: usize) -> Result<bool> {
+    fn run_admit(&mut self, id: OmapId, bytes: usize) -> Result<bool> {
         // a run's entries are addressed by u32 offsets (`runs::RUN_BYTES_MAX`): a larger batch takes the tree path
         if !crate::runs::run_fits(bytes - crate::runs::RUN_OP_HDR) {
             return Ok(false);
@@ -1125,22 +1306,23 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         if !self.run_eligible(id, n) {
             return Ok(false);
         }
-        let mut bytes = crate::runs::RUN_OP_HDR + n * (6 + 10);
+        let mut bytes = crate::runs::RUN_OP_HDR + n * (6 + OMAP_PREFIX_LEN);
         for j in 0..n {
             let k = keys[order.map_or(j, |o| o[j])].as_ref();
-            if 15 + k.len() > self.max_key {
+            if OMAP_PREFIX_LEN + k.len() > self.max_key {
                 return Ok(false);
             }
             bytes += k.len();
         }
-        self.run_admit(id, bytes)
+        self.run_admit(self.omap_id(id), bytes)
     }
 
     /// Stage a removal batch of `id` as one run of removal entries ([`Stage::rm_run_ok`]): blind, no tree access. It is
     /// newer than this txn's earlier ops on the keys (the record logs runs after its tree ops); a later op of the txn on
     /// one of the keys demotes it to a tree removal first ([`Stage::demote`]).
     fn stage_rm_run<K: AsRef<[u8]>>(&mut self, id: u64, keys: &[K], order: Option<&[usize]>) {
-        let pfx = omap_key(id, b"");
+        let id = self.omap_id(id);
+        let pfx = omap_key_arr(id);
         let n = order.map_or(keys.len(), <[usize]>::len);
         let kb: usize = keys.iter().map(|k| k.as_ref().len()).sum();
         let mut b = RunBuilder::with_capacity(n, kb + n * pfx.len());
@@ -1154,7 +1336,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     /// Stage the batch as one run of `id`: blind (no tree access), one copy into the run buffer.
     fn stage_run(&mut self, id: u64, run: &KvRunData<'_>) {
-        let pfx = omap_key(id, b"");
+        let id = self.omap_id(id);
+        let pfx = omap_key_arr(id);
         let v = run.view();
         let mut b =
             RunBuilder::with_capacity(v.len(), v.entries().len() + v.len() * (pfx.len() + 1));
@@ -1168,8 +1351,28 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     /// Ascending merged scan of the tree and the overlay, at most `max` entries.
     /// Dedup records in `[a, b)` (keys and values, at most `max`; adr 0593-dedup-deep-scrub-reformat).
     pub fn dedup_scan(&mut self, a: &[u8], b: &[u8], max: usize) -> Result<Kv> {
-        debug_assert!(a.first() == Some(&super::dedup::T_DEDUP));
+        debug_assert!(matches!(
+            a.first(),
+            Some(
+                &super::dedup::T_DEDUP
+                    | &super::dedup::T_RECORD_PTR
+                    | &super::dedup::T_UNREF
+                    | &super::dedup::T_PEND
+            )
+        ));
         self.kscan_as(a, b, max, true)
+    }
+
+    /// Point lookup of an object's dedup record through its back-pointer.
+    pub fn dedup_get_by_object(
+        &mut self,
+        pool: i64,
+        id: u64,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(key) = self.kget(&super::dedup::pointer_key(pool, id))? else {
+            return Ok(None);
+        };
+        Ok(self.kget(&key)?.map(|value| (key, value)))
     }
 
     fn kscan(&mut self, a: &[u8], b: &[u8], max: usize) -> Result<Kv> {
@@ -1244,14 +1447,14 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     // ------------------------------------------------------------------ collections / names
 
+    /// The staging copy of `cid`'s record, taken from the shard's in-memory record ([`CollRec`]) at the txn's first op:
+    /// no tree read, so staging never waits for the collection page (adr 0756 step 13). A record that does not decode
+    /// fails the txn as the on-demand read did.
     fn coll_ent(&mut self, cid: &CollT) -> Result<&mut CollEnt> {
         if !self.sc.colls.contains_key(cid) {
-            let mut kb = [0u8; 15];
-            let kn = coll_key_buf(cid, &mut kb);
-            let info = self.kget_with(&kb[..kn], |v| v.map(CollInfo::decode))?;
-            let info = match info {
-                Some(Some(i)) => Some(i),
-                Some(None) => return Err(ObjError::Eio("bad collection record".into())),
+            let info = match self.s.coll_rec(cid) {
+                Some(CollRec::Info(i)) => Some(i.clone()),
+                Some(CollRec::Bad) => return Err(ObjError::Eio("bad collection record".into())),
                 None => None,
             };
             if let Some(i) = &info {
@@ -1274,7 +1477,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             .ok_or(ObjError::NoColl)
     }
 
-    fn load_work(&mut self, id: u64, coll: u64, oid: &Ghobject) -> Result<()> {
+    fn load_work(&mut self, id: u64, coll: u64, cid: &CollT, oid: &Ghobject) -> Result<()> {
         if self.objs.contains_key(&id) {
             return Ok(());
         }
@@ -1286,7 +1489,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         self.objs.insert(
             id,
             Work {
+                omap: OmapId::new(cid, oid, id),
+                cache_id: None,
                 orig_comp: (on.comp, on.comp_orig),
+                orig_link: on.flags & (F_LINK | F_LINKP),
                 orig: Some((coll, on.size, c)),
                 on,
                 coll,
@@ -1387,7 +1593,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             }
             r => r,
         };
-        fold(self.load_work(id, cn, oid))?;
+        fold(self.load_work(id, cn, cid, oid))?;
         // both attributes an op's state load reads (`_` = object_info, `snapset`): an unprobed one misses in the run
         fold(self.get_val(id, Slot::Attr, b"_").map(drop))?;
         fold(self.get_val(id, Slot::Attr, b"snapset").map(drop))?;
@@ -1400,7 +1606,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         }
         if len > 0 {
             let a = off / BLK as u64;
-            let b = (off + len).div_ceil(BLK as u64);
+            let b = off.saturating_add(len).div_ceil(BLK as u64);
             fold(self.extents_set(id, a, b.min(MAX_BLOCKS)))?;
         }
         if blocked {
@@ -1433,7 +1639,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             }
             r => r,
         };
-        fold(self.load_work(id, cn, oid))?;
+        fold(self.load_work(id, cn, cid, oid))?;
         fold(self.get_val(id, Slot::Attr, b"_").map(drop))?;
         fold(self.extents_set(id, 0, INF))?;
         // shared extents (am. 32): the remove reads and rewrites their refcount records
@@ -1454,8 +1660,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         // flags known once the onode is in (else the next pass probes the optional ranges)
         let flags = self.objs.get(&id).map_or(0, |w| w.on.flags);
         let mut ranges = vec![id_range(T_EXT, id), id_range(T_ATTR, id)];
+        if flags & F_OMAP != 0 && !self.s.omap_lsm {
+            ranges.push(omap_range(OmapId::new(cid, oid, id)));
+        }
         for (f, t) in [
-            (F_OMAP, T_OMAP),
             (F_OFRAG | F_AFRAG | F_HFRAG, T_FRAG),
             (F_HDR, T_HDR),
             (F_INLINE, T_INL),
@@ -1485,6 +1693,18 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     /// Onode id of an existing object (`None` if absent).
     pub fn lookup(&mut self, cid: &CollT, oid: &Ghobject) -> Result<Option<u64>> {
+        self.lookup_as(cid, oid, false)
+    }
+
+    /// [`Self::lookup`] for an omap listing pass (adr 0818): the name record is read as always, but a non-blocking pass
+    /// whose request already keeps a B-tree listing memo of that onode does not load and decode the onode again. Any
+    /// mutation of the object drops the memo (`memo_drop`), and the listing reads only the onode's omap keys. Such a
+    /// lookup is not remembered in the stage: a later lookup of the object in it loads the onode.
+    pub fn lookup_listed(&mut self, cid: &CollT, oid: &Ghobject) -> Result<Option<u64>> {
+        self.lookup_as(cid, oid, true)
+    }
+
+    fn lookup_as(&mut self, cid: &CollT, oid: &Ghobject, listed: bool) -> Result<Option<u64>> {
         let cn = self.coll_id(cid)?;
         let nk = self.name_key_for(cn, oid)?;
         if let Some(r) = self.sc.names.get(nk.as_slice()) {
@@ -1502,10 +1722,25 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             })?
             .transpose()?;
         if let Some(id) = r {
-            self.load_work(id, cn, oid)?;
+            if listed && self.listing_memo(id) {
+                self.s.stats.scan_quick_resumes += 1;
+                crate::vpool::give(nk);
+                return Ok(r);
+            }
+            self.load_work(id, cn, cid, oid)?;
         }
         self.sc.names.insert(nk, r);
         Ok(r)
+    }
+
+    /// This non-blocking pass's request keeps a B-tree listing memo of onode `id` (the omap LSM listing keeps its own
+    /// state in the memo and is not included).
+    fn listing_memo(&self, id: u64) -> bool {
+        !self.s.omap_lsm
+            && self
+                .s
+                .memo_session()
+                .is_some_and(|ss| self.s.memos.iter().any(|m| m.session == ss && m.id == id))
     }
 
     fn create(&mut self, cid: &CollT, oid: &Ghobject) -> Result<u64> {
@@ -1518,8 +1753,11 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         self.objs.insert(
             id,
             Work {
+                omap: OmapId::new(cid, oid, id),
+                cache_id: None,
                 on: Onode::default(),
                 orig_comp: (0, 0),
+                orig_link: 0,
                 orig: None,
                 coll: cn,
                 counted: counted(oid),
@@ -1544,10 +1782,32 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         self.objs.get_mut(&id).expect("onode loaded")
     }
 
+    fn omap_id(&self, id: u64) -> OmapId {
+        self.objs.get(&id).expect("onode loaded").omap
+    }
+
+    fn slot_id(&self, id: u64, slot: Slot) -> OmapId {
+        match slot {
+            Slot::Omap => self.omap_id(id),
+            _ => OmapId {
+                onode: id,
+                ..OmapId::default()
+            },
+        }
+    }
+
     fn set_flag(&mut self, id: u64, f: u32) {
         let w = self.w(id);
         if w.on.flags & f != f {
             w.on.flags |= f;
+            w.dirty_on = true;
+        }
+    }
+
+    fn clear_flag(&mut self, id: u64, f: u32) {
+        let w = self.w(id);
+        if w.on.flags & f != 0 {
+            w.on.flags &= !f;
             w.dirty_on = true;
         }
     }
@@ -1567,6 +1827,17 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             dv: self.w(id).on.dv,
             tracking,
         })
+    }
+
+    /// Does the object carry the link attr (`F_LINK`)?
+    pub fn is_linked(&mut self, id: u64) -> bool {
+        self.w(id).on.flags & F_LINK != 0
+    }
+
+    /// Does the object's data live inline in the tree (`F_INLINE`, adr 0021 am. 14) instead of device blocks?
+    #[cfg(feature = "lab-object-blocks")]
+    pub(crate) fn is_inline(&mut self, id: u64) -> bool {
+        self.w(id).on.flags & F_INLINE != 0
     }
 
     fn set_size(&mut self, id: u64, size: u64) -> Result<()> {
@@ -1658,7 +1929,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         Ok(st)
     }
 
-    fn extents_in(&mut self, id: u64, a: u64, b: u64) -> Result<Vec<(u64, Ext)>> {
+    /// Extents of `id` overlapping blocks `[a, b)`, ascending, owned (the lab `object_blocks` listing).
+    pub(crate) fn extents_in(&mut self, id: u64, a: u64, b: u64) -> Result<Vec<(u64, Ext)>> {
         self.extents_set(id, a, b)?;
         let mut out = Vec::with_capacity(self.sc.exts.len());
         for e in &self.sc.exts {
@@ -1878,6 +2150,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             return Ok(());
         };
         let mut blocked = false;
+        let id = self.omap_id(id);
         if self.s.omap_lsm {
             // the run blocks of the keys: their reads go out together, the op parks once
             for k in keys {
@@ -1990,7 +2263,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         // falls back to a blocking read because younger ops hold the table (adr 0043 am. 2)
         if let Some(&(key, _)) = missing.first() {
             let blocks = missing.iter().map(|&(_, c)| c as u64).sum();
-            match self.s.pf_admit(key, blocks, missing.len()) {
+            match self.s.pf_admit(blocks, missing.len()) {
                 PfAdmit::Yes => {
                     for &(pba, c) in &missing {
                         if self.s.pf_submit(pba, c, key) {
@@ -2272,7 +2545,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         let id_for_msg = parts.first().map_or(0, |p| p.lblk);
         // scrub / fsck (`bad` set) always verify the media
         let cached = bad.is_none() && !self.s.media;
-        let mut got: Vec<u32> = Vec::new();
+        let mut got = crate::state::Crcs::new();
         if let CompDst::Flat(out) = dst {
             let mut pos = blk;
             for p in parts {
@@ -2377,8 +2650,13 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     };
                     // SAFETY: the successful run read initialized every physical byte.
                     unsafe { phys.set_len(phys_len) };
-                    let d =
-                        decode_chunk(&mut self.s.codec, &mut self.s.stats, m, &phys, g == p.crcs);
+                    let d = decode_chunk(
+                        &mut self.s.codec,
+                        &mut self.s.stats,
+                        m,
+                        &phys,
+                        g[..] == p.crcs[..],
+                    );
                     self.s.pbuf = phys;
                     d
                 };
@@ -2553,7 +2831,12 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         if (a <= s && s + span <= b) || self.w(id).runs.cover(s).is_some() {
             return Ok(()); // replaced whole, or an earlier op of this txn already pulled the chunk's windows in
         }
-        self.pull_chunk_rest(id, s - m.skip as u64, m, (pba, len, shared), a, b)
+        // the trailer's skip is validated inside the value only: a record whose window starts before its own label is
+        // outside the range, never a wrapped chunk start below block zero
+        let Some(cs) = s.checked_sub(u64::from(m.skip)) else {
+            return Ok(());
+        };
+        self.pull_chunk_rest(id, cs, m, (pba, len, shared), a, b)
     }
 
     /// Space rule of chunk windows (adr 0059 am. 4; BlueStore's compressed-blob garbage collection, own words): when
@@ -2727,7 +3010,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         }
         let mut b = self.eff_read(id, blk, 1)?;
         b[lo..hi].fill(0);
-        if b.iter().all(|&byte| byte == 0) {
+        // `eff_read` hands planning zeros for every block, so a plan always stages the extent its apply may write
+        if !self.planning && b.iter().all(|&byte| byte == 0) {
             // Reclaim an emptied boundary block too; a clone keeps its original
             // through the same reference accounting as an aligned hole.
             self.w(id).runs.hole(blk, 1);
@@ -2752,17 +3036,22 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         let (hb, tb) = (off / bs, end / bs);
         self.pull_in(id, hb, end.div_ceil(bs))?;
         let (ho, te) = ((off % bs) as usize, (end % bs) as usize);
+        // a range that reaches the object's end frees its partial last block whole: nothing visible is left in it (the
+        // source side of a dedup link zeroes the whole object and must keep no data block)
+        let tail_free = te != 0 && end >= self.obj_size(id);
         if hb == tb {
-            self.zero_partial(id, hb, ho, te)?;
+            if !(tail_free && ho == 0) {
+                self.zero_partial(id, hb, ho, te)?;
+            }
         } else {
             if ho != 0 {
                 self.zero_partial(id, hb, ho, BLK)?;
             }
-            if te != 0 {
+            if te != 0 && !tail_free {
                 self.zero_partial(id, tb, 0, te)?;
             }
         }
-        let (fs, fe) = (off.div_ceil(bs), tb);
+        let (fs, fe) = (off.div_ceil(bs), if tail_free { tb + 1 } else { tb });
         if fs < fe {
             self.w(id).runs.hole(fs, fe - fs);
         }
@@ -2795,7 +3084,11 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     fn key_ok(&self, slot: Slot, k: &[u8]) -> Result<()> {
         // lengths of `main_key` (tag + id + sub [+ key]) and of the fragment key (+ type, key, u32 index)
-        let main = if slot == Slot::Hdr { 10 } else { 10 + k.len() };
+        let main = match slot {
+            Slot::Hdr => slot.key_prefix_len(),
+            Slot::Omap if self.s.omap_lsm => k.len(),
+            _ => slot.key_prefix_len() + k.len(),
+        };
         if main > self.max_key || 15 + k.len() > self.max_key {
             return Err(ObjError::NameTooLong);
         }
@@ -2806,7 +3099,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     /// data blocks of a `V_EXT` value (adr 0021 am. 46; a `V_PEND` value of this txn owns nothing yet). Callers check the
     /// slot's frag / ext flag first.
     fn drop_frags(&mut self, id: u64, slot: Slot, k: &[u8]) -> Result<()> {
-        let mk = slot.main_key(id, k);
+        let mk = slot.main_key(self.slot_id(id, slot), k);
         let r = self.kget(&mk);
         crate::vpool::give(mk);
         let Some(v) = r? else {
@@ -2851,7 +3144,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     fn put_val(&mut self, id: u64, slot: Slot, k: &[u8], val: &[u8]) -> Result<()> {
         self.key_ok(slot, k)?;
-        let mk = slot.main_key(id, k);
+        let mk = slot.main_key(self.slot_id(id, slot), k);
         if slot == Slot::Omap {
             self.demote(&mk)?;
         }
@@ -2947,7 +3240,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         if let Some(d) = tab.slots[cls].get() {
             return Ok(Some(d.clone()));
         }
-        if self.s.vc_absent >> cls & 1 == 0 {
+        if self.s.vc_absent >> cls & 1 == 0 && !self.stages_dict(cls) {
             if let Some(t) = self.kget(&dict_key(cls))? {
                 let d = tab.slots[cls].get_or_init(|| Arc::new(ZDict::new(t)));
                 return Ok(Some(d.clone()));
@@ -2961,7 +3254,6 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         if self.pending_dicts >> cls & 1 == 0 {
             self.kput(dict_key(cls).to_vec(), d.bytes().to_vec());
             self.pending_dicts |= 1 << cls;
-            self.s.stats.dict_installs += 1;
         }
         Ok(Some(d))
     }
@@ -2986,6 +3278,12 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         self.s.vc_samples[cls] = Vec::new();
     }
 
+    /// This stage holds the `Z` put of class `c` (staged by `dict_for` now or before a `resume`): not applied yet, so the
+    /// shard's dictionary table must not take it.
+    fn stages_dict(&self, c: usize) -> bool {
+        self.pending_dicts >> c & 1 != 0 || self.map.contains_key(&dict_key(c)[..])
+    }
+
     /// The dictionary a `V_CINL` record was coded with (tree lookup when the table lacks it).
     fn dict_of(&mut self, raw: &[u8]) -> Result<Arc<ZDict>> {
         let c = vcomp_dict(raw)
@@ -2998,9 +3296,21 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         if let Some(d) = tab.slots[c].get() {
             return Ok(d.clone());
         }
+        // a value this txn compressed with the dictionary it stages: that `Z` put is not applied yet (the stage may still be
+        // abandoned and retried), so the shard table must not take it; a later txn would compress with a cached dictionary
+        // whose record never reaches the tree ("dictionary missing" after a remount)
+        let staged = self.stages_dict(c);
+        if staged && let Some(d) = self.s.vc_trained[c].clone() {
+            return Ok(d);
+        }
         let t = self
             .kget(&dict_key(c))?
             .ok_or_else(|| ObjError::Eio(format!("compressed value: dictionary {c} missing")))?;
+        if staged {
+            // a staged `Z` put comes from `vc_trained`, which is set once per shard and never cleared
+            debug_assert!(false, "dictionary {c} staged without a trained one");
+            return Ok(Arc::new(ZDict::new(t)));
+        }
         Ok(tab.slots[c].get_or_init(|| Arc::new(ZDict::new(t))).clone())
     }
 
@@ -3034,7 +3344,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     /// Remove key `k` of `slot` (its fragments or data blocks go with it).
     fn rm_val(&mut self, id: u64, slot: Slot, k: &[u8]) -> Result<()> {
-        let mk = slot.main_key(id, k);
+        let mk = slot.main_key(self.slot_id(id, slot), k);
         if slot == Slot::Omap {
             self.demote(&mk)?;
         }
@@ -3051,7 +3361,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         let mut from = a;
         loop {
             let kv = self.kscan(&from, &b, 2048)?;
-            out.extend(kv.iter().map(|(k, _)| k[10..].to_vec()));
+            out.extend(kv.iter().map(|(k, _)| k[OMAP_PREFIX_LEN..].to_vec()));
             match kv.last() {
                 Some((k, _)) if kv.len() == 2048 => {
                     from = k.clone();
@@ -3092,8 +3402,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             self.stage_rm_run(id, keys, order.as_deref());
             return Ok(());
         }
-        let (a, b) = id_range(T_OMAP, id);
-        let clean = !self.sruns.iter().any(|(rid, _)| *rid == id) && self.overlay_clear(&a, &b);
+        let omap = self.omap_id(id);
+        let (a, b) = omap_range(omap);
+        let clean =
+            !self.sruns.iter().any(|(rid, _)| rid.onode == id) && self.overlay_clear(&a, &b);
         let (mut bk, mut mk) = (
             std::mem::take(&mut self.sc.obatch),
             std::mem::take(&mut self.sc.mk),
@@ -3102,7 +3414,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         let mut r = Ok(());
         for j in 0..order.as_ref().map_or(keys.len(), Vec::len) {
             let k = key(order.as_ref().map_or(j, |o| o[j]));
-            Slot::Omap.main_key_into(id, k, &mut mk);
+            Slot::Omap.main_key_into(omap, k, &mut mk);
             if !clean {
                 if let Err(e) = self.demote(&mk) {
                     r = Err(e);
@@ -3190,7 +3502,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             .read_runs_into(self.clk, &[(pba, n as u32, 0)], dst, false)?;
         // SAFETY: the run covers all n blocks and the read returned Ok.
         unsafe { out.set_len(n * BLK) };
-        if got != crcs {
+        if got[..] != crcs[..] {
             return Err(ObjError::Eio(format!(
                 "onode {id}: value blocks at {pba} fail their checksum"
             )));
@@ -3201,11 +3513,15 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     pub fn get_val(&mut self, id: u64, slot: Slot, k: &[u8]) -> Result<Option<Vec<u8>>> {
         if slot == Slot::Omap && self.s.omap_lsm {
-            return self.lsm_get(id, k);
+            return self.lsm_get(self.omap_id(id), k);
         }
+        self.get_tree_val(self.slot_id(id, slot), slot, k)
+    }
+
+    fn get_tree_val(&mut self, id: OmapId, slot: Slot, k: &[u8]) -> Result<Option<Vec<u8>>> {
         let mut mk = std::mem::take(&mut self.sc.mk);
         slot.main_key_into(id, k, &mut mk);
-        let r = self.get_val_at(id, slot, k, &mk);
+        let r = self.get_val_at(id.onode, slot, k, &mk);
         self.sc.mk = mk;
         r
     }
@@ -3227,7 +3543,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         if slot == Slot::Omap && self.s.omap_lsm {
             let keys: Vec<Bytes> = keys.iter().map(|k| Bytes::copy_from_slice(k)).collect();
             loop {
-                match self.engine_by_keys(id, &keys) {
+                match self.engine_by_keys(self.omap_id(id), &keys) {
                     Err(StoreError::Miss) => self.s.omap_miss_wait(self.clk)?,
                     r => {
                         return Ok(r?
@@ -3286,7 +3602,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         max: usize,
     ) -> Result<(KvList, bool)> {
         if slot == Slot::Omap && self.s.omap_lsm {
-            let (kv, more) = self.lsm_list(id, from, false, b"", max)?;
+            let (kv, more) = self.lsm_list(self.omap_id(id), from, false, b"", max)?;
             return Ok((
                 kv.into_iter()
                     .map(|(k, v)| (k.to_vec(), v.to_vec()))
@@ -3294,30 +3610,42 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 more,
             ));
         }
-        let (tag, sub) = match slot {
-            Slot::Attr => (T_ATTR, S_ATTR),
-            Slot::Omap => (T_OMAP, S_OMAP),
+        let key_id = self.slot_id(id, slot);
+        let (_, end) = match slot {
+            Slot::Attr => sub_range(T_ATTR, S_ATTR, id),
+            Slot::Omap => omap_range(key_id),
             Slot::Hdr => unreachable!(),
         };
-        let (_, end) = sub_range(tag, sub, id);
-        let start = slot.main_key(id, from);
+        let start = slot.main_key(key_id, from);
+        let prefix_len = slot.key_prefix_len();
         let mut kv = self.kscan(&start, &end, max.saturating_add(1))?;
         let more = kv.len() > max;
         kv.truncate(max);
-        // values over the inline limit live in fragment entries (own key range, sorted like the omap keys): load the
-        // ones of this page in parallel instead of one serial device read per cold leaf
-        if self.w(id).on.flags & slot.frag_flag() != 0
-            && let (Some(f), Some(l)) = (kv.first(), kv.last())
-        {
-            let a = frag_key(id, slot.frag_ty(), &f.0[10..], 0);
-            let b = frag_key(id, slot.frag_ty(), &l.0[10..], u32::MAX);
-            self.s.tprefetch(self.clk, &a, &b)?;
-        }
+        // values over the inline limit live in fragment entries (own key range, sorted like the omap keys): load them in
+        // parallel instead of one serial device read per cold leaf, a window of entries at a time (`frag_windows`)
+        let windows = if self.w(id).on.flags & slot.frag_flag() != 0 {
+            frag_windows(&kv, (self.s.sh.txn_page_budget() / 4).max(1))
+        } else {
+            vec![(0, kv.len(), false)]
+        };
         let mut out = Vec::with_capacity(kv.len());
-        for (k, raw) in kv {
-            let uk = k[10..].to_vec();
-            let v = self.decode_val(id, slot, &uk, &raw)?;
-            out.push((uk, v));
+        for (i, j, frags) in windows {
+            let w = &kv[i..j];
+            if frags {
+                let a = frag_key(id, slot.frag_ty(), &w[0].0[prefix_len..], 0);
+                let b = frag_key(
+                    id,
+                    slot.frag_ty(),
+                    &w[w.len() - 1].0[prefix_len..],
+                    u32::MAX,
+                );
+                self.s.tprefetch(self.clk, &a, &b)?;
+            }
+            for (k, raw) in w {
+                let uk = k[prefix_len..].to_vec();
+                let v = self.decode_val(id, slot, &uk, raw)?;
+                out.push((uk, v));
+            }
         }
         Ok((out, more))
     }
@@ -3338,8 +3666,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             from.push(0);
             for (k, raw) in &kv {
                 n += 1;
-                // id, key length and value tag varints: at most 10 + 5 + 5 bytes, 12 typical
-                bytes += (k.len() - 10) as u64 + raw_vlen(raw) + 12;
+                let (id, key) = parse_omap_key(k)
+                    .ok_or_else(|| ObjError::Eio(format!("bad omap tree key {k:?}")))?;
+                bytes +=
+                    crate::olsm::run::entry_len_for_lengths(id, key.len(), Some(raw_vlen(raw)));
             }
         }
     }
@@ -3359,17 +3689,17 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             from = last.clone();
             from.push(0);
             for (k, raw) in kv {
-                let id =
-                    omap_id(&k).ok_or_else(|| ObjError::Eio(format!("bad omap tree key {k:?}")))?;
-                let uk = k[10..].to_vec();
+                let (id, uk) = parse_omap_key(&k)
+                    .ok_or_else(|| ObjError::Eio(format!("bad omap tree key {k:?}")))?;
+                let uk = uk.to_vec();
                 if raw.first() == Some(&V_FRAG) && raw.len() == 9 {
                     let n = denc::le::rd_u32(&raw, 5);
                     t.frags
-                        .extend((0..n).map(|i| frag_key(id, FT_OMAP, &uk, i)));
+                        .extend((0..n).map(|i| frag_key(id.onode, FT_OMAP, &uk, i)));
                 } else if let Some((_, e)) = vext(&raw) {
                     t.exts.push((e.pba(), e.len()));
                 }
-                let v = self.decode_val(id, Slot::Omap, &uk, &raw)?;
+                let v = self.decode_val(id.onode, Slot::Omap, &uk, &raw)?;
                 t.bytes += crate::olsm::run::entry_len(id, &uk, Some(&v));
                 let mut b = k;
                 b.push(0);
@@ -3427,7 +3757,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     #[allow(clippy::too_many_arguments)]
     pub fn scan_omap_range(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         prefix: &[u8],
         max: usize,
@@ -3452,7 +3782,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     #[allow(clippy::too_many_arguments)]
     pub fn scan_omap_enc(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         prefix: &[u8],
         max: usize,
@@ -3475,7 +3805,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     /// and blocking paths retain their existing encoding ownership.
     pub fn scan_omap_reply(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         prefix: &[u8],
         max: usize,
@@ -3490,7 +3820,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             } else {
                 OmapScanMode::Keys
             };
-            return self.rocks_scan_reply(id, from, prefix, (max, max_bytes), mode);
+            return self.rocks_scan_reply(id.onode, from, prefix, (max, max_bytes), mode);
         }
         let (mut enc, n, more) = self.scan_omap_enc(id, from, prefix, max, max_bytes, values, 4)?;
         enc[..4].copy_from_slice(&(n as u32).to_le_bytes());
@@ -3500,7 +3830,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     pub fn scan_omap_recovery(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         max: usize,
         max_bytes: usize,
@@ -3527,7 +3857,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     #[allow(clippy::too_many_arguments)]
     fn scan_omap_selected(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         prefix: &[u8],
         max: usize,
@@ -3550,24 +3880,25 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 && m.from == from
                 && m.prefix == prefix
         };
-        let mut m = match session.and_then(|ss| self.s.memo_take(ss, id, same)) {
+        let mut m = match session.and_then(|ss| self.s.memo_take(ss, id.onode, same)) {
             Some(m) => m,
             None => {
                 let start = Slot::Omap.main_key(id, from.max(prefix));
                 let end = omap_prefix_end(id, prefix);
-                // a guess that covers a typical page without regrowth (32 B per entry, at most 64 KiB up front)
-                let mut enc = Vec::with_capacity(head + 1 + max.saturating_mul(32).min(64 << 10));
+                let mut enc = Vec::with_capacity(
+                    head + 1 + list_enc_guess(self.s.sh.listing_leaf(), max, max_bytes, mode),
+                );
                 enc.resize(head, 0);
                 ScanMemo {
                     session: session.unwrap_or_default(),
-                    id,
+                    id: id.onode,
                     from: from.to_vec(),
                     prefix: prefix.to_vec(),
                     max,
                     max_bytes,
                     mode: mode_id,
                     head,
-                    cur: ScanCursor::new(&start, &end).listing(),
+                    cur: ScanCursor::new(&start, &end).omap_listing(),
                     lsm: None,
                     enc,
                     n: 0,
@@ -3576,6 +3907,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     bytes: 0,
                     walked: None,
                     touched: 0,
+                    ready_at: 0,
                 }
             }
         };
@@ -3598,8 +3930,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             // refusal keeps the values read so far: none is read twice)
             let key = |h: (usize, u32)| h.0 - h.1 as usize..h.0;
             let (first, last) = (m.holes[m.hole_vals.len()], m.holes[m.holes.len() - 1]);
-            let a = frag_key(id, FT_OMAP, &m.enc[key(first)], 0);
-            let b = frag_key(id, FT_OMAP, &m.enc[key(last)], u32::MAX);
+            let a = frag_key(id.onode, FT_OMAP, &m.enc[key(first)], 0);
+            let b = frag_key(id.onode, FT_OMAP, &m.enc[key(last)], u32::MAX);
             if let Err(e) = self.s.tprefetch(self.clk, &a, &b) {
                 if session.is_some() && matches!(e, ObjError::WouldBlock) {
                     m.walked = Some(next);
@@ -3609,7 +3941,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             }
             while m.hole_vals.len() < m.holes.len() {
                 let h = m.holes[m.hole_vals.len()];
-                match self.get_val(id, Slot::Omap, &m.enc[key(h)]) {
+                match self.get_tree_val(id, Slot::Omap, &m.enc[key(h)]) {
                     Ok(Some(v)) => m.hole_vals.push(v),
                     Ok(None) => return Err(ObjError::Eio("omap entry disappeared".into())),
                     Err(e) => {
@@ -3627,6 +3959,35 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         Ok((std::mem::take(&mut m.enc), m.n, next))
     }
 
+    /// Read-ahead window of an omap listing pass, in leaves: what the rest of this request (`entry_room` entries,
+    /// `byte_room` bytes) and one more page of the same size (`max`, `max_bytes`) cover. A client lists page by page,
+    /// each page continuing after the last key of the previous one: the leaves asked for past this request stay in the
+    /// cache as scan pages (protected for half the cache's loads), so the next page's cursor finds them resident or in
+    /// flight instead of starting cold. Sized from the measured entries and entry bytes per listing leaf of this shard's
+    /// tree (before any was measured: this request only, at `LIST_LEAF_ENTS`); never past the object's omap (the cursor's end), at most
+    /// `SCAN_RA_MAX` leaves and an eighth of the cache (`Tree::ra_topup`). A hint only: a listing that stops early
+    /// leaves at most one page of unused scan leaves.
+    fn list_ra_leaves(
+        &self,
+        entry_room: usize,
+        byte_room: usize,
+        max: usize,
+        max_bytes: usize,
+        mode: OmapScanMode,
+    ) -> u32 {
+        // before the tree measured a listing leaf: this request only, at the low guess (a fresh shard's first listing
+        // does not read a whole guessed page ahead)
+        let Some((ents, bytes)) = self.s.sh.listing_leaf() else {
+            return entry_room.div_ceil(LIST_LEAF_ENTS).clamp(1, SCAN_RA_MAX) as u32;
+        };
+        let mut leaves = entry_room.saturating_add(max).div_ceil(ents);
+        // key-only listings count key + 4 B per entry against the byte budget, not the leaf's value bytes
+        if mode != OmapScanMode::Keys {
+            leaves = leaves.min(byte_room.saturating_add(max_bytes).div_ceil(bytes));
+        }
+        leaves.clamp(1, SCAN_RA_MAX) as u32
+    }
+
     /// The key walk of [`Self::scan_omap_selected`] from where `m` stands until the budget, the prefix or the object ends
     /// (`m.walked` set). `sliced`: the pass may end early with `WouldBlock` after its CPU slice (memo kept by the caller).
     fn omap_walk(&mut self, m: &mut ScanMemo, mode: OmapScanMode, sliced: bool) -> Result<()> {
@@ -3636,6 +3997,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         let (max, max_bytes) = (m.max, m.max_bytes);
         let tab = self.s.sh.state().dicts.clone();
         let (pass_n0, pass_b0) = (m.n, m.bytes);
+        m.ready_at = 0;
         loop {
             let entry_room = max.saturating_sub(m.n).saturating_add(1);
             let byte_room = max_bytes.saturating_sub(m.bytes);
@@ -3648,8 +4010,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             if sliced {
                 want = want.min(SCAN_SLICE_ENTRIES);
             }
-            // leaves the rest of the request covers (about 32 entries per leaf), read ahead in one rolling window
-            m.cur.ra_win = (entry_room / 32).clamp(1, SCAN_RA_MAX) as u32;
+            m.cur.ra_win = self.list_ra_leaves(entry_room, byte_room, max, max_bytes, mode);
+            m.cur.miss_cold = 0;
             let mut stopped = false;
             let mut next = None;
             let head = m.head;
@@ -3659,7 +4021,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 if stopped {
                     return;
                 }
-                let k = &key[10..];
+                let k = &key[OMAP_PREFIX_LEN..];
                 // the cursor ends where the prefix ends (`omap_prefix_end`): every key it emits has the prefix (no
                 // compare per key)
                 debug_assert!(k.starts_with(prefix));
@@ -3710,6 +4072,17 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 m.walked = Some(next);
                 return Ok(());
             }
+            let r = match r {
+                Err(ObjError::WouldBlock) => {
+                    // a cold page: the request runs again once the missed leaf and half of the non-resident read-ahead
+                    // leaves after it have loaded (`ShardStore::listing_ready`, adr 0818), not at the first load;
+                    // resident window leaves do not count (they never load)
+                    let more = u64::from(m.cur.miss_cold.max(1) - 1).div_ceil(2);
+                    m.ready_at = self.s.sh.tree_stats().loads + 1 + more;
+                    return Err(ObjError::WouldBlock);
+                }
+                r => r,
+            };
             if r? {
                 m.walked = Some(None);
                 return Ok(());
@@ -3739,36 +4112,39 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             self.oops.push(op);
             return;
         }
-        op.apply(&mut self.omem, 0);
         self.oops.push(op);
     }
 
-    fn engine_get(&mut self, id: u64, key: &[u8]) -> crate::error::Result<Option<Bytes>> {
+    fn engine_get(&mut self, id: OmapId, key: &[u8]) -> crate::error::Result<Option<Bytes>> {
         #[cfg(feature = "splinterdb")]
         if let Some(mem) = &self.splinter_omem {
-            return self.s.sh.splinter_get(Some(mem), id, key);
+            return self.s.sh.splinter_get(Some(mem), id.onode, key);
         }
         #[cfg(feature = "rocksdb")]
         if let Some(mem) = &self.rocks_omem {
-            return self.s.sh.rocks_get(Some(mem), id, key);
+            return self.s.sh.rocks_get(Some(mem), id.onode, key);
         }
-        self.s.sh.olsm_get(Some(&self.omem), id, key)
+        self.s
+            .sh
+            .olsm_get(Some(self.omem.materialise(&self.oops)), id, key)
     }
 
     fn engine_by_keys(
         &mut self,
-        id: u64,
+        id: OmapId,
         keys: &[Bytes],
     ) -> crate::error::Result<Vec<(Bytes, Bytes)>> {
         #[cfg(feature = "splinterdb")]
         if let Some(mem) = &self.splinter_omem {
-            return self.s.sh.splinter_by_keys(Some(mem), id, keys);
+            return self.s.sh.splinter_by_keys(Some(mem), id.onode, keys);
         }
         #[cfg(feature = "rocksdb")]
         if let Some(mem) = &self.rocks_omem {
-            return self.s.sh.rocks_by_keys(Some(mem), id, keys);
+            return self.s.sh.rocks_by_keys(Some(mem), id.onode, keys);
         }
-        self.s.sh.olsm_by_keys(Some(&self.omem), id, keys)
+        self.s
+            .sh
+            .olsm_by_keys(Some(self.omem.materialise(&self.oops)), id, keys)
     }
 
     /// One bounded step of the engine listing ([`crate::olsm::read::list_page`]).
@@ -3778,13 +4154,15 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         pos: &mut ListPos,
         out: &mut Vec<(Bytes, Bytes)>,
     ) -> crate::error::Result<ListEnd> {
-        self.s.sh.olsm_list_page(Some(&self.omem), q, pos, out)
+        self.s
+            .sh
+            .olsm_list_page(Some(self.omem.materialise(&self.oops)), q, pos, out)
     }
 
     /// Every omap key of `id` goes (omap_clear, removal): one range tombstone.
     fn lsm_clear(&mut self, id: u64) {
         self.lsm_op(OOp::Range {
-            id,
+            id: self.omap_id(id),
             first: Bytes::new(),
             end: None,
         });
@@ -3801,7 +4179,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     /// found so far and the resume position are kept in the shard's [`RangeMemo`] first, so the retry continues the
     /// enumeration where the miss stopped it instead of rescanning the range (each chunk is visited once). The memo
     /// also keeps the point-path decision, so a retry under the same threshold skips the resident upper bound.
-    fn lsm_rm_range(&mut self, id: u64, first: &[u8], last: &[u8]) -> Result<()> {
+    fn lsm_rm_range(&mut self, id: OmapId, first: &[u8], last: &[u8]) -> Result<()> {
         let threshold = self.s.sh.omap_delete_range_threshold();
         let seq = self.op_index;
         let session = if threshold == 0 {
@@ -3823,11 +4201,14 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             })
             .filter(|m| m.threshold == threshold);
         let limit = match &saved {
+            _ if threshold == 0 => None,
             Some(_) => usize::try_from(threshold).ok(),
-            None => self
-                .s
-                .sh
-                .olsm_point_remove_range(Some(&self.omem), id, first, last),
+            None => self.s.sh.olsm_point_remove_range(
+                Some(self.omem.materialise(&self.oops)),
+                id,
+                first,
+                last,
+            ),
         };
         if let Some(limit) = limit {
             let (mut keys, mut key_bytes, mut cur, mut excl) = match saved {
@@ -3837,11 +4218,14 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             'enumerate: loop {
                 let want = (limit - keys.len()).min(SCAN_SLICE_ENTRIES);
                 let (page, more) = loop {
-                    match self
-                        .s
-                        .sh
-                        .olsm_range_keys(Some(&self.omem), id, &cur, excl, last, want)
-                    {
+                    match self.s.sh.olsm_range_keys(
+                        Some(self.omem.materialise(&self.oops)),
+                        id,
+                        &cur,
+                        excl,
+                        last,
+                        want,
+                    ) {
                         Err(StoreError::Miss) => {
                             if let Some(session) = session {
                                 // Non-blocking: the miss refuses this run; its retry continues from here.
@@ -3910,7 +4294,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     }
 
     /// Omap value of `k` of `id`: this txn's ops, then the engine (run block misses wait / park like page misses).
-    fn lsm_get(&mut self, id: u64, k: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn lsm_get(&mut self, id: OmapId, k: &[u8]) -> Result<Option<Vec<u8>>> {
         loop {
             match self.engine_get(id, k) {
                 Err(StoreError::Miss) => self.s.omap_miss_wait(self.clk)?,
@@ -3924,7 +4308,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     /// merge stopped, a span of deleted keys costs one engine call per [`LSM_LIST_VISITS`] entries.
     fn lsm_list(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         excl: bool,
         prefix: &[u8],
@@ -3932,22 +4316,22 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     ) -> Result<(Vec<(Bytes, Bytes)>, bool)> {
         #[cfg(feature = "rocksdb")]
         if self.s.sh.rocks_selected() && self.s.memo_session().is_some() {
-            return self.rocks_list_memo(id, from, excl, prefix, max);
+            return self.rocks_list_memo(id.onode, from, excl, prefix, max);
         }
         #[cfg(feature = "splinterdb")]
         if self.s.sh.splinter_selected()
             && self.s.memo_session().is_some()
             && !self.s.sh.splinter_independent_reads()
         {
-            return self.splinter_list_memo(id, from, excl, prefix, max);
+            return self.splinter_list_memo(id.onode, from, excl, prefix, max);
         }
         #[cfg(feature = "splinterdb")]
         if self.splinter_omem.is_some() {
-            return self.splinter_list_pages(id, from, excl, prefix, max);
+            return self.splinter_list_pages(id.onode, from, excl, prefix, max);
         }
         #[cfg(feature = "rocksdb")]
         if self.rocks_omem.is_some() {
-            return self.rocks_list_pages(id, from, excl, prefix, max);
+            return self.rocks_list_pages(id.onode, from, excl, prefix, max);
         }
         let mut out: Vec<(Bytes, Bytes)> = Vec::new();
         let mut pos = ListPos::new(from, excl);
@@ -3963,7 +4347,12 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             let more = loop {
                 match self.engine_list_page(&q, &mut pos, &mut page) {
                     Ok(ListEnd::Done { more }) => break more,
-                    Ok(ListEnd::Resume) => {}
+                    Ok(ListEnd::Resume) => {
+                        // Blocking API: keep the local cursor but give device completions
+                        // and other shards an owner turn even when all run pages are cached.
+                        self.s.pump(self.clk)?;
+                        self.s.idle(self.clk);
+                    }
                     Err(StoreError::Miss) => self.s.miss_wait(self.clk)?,
                     Err(e) => return Err(e.into()),
                 }
@@ -3980,6 +4369,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     .clone(),
                 excl: true,
             };
+            self.s.pump(self.clk)?;
+            self.s.idle(self.clk);
         }
     }
 
@@ -4000,7 +4391,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             let (page, more) = loop {
                 let mem = self.rocks_omem.as_ref().expect("RocksDB staging");
                 match self.s.sh.rocks_list(Some(mem), id, &cur, ex, prefix, want) {
-                    Err(StoreError::Miss) => self.s.miss_wait(self.clk)?,
+                    Err(StoreError::Miss) => self.s.omap_miss_wait(self.clk)?,
                     r => break r?,
                 }
             };
@@ -4056,13 +4447,13 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         }
     }
 
-    /// [`Self::lsm_scan_selected`] on the SplinterDB engine without a memo session
+    /// [`Self::lsm_scan_selected`] on an external engine (SplinterDB, RocksDB) without a memo session
     /// (blocking or independent reads): pages through [`Self::lsm_list`], which
-    /// dispatches to the SplinterDB client, and encodes the selection.
-    #[cfg(feature = "splinterdb")]
-    fn splinter_scan_pages(
+    /// dispatches to the engine's client, and encodes the selection.
+    #[cfg(any(feature = "splinterdb", feature = "rocksdb"))]
+    fn engine_scan_pages(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         prefix: &[u8],
         limits: (usize, usize),
@@ -4122,7 +4513,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     #[allow(clippy::too_many_arguments)]
     fn lsm_scan_selected(
         &mut self,
-        id: u64,
+        id: OmapId,
         from: &[u8],
         prefix: &[u8],
         max: usize,
@@ -4132,20 +4523,25 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     ) -> Result<(Vec<u8>, usize, Option<Vec<u8>>)> {
         #[cfg(feature = "rocksdb")]
         if self.s.sh.rocks_selected() && self.s.memo_session().is_some() {
-            return self.rocks_scan_memo(id, from, prefix, (max, max_bytes), mode, head);
+            return self.rocks_scan_memo(id.onode, from, prefix, (max, max_bytes), mode, head);
         }
         #[cfg(feature = "splinterdb")]
         if self.s.sh.splinter_selected()
             && self.s.memo_session().is_some()
             && !self.s.sh.splinter_independent_reads()
         {
-            return self.splinter_scan_memo(id, from, prefix, (max, max_bytes), mode, head);
+            return self.splinter_scan_memo(id.onode, from, prefix, (max, max_bytes), mode, head);
         }
-        // Blocking or independent SplinterDB reads: the engine-dispatched page loop, not
-        // the native LSM walk below (which reads only the native engine).
+        // Blocking or independent reads of an external engine: the engine-dispatched page loop, not
+        // the native LSM walk below (which reads only the native engine: after its flush the RocksDB
+        // or SplinterDB entries are not there).
         #[cfg(feature = "splinterdb")]
         if self.s.sh.splinter_selected() {
-            return self.splinter_scan_pages(id, from, prefix, (max, max_bytes), mode, head);
+            return self.engine_scan_pages(id, from, prefix, (max, max_bytes), mode, head);
+        }
+        #[cfg(feature = "rocksdb")]
+        if self.s.sh.rocks_selected() {
+            return self.engine_scan_pages(id, from, prefix, (max, max_bytes), mode, head);
         }
         let session = self.s.memo_session();
         let mode_id = mode as u8;
@@ -4157,14 +4553,14 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 && m.from == from
                 && m.prefix == prefix
         };
-        let mut m = match session.and_then(|ss| self.s.memo_take(ss, id, same)) {
+        let mut m = match session.and_then(|ss| self.s.memo_take(ss, id.onode, same)) {
             Some(m) => m,
             None => {
                 let mut enc = Vec::with_capacity(head + 1 + max.saturating_mul(32).min(64 << 10));
                 enc.resize(head, 0);
                 ScanMemo {
                     session: session.unwrap_or_default(),
-                    id,
+                    id: id.onode,
                     from: from.to_vec(),
                     prefix: prefix.to_vec(),
                     max,
@@ -4180,12 +4576,13 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     bytes: 0,
                     walked: None,
                     touched: 0,
+                    ready_at: 0,
                 }
             }
         };
         let (n0, pos0) = (m.n, m.lsm.clone());
         self.s.sh.olsm_take_demand_read();
-        match self.lsm_walk(&mut m, mode) {
+        match self.lsm_walk(id, &mut m, mode) {
             Ok(()) => {}
             Err(ObjError::WouldBlock) if session.is_some() => {
                 // refused or sliced: the next run continues here. The engine does not count a refusal against its try
@@ -4207,14 +4604,15 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
     /// ends (`m.walked` set). The engine's entries are admitted as it lists them and `m.lsm` follows its position, so
     /// whichever way a pass ends (`WouldBlock` of a cold run block or of the CPU slice) nothing listed is listed again
     /// and no deleted key is merged twice. `sliced` runs end after every engine call that stopped on its visit budget;
-    /// others (blocking, or exempt by [`crate::obj::Store::list_whole`]) walk on.
-    fn lsm_walk(&mut self, m: &mut ScanMemo, mode: OmapScanMode) -> Result<()> {
-        let sliced = self.s.list_sliced();
+    /// `list_whole` retains object ordering priority but never exempts this hard visit quantum.
+    /// Blocking callers pump the owner and other shards while retaining their local cursor.
+    fn lsm_walk(&mut self, id: OmapId, m: &mut ScanMemo, mode: OmapScanMode) -> Result<()> {
+        let sliced = self.s.memo_session().is_some();
         loop {
             // one entry more than the count allows: it is the `next` of a full page
             let entry_room = m.max.saturating_sub(m.n).saturating_add(1);
             let q = ListQuery {
-                id: m.id,
+                id,
                 prefix: &m.prefix,
                 max: entry_room.min(LSM_LIST_PAGE),
                 max_bytes: LSM_LIST_PAGE_BYTES,
@@ -4239,12 +4637,21 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                         from: k.clone(),
                         excl: true,
                     });
+                    if sliced {
+                        self.s.scan_slice();
+                        return Err(ObjError::WouldBlock);
+                    }
+                    self.s.pump(self.clk)?;
+                    self.s.idle(self.clk);
                 }
                 Ok(ListEnd::Resume) if sliced => {
                     self.s.scan_slice();
                     return Err(ObjError::WouldBlock);
                 }
-                Ok(ListEnd::Resume) => {}
+                Ok(ListEnd::Resume) => {
+                    self.s.pump(self.clk)?;
+                    self.s.idle(self.clk);
+                }
                 Err(StoreError::Miss) => self.s.miss_wait(self.clk)?,
                 Err(e) => return Err(e.into()),
             }
@@ -4283,7 +4690,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     fn remove_obj(&mut self, id: u64) -> Result<()> {
         self.shrink = true;
-        self.drop_sruns(id);
+        self.drop_sruns(self.omap_id(id));
         let (created, no_ext, flags) = {
             let w = self.w(id);
             (w.created(), w.no_ext(), w.on.flags)
@@ -4293,7 +4700,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             if self.s.omap_lsm {
                 self.lsm_clear(id);
             } else {
-                ranges.push(id_range(T_OMAP, id));
+                ranges.push(omap_range(self.omap_id(id)));
             }
         }
         if flags & (F_OFRAG | F_AFRAG | F_HFRAG) != 0 {
@@ -4309,7 +4716,11 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         if !created {
             for (f, t) in [(F_AEXT, T_ATTR), (F_OEXT, T_OMAP), (F_HEXT, T_HDR)] {
                 if flags & f != 0 {
-                    let (a, b) = id_range(t, id);
+                    let (a, b) = if t == T_OMAP {
+                        omap_range(self.omap_id(id))
+                    } else {
+                        id_range(t, id)
+                    };
                     self.free_ext_vals(a, b)?;
                 }
             }
@@ -4339,20 +4750,54 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         Ok(())
     }
 
+    /// Ceph renames retain the collection pool and object hash, hence the native omap identity.
+    /// Reject low-level MoveRename calls that would require copying an object's omap before mutation.
+    fn omap_rename_needs_copy(&mut self, src: OmapId, dst: OmapId) -> bool {
+        if src == dst || self.w(src.onode).on.flags & F_OMAP == 0 {
+            return false;
+        }
+        #[cfg(feature = "rocksdb")]
+        if self.s.sh.rocks_selected() {
+            return false;
+        }
+        #[cfg(feature = "splinterdb")]
+        if self.s.sh.splinter_selected() {
+            return false;
+        }
+        true
+    }
+
+    fn rename_omap(&mut self, src: OmapId, dst: OmapId) {
+        debug_assert!(!self.omap_rename_needs_copy(src, dst));
+        self.w(src.onode).omap = dst;
+    }
+
     fn clone_obj(&mut self, cid: &CollT, src: &Ghobject, dst: &Ghobject) -> Result<()> {
         let sid = self.lookup(cid, src)?.ok_or(ObjError::NoEnt)?;
         if src == dst {
             return Ok(());
         }
+        // a clone would hold the source's dedup link key a second time (doc/spec/dedup-linking.md 8): the PG engine
+        // promotes a linked head before anything clones it
+        if self.w(sid).on.flags & F_LINK != 0 {
+            return Err(ObjError::Invalid(format!("clone of linked object {src:?}")));
+        }
         if let Some(did) = self.lookup(cid, dst)? {
+            self.drop_record(did, dst.hobj.pool)?;
+            self.unref_record(did, dst)?;
+            if self.s.dedup {
+                self.kdel(super::dedup::pend_key(dst));
+            }
             self.remove_obj(did)?;
         }
         let nid = self.create(cid, dst)?;
         let size = self.obj_size(sid);
         let flags = self.w(sid).on.flags;
+        // A snapshot is not a master; a head clone carrying pending state needs its own index entry.
         let (attrs, _) = self.scan_vals(sid, Slot::Attr, b"", usize::MAX - 1)?;
         for (k, v) in attrs {
             self.put_val(nid, Slot::Attr, &k, &v)?;
+            self.reserved_set(nid, dst, &k);
         }
         if flags & F_HDR != 0
             && let Some(h) = self.get_val(sid, Slot::Hdr, b"")?
@@ -4360,13 +4805,18 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             self.put_val(nid, Slot::Hdr, b"", &h)?;
         }
         if flags & F_OMAP != 0 && self.s.omap_lsm {
-            let (om, _) = self.lsm_list(sid, b"", false, b"", usize::MAX - 1)?;
+            let (om, _) = self.lsm_list(self.omap_id(sid), b"", false, b"", usize::MAX - 1)?;
             let (n, blob) = put_blob(&om);
-            self.lsm_op(OOp::Put { id: nid, n, blob });
+            self.lsm_op(OOp::Put {
+                id: self.omap_id(nid),
+                n,
+                blob,
+            });
             self.set_flag(nid, F_OMAP);
         } else if flags & F_OMAP != 0 {
-            let (a, b) = id_range(T_OMAP, sid);
-            self.demote_range(sid, &a, &b)?;
+            let omap = self.omap_id(sid);
+            let (a, b) = omap_range(omap);
+            self.demote_range(omap, &a, &b)?;
             let (om, _) = self.scan_vals(sid, Slot::Omap, b"", usize::MAX - 1)?;
             for (k, v) in om {
                 self.put_val(nid, Slot::Omap, &k, &v)?;
@@ -4440,14 +4890,14 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         }
         // reads of the clone must not race a data write of the source that is not durable yet
         self.sc.ids.push(nid);
-        self.s.stats.shared_clones += 1;
+        self.shared.clones += 1;
         Ok(true)
     }
 
     /// `clone_range` (adr 0021 am. 38): bytes `[so, so+len)` of `sid` to `[dof, dof+len)` of `did`. The block-aligned
-    /// middle shares the source's committed blocks (`share_range`) when eligible; the unaligned head / tail blocks and
-    /// ineligible ranges are copied: only the source's data ranges are read and written, its holes become holes of the
-    /// destination (a sparse EC truncate stash costs its data, not its logical length).
+    /// middle shares the source's committed blocks (`share_range`) when eligible; the unaligned head / tail and an
+    /// ineligible range are copied by `copy_range` (holes stay holes: adr 0777-ec-dedup-source-linking 8, cloning a
+    /// punched link is metadata only).
     fn clone_range(&mut self, sid: u64, did: u64, so: u64, len: u64, dof: u64) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -4465,18 +4915,24 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             && self.share_range(sid, did, a, b, dof.div_ceil(bs))?
         {
             let head = a * bs - so;
-            if head > 0 {
-                let d = self.read_eff_bytes(sid, so, head)?;
-                self.write_data(did, dof, d)?;
-            }
+            self.copy_range(sid, did, so, head, dof)?;
             let tail = send - b * bs;
-            if tail > 0 {
-                let d = self.read_eff_bytes(sid, b * bs, tail)?;
-                self.write_data(did, dof + (b * bs - so), d)?;
-            }
+            self.copy_range(sid, did, b * bs, tail, dof + (b * bs - so))?;
             let size = self.obj_size(did).max(dend);
             return self.set_size(did, size);
         }
+        self.copy_range(sid, did, so, len, dof)
+    }
+
+    /// Copy bytes `[so, so+len)` of `sid` to `[dof, dof+len)` of `did`: only the source's blocks that hold data are
+    /// read and written, the rest of the destination range becomes holes (a sparse EC truncate stash costs its data,
+    /// not its logical length).
+    fn copy_range(&mut self, sid: u64, did: u64, so: u64, len: u64, dof: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let bs = BLK as u64;
+        let send = so + len;
         // every read precedes the first write: an overlapping range of the same object copies its old content
         let mut parts = Vec::new();
         for (s, n) in self.eff_ranges(sid, so / bs, send.div_ceil(bs))? {
@@ -4572,7 +5028,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         self.w(did).shared_in = true;
         // reads of the destination must not race a data write of the source that is not durable yet
         self.sc.ids.push(did);
-        self.s.stats.shared_ranges += 1;
+        self.shared.ranges += 1;
         Ok(true)
     }
 
@@ -4647,6 +5103,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     | TOp::RmColl { .. }
                     | TOp::Truncate { .. }
                     | TOp::Zero { .. }
+                    | TOp::LinkPunch { .. }
                     | TOp::RmAttr { .. }
                     | TOp::RmAttrs { .. }
                     | TOp::OmapRmKeys { .. }
@@ -4669,9 +5126,21 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             self.freeing = true;
         }
         self.comp = t.comp.filter(|_| !self.s.comp_off);
+        self.unref = t.unref;
         for (i, op) in t.ops.iter().enumerate() {
             self.op_index = u32::try_from(i).unwrap_or(u32::MAX);
-            self.apply_op(op)?;
+            let first = self.oops.len();
+            let result = self.apply_op(op);
+            if t.debt_op(i) {
+                self.debt_oops.extend(first..self.oops.len());
+            }
+            result?;
+        }
+        for (cid, oid, ticket) in &t.cache_writes {
+            if let Some(id) = self.lookup(cid, oid)? {
+                let ident = self.data_version(cid, id)?;
+                self.w(id).cache_id = Some((*ticket, ident));
+            }
         }
         Ok(())
     }
@@ -4681,10 +5150,32 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         self.dv_bump(op)
     }
 
+    fn drop_record(&mut self, id: u64, pool: i64) -> Result<()> {
+        if self.w(id).on.flags & F_DREC == 0 {
+            return Ok(());
+        }
+        let ptr = super::dedup::pointer_key(pool, id);
+        if let Some(k) = self.kget(&ptr)? {
+            self.kdel(k);
+        }
+        self.kdel(ptr);
+        let w = self.w(id);
+        w.on.flags &= !F_DREC;
+        w.dirty_on = true;
+        Ok(())
+    }
+
     /// Data version of the object a data-changing op leaves changed (adr 0593-dedup-deep-scrub-reformat): +1 when its
     /// collection tracks data versions. Touch, write, zero, truncate (of an existing object) and the destination of
-    /// clone / clone_range count; attrs, omap, rename and collection ops do not.
+    /// clone / clone_range count; attrs, omap, rename and collection ops do not (`LinkPunch` bumps it itself when it
+    /// applies). Each of them except touch also clears `F_LINKP` (the object's data is no longer the punched hole),
+    /// except a zero of the whole object of a link, which punches it like `LinkPunch` (replicated CONVERT:
+    /// setattr(link) + zero, doc/spec/dedup-linking.md 8).
     fn dv_bump(&mut self, op: &TOp) -> Result<()> {
+        // The sticky feature guards both tracking and F_DREC; a store that never enabled it has neither.
+        if !self.s.dedup {
+            return Ok(());
+        }
         let (cid, oid) = match op {
             TOp::Touch { cid, oid }
             | TOp::Write { cid, oid, .. }
@@ -4693,20 +5184,157 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             TOp::Clone { cid, dst, .. } | TOp::CloneRange { cid, dst, .. } => (cid, dst),
             _ => return Ok(()),
         };
-        if !self
+        if let Some(id) = self.lookup(cid, oid)? {
+            let size = self.obj_size(id);
+            if matches!(op, TOp::Zero { off: 0, len, .. } if *len >= size) && self.is_linked(id) {
+                self.set_flag(id, F_LINKP);
+            } else if !matches!(op, TOp::Touch { .. }) {
+                self.clear_flag(id, F_LINKP);
+            }
+            self.data_changed(cid, id, oid.hobj.pool)?;
+        }
+        Ok(())
+    }
+
+    /// The data of object `id` (loaded) in `cid` changed: its dedup record goes, its data version is bumped while the
+    /// collection tracks them. Invalidation is independent of tracking and of PG role.
+    fn data_changed(&mut self, cid: &CollT, id: u64, pool: i64) -> Result<()> {
+        self.drop_record(id, pool)?;
+        if self
             .sc
             .colls
             .get(cid)
             .and_then(|e| e.info.as_ref())
             .is_some_and(|i| i.dv_on)
         {
-            return Ok(());
-        }
-        if let Some(id) = self.lookup(cid, oid)? {
             let w = self.w(id);
             w.on.dv += 1;
             w.on.flags |= F_DVER;
             w.dirty_on = true;
+        }
+        Ok(())
+    }
+
+    /// Set or clear `F_LINK` of an object (its link attr was set / removed); clearing it clears `F_LINKP` too.
+    fn set_linked(&mut self, id: u64, on: bool) {
+        if on {
+            self.set_flag(id, F_LINK);
+        } else {
+            self.clear_flag(id, F_LINK | F_LINKP);
+        }
+    }
+
+    /// UNREF queue record of the link object `id` (named `oid`) holds, when this txn queues UNREF ([`OTxn::unref`]) and the
+    /// object is linked; called before the link attr or the object goes (doc/spec/dedup-linking.md 8). The record lands in
+    /// this txn's shard KV, atomically with the unlink. A link attr that does not decode gets no record (fsck reports
+    /// it): the master keeps the key, a leak never frees data in use.
+    fn unref_record(&mut self, id: u64, oid: &Ghobject) -> Result<()> {
+        if !self.unref || self.w(id).on.flags & F_LINK == 0 {
+            return Ok(());
+        }
+        debug_assert!(
+            self.s.dedup,
+            "a linked object on a store without FEAT_DEDUP"
+        );
+        let Some(v) = self.get_val(id, Slot::Attr, LINK_ATTR)? else {
+            return Ok(());
+        };
+        let Some((tier, alg, digest, inc, link)) = super::dedup::link_attr_parts(&v) else {
+            return Ok(());
+        };
+        let val = super::dedup::UnrefValue {
+            alg,
+            digest,
+            oid: oid.clone(),
+        };
+        self.kput(
+            super::dedup::unref_key(tier, val.alg, &val.digest, inc, link),
+            val.encode(),
+        );
+        Ok(())
+    }
+
+    /// Reserved attr `k` of object `id` (named `oid`) was set by this txn ([`Reserved`]): the link attr marks the onode
+    /// `F_LINK`; a master's pending key list stages its pending index record (doc/spec/dedup-linking.md 7) in this
+    /// txn's shard KV, atomically with the attr. Nothing without `FEAT_DEDUP`: the store gains it before such a txn is
+    /// applied (`dedup_gate`); only a size check plans one before (nothing is kept then).
+    fn reserved_set(&mut self, id: u64, oid: &Ghobject, k: &[u8]) {
+        if !self.s.dedup {
+            return;
+        }
+        match Reserved::of(k) {
+            Some(Reserved::Link) => self.set_linked(id, true),
+            // The resolver operates on heads; snapshots only retain historical attrs.
+            Some(Reserved::Pend) if oid.hobj.snap == denc::types::SnapId::NOSNAP => {
+                self.kput(super::dedup::pend_key(oid), vec![1]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Reserved attr `r` of object `id` (named `oid`) is about to be removed by this txn: the link queues its UNREF
+    /// record (when the txn says so) and clears `F_LINK`; the pending key list drops its index record.
+    fn reserved_rm(&mut self, id: u64, oid: &Ghobject, r: Reserved) -> Result<()> {
+        if !self.s.dedup {
+            return Ok(());
+        }
+        match r {
+            Reserved::Link => {
+                self.unref_record(id, oid)?;
+                self.set_linked(id, false);
+            }
+            Reserved::Pend => self.kdel(super::dedup::pend_key(oid)),
+        }
+        Ok(())
+    }
+
+    /// Without `FEAT_DEDUP` (the gate write failed, or a read-only mount) the reserved attrs have no store state to
+    /// back them (`F_LINK`, the pending index record), so a txn that would create or move them is refused instead of
+    /// storing an attr a read treats as a plain object while scrub sees a link. Removals stay allowed (they only shed
+    /// state), and so does every op that touches no reserved key.
+    fn refuse_reserved_without_dedup(&mut self, op: &TOp) -> Result<()> {
+        const MSG: &str = "reserved dedup attrs need FEAT_DEDUP";
+        let held = |s: &mut Self, id: u64| -> Result<bool> {
+            for k in [LINK_ATTR, PEND_ATTR] {
+                if s.get_val(id, Slot::Attr, k)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        match op {
+            TOp::SetAttrs { attrs, .. } => {
+                if attrs.iter().any(|(k, _)| Reserved::of(k).is_some()) {
+                    return Err(ObjError::Unsupported(MSG));
+                }
+            }
+            TOp::Clone { cid, src, dst } if src != dst => {
+                if let Some(sid) = self.lookup(cid, src)?
+                    && held(self, sid)?
+                {
+                    return Err(ObjError::Unsupported(MSG));
+                }
+            }
+            TOp::RmAttr { cid, oid, name } if Reserved::of(name).is_some() => {
+                if self.lookup(cid, oid)?.is_some() {
+                    return Err(ObjError::Unsupported(MSG));
+                }
+            }
+            TOp::RmAttrs { cid, oid } => {
+                if let Some(id) = self.lookup(cid, oid)?
+                    && held(self, id)?
+                {
+                    return Err(ObjError::Unsupported(MSG));
+                }
+            }
+            TOp::MoveRename { cid, oid, .. } => {
+                if let Some(id) = self.lookup(cid, oid)?
+                    && held(self, id)?
+                {
+                    return Err(ObjError::Unsupported(MSG));
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -4769,6 +5397,11 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 }
             }
         }
+        // A size preflight runs before prepare_txn can enable FEAT_DEDUP.
+        // Actual preparation reaches this point only after the feature gate settled.
+        if !self.s.dedup && !self.planning {
+            self.refuse_reserved_without_dedup(op)?;
+        }
         match op {
             TOp::MkColl {
                 cid,
@@ -4782,6 +5415,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                         Err(ObjError::Exists)
                     };
                 }
+                let dv_on = matches!(cid, CollT::Pg(p) if self.s.dv_pools.contains(&p.pgid.pool));
                 let id = self.new_id()?;
                 self.sc.coll_ids.insert(id, *cid);
                 let e = self.coll_ent(cid)?;
@@ -4792,8 +5426,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     nbytes: 0,
                     comp: 0,
                     comp_orig: 0,
-                    dv_on: false,
-                    dv_gen: 0,
+                    dv_on,
+                    dv_gen: dv_on as u64,
+                    link_bytes: 0,
+                    link_objs: 0,
                 });
                 e.dirty = true;
             }
@@ -4816,6 +5452,19 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 e.info.as_mut().unwrap().bits = *bits;
                 e.dirty = true;
             }
+            TOp::WalTailLoss { changes, .. } => {
+                use crate::wal_tail_loss::{Change, reported_key};
+                for change in changes {
+                    match change {
+                        Change::Put(entry) => self.kput(entry.key(), Vec::new()),
+                        Change::Delete(entry) => {
+                            self.kdel(entry.key());
+                            self.shrink = true;
+                        }
+                        Change::Reported(id) => self.kput(reported_key(id), vec![1]),
+                    }
+                }
+            }
             TOp::DedupKv {
                 puts,
                 dels,
@@ -4826,12 +5475,18 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     return Err(ObjError::Unsupported("dedup records need FEAT_DEDUP"));
                 }
                 let ok = |k: &[u8]| super::dedup::parse_key(k).is_some();
+                let del_ok = |k: &[u8]| {
+                    ok(k)
+                        || super::dedup::parse_unref_key(k).is_some()
+                        || super::dedup::parse_pend_key(k).is_some()
+                };
                 let range_ok = del_range.as_ref().is_none_or(|(a, b)| {
                     a.first() == Some(&super::dedup::T_DEDUP)
                         && b.first() == Some(&super::dedup::T_DEDUP)
                         && a < b
                 });
-                if !puts.iter().all(|(k, _)| ok(k)) || !dels.iter().all(|k| ok(k)) || !range_ok {
+                if !puts.iter().all(|(k, _)| ok(k)) || !dels.iter().all(|k| del_ok(k)) || !range_ok
+                {
                     return Err(ObjError::Invalid("not a dedup record key".into()));
                 }
                 // range delete, then puts, then deletes
@@ -4843,6 +5498,75 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 }
                 for k in dels {
                     self.kdel(k.clone());
+                }
+            }
+            TOp::DedupRecord {
+                cid,
+                oid,
+                alg,
+                digest,
+                ts_ns,
+                ev,
+                expect,
+            } => {
+                use super::dedup::{RecordValue, key, pointer_key};
+                if !self.s.dedup {
+                    return Err(ObjError::Unsupported("dedup records need FEAT_DEDUP"));
+                }
+                let Some(id) = self.lookup(cid, oid)? else {
+                    return Err(ObjError::Stale);
+                };
+                let now = self.data_version(cid, id)?;
+                if now != *expect || !now.tracking {
+                    return Err(ObjError::Stale);
+                }
+                if digest.len() != alg.digest_len() {
+                    return Err(ObjError::Invalid("bad digest length".into()));
+                }
+                let pool = oid.hobj.pool;
+                let k = key(pool, *alg, digest, oid.hobj.hash.reverse_bits(), id);
+                let ptr = pointer_key(pool, id);
+                let mut incarnation = *ts_ns;
+                if let Some(prev) = self.kget(&ptr)? {
+                    if prev == k {
+                        if let Some(v) = self.kget(&k)?.and_then(|v| RecordValue::decode(&v))
+                            && v.dv_gen == now.dv_gen
+                            && v.dv == now.dv
+                            && v.ev == *ev
+                            && v.oid == *oid
+                        {
+                            incarnation = v.incarnation;
+                        }
+                    } else {
+                        self.kdel(prev);
+                    }
+                }
+                let v = RecordValue {
+                    incarnation,
+                    ts_ns: *ts_ns,
+                    dv_gen: now.dv_gen,
+                    dv: now.dv,
+                    ev: *ev,
+                    oid: oid.clone(),
+                };
+                self.kput(k.clone(), v.encode());
+                self.kput(ptr, k);
+                self.set_flag(id, F_DREC);
+            }
+            TOp::DedupRecordDel {
+                key, incarnation, ..
+            } => {
+                use super::dedup::{RecordValue, parse_key, pointer_key};
+                let p = parse_key(key)
+                    .ok_or_else(|| ObjError::Invalid("bad dedup record key".into()))?;
+                let ptr = pointer_key(p.pool, p.id);
+                // A delayed cleanup must not remove a replacement, including a new incarnation at the same key.
+                if self.kget(&ptr)?.as_deref() == Some(key.as_slice()) {
+                    let value = self.kget(key)?.and_then(|v| RecordValue::decode(&v));
+                    if value.as_ref().is_none_or(|v| v.incarnation == *incarnation) {
+                        self.kdel(key.clone());
+                        self.kdel(ptr);
+                    }
                 }
             }
             TOp::SetCollDvTrack { cid, on } => {
@@ -4862,6 +5586,39 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             }
             TOp::Touch { cid, oid } => {
                 self.lookup_or_create(cid, oid)?;
+            }
+            TOp::PendDel { cid, oid } => {
+                if !self.s.dedup {
+                    return Ok(());
+                }
+                let id = match self.lookup(cid, oid) {
+                    Ok(id) => id,
+                    Err(ObjError::NoColl) => None,
+                    Err(e) => return Err(e),
+                };
+                let held = match id {
+                    Some(id) => self.get_val(id, Slot::Attr, PEND_ATTR)?.is_some(),
+                    None => false,
+                };
+                if !held {
+                    self.kdel(super::dedup::pend_key(oid));
+                }
+            }
+            TOp::LinkPunch { cid, oid } => {
+                // only a store with FEAT_DEDUP holds links
+                if !self.s.dedup {
+                    return Ok(());
+                }
+                // already punched: no blocks left (any data write clears F_LINKP), nothing changes
+                if let Some(id) = self.lookup(cid, oid)?
+                    && self.is_linked(id)
+                    && self.w(id).on.flags & F_LINKP == 0
+                {
+                    let size = self.obj_size(id);
+                    self.zero_data(id, 0, size)?;
+                    self.data_changed(cid, id, oid.hobj.pool)?;
+                    self.set_flag(id, F_LINKP);
+                }
             }
             TOp::Reformat {
                 cid,
@@ -4910,6 +5667,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             }
             TOp::Remove { cid, oid } => {
                 if let Some(id) = self.lookup(cid, oid)? {
+                    self.drop_record(id, oid.hobj.pool)?;
+                    self.unref_record(id, oid)?;
                     self.remove_obj(id)?;
                 }
             }
@@ -4917,15 +5676,22 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 let id = self.lookup_or_create(cid, oid)?;
                 for (k, v) in attrs {
                     self.put_val(id, Slot::Attr, k, v)?;
+                    self.reserved_set(id, oid, k);
                 }
             }
             TOp::RmAttr { cid, oid, name } => {
                 if let Some(id) = self.lookup(cid, oid)? {
+                    if let Some(r) = Reserved::of(name) {
+                        self.reserved_rm(id, oid, r)?;
+                    }
                     self.rm_val(id, Slot::Attr, name)?;
                 }
             }
             TOp::RmAttrs { cid, oid } => {
                 if let Some(id) = self.lookup(cid, oid)? {
+                    for r in Reserved::ALL {
+                        self.reserved_rm(id, oid, r)?;
+                    }
                     let (a, b) = id_range(T_ATTR, id);
                     if self.w(id).on.flags & F_AEXT != 0 {
                         self.free_ext_vals(a.clone(), b.clone())?;
@@ -4960,12 +5726,36 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     return Ok(());
                 };
                 let dc = self.coll_id(dcid)?;
+                let old_omap = self.omap_id(id);
+                let new_omap = OmapId::new(dcid, doid, id);
+                if self.omap_rename_needs_copy(old_omap, new_omap) {
+                    return Err(ObjError::Invalid(
+                        "MoveRename would change the omap identity (pool/hash) of an object with omap"
+                            .into(),
+                    ));
+                }
+                self.drop_record(id, oid.hobj.pool)?;
                 if let Some(did) = self.lookup(dcid, doid)? {
                     if did == id {
                         return Ok(());
                     }
+                    self.drop_record(did, doid.hobj.pool)?;
+                    self.unref_record(did, doid)?;
+                    if self.s.dedup {
+                        self.kdel(super::dedup::pend_key(doid));
+                    }
                     self.remove_obj(did)?;
                 }
+                if self.s.dedup && self.get_val(id, Slot::Attr, PEND_ATTR)?.is_some() {
+                    self.kdel(super::dedup::pend_key(oid));
+                    self.reserved_set(id, doid, PEND_ATTR);
+                }
+                // a link moved into a stash generation is unlinked for the user object (adr
+                // 0777-ec-dedup-source-linking 4): the rename queues its UNREF like a removal would
+                if doid.generation != Ghobject::NO_GEN {
+                    self.unref_record(id, oid)?;
+                }
+                self.rename_omap(old_omap, new_omap);
                 let onk = self.name_of(id);
                 self.kdel(onk.clone());
                 self.sc.names.insert(onk, None);
@@ -4984,7 +5774,11 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     self.key_ok(Slot::Omap, k)?;
                 }
                 let (n, blob) = put_blob(pairs);
-                self.lsm_op(OOp::Put { id, n, blob });
+                self.lsm_op(OOp::Put {
+                    id: self.omap_id(id),
+                    n,
+                    blob,
+                });
                 self.set_flag(id, F_OMAP);
             }
             TOp::OmapSetRun { cid, oid, run } if self.s.omap_lsm => {
@@ -4992,8 +5786,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 for (k, _) in run.view().iter() {
                     self.key_ok(Slot::Omap, k)?;
                 }
-                let (n, blob) = run.blob();
-                self.lsm_op(OOp::Put { id, n, blob });
+                self.lsm_op(OOp::from_run(self.omap_id(id), run));
                 self.set_flag(id, F_OMAP);
             }
             TOp::OmapRmKeys { cid, oid, keys } if self.s.omap_lsm => {
@@ -5001,7 +5794,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     && self.w(id).on.flags & F_OMAP != 0
                 {
                     self.lsm_op(OOp::Del {
-                        id,
+                        id: self.omap_id(id),
                         blob: del_blob(keys),
                     });
                 }
@@ -5016,7 +5809,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     && self.w(id).on.flags & F_OMAP != 0
                     && first < last
                 {
-                    self.lsm_rm_range(id, first, last)?;
+                    self.lsm_rm_range(self.omap_id(id), first, last)?;
                 }
             }
             TOp::OmapClear { cid, oid } if self.s.omap_lsm => {
@@ -5065,9 +5858,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     && self.w(id).on.flags & F_OMAP != 0
                     && first < last
                 {
-                    let (a, b) = (omap_key(id, first), omap_key(id, last));
+                    let omap = self.omap_id(id);
+                    let (a, b) = (omap_key(omap, first), omap_key(omap, last));
                     // staged runs of this txn in the range become tree puts the range removal then drops
-                    self.demote_range(id, &a, &b)?;
+                    self.demote_range(omap, &a, &b)?;
                     if self.w(id).on.flags & (F_OFRAG | F_OEXT) != 0 {
                         // fragments and data-block values (adr 0021 am. 46) are released key by key
                         for uk in self.omap_keys_in(a, b)? {
@@ -5082,8 +5876,8 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 if let Some(id) = self.lookup(cid, oid)? {
                     let flags = self.w(id).on.flags;
                     if flags & F_OMAP != 0 {
-                        self.drop_sruns(id);
-                        let (a, b) = id_range(T_OMAP, id);
+                        self.drop_sruns(self.omap_id(id));
+                        let (a, b) = omap_range(self.omap_id(id));
                         if flags & F_OEXT != 0 {
                             self.free_ext_vals(a.clone(), b.clone())?;
                         }
@@ -5171,9 +5965,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
 
     /// [`Self::read_eff_bytes`] as shared pieces in order (the content is their concatenation), each with the crc32c (seed
     /// `!0`) of exactly its bytes when known without a pass. Plain committed data (no compressed chunk, no inline value, no
-    /// overlay of this txn) in pieces of [`SHARE_MIN_AVG`] or more on average: every whole device / prefetch buffer is
-    /// handed over by reference, its block crcs computed in place and verified against the stored ones exactly as on the
-    /// copy path (mismatch = `Eio`); a prefetch run covering a piece only partly is copied. Committed data that is all
+    /// overlay of this txn) as one piece at any size, as several pieces of [`SHARE_MIN_AVG`] or more on average: every
+    /// whole device / prefetch buffer is handed over by reference, its block crcs computed in place and verified against
+    /// the stored ones exactly as on the copy path (mismatch = `Eio`); a prefetch run covering a piece only partly is
+    /// copied. Committed data that is all
     /// compressed chunks (reads of at least [`SHARE_MIN_AVG`]): one piece per chunk window by reference to the decoded
     /// chunk, crc from the chunk's logical crc. Anything else reads as before (one copied piece).
     pub fn read_eff_shared(
@@ -5263,17 +6058,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                     block_crcs: None,
                 });
         }
-        // by reference: big enough pieces, or one piece the data cache holds whole (the encoder copies a segment below
-        // `msgr2::ZC_MIN` into the frame anyway: the reference saves the store's copy and its buffer, adr 0043 am. 17)
-        let share = match &resolved {
-            Some(Some(ps)) => {
-                ps.iter().all(|p| p.comp.is_none())
-                    && (ps.iter().map(|p| p.n as usize).sum::<usize>() * BLK
-                        >= SHARE_MIN_AVG * ps.len()
-                        || (ps.len() == 1 && self.s.dc.covers(ps[0].pba, ps[0].n)))
-            }
-            _ => false,
-        };
+        // by reference, see [`share_plain`] (the encoder copies a segment below `msgr2::ZC_MIN` into the frame anyway:
+        // the reference saves the store's copy and its buffer, adr 0043 am. 17)
+        let share = matches!(&resolved, Some(Some(ps)) if share_plain(ps)
+            || (self.s.cache_only && ps.iter().all(|p| p.comp.is_none())));
         if !share {
             self.read_crc = None;
             let d = match resolved {
@@ -5439,7 +6227,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             let (pba, got) = self.alloc_upto(n)?;
             if got < n {
                 self.s.sh.unreserve(pba, got);
-                let k = mk[10..].to_vec();
+                let k = mk[slot.key_prefix_len()..].to_vec();
                 self.put_val_tree(*id, *slot, &k, mk.clone(), val);
                 continue;
             }
@@ -5575,7 +6363,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             self.planned.push(Extent {
                 blk: pba,
                 nblk: n as u32,
-                crcs: vec![0; n],
+                crcs: smallvec::smallvec![0; n],
             });
         } else {
             for (i, c) in crcs[..n].iter_mut().enumerate() {
@@ -5603,14 +6391,15 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                         self.copies.push(CopyRun {
                             blk: pba,
                             src,
-                            crcs: crcs[..n].to_vec(),
+                            crcs: crate::state::Crcs::from_slice(&crcs[..n]),
                             tail: false,
                         });
                         return crcs;
                     }
                 },
             };
-            self.data_crcs.push(crcs[..n].to_vec());
+            self.data_crcs
+                .push(crate::state::Crcs::from_slice(&crcs[..n]));
             self.data.push((pba, buf));
         }
         crcs
@@ -5715,7 +6504,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             id: pre,
             blk: pba,
             nblk: got,
-            crcs: crcs.to_vec(),
+            crcs: crate::state::Crcs::from_slice(crcs),
         });
         Some(got)
     }
@@ -6021,6 +6810,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 }
                 scratch.as_slice()
             };
+            let before = (self.data.len(), self.copies.len(), self.pre.len());
             let result = if chunk && self.material_raw_until.is_none() {
                 match self.write_chunk(id, pos, src, self.comp.unwrap()) {
                     Ok(true) => Ok(stop),
@@ -6036,6 +6826,23 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             self.sc.vb = scratch;
             self.objs.0[i].1.runs.runs = runs;
             self.material_pos = result?;
+            if let Some((ticket, ident)) = self.objs.0[i].1.cache_id {
+                self.written.extend(
+                    self.pre[before.2..]
+                        .iter()
+                        .map(|r| (ticket, r.blk, r.nblk, ident)),
+                );
+                self.written.extend(
+                    self.data[before.0..]
+                        .iter()
+                        .map(|(pba, b)| (ticket, *pba, (b.len() / BLK) as u32, ident)),
+                );
+                self.written.extend(
+                    self.copies[before.1..]
+                        .iter()
+                        .map(|r| (ticket, r.blk, (r.src.len() / BLK) as u32, ident)),
+                );
+            }
             if self
                 .material_raw_until
                 .is_some_and(|until| self.material_pos >= until)
@@ -6052,40 +6859,53 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
             return Err(ObjError::Stale); // the new allocation is not less fragmented: keep the old layout
         }
         // onodes + collection counters
-        // per collection: objects, bytes, compressed physical bytes, compressed logical bytes
-        type Delta = (u64, i64, i64, i64, i64);
+        // per collection: objects, bytes, compressed physical bytes, compressed logical bytes, punched linked bytes,
+        // linked objects
+        type Delta = (u64, i64, i64, i64, i64, i64, i64);
         let mut delta: Vec<Delta> = Vec::new();
         fn dent(d: &mut Vec<Delta>, c: u64) -> &mut Delta {
             match d.iter().position(|e| e.0 == c) {
                 Some(i) => &mut d[i],
                 None => {
-                    d.push((c, 0, 0, 0, 0));
+                    d.push((c, 0, 0, 0, 0, 0, 0));
                     d.last_mut().unwrap()
                 }
             }
         }
+        // (linked bytes, linked objects) of an object with these flags and size
+        let link = |flags: u32, size: u64| {
+            let lo = flags & F_LINK != 0;
+            let lb = if lo && flags & F_LINKP != 0 { size } else { 0 };
+            (lb, lo as i64)
+        };
         for i in 0..self.objs.0.len() {
             let (id, w) = (self.objs.0[i].0, &self.objs.0[i].1);
-            let old = w
-                .orig
-                .filter(|o| o.2)
-                .map(|o| (o.0, o.1, w.orig_comp.0, w.orig_comp.1));
-            let new =
-                (!w.gone && w.counted).then_some((w.coll, w.on.size, w.on.comp, w.on.comp_orig));
+            let old = w.orig.filter(|o| o.2).map(|o| {
+                let (lb, lo) = link(w.orig_link, o.1);
+                (o.0, o.1, w.orig_comp.0, w.orig_comp.1, lb, lo)
+            });
+            let new = (!w.gone && w.counted).then(|| {
+                let (lb, lo) = link(w.on.flags, w.on.size);
+                (w.coll, w.on.size, w.on.comp, w.on.comp_orig, lb, lo)
+            });
             if old != new {
-                if let Some((c, sz, cp, co)) = old {
+                if let Some((c, sz, cp, co, lb, lo)) = old {
                     let d = dent(&mut delta, c);
                     d.1 -= 1;
                     d.2 -= sz as i64;
                     d.3 -= cp as i64;
                     d.4 -= co as i64;
+                    d.5 -= lb as i64;
+                    d.6 -= lo;
                 }
-                if let Some((c, sz, cp, co)) = new {
+                if let Some((c, sz, cp, co, lb, lo)) = new {
                     let d = dent(&mut delta, c);
                     d.1 += 1;
                     d.2 += sz as i64;
                     d.3 += cp as i64;
                     d.4 += co as i64;
+                    d.5 += lb as i64;
+                    d.6 += lo;
                 }
             }
             if !w.gone && (w.dirty_on || w.created()) {
@@ -6093,7 +6913,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 self.kput(k, v);
             }
         }
-        for (c, dn, db, dc, dco) in delta {
+        for (c, dn, db, dc, dco, dl, dlo) in delta {
             if let Some(cid) = self.sc.coll_ids.get(&c).copied()
                 && let Some(e) = self.sc.colls.get_mut(&cid)
                 && let Some(i) = e.info.as_mut()
@@ -6102,23 +6922,29 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
                 i.nbytes += db;
                 i.comp += dc;
                 i.comp_orig += dco;
+                i.link_bytes += dl;
+                i.link_objs += dlo;
                 e.dirty = true;
             }
         }
-        let puts: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
+        // The records the txns puts below carry, kept for the shard's in-memory copy (adr 0756 step 13): one list, so the
+        // value the tree gets and the value a later read serves cannot drift.
+        let colls: Vec<(CollT, Option<CollInfo>)> = self
             .sc
             .colls
             .iter()
             .filter(|(_, e)| e.dirty)
-            .map(|(c, e)| (coll_key(c), e.info.as_ref().map(|i| i.encode())))
+            .map(|(c, e)| (*c, e.info.clone()))
             .collect();
-        for (k, v) in puts {
-            match v {
-                Some(v) => self.kput(k, v),
-                None => self.kdel(k),
+        for (c, i) in &colls {
+            match i {
+                Some(i) => self.kput(coll_key(c), i.encode()),
+                None => self.kdel(coll_key(c)),
             }
         }
         let mut txn: Txn<D::Buf> = Txn::new(token);
+        // the record vector of the last committed txn (empty): reserve_exact then allocates nothing
+        txn.ops = self.s.sh.txn_ops();
         txn.shrink = self.pure_shrink();
         txn.sys = self.freeing || txn.shrink;
         let odel = &self.sc.odel;
@@ -6136,7 +6962,15 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         for (a, b) in std::mem::take(&mut self.dels) {
             txn.ops.push(Op::DelRange(a, b));
         }
+        let (mut unrefs, mut pending) = (0, 0);
         for (k, v) in std::mem::take(&mut self.map) {
+            if v.is_some() {
+                match k.first() {
+                    Some(&super::dedup::T_UNREF) => unrefs += 1,
+                    Some(&super::dedup::T_PEND) => pending += 1,
+                    _ => {}
+                }
+            }
             txn.ops.push(match v {
                 Some(v) => Op::Put(k, v),
                 None => {
@@ -6155,6 +6989,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         self.sc.odel.clear();
         // omap LSM ops (adr 0610) in txn order; runs stay the last ops (adr 0476)
         let omap_base = txn.ops.len();
+        txn.debt_ops = Some(self.debt_oops.iter().map(|i| omap_base + i).collect());
         txn.ops
             .extend(std::mem::take(&mut self.oops).into_iter().map(Op::Omap));
         for (id, b) in std::mem::take(&mut self.sruns) {
@@ -6166,6 +7001,7 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         txn.data_crcs = std::mem::take(&mut self.data_crcs);
         txn.copies = std::mem::take(&mut self.copies);
         txn.tails = std::mem::take(&mut self.tails);
+        txn.written = std::mem::take(&mut self.written);
         txn.pre = std::mem::take(&mut self.pre);
         txn.frees = std::mem::take(&mut self.frees);
         if !self.point_ranges.is_empty() && !self.s.sh.point_ranges_fit(&mut txn, &self.planned) {
@@ -6186,6 +7022,10 @@ impl<'s, 'a, D: BlockDev, C: Clock> Stage<'s, 'a, D, C> {
         Ok(Built {
             txn,
             needs_compression: self.s.comp_wanted && !self.compression_at_start,
+            shared: self.shared,
+            unrefs,
+            pending,
+            colls,
         })
     }
 }
@@ -6205,7 +7045,7 @@ pub struct ScrubResult {
     pub omap_crc: u32,
 }
 
-impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
+impl<D: BlockDev, C: CoreClock> Stage<'_, '_, D, C> {
     pub fn scrub_obj(&mut self, id: u64, seed: u32) -> Result<ScrubResult> {
         let size = self.obj_size(id);
         let nblk = blocks_for(size);
@@ -6304,12 +7144,60 @@ mod perf_tests {
         let mut t = OTxn::new();
         t.mkcoll(c);
         t.touch(c, &o);
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         (st, c, o)
     }
 
+    /// A one-run plain read goes out by reference at any size (a cold 4K read: no result buffer, no store copy);
+    /// several runs only when their average piece reaches [`SHARE_MIN_AVG`], where a shared owner and an iovec entry
+    /// per piece cost more than one copy of the read.
     #[test]
-    #[ignore = "local debug staging measurement"]
+    fn a_single_run_read_goes_out_by_reference() {
+        let part = |n: u32| Part {
+            lblk: 0,
+            pba: 100,
+            n,
+            crcs: Vec::new(),
+            comp: None,
+        };
+        assert!(share_plain(&[part(1)]), "a cold one-block read");
+        assert!(share_plain(&[part(16)]));
+        assert!(
+            !share_plain(&[part(2), part(2)]),
+            "4 blocks over 2 runs: 8 KiB per piece"
+        );
+        assert!(share_plain(&[part(16), part(16)]), "64 KiB per piece");
+        // a compressed chunk is never handed out as a plain run
+        let mut c = part(1);
+        c.comp = Some(CompMeta::whole(1, 4, 0));
+        assert!(!share_plain(&[c]));
+    }
+
+    /// The containers of a committed txn come back to the shard ([`crate::shard::TxnContainers`]): the next staging of
+    /// the same 4K write allocates neither its record vector nor its data and crc vectors again.
+    #[test]
+    fn a_write_reuses_the_containers_of_the_last_commit() {
+        let (mut st, c, o) = rig();
+        let data = vec![0x5au8; BLK];
+        let mut t = OTxn::new();
+        t.write(c, &o, 0, &data);
+        // a staging that is discarded takes the shard's containers with it: the next commit allocates fresh ones
+        {
+            let (sh0, mut ck0) =
+                crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+            let _ = Stage::new(sh0, &mut ck0);
+        }
+        let m = crate::Mounting::for_tests();
+        let cold = crate::test_alloc::allocations(|| st.commit(&m, &t).unwrap());
+        let warm = crate::test_alloc::allocations(|| st.commit(&m, &t).unwrap());
+        assert!(
+            warm + 3 <= cold,
+            "staging containers not reused: {cold} allocations without, {warm} with"
+        );
+    }
+
+    #[test]
+    #[ignore = "T4: local debug staging measurement"]
     fn unaligned_overlay_bench() {
         let (mut store, c, o) = rig();
         let data = vec![0x73; 4 << 20];
@@ -6319,7 +7207,13 @@ mod perf_tests {
             let start = std::time::Instant::now();
             let mut owned = 0;
             for _ in 0..100 {
-                let mut stage = Stage::new(&mut store.shards[0], &mut store.clk);
+                let (sh0, mut ck0) = crate::obj::CoreClk::split(
+                    &mut store.shards,
+                    &mut store.clk,
+                    &mut store.next_sweep,
+                    0,
+                );
+                let mut stage = Stage::new(sh0, &mut ck0);
                 stage.apply(&txn).unwrap();
                 owned = stage
                     .objs
@@ -6347,7 +7241,9 @@ mod perf_tests {
         let data = vec![0x73; 4 << 20];
         let mut txn = OTxn::new();
         txn.write(c, &o, 1, &data);
-        let mut stage = Stage::new(&mut store.shards[0], &mut store.clk);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut store.shards, &mut store.clk, &mut store.next_sweep, 0);
+        let mut stage = Stage::new(sh0, &mut ck0);
         stage.apply(&txn).unwrap();
         let id = stage.lookup(&c, &o).unwrap().unwrap();
         let owned: usize = stage
@@ -6385,7 +7281,13 @@ mod perf_tests {
             first.write(c, &o, 0, &base);
             let mut second = OTxn::new();
             second.write(c, &o, off, &patch);
-            let mut stage = Stage::new(&mut store.shards[0], &mut store.clk);
+            let (sh0, mut ck0) = crate::obj::CoreClk::split(
+                &mut store.shards,
+                &mut store.clk,
+                &mut store.next_sweep,
+                0,
+            );
+            let mut stage = Stage::new(sh0, &mut ck0);
             stage.apply(&first).unwrap();
             stage.apply(&second).unwrap();
             let id = stage.lookup(&c, &o).unwrap().unwrap();
@@ -6403,7 +7305,9 @@ mod perf_tests {
         let (mut store, c, o) = rig();
         let data = vec![0x91; 256 * BLK];
         let base = data.as_ptr();
-        let mut stage = Stage::new(&mut store.shards[0], &mut store.clk);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut store.shards, &mut store.clk, &mut store.next_sweep, 0);
+        let mut stage = Stage::new(sh0, &mut ck0);
         let id = stage.lookup(&c, &o).unwrap().unwrap();
         stage.write_data(id, BLK as u64, data).unwrap();
         let run = stage.w(id).runs.runs.get(&1).unwrap();
@@ -6419,7 +7323,9 @@ mod perf_tests {
         let (mut store, c, o) = rig();
         let data = vec![0x91; 256 * BLK];
         let base = data.as_ptr();
-        let mut stage = Stage::new(&mut store.shards[0], &mut store.clk);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut store.shards, &mut store.clk, &mut store.next_sweep, 0);
+        let mut stage = Stage::new(sh0, &mut ck0);
         let id = stage.lookup(&c, &o).unwrap().unwrap();
         stage.write_data(id, 1, data).unwrap();
         let runs = &stage.w(id).runs.runs;
@@ -6441,12 +7347,31 @@ mod perf_tests {
     }
 }
 
-impl<D: BlockDev, C: Clock> Stage<'_, '_, D, C> {
+impl<D: BlockDev, C: CoreClock> Stage<'_, '_, D, C> {
     pub fn scan_colls(&mut self) -> Result<Vec<CollT>> {
+        Ok(self
+            .scan_coll_records()?
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect())
+    }
+
+    /// Every collection record of this shard with its decoded value, in key order (blocking: mount, boot of the map and
+    /// the offline tools read this). One scan fills the shard's in-memory records ([`Store::load_coll_stats`]): from then
+    /// on no core reads a collection record from the device (adr 0756 step 13).
+    pub fn scan_coll_records(&mut self) -> Result<Vec<(CollT, CollRec)>> {
         let kv = self.kscan(&[T_COLL], &[T_COLL + 1], usize::MAX)?;
         kv.iter()
-            .map(|(k, _)| {
-                decode_coll_key(k).ok_or_else(|| ObjError::Eio("bad collection key".into()))
+            .map(|(k, v)| {
+                let c =
+                    decode_coll_key(k).ok_or_else(|| ObjError::Eio("bad collection key".into()))?;
+                Ok((
+                    c,
+                    match CollInfo::decode(v) {
+                        Some(i) => CollRec::Info(i),
+                        None => CollRec::Bad,
+                    },
+                ))
             })
             .collect()
     }
@@ -6612,6 +7537,92 @@ pub(crate) use rc::RcOut;
 mod key_tests {
     use super::*;
 
+    /// A value listing reserves its measured page up front (1024 entries of 64 B keys + 256 B values: no regrowth), bounded
+    /// by the byte budget and `LIST_ENC_MAX`; key-only or unmeasured listings keep the low guess.
+    #[test]
+    fn listing_encoding_is_reserved_from_the_measured_leaf() {
+        // a leaf of 20 entries, 10 B header + 64 B key + 1 B tag + 256 B value each
+        let leaf = Some((20, 20 * 331));
+        let page = 1024 * (4 + 64 + 4 + 256);
+        let g = list_enc_guess(leaf, 1024, usize::MAX, OmapScanMode::Values);
+        assert!(g >= page && g <= page + page / 16, "{g} vs {page}");
+        assert_eq!(
+            list_enc_guess(leaf, 1024, 4096, OmapScanMode::Values),
+            4096 + 339
+        );
+        assert_eq!(
+            list_enc_guess(leaf, 1 << 20, usize::MAX, OmapScanMode::Recovery),
+            LIST_ENC_MAX
+        );
+        assert_eq!(
+            list_enc_guess(leaf, 1024, usize::MAX, OmapScanMode::Keys),
+            32 << 10
+        );
+        assert_eq!(
+            list_enc_guess(None, 1024, usize::MAX, OmapScanMode::Values),
+            32 << 10
+        );
+        assert_eq!(
+            list_enc_guess(None, 1 << 20, usize::MAX, OmapScanMode::Values),
+            64 << 10
+        );
+        assert_eq!(
+            list_enc_guess(Some((0, 0)), 4, usize::MAX, OmapScanMode::Values),
+            4 * 8
+        );
+    }
+
+    /// Prefetch windows of a value scan cover the records in order, each at most `win` fragments (one record at least).
+    #[test]
+    fn frag_windows_bound_the_fragments_per_round() {
+        let rec = |n: Option<u32>| {
+            let raw = match n {
+                Some(n) => {
+                    let mut m = vec![V_FRAG];
+                    m.extend_from_slice(&(n * 100).to_le_bytes());
+                    m.extend_from_slice(&n.to_le_bytes());
+                    m
+                }
+                None => vec![V_INLINE, 1, 2, 3],
+            };
+            (b"k".to_vec(), raw)
+        };
+        let kv: Vec<_> = [
+            None,
+            Some(3),
+            Some(3),
+            None,
+            Some(2),
+            Some(9),
+            None,
+            None,
+            Some(1),
+        ]
+        .into_iter()
+        .map(rec)
+        .collect();
+        assert_eq!(
+            frag_windows(&kv, 6),
+            [(0, 4, true), (4, 5, true), (5, 6, true), (6, 9, true)]
+        );
+        // a record over the window is a window of its own; records without fragments need no prefetch
+        assert_eq!(
+            frag_windows(&kv, 1),
+            [
+                (0, 1, false),
+                (1, 2, true),
+                (2, 3, true),
+                (3, 4, false),
+                (4, 5, true),
+                (5, 6, true),
+                (6, 9, true)
+            ]
+        );
+        let plain: Vec<_> = (0..4).map(|_| rec(None)).collect();
+        assert_eq!(frag_windows(&plain, 1), [(0, 4, false)]);
+        assert!(frag_windows(&[], 4).is_empty());
+    }
+
     #[test]
     fn main_key_into_matches_the_key_builders() {
         let mut b = vec![9u8; 40]; // reused dirty buffer
@@ -6621,13 +7632,13 @@ mod key_tests {
             (u64::MAX, b"snapset"),
             (1 << 40, b"0000000010.00000000000000001234"),
         ] {
-            Slot::Attr.main_key_into(id, k, &mut b);
+            Slot::Attr.main_key_into(OmapId::test(id), k, &mut b);
             assert_eq!(b, attr_key(id, k));
-            Slot::Omap.main_key_into(id, k, &mut b);
-            assert_eq!(b, omap_key(id, k));
-            Slot::Hdr.main_key_into(id, k, &mut b);
+            Slot::Omap.main_key_into(OmapId::test(id), k, &mut b);
+            assert_eq!(b, omap_key(OmapId::test(id), k));
+            Slot::Hdr.main_key_into(OmapId::test(id), k, &mut b);
             assert_eq!(b, hdr_key(id));
-            assert_eq!(Slot::Attr.main_key(id, k), attr_key(id, k));
+            assert_eq!(Slot::Attr.main_key(OmapId::test(id), k), attr_key(id, k));
         }
     }
 }
@@ -6676,7 +7687,7 @@ mod rm_batch_tests {
         for k in &ks {
             t.omap_set(c, &o, k, b"value");
         }
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         (st, c, o)
     }
 
@@ -6690,24 +7701,25 @@ mod rm_batch_tests {
 
     /// The record's ops on the omap keys of `o` (the onode and other records left out).
     fn omap_ops(st: &mut St, c: &CollT, o: &Ghobject, t: &OTxn) -> Vec<Op> {
-        let mut s = Stage::new(&mut st.shards[0], &mut st.clk);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let mut s = Stage::new(sh0, &mut ck0);
         let id = s.lookup(c, o).unwrap().unwrap();
         let rec = s.plan(t).unwrap();
         rec.ops
             .into_iter()
             .filter(|op| match op {
-                Op::Put(k, _) | Op::Del(k) => omap_id(k) == Some(id),
+                Op::Put(k, _) | Op::Del(k) => omap_id(k) == Some(OmapId::new(c, o, id)),
                 _ => false,
             })
             .collect()
     }
 
     fn mk(st: &mut St, c: &CollT, o: &Ghobject, i: u64) -> Vec<u8> {
-        let id = Stage::new(&mut st.shards[0], &mut st.clk)
-            .lookup(c, o)
-            .unwrap()
-            .unwrap();
-        omap_key(id, &key(i))
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let id = Stage::new(sh0, &mut ck0).lookup(c, o).unwrap().unwrap();
+        omap_key(OmapId::new(c, o, id), &key(i))
     }
 
     /// A batch in any order, with repeats and absent keys, stages as the same ascending list of blind removals.
@@ -6762,7 +7774,9 @@ mod rm_batch_tests {
             .collect();
         assert_eq!(omap_ops(&mut st, &c, &o, &t), want);
         {
-            let mut s = Stage::new(&mut st.shards[0], &mut st.clk);
+            let (sh0, mut ck0) =
+                crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+            let mut s = Stage::new(sh0, &mut ck0);
             let id = s.lookup(&c, &o).unwrap().unwrap();
             s.apply(&t).unwrap();
             for i in [1u64, 2, 3, 20, 22, 24, 30] {
@@ -6784,7 +7798,7 @@ mod rm_batch_tests {
                 .collect();
             assert_eq!(got, left);
         }
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         let n = 50 - 4 - 5;
         let sc = st.scrub(&c, &o, 0).unwrap();
         assert_eq!((sc.omap_keys, sc.omap_bytes), (n, n * (5 + 5)));
@@ -6841,7 +7855,7 @@ mod rm_batch_tests {
 #[cfg(test)]
 mod bad_value_record_tests {
     use super::*;
-    use crate::dev::{SimClock, SimConfig, SimDev, SimDisk};
+    use crate::dev::{Clock, SimClock, SimConfig, SimDev, SimDisk};
     use crate::layout::{MkfsParams, mkfs};
     use crate::obj::{Store, StoreCfg};
     use denc::types::{Hobject, PgT, ShardId, SnapId, SpgT};
@@ -6874,11 +7888,10 @@ mod bad_value_record_tests {
         let mut t = OTxn::new();
         t.mkcoll(c);
         t.touch(c, &o);
-        st.commit(&t).unwrap();
-        let id = Stage::new(&mut st.shards[0], &mut st.clk)
-            .lookup(&c, &o)
-            .unwrap()
-            .unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let id = Stage::new(sh0, &mut ck0).lookup(&c, &o).unwrap().unwrap();
         (st, c, o, id)
     }
 
@@ -6918,13 +7931,24 @@ mod bad_value_record_tests {
     /// A `V_CINL` record too short to name its class: point get and omap listing report `Eio`, never an index panic.
     #[test]
     fn a_one_byte_compressed_value_is_eio_on_get_and_listing() {
-        let (mut st, _, _, id) = rig();
+        let (mut st, c, o, id) = rig();
         let k = b"k".to_vec();
-        raw_put(&mut st, Slot::Omap.main_key(id, &k), vec![V_CINL]);
-        let r = Stage::new(&mut st.shards[0], &mut st.clk).get_val(id, Slot::Omap, &k);
+        raw_put(
+            &mut st,
+            Slot::Omap.main_key(OmapId::new(&c, &o, id), &k),
+            vec![V_CINL],
+        );
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let mut stage = Stage::new(sh0, &mut ck0);
+        assert_eq!(stage.lookup(&c, &o).unwrap(), Some(id));
+        let r = stage.get_val(id, Slot::Omap, &k);
         assert!(matches!(r, Err(ObjError::Eio(_))), "{r:?}");
-        let r = Stage::new(&mut st.shards[0], &mut st.clk).scan_omap_enc(
-            id,
+        drop(stage);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let r = Stage::new(sh0, &mut ck0).scan_omap_enc(
+            OmapId::new(&c, &o, id),
             b"",
             b"",
             16,
@@ -6938,17 +7962,29 @@ mod bad_value_record_tests {
     /// A `V_PEND` record (stage-internal, never stored) naming no staged value, or one of another length: `Eio`.
     #[test]
     fn a_pending_value_record_without_its_value_is_eio() {
-        let (mut st, _, _, id) = rig();
+        let (mut st, c, o, id) = rig();
         let k = b"k".to_vec();
         let mut raw = vec![V_PEND];
         raw.extend_from_slice(&1u32.to_le_bytes());
         raw.extend_from_slice(&9u32.to_le_bytes());
-        raw_put(&mut st, Slot::Omap.main_key(id, &k), raw.clone());
-        let r = Stage::new(&mut st.shards[0], &mut st.clk).get_val(id, Slot::Omap, &k);
+        raw_put(
+            &mut st,
+            Slot::Omap.main_key(OmapId::new(&c, &o, id), &k),
+            raw.clone(),
+        );
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let mut stage = Stage::new(sh0, &mut ck0);
+        assert_eq!(stage.lookup(&c, &o).unwrap(), Some(id));
+        let r = stage.get_val(id, Slot::Omap, &k);
         assert!(matches!(r, Err(ObjError::Eio(_))), "{r:?}");
         // in range, but the record's length is not the staged value's
-        let mut s = Stage::new(&mut st.shards[0], &mut st.clk);
-        let mk = Slot::Omap.main_key(id, &k);
+        drop(stage);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let mut s = Stage::new(sh0, &mut ck0);
+        assert_eq!(s.lookup(&c, &o).unwrap(), Some(id));
+        let mk = Slot::Omap.main_key(OmapId::new(&c, &o, id), &k);
         s.pending_ext
             .push((mk.clone(), id, Slot::Omap, vec![1, 2, 3]));
         raw[1..5].copy_from_slice(&2u32.to_le_bytes());
@@ -6983,10 +8019,12 @@ mod bad_value_record_tests {
             t.omap_set(c, &o, k, v);
         }
         t.omap_set(c, &o, b"short", &short);
-        st.commit(&t).unwrap();
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
         let raw = |st: &mut Store<SimDev, SimClock>, k: &[u8]| {
-            Stage::new(&mut st.shards[0], &mut st.clk)
-                .kget(&Slot::Omap.main_key(id, k))
+            let (sh0, mut ck0) =
+                crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+            Stage::new(sh0, &mut ck0)
+                .kget(&Slot::Omap.main_key(OmapId::new(&c, &o, id), k))
                 .unwrap()
                 .unwrap()
         };
@@ -7004,6 +8042,123 @@ mod bad_value_record_tests {
         assert_eq!(
             st.omap_get(&c, &o, &[b"short"]).unwrap()[b"short".as_slice()],
             short
+        );
+    }
+
+    /// The check reports what a lost dictionary record leaves behind: a compressed value whose class has no `Z` record in
+    /// the tree, a shard table slot the tree does not hold (or holds other bytes of), and a class out of range.
+    #[test]
+    fn check_reports_compressed_values_and_table_slots_without_their_dictionary() {
+        let (mut st, c, o, id) = rig();
+        let errs = |st: &mut Store<SimDev, SimClock>| st.check(false).unwrap().errors;
+        assert!(errs(&mut st).is_empty());
+        let key = |k: &[u8]| Slot::Omap.main_key(OmapId::new(&c, &o, id), k);
+        // a value of class 7 whose dictionary record never reached the tree
+        raw_put(&mut st, key(b"lost"), vec![V_CINL, 7, 0, 0, 0]);
+        let e = errs(&mut st);
+        assert!(
+            e.iter()
+                .any(|e| e.contains("dictionary 7, which the tree does not hold")),
+            "{e:?}"
+        );
+        // a class out of range
+        raw_put(&mut st, key(b"bad"), vec![V_CINL, 64, 0, 0, 0]);
+        let e = errs(&mut st);
+        assert!(e.iter().any(|e| e.contains("bad class 64")), "{e:?}");
+        // a table slot the tree does not hold, then one whose bytes differ from the tree's record
+        let tab = st.shards[0].sh.state().dicts.clone();
+        let _ = tab.slots[9].set(Arc::new(ZDict::new(vec![1, 2, 3])));
+        let e = errs(&mut st);
+        assert!(
+            e.iter()
+                .any(|e| e.contains("dictionary 9: in the shard table, not in the tree")),
+            "{e:?}"
+        );
+        raw_put(&mut st, dict_key(9).to_vec(), vec![4, 5, 6]);
+        let e = errs(&mut st);
+        assert!(
+            e.iter()
+                .any(|e| e.contains("dictionary 9: the shard table differs from the tree")),
+            "{e:?}"
+        );
+    }
+
+    /// A stage that staged a new class dictionary (its `Z` put) and decoded a value it compressed with it, then was dropped
+    /// (abandoned, as a refused txn's stage is), leaves the shard's dictionary table empty: only the applied `Z` put of a
+    /// committed txn fills it. A cached unapplied dictionary would let later txns compress without its record.
+    #[test]
+    fn an_abandoned_stage_leaves_its_dictionary_out_of_the_shard_table() {
+        let mut cfg = StoreCfg::default();
+        cfg.shard.val_comp_min = 8;
+        let (mut st, c, o, id) = rig_with(cfg);
+        let val = |i: usize| {
+            let mut v = vec![b'x'];
+            v.extend_from_slice(format!("entry {i:04}").as_bytes());
+            v.resize(300, b'.');
+            v
+        };
+        let tab_empty = |st: &Store<SimDev, SimClock>| {
+            st.shards[0]
+                .sh
+                .state()
+                .dicts
+                .slots
+                .iter()
+                .all(|s| s.get().is_none())
+        };
+        // `DICT_SAMPLES` values train the class dictionary; none of them is compressed, nothing is staged
+        let keys: Vec<Vec<u8>> = (0..DICT_SAMPLES)
+            .map(|i| format!("k{i:03}").into_bytes())
+            .collect();
+        let mut t = OTxn::new();
+        let vals: Vec<Vec<u8>> = (0..DICT_SAMPLES).map(val).collect();
+        for (k, v) in keys.iter().zip(&vals) {
+            t.omap_set(c, &o, k, v);
+        }
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        assert!(tab_empty(&st));
+        // the next value is compressed with it (its `Z` put staged) and read back in the same stage, then the stage is dropped
+        let new = val(DICT_SAMPLES);
+        {
+            let (sh0, mut ck0) =
+                crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+            let mut s = Stage::new(sh0, &mut ck0);
+            assert_eq!(s.lookup(&c, &o).unwrap(), Some(id));
+            s.put_val(id, Slot::Omap, b"new", &new).unwrap();
+            let raw = s
+                .kget(&Slot::Omap.main_key(OmapId::new(&c, &o, id), b"new"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                raw.first(),
+                Some(&V_CINL),
+                "compressed with the staged dictionary"
+            );
+            assert_eq!(
+                s.get_val(id, Slot::Omap, b"new").unwrap(),
+                Some(new.clone())
+            );
+        }
+        assert!(
+            tab_empty(&st),
+            "an abandoned stage's dictionary is not cached"
+        );
+        assert_eq!(
+            st.shards[0].sh.state().dict_installs,
+            0,
+            "nor counted as installed"
+        );
+        assert!(st.check(false).unwrap().errors.is_empty());
+        // the committed txn applies the `Z` put: the table takes it, the tree holds it
+        let mut t = OTxn::new();
+        t.omap_set(c, &o, b"new", &new);
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        assert!(!tab_empty(&st));
+        assert_eq!(st.shards[0].sh.state().dict_installs, 1);
+        assert!(st.check(false).unwrap().errors.is_empty());
+        assert_eq!(
+            st.omap_get(&c, &o, &[b"new"]).unwrap()[b"new".as_slice()],
+            new
         );
     }
 }
@@ -7033,13 +8188,15 @@ mod txn_build_tests {
         .unwrap();
         let (mut st, _) =
             Store::mount(|| disk.queue(), SimClock::default(), StoreCfg::default()).unwrap();
-        let mut s = Stage::new(&mut st.shards[0], &mut st.clk);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let mut s = Stage::new(sh0, &mut ck0);
         s.kput(b"a".to_vec(), vec![V_INLINE, 1]);
         s.kput(b"b".to_vec(), vec![V_INLINE, 2]);
         s.dels.push((b"c".to_vec(), b"d".to_vec()));
         for _ in 0..2 {
             s.oops.push(OOp::Range {
-                id: 1,
+                id: OmapId::test(1),
                 first: Bytes::new(),
                 end: None,
             });
@@ -7051,6 +8208,96 @@ mod txn_build_tests {
             built.txn.ops.len(),
             "the reservation missed ops pushed after it: the vector reallocated"
         );
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+    use crate::dev::{SimClock, SimConfig, SimDev, SimDisk};
+    use crate::layout::{MkfsParams, mkfs};
+    use crate::obj::{Store, StoreCfg};
+    use denc::types::{Hobject, ShardId, SnapId};
+
+    type St = Store<SimDev, SimClock>;
+
+    fn mount_sim() -> St {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        mkfs(
+            &mut disk.queue(),
+            &mut SimClock::default(),
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 1024,
+                align_blocks: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d2 = disk.clone();
+        Store::mount(move || d2.queue(), SimClock::default(), StoreCfg::default())
+            .unwrap()
+            .0
+    }
+
+    fn obj(name: &[u8]) -> Ghobject {
+        Ghobject::new(
+            Hobject::new(name, SnapId::NOSNAP, 1, 1, b""),
+            Ghobject::NO_GEN,
+            ShardId::NO_SHARD,
+        )
+    }
+
+    /// A write of `[0, 2 blocks)` of an uncompressed object in the meta collection.
+    fn prepared() -> (St, Ghobject) {
+        let mut st = mount_sim();
+        let o = obj(b"obj");
+        let mut t = OTxn::new();
+        t.mkcoll(CollT::Meta);
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        let d = vec![7u8; 2 * BLK];
+        let mut t = OTxn::new();
+        t.write(CollT::Meta, &o, 0, &d);
+        st.commit(&crate::Mounting::for_tests(), &t).unwrap();
+        (st, o)
+    }
+
+    #[test]
+    fn unaligned_zero_on_a_present_block_plans_the_extent_the_apply_stages() {
+        let (mut st, o) = prepared();
+        let c = CollT::Meta;
+        // block 1 stays present and non-zero: the unaligned zero rewrites it instead of emptying it
+        let mut t = OTxn::new();
+        t.zero(c, &o, BLK as u64 + 100, 1000);
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let plan = Stage::new(sh0, &mut ck0).plan(&t).unwrap();
+        for e in &plan.data {
+            st.shards[0].sh.unreserve(e.blk, e.nblk);
+        }
+        let built = {
+            let (sh0, mut ck0) =
+                crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+            let mut s = Stage::new(sh0, &mut ck0);
+            s.apply(&t).unwrap();
+            s.finish(1).unwrap()
+        };
+        assert_eq!(
+            plan.data.len(),
+            built.txn.data.len(),
+            "planned data extents"
+        );
+        assert_eq!(plan.ops.len(), built.txn.ops.len(), "planned ops");
+        assert_eq!(plan.data.iter().map(|e| e.nblk as u64).sum::<u64>(), 1);
+    }
+
+    #[test]
+    fn warm_past_the_end_of_the_address_space_does_not_overflow() {
+        let (mut st, o) = prepared();
+        let (sh0, mut ck0) =
+            crate::obj::CoreClk::split(&mut st.shards, &mut st.clk, &mut st.next_sweep, 0);
+        let mut s = Stage::new(sh0, &mut ck0);
+        s.warm(&CollT::Meta, &o, u64::MAX - 1, 4).unwrap();
     }
 }
 
@@ -7118,6 +8365,168 @@ mod effective_range_tests {
                     expected,
                     "block {block}: {got:?}"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lazy_omap_tests {
+    use super::*;
+    use crate::dev::{SimClock, SimConfig, SimDev, SimDisk};
+    use crate::layout::{MkfsParams, mkfs};
+    use crate::obj::{KvRunData, Store, StoreCfg};
+    use denc::types::{Hobject, ShardId, SnapId};
+
+    fn object(name: &[u8]) -> Ghobject {
+        Ghobject::new(
+            Hobject::new(name, SnapId::NOSNAP, 1, 1, b""),
+            Ghobject::NO_GEN,
+            ShardId::NO_SHARD,
+        )
+    }
+
+    #[test]
+    fn lazy_matches_eager_and_model_across_compound_transactions() {
+        let disk = SimDisk::new(SimConfig::new(64 << 20));
+        mkfs(
+            &mut disk.queue(),
+            &mut SimClock::default(),
+            &MkfsParams {
+                shards: 1,
+                wal_blocks: 1024,
+                align_blocks: 1,
+                omap_lsm: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mut st, _) = Store::<SimDev, SimClock>::mount(
+            || disk.queue(),
+            SimClock::default(),
+            StoreCfg::default(),
+        )
+        .unwrap();
+        let mut init = OTxn::new();
+        init.mkcoll(CollT::Meta);
+        st.commit(&crate::Mounting::for_tests(), &init).unwrap();
+        let src = object(b"src");
+        let dst = object(b"dst");
+        // Enumerate every ordering of three mutations, with a set before each sequence.
+        // Read at the end only, or between mutations; eager is the old staging behaviour.
+        for code in 0..125 {
+            for read_each in [false, true] {
+                let mut expected_ops = None;
+                for eager in [true, false] {
+                    let mut ops = Vec::new();
+                    let (n, blob) = put_blob(&[(b"a", b"1"), (b"b", b"2"), (b"c", b"3")]);
+                    let mut enc = n.to_le_bytes().to_vec();
+                    enc.extend_from_slice(&blob);
+                    let set = TOp::OmapSetRun {
+                        cid: CollT::Meta,
+                        oid: src.clone(),
+                        run: KvRunData::from_encoding(Bytes::from(enc)).unwrap(),
+                    };
+                    ops.push(set.clone());
+                    let mut digits = code;
+                    for _ in 0..3 {
+                        ops.push(match digits % 5 {
+                            0 => set.clone(),
+                            1 => TOp::OmapSetKeys {
+                                cid: CollT::Meta,
+                                oid: src.clone(),
+                                pairs: vec![(b"b".to_vec().into(), b"new".to_vec().into())],
+                            },
+                            2 => TOp::OmapRmKeys {
+                                cid: CollT::Meta,
+                                oid: src.clone(),
+                                keys: vec![b"b".to_vec().into()],
+                            },
+                            3 => TOp::OmapRmKeyRange {
+                                cid: CollT::Meta,
+                                oid: src.clone(),
+                                first: b"a".to_vec().into(),
+                                last: b"c".to_vec().into(),
+                            },
+                            _ => TOp::OmapClear {
+                                cid: CollT::Meta,
+                                oid: src.clone(),
+                            },
+                        });
+                        digits /= 5;
+                    }
+                    let (sh, mut clk) = crate::obj::CoreClk::split(
+                        &mut st.shards,
+                        &mut st.clk,
+                        &mut st.next_sweep,
+                        0,
+                    );
+                    sh.sh
+                        .set_omap_delete_range_threshold(if code % 2 == 0 { 0 } else { 16 });
+                    let mut stage = Stage::new(sh, &mut clk);
+                    let mut model = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+                    for (i, op) in ops.iter().enumerate() {
+                        stage.apply_op(op).unwrap();
+                        match op {
+                            TOp::OmapSetRun { run, .. } => model
+                                .extend(run.view().iter().map(|(k, v)| (k.to_vec(), v.to_vec()))),
+                            TOp::OmapSetKeys { pairs, .. } => {
+                                model.extend(pairs.iter().map(|(k, v)| (k.to_vec(), v.to_vec())))
+                            }
+                            TOp::OmapRmKeys { .. } => {
+                                model.remove(b"b".as_slice());
+                            }
+                            TOp::OmapRmKeyRange { .. } => model.retain(|k, _| {
+                                k.as_slice() < b"a".as_slice() || k.as_slice() >= b"c".as_slice()
+                            }),
+                            TOp::OmapClear { .. } => model.clear(),
+                            _ => unreachable!(),
+                        }
+                        if eager {
+                            stage.omem.materialise(&stage.oops);
+                        }
+                        if i == 0 && !eager {
+                            assert!(stage.omem.mem.is_empty());
+                            assert_eq!(stage.omem.applied, 0);
+                        }
+                        // Park with a pending suffix (or a fully applied prefix), then resume.
+                        let parts = stage.into_parts();
+                        stage = Stage::resume(sh, &mut clk, parts);
+                        if i == ops.len() - 1 {
+                            stage.clone_obj(&CollT::Meta, &src, &dst).unwrap();
+                        }
+                        if read_each || i == ops.len() - 1 {
+                            let id = stage.lookup(&CollT::Meta, &src).unwrap().unwrap();
+                            for key in [b"a", b"b", b"c"] {
+                                assert_eq!(
+                                    stage.lsm_get(stage.omap_id(id), key).unwrap(),
+                                    model.get(key.as_slice()).cloned()
+                                );
+                            }
+                            let got = stage.get_vals(id, Slot::Omap, &[b"a", b"b", b"c"]).unwrap();
+                            assert_eq!(got, model.clone().into_iter().collect::<Vec<_>>());
+                        }
+                    }
+                    let sid = stage.lookup(&CollT::Meta, &src).unwrap().unwrap();
+                    stage.lsm_clear(sid);
+                    let id = stage.lookup(&CollT::Meta, &dst).unwrap().unwrap();
+                    let (got, more) = stage
+                        .lsm_list(stage.omap_id(id), b"", false, b"", 100)
+                        .unwrap();
+                    assert!(!more);
+                    assert_eq!(
+                        got.into_iter()
+                            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                            .collect::<BTreeMap<_, _>>(),
+                        model
+                    );
+                    let rec = stage.plan(&OTxn::new()).unwrap();
+                    if let Some(want) = &expected_ops {
+                        assert_eq!(&rec.ops, want);
+                    } else {
+                        expected_ops = Some(rec.ops);
+                    }
+                }
             }
         }
     }

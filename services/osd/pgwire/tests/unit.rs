@@ -5,7 +5,9 @@
 // SPDX-FileContributor: Mahamudur Rahaman Sajib, croit GmbH
 //! Spec hex vectors, builders, interval logic over synthetic map histories, missing/log rules.
 
-use denc::types::{Eversion, Hobject, OsdReqId, PgT, ShardId, SnapId, SpgT, Timespan, UTime};
+use denc::types::{
+    Eversion, Hobject, OsdReqId, PgShard, PgT, ShardId, SnapId, SpgT, Timespan, UTime,
+};
 use denc::{Encode, from_slice};
 use pgwire::intervals::{NONE_OSD, is_split, stable_mod};
 use pgwire::*;
@@ -372,6 +374,27 @@ fn step(
     old: &Mapping,
     nw: &Mapping,
 ) -> Option<PgInterval> {
+    // the count predicate of an MDS code (EC: any k shards) or of a replicated pool (any member)
+    let k = last
+        .pools
+        .get(&PG.pool)
+        .filter(|p| p.is_erasure)
+        .map(|p| p.ec_k as usize);
+    let rec = move |s: &BTreeSet<PgShard>| s.len() >= k.unwrap_or(1);
+    step_rec(past, since, lec, last, new, old, nw, &rec)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn step_rec(
+    past: &mut PastIntervals,
+    since: u32,
+    lec: u32,
+    last: &TMap,
+    new: &TMap,
+    old: &Mapping,
+    nw: &Mapping,
+    recoverable: Recoverable<'_>,
+) -> Option<PgInterval> {
     check_new_interval(
         past,
         &IntervalInput {
@@ -382,6 +405,7 @@ fn step(
             new: nw,
             lastmap: last,
             newmap: new,
+            recoverable,
         },
     )
 }
@@ -534,6 +558,32 @@ fn maybe_went_rw_rules() {
     )
     .unwrap();
     assert!(!i.maybe_went_rw);
+    // PEER-1 sibling: k = 2 live shards that the (non-MDS) code cannot decode cannot have gone active either
+    let needs_shard_2 = |s: &BTreeSet<PgShard>| s.iter().any(|p| p.shard == ShardId(2));
+    let i = step_rec(
+        &mut PastIntervals::default(),
+        3,
+        0,
+        &ec_old,
+        &m_new,
+        &mapping(&[0, 1, NONE_OSD], &[0, 1, NONE_OSD]),
+        &mapping(&[0, 1, 2], &[0, 1, 2]),
+        &needs_shard_2,
+    )
+    .unwrap();
+    assert!(!i.maybe_went_rw);
+    let i = step_rec(
+        &mut PastIntervals::default(),
+        3,
+        0,
+        &ec_old,
+        &m_new,
+        &mapping(&[0, NONE_OSD, 2], &[0, NONE_OSD, 2]),
+        &mapping(&[0, 1, 2], &[0, 1, 2]),
+        &needs_shard_2,
+    )
+    .unwrap();
+    assert!(i.maybe_went_rw);
 }
 
 #[test]
@@ -596,19 +646,20 @@ fn is_new_interval_triggers() {
 
 #[test]
 fn prior_set() {
+    let any = |s: &BTreeSet<PgShard>| !s.is_empty();
     // intervals: [1,9] {0,1} rw ; [10,19] {1,2} rw ; les = 10 -> only the second counts
     let mut past = PastIntervals::default();
     past.add_interval(false, &iv(1, 9, &[0, 1], true));
     past.add_interval(false, &iv(10, 19, &[1, 2], true));
     let mut m = tmap(25, 8, &[(0, 1, 0), (1, 1, 0), (2, 1, 0), (3, 1, 0)]);
-    let ps = PriorSet::build(&past, false, 1, 10, &[3, 1], &[3, 1], &m);
+    let ps = PriorSet::build(&past, false, &any, 10, &[3, 1], &[3, 1], &m);
     let probe: BTreeSet<i32> = ps.probe.iter().map(|s| s.osd).collect();
     assert_eq!(probe, BTreeSet::from([0, 1, 2, 3]));
     assert!(!ps.pg_down && ps.down.is_empty());
     // 1 and 2 down: nobody of the [10,19] interval present -> PG down, blocked by both
     m.osds.get_mut(&1).unwrap().up = false;
     m.osds.get_mut(&2).unwrap().up = false;
-    let ps = PriorSet::build(&past, false, 1, 10, &[3], &[3], &m);
+    let ps = PriorSet::build(&past, false, &any, 10, &[3], &[3], &m);
     assert!(ps.pg_down);
     assert_eq!(
         ps.blocked_by.keys().copied().collect::<Vec<_>>(),
@@ -616,18 +667,18 @@ fn prior_set() {
     );
     assert_eq!(ps.down, BTreeSet::from([1, 2]));
     // with les = 20 no interval needs to be considered
-    assert!(!PriorSet::build(&past, false, 1, 20, &[3], &[3], &m).pg_down);
+    assert!(!PriorSet::build(&past, false, &any, 20, &[3], &[3], &m).pg_down);
     // osd 1 declared lost after the interval started: counts as present
     let mut lost = m.clone();
     lost.osds.get_mut(&1).unwrap().lost_at = 15;
-    assert!(!PriorSet::build(&past, false, 1, 10, &[3], &[3], &lost).pg_down);
+    assert!(!PriorSet::build(&past, false, &any, 10, &[3], &[3], &lost).pg_down);
     // osd 2 gone from the map: ignored (DNE) -> the other one (down osd 1) alone still blocks
     let mut dne = m.clone();
     dne.osds.get_mut(&2).unwrap().exists = false;
-    let ps = PriorSet::build(&past, false, 1, 10, &[3], &[3], &dne);
+    let ps = PriorSet::build(&past, false, &any, 10, &[3], &[3], &dne);
     assert!(ps.pg_down && ps.blocked_by.keys().copied().collect::<Vec<_>>() == vec![1]);
     // affected_by_map
-    let ps = PriorSet::build(&past, false, 1, 10, &[3], &[3], &m);
+    let ps = PriorSet::build(&past, false, &any, 10, &[3], &[3], &m);
     assert!(!ps.affected_by_map(&m));
     let mut up1 = m.clone();
     up1.osds.get_mut(&1).unwrap().up = true;
@@ -643,9 +694,15 @@ fn prior_set() {
     ecp.add_interval(true, &iv(1, 9, &[0, 1, 2], true));
     let mut mm = tmap(25, 8, &[(0, 1, 0), (1, 1, 0), (2, 1, 0)]);
     mm.osds.get_mut(&2).unwrap().up = false;
-    assert!(!PriorSet::build(&ecp, true, 2, 1, &[0, 1], &[0, 1], &mm).pg_down);
+    let k2 = |s: &BTreeSet<PgShard>| s.len() >= 2;
+    assert!(!PriorSet::build(&ecp, true, &k2, 1, &[0, 1], &[0, 1], &mm).pg_down);
+    // PEER-1: k = 2 shards present (0, 1) that a non-MDS code cannot decode (it needs shard 2): pg down, blocked
+    // by the down osd 2
+    let needs_shard_2 = |s: &BTreeSet<PgShard>| s.iter().any(|p| p.shard == ShardId(2));
+    let ps = PriorSet::build(&ecp, true, &needs_shard_2, 1, &[0, 1], &[0, 1], &mm);
+    assert!(ps.pg_down && ps.blocked_by.keys().copied().collect::<Vec<_>>() == vec![2]);
     mm.osds.get_mut(&1).unwrap().up = false;
-    assert!(PriorSet::build(&ecp, true, 2, 1, &[0], &[0], &mm).pg_down);
+    assert!(PriorSet::build(&ecp, true, &k2, 1, &[0], &[0], &mm).pg_down);
 }
 
 // ---- clean regions / missing / log ---------------------------------------------------------
@@ -727,7 +784,7 @@ fn missing_rules() {
     // got
     assert!(!m.got(&obj("a"), ev(1, 5)));
     assert!(m.got(&obj("a"), ev(1, 6)));
-    assert!(m.got(&obj("b"), ev(0, 0))); // delete item needs no version
+    assert!(m.got_delete(&obj("b"), ev(0, 0)));
     assert!(m.is_empty());
     // without may_include_deletes a delete removes the item
     let mut m = PgMissing::default();
@@ -746,6 +803,54 @@ fn missing_rules() {
     m.add(obj("x"), ev(3, 3), ev(2, 2), true);
     let b = m.encode_to_vec().unwrap();
     assert_eq!(from_slice::<PgMissing>(&b).unwrap(), m);
+}
+
+#[test]
+fn older_data_does_not_satisfy_a_pending_delete() {
+    let mut m = PgMissing {
+        may_include_deletes: true,
+        ..Default::default()
+    };
+    let o = obj("deleted");
+    let data = ev(1, 1);
+    let delete = ev(1, 2);
+    m.add(o.clone(), delete, Eversion::default(), true);
+
+    assert!(!m.got(&o, data));
+    assert_eq!(m.missing[&o].need, delete);
+    assert!(m.missing[&o].is_delete());
+    assert!(m.got(&o, delete));
+    assert!(m.is_empty());
+}
+
+#[test]
+fn op_returns_carry_a_thirty_byte_pull_record_verbatim() {
+    // A pull record (spec ceph-oob-rdma-delivery.md 2.5), hand-built: ENV(1,1){ u64 bytes; u32 flags; u64 crc64;
+    // u32 crc32c } = 30 bytes, flags before crc64.
+    let mut record = vec![1u8, 1];
+    record.extend(24u32.to_le_bytes());
+    record.extend(0x2000u64.to_le_bytes()); // bytes
+    record.extend((4u32 | 1 | 2).to_le_bytes()); // RANGES | CRC64NVME | COMBINABLE
+    record.extend(0x0011_2233_4455_6677u64.to_le_bytes());
+    record.extend(0x8899_aabbu32.to_le_bytes());
+    assert_eq!(record.len(), 30);
+    let mut e = entry(LogOp::MODIFY, "pull", ev(7, 8), ev(7, 7));
+    e.op_returns = vec![LogOpReturnItem {
+        rval: 0,
+        outdata: record.clone(),
+    }];
+    let b = e.encode_to_vec().unwrap();
+    let d = from_slice::<LogEntry>(&b).unwrap();
+    assert_eq!(d, e);
+    assert_eq!(d.op_returns[0].outdata, record);
+    assert_eq!(d.encode_to_vec().unwrap(), b);
+    // The dup record a trimmed entry leaves behind keeps it verbatim too.
+    let dup = LogDup::from_entry(&d);
+    let bd = dup.encode_to_vec().unwrap();
+    assert_eq!(
+        from_slice::<LogDup>(&bd).unwrap().op_returns[0].outdata,
+        record
+    );
 }
 
 #[test]
@@ -845,7 +950,7 @@ fn dups_carry_extra_reqid_return_codes() {
 }
 
 #[test]
-fn log_slices() {
+fn log_roundtrip() {
     let mut l = PgLog::empty_at(ev(1, 10));
     for v in 11..=20u64 {
         l.log
@@ -854,17 +959,6 @@ fn log_slices() {
     l.head = ev(2, 20);
     l.can_rollback_to = l.head;
     l.rollback_info_trimmed_to = l.head;
-    let s = l.copy_after(ev(2, 15));
-    assert_eq!((s.log.len(), s.tail, s.head), (5, ev(2, 15), ev(2, 20)));
-    let s = l.copy_up_to(3);
-    assert_eq!(
-        (s.log.len(), s.tail, s.log[0].version),
-        (3, ev(2, 17), ev(2, 18))
-    );
-    // since older than our tail: full log; since == 0'0: everything
-    assert_eq!(l.answer_log_query(ev(0, 5)), l);
-    assert_eq!(l.answer_log_query(Eversion::default()).log.len(), 10);
-    assert_eq!(l.answer_log_query(ev(2, 20)).log.len(), 0);
     let b = l.encode_to_vec().unwrap();
     assert_eq!(from_slice::<PgLog>(&b).unwrap(), l);
 }
@@ -941,7 +1035,7 @@ fn info_helpers() {
 /// Writes our own encodings for the lab check `testdata/pgwire/verify-ours.sh`
 /// (ceph-dencoder must decode them). Run: PGWIRE_OUT=dir cargo test -p pgwire --test unit -- --ignored emit
 #[test]
-#[ignore]
+#[ignore = "T2: writes our encodings for the container-based decoder check testdata/pgwire/verify-ours.sh"]
 fn emit_our_vectors() {
     let Ok(out) = std::env::var("PGWIRE_OUT") else {
         return;

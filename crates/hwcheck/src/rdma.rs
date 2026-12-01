@@ -254,8 +254,26 @@ fn roce_v2_ips(fs: &Fs, pb: &str) -> Vec<(String, String)> {
     v
 }
 
+/// `libibverbs.so.1` as the host provides it (adr 0809): every artifact loads it at run time, so a host without it (or
+/// with one below the version floor) runs RDMA off instead of failing a start. WARN with the install fix, never FAIL.
+#[cfg(target_os = "linux")]
+fn library_check(failure: Option<&str>) -> Check {
+    let c = Check::new("rdma.libibverbs", "libibverbs host library")
+        .why("the RDMA transport loads the host libibverbs.so.1 at run time; without it (or below its version floor) every RDMA session stays on TCP")
+        .w(9);
+    match failure {
+        None => c.val(format!("{} loaded", ::rdma::library::SONAME)).ok(),
+        Some(why) => c
+            .val(format!("{} {why}", ::rdma::library::SONAME))
+            .warn()
+            .fix(::rdma::library::INSTALL_HINT),
+    }
+}
+
 pub fn section(fs: &Fs) -> Section {
     let mut v = Vec::new();
+    #[cfg(target_os = "linux")]
+    v.push(library_check(::rdma::library::failure().as_deref()));
     let devs = fs.list("sys/class/infiniband");
     if devs.is_empty() {
         v.push(
@@ -728,5 +746,27 @@ mod tests {
         assert!(!arm_recv_timeout(-1), "a setsockopt failure is reported");
         // SAFETY: fd is ours and unused after this.
         unsafe { libc::close(fd) };
+    }
+
+    /// adr 0809: a host without the library (or with one below the floor) is a WARN with the install fix, never a FAIL, and
+    /// a usable library is OK.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_library_row_warns_with_the_install_fix() {
+        let missing = library_check(Some("missing"));
+        assert_eq!(missing.status, Status::Warn);
+        assert_eq!(missing.value, "libibverbs.so.1 missing");
+        assert_eq!(missing.fix.as_deref(), Some(::rdma::library::INSTALL_HINT));
+        let old = library_check(Some("lacks ibv_query_gid_ex@IBVERBS_1.11"));
+        assert_eq!(old.status, Status::Warn);
+        assert_eq!(
+            old.value,
+            "libibverbs.so.1 lacks ibv_query_gid_ex@IBVERBS_1.11"
+        );
+        assert_eq!(old.fix.as_deref(), Some(::rdma::library::INSTALL_HINT));
+        let loaded = library_check(None);
+        assert_eq!(loaded.status, Status::Ok);
+        assert_eq!(loaded.value, "libibverbs.so.1 loaded");
+        assert!(loaded.fix.is_none());
     }
 }

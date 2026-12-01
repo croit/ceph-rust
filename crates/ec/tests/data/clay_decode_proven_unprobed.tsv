@@ -1,0 +1,89 @@
+# Every erasure pattern of size 1..=m of the clay pools whose oracle stores only shard sha256 (shards > 16 KiB),
+# with the croit decoder's outcome. NO CLASSIC OUTCOME EXISTS for these patterns: they are not probes of
+# testdata/ec-parity/destructive.tsv, so they are not rows of clay_decode_beyond_classic.tsv.
+#
+# Proven in crates/ec/tests/ec_parity.rs::step5_clay_sha_only_pools_proven: the encode of the oracle input
+# regenerated from pools/<pool>/meta (gen.sh pattern) must match every stored sha256 (otherwise the test fails
+# with the pool name and the pool is not proven), then each pattern is decoded from the remaining encoded shards
+# and the rebuilt chunks are compared byte-exact with the oracle input (data chunks) and with the encoded shards
+# (all chunks). 'refused' means a typed refusal (no read plan or a decode error), never a panic.
+#
+pool	lost	ours
+claycg324	0	decode proven
+claycg324	1	decode proven
+claycg324	0,1	decode proven
+claycg324	2	decode proven
+claycg324	0,2	decode proven
+claycg324	1,2	decode proven
+claycg324	3	decode proven
+claycg324	0,3	decode proven
+claycg324	1,3	decode proven
+claycg324	2,3	decode proven
+claycg324	4	decode proven
+claycg324	0,4	decode proven
+claycg324	1,4	decode proven
+claycg324	2,4	decode proven
+claycg324	3,4	decode proven
+claycg425	0	decode proven
+claycg425	1	decode proven
+claycg425	0,1	decode proven
+claycg425	2	decode proven
+claycg425	0,2	decode proven
+claycg425	1,2	decode proven
+claycg425	3	decode proven
+claycg425	0,3	decode proven
+claycg425	1,3	decode proven
+claycg425	2,3	decode proven
+claycg425	4	decode proven
+claycg425	0,4	decode proven
+claycg425	1,4	decode proven
+claycg425	2,4	decode proven
+claycg425	3,4	decode proven
+claycg425	5	decode proven
+claycg425	0,5	decode proven
+claycg425	1,5	decode proven
+claycg425	2,5	decode proven
+claycg425	3,5	decode proven
+claycg425	4,5	decode proven
+clayco425	0	decode proven
+clayco425	1	decode proven
+clayco425	0,1	decode proven
+clayco425	2	decode proven
+clayco425	0,2	decode proven
+clayco425	1,2	decode proven
+clayco425	3	decode proven
+clayco425	0,3	decode proven
+clayco425	1,3	decode proven
+clayco425	2,3	decode proven
+clayco425	4	decode proven
+clayco425	0,4	decode proven
+clayco425	1,4	decode proven
+clayco425	2,4	decode proven
+clayco425	3,4	decode proven
+clayco425	5	decode proven
+clayco425	0,5	decode proven
+clayco425	1,5	decode proven
+clayco425	2,5	decode proven
+clayco425	3,5	decode proven
+clayco425	4,5	decode proven
+clayl8425	0	decode proven
+clayl8425	1	decode proven
+clayl8425	0,1	decode proven
+clayl8425	2	decode proven
+clayl8425	0,2	decode proven
+clayl8425	1,2	decode proven
+clayl8425	3	decode proven
+clayl8425	0,3	decode proven
+clayl8425	1,3	decode proven
+clayl8425	2,3	decode proven
+clayl8425	4	decode proven
+clayl8425	0,4	decode proven
+clayl8425	1,4	decode proven
+clayl8425	2,4	decode proven
+clayl8425	3,4	decode proven
+clayl8425	5	decode proven
+clayl8425	0,5	decode proven
+clayl8425	1,5	decode proven
+clayl8425	2,5	decode proven
+clayl8425	3,5	decode proven
+clayl8425	4,5	decode proven
