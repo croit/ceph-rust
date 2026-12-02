@@ -128,7 +128,8 @@ fn ethtool_stats(ifname: &str) -> Option<(Vec<String>, Vec<u64>)> {
     const SSET_INFO: u32 = 0x37;
     const GSTRINGS: u32 = 0x1b;
     const GSTATS: u32 = 0x1d;
-    const SS_STATS: u32 = 0;
+    // ETH_SS_STATS is 1; 0 is ETH_SS_TEST (4 self-test names), which made the buffers below 40 bytes while GSTATS wrote every counter
+    const SS_STATS: u32 = 1;
     // ethtool_sset_info: cmd, reserved, u64 sset_mask, data[1]
     let mut si = [SSET_INFO, 0, 0, 0, 0];
     let mask = (1u64 << SS_STATS).to_ne_bytes();
